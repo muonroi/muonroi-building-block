@@ -17,6 +17,7 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// </summary>
 internal static class SecurityProbeCorrelationContext
 {
+    internal const string CorrelationHeaderName = "X-Correlation-Id";
     internal const string ProbeEndpointHeaderName = "X-Muonroi-Probe-Endpoint";
     internal const string ProbePersonaHeaderName = "X-Muonroi-Probe-Persona";
 

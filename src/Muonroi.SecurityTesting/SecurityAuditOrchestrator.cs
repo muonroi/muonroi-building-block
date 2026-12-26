@@ -277,9 +277,9 @@ public sealed class SecurityAuditOrchestrator
 
         List<SecurityOracleVerificationRecord> oracleVerifications = [];
 
-        // Defect B (Aspect 2 Step 1b): Snapshot persona rows + referencing FK child rows and capture working
-        // per-persona GET canaries BEFORE any mutating probes execute.
-        SecurityPersonaProtectionGuard personaGuard = await SecurityPersonaProtectionGuard
+        // Defect B (Aspect 2 Step 1c): Snapshot persona rows + referencing FK descendant rows, attach
+        // statement-driven immediate restore listener, and capture working per-persona GET canaries.
+        using SecurityPersonaProtectionGuard personaGuard = await SecurityPersonaProtectionGuard
             .InitializeAsync(hostContext, graph, effectiveOptions, _logger, cancellationToken)
             .ConfigureAwait(false);
         personaGuard.MarkGoodCheckpoint(oracleVerifications.Count, allFindings.Count);
@@ -536,15 +536,14 @@ public sealed class SecurityAuditOrchestrator
                 .ConfigureAwait(false);
         }
 
-        // Merge WouldDestroyPersona and PersonaLost records emitted by SecurityPersonaProtectionGuard.
+        // Merge PersonaLost fallback records emitted by SecurityPersonaProtectionGuard.
         IReadOnlyList<SecurityOracleVerificationRecord> personaGuardRecords = personaGuard.OracleVerifications;
         if (personaGuardRecords.Count > 0)
         {
             HashSet<string> existingPersonaGuardKeys = new(
                 oracleVerifications
                     .Where(static r =>
-                        string.Equals(r.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(r.Reason, SecurityPersonaProtectionGuard.PersonaLostReason, StringComparison.OrdinalIgnoreCase))
+                        string.Equals(r.Reason, SecurityPersonaProtectionGuard.PersonaLostReason, StringComparison.OrdinalIgnoreCase))
                     .Select(static r => $"{r.RuleId}|{r.EndpointId}|{r.Reason}|{r.Persona}"),
                 StringComparer.OrdinalIgnoreCase);
 

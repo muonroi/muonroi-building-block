@@ -135,6 +135,36 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static long s_globalWriteSequence;
+    private static readonly AsyncLocal<int> s_suppressionDepth = new();
+
+    /// <summary>
+    /// Gets a value indicating whether scanner-internal database maintenance SQL (for example persona
+    /// snapshot restoration) is currently executing on this async flow and must be excluded from audit listeners.
+    /// </summary>
+    internal static bool IsSuppressed => s_suppressionDepth.Value > 0;
+
+    /// <summary>
+    /// Temporarily suppresses SQL capture on the current async flow while scanner infrastructure
+    /// restores snapshotted persona rows, preventing restore statements from polluting probe evidence.
+    /// </summary>
+    internal static IDisposable BeginSuppression()
+    {
+        s_suppressionDepth.Value++;
+        return new SuppressionScope();
+    }
+
+    private sealed class SuppressionScope : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                s_suppressionDepth.Value = Math.Max(0, s_suppressionDepth.Value - 1);
+            }
+        }
+    }
 
     private readonly AsyncLocal<CaptureBufferState?> _activeBuffer = new();
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
@@ -246,6 +276,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
     public void OnNext(KeyValuePair<string, object?> value)
     {
+        if (IsSuppressed)
+        {
+            return;
+        }
+
         CaptureBufferState? ambientState = _activeBuffer.Value;
         bool isOffFlowFallback = ambientState is null;
         CaptureBufferState? state = ambientState ?? Volatile.Read(ref _fallbackActiveBuffer);

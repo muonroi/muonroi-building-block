@@ -457,6 +457,15 @@ public sealed class InsideOutDifferentialOracle(
     {
         int statusCode = (int)response.StatusCode;
 
+        // Aspect 2 Step 1b/1c: Any 5xx correlated to a recorded blocked or escaped outbound call is
+        // DependencyBlockedByScan (already recorded as NotEvaluated by SecurityEndpointTimeoutGuard) —
+        // never emit MSEC304 High/Medium for scan-blocked downstream failures, even with a stack trace.
+        if (statusCode >= StatusCodes.Status500InternalServerError
+            && SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+        {
+            return;
+        }
+
         // Check 2: Stack-Trace Leakage Verification in non-Development 500 responses
         if (!isDevelopment
             && statusCode == StatusCodes.Status500InternalServerError

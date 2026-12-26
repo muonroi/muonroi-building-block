@@ -225,7 +225,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         IReadOnlyList<string>? parameterValues,
         bool recordSyntheticStatements = true)
     {
-        if (string.IsNullOrWhiteSpace(commandText))
+        if (string.IsNullOrWhiteSpace(commandText) || ScopedEfSqlAuditListener.IsSuppressed)
         {
             return;
         }

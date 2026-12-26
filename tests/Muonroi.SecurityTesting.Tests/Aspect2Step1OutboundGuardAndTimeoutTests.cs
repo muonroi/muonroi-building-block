@@ -644,7 +644,39 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
     }
 
     [Fact]
-    public async Task PersonaProtection_BlocksMutatingRequestAimedAtPersonaUniqueColumn_WithWouldDestroyPersona()
+    public async Task InsideOutDifferentialOracle_BlockedProxy500WithStackTrace_ProducesNoMsec304High_AndEmitsDependencyBlockedByScan()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            EnableBoundaryValidationRunner = false,
+            EnableEnterprisePluginIfRegistered = false,
+            EnableDeepRuntimeSimulation = true,
+            EnableAdaptiveRandomWalk = false,
+            EnableCoverageGuidedFuzzing = false,
+            PerRequestTimeout = TimeSpan.FromSeconds(5)
+        };
+
+        await using MuonroiSecurityWebAppFactory<ProxyBlocked500WithStackTraceAppStartup> factory = new(options);
+        SecurityAuditOrchestrator orchestrator = new();
+
+        MSecurityAuditReport report = await orchestrator.RunAuditAsync(factory, options);
+
+        report.BlockedOutboundExternalCalls.Should().NotBeEmpty();
+        report.Findings.Should().NotContain(
+            f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC304, StringComparison.OrdinalIgnoreCase)
+                 && f.Severity >= MSecuritySeverity.High,
+            "InsideOutDifferentialOracle must never emit MSEC304 High when a 500 was triggered by a scan-blocked outbound call");
+        report.Findings.Should().NotContain(
+            f => f.IsRuntimeFinding && f.Severity >= MSecuritySeverity.High,
+            "any runtime 5xx correlated to a scan-blocked outbound call must be DependencyBlockedByScan, never High");
+        report.OracleVerifications.Should().Contain(
+            v => string.Equals(v.EndpointId, "GET /api/books/external-metadata", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, RuntimeFailureClassifier.DependencyBlockedByScanReason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task StatementDrivenPersonaGuard_IntegerKeyCollisionOnOtherTable_IsNotBlocked_AndMutatesDomainTableNormally()
     {
         MuonroiSecurityTestOptions options = new()
         {
@@ -655,72 +687,206 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         };
 
         await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
-        using (IServiceScope seedScope = factory.Services.CreateScope())
-        {
-            PersonaProtectionDbContext db = seedScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
-            await db.Database.EnsureCreatedAsync();
-            if (!await db.Accounts.AnyAsync())
-            {
-                db.Accounts.AddRange(
-                    new PersonaAccountEntity { Id = 1, AccountHandle = "eval-owner", EmailAddress = "eval-owner@local" },
-                    new PersonaAccountEntity { Id = 2, AccountHandle = "eval-other", EmailAddress = "eval-other@local" });
-                db.AccountPreferences.AddRange(
-                    new PersonaAccountPreferenceEntity { Id = 10, AccountId = 1, Theme = "dark" },
-                    new PersonaAccountPreferenceEntity { Id = 20, AccountId = 2, Theme = "light" });
-                await db.SaveChangesAsync();
-            }
-        }
+        await SeedPersonaProtectionDbAsync(factory);
 
         ApiAnatomyScanner scanner = new();
         MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
 
-        SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
             factory, graph, options);
 
-        guard.SnapshottedRowCount.Should().Be(4, "both parent persona rows and both referencing FK child rows must be snapshotted");
+        guard.SnapshottedRowCount.Should().Be(4, "only persona rows and their FK child rows are snapshotted, not unrelated catalog items");
         guard.CapturedCanaryCount.Should().BeGreaterThanOrEqualTo(1);
 
         using HttpClient client = factory.CreateSecurityClient();
 
-        // 1. Query parameter matching unique AccountHandle "eval-owner" -> blocked with WouldDestroyPersona!
-        using (HttpRequestMessage deleteByHandle = new(HttpMethod.Delete, "/api/accounts/remove?handle=eval-owner"))
+        // Persona PK is integer 1, and CatalogItems PK is ALSO integer 1.
+        // Mutating CatalogItems/1 (DELETE and PUT with {"itemId":1}) must NEVER be blocked!
+        using (HttpRequestMessage putItem = new(HttpMethod.Put, "/api/catalog/1")
         {
-            deleteByHandle.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
-            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
-                client, deleteByHandle, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
-            resp.Should().BeNull();
-            skipped.Should().BeTrue();
-        }
-
-        // 2. JSON body matching EmailAddress "eval-other@local" -> blocked with WouldDestroyPersona!
-        using (HttpRequestMessage putByEmail = new(HttpMethod.Put, "/api/accounts/update")
-        {
-            Content = new StringContent("{\"email\":\"eval-other@local\",\"display\":\"hacked\"}", Encoding.UTF8, "application/json")
+            Content = new StringContent("{\"itemId\":1,\"title\":\"updated\"}", Encoding.UTF8, "application/json")
         })
         {
-            putByEmail.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            putItem.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
             (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
-                client, putByEmail, factory, "PUT /api/accounts/update", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
-            resp.Should().BeNull();
-            skipped.Should().BeTrue();
+                client, putItem, factory, "PUT /api/catalog/{id}", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse("integer key 1 on an unrelated table must never be blocked");
+            resp.Should().NotBeNull();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
         }
 
-        guard.OracleVerifications.Should().Contain(
-            v => string.Equals(v.EndpointId, "DELETE /api/accounts/remove", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(v.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.Ordinal));
+        using (HttpRequestMessage deleteItem = new(HttpMethod.Delete, "/api/catalog/1"))
+        {
+            deleteItem.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deleteItem, factory, "DELETE /api/catalog/{id}", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse("DELETE on an unrelated table sharing integer PK 1 must never be blocked");
+            resp.Should().NotBeNull();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
 
-        guard.OracleVerifications.Should().Contain(
-            v => string.Equals(v.EndpointId, "PUT /api/accounts/update", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(v.Reason, SecurityPersonaProtectionGuard.WouldDestroyPersonaReason, StringComparison.Ordinal));
+        guard.ImmediateRestoredRowCount.Should().Be(0, "unrelated domain table mutations must not trigger persona restoration");
+        guard.OracleVerifications.Should().BeEmpty();
 
-        // Both persona rows must still exist intact in the database.
         using (IServiceScope verifyScope = factory.Services.CreateScope())
         {
             PersonaProtectionDbContext db = verifyScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
-            (await db.Accounts.CountAsync()).Should().Be(2);
-            (await db.AccountPreferences.CountAsync()).Should().Be(2);
+            (await db.CatalogItems.CountAsync()).Should().Be(1, "CatalogItem 1 was genuinely deleted");
+            (await db.Accounts.CountAsync()).Should().Be(2, "persona rows remain untouched");
+        }
+    }
+
+    [Fact]
+    public async Task StatementDrivenPersonaGuard_OwnerRenamedThenDeleted_WithCascadeChildRows_RestoresImmediatelyAfterEachRequest()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        await SeedPersonaProtectionDbAsync(factory);
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // Step 1: Owner is renamed (UPDATE Accounts SET AccountHandle = 'renamed-owner' WHERE Id = 1).
+        using (HttpRequestMessage renameReq = new(HttpMethod.Post, "/api/accounts/rename")
+        {
+            Content = new StringContent("{\"newHandle\":\"renamed-owner\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            renameReq.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, renameReq, factory, "POST /api/accounts/rename", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp.Should().NotBeNull();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK, "the rename request executes normally and keeps its real response");
+            resp.Dispose();
+        }
+
+        // Immediately after Request 1 (before Request 2): original AccountHandle 'eval-owner' is already restored!
+        using (IServiceScope check1 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = check1.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            PersonaAccountEntity? owner = await db.Accounts.Include(a => a.Preferences).FirstOrDefaultAsync(a => a.Id == 1);
+            owner.Should().NotBeNull();
+            owner!.AccountHandle.Should().Be("eval-owner", "statement-driven restore must immediately undo the rename");
+        }
+
+        // Step 2: Owner is deleted (DELETE FROM Accounts WHERE Id = 1 -> cascades delete to AccountPreferences Id = 10!).
+        using (HttpRequestMessage deleteReq = new(HttpMethod.Delete, "/api/accounts/remove?handle=eval-owner"))
+        {
+            deleteReq.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deleteReq, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC303, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp.Should().NotBeNull();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK, "the delete request executes normally and keeps its real response");
+            resp.Dispose();
+        }
+
+        // Immediately after Request 2: BOTH parent Account(1) AND cascade-deleted child AccountPreference(10) are restored!
+        using (IServiceScope check2 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = check2.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            PersonaAccountEntity? owner = await db.Accounts.Include(a => a.Preferences).FirstOrDefaultAsync(a => a.Id == 1);
+            owner.Should().NotBeNull("deleted owner parent row must be restored immediately");
+            owner!.AccountHandle.Should().Be("eval-owner");
+            owner.Preferences.Should().ContainSingle(p => p.Id == 10 && p.Theme == "dark", "cascade-deleted FK child row must be restored immediately");
+        }
+
+        // Canary passes with zero PersonaLost!
+        bool canaryOk = await guard.VerifyCanariesAndRestoreIfLostAsync(factory, client, oracleVerifications: [], findings: []);
+        canaryOk.Should().BeTrue();
+        guard.OracleVerifications.Should().BeEmpty("immediate repair keeps the persona alive without PersonaLost");
+    }
+
+    [Fact]
+    public async Task StatementDrivenPersonaGuard_UserBModifiesUserAByUserId_PreservesRealSqlAttackEvidence_AndRestoresUserA()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        await SeedPersonaProtectionDbAsync(factory);
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+        using ScopedEfSqlAuditListener callerAuditListener = ScopedEfSqlAuditListener.ForHost(factory.Services);
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // Simulate an ownership attack: User B sends {"userId": 1, "email": "pwned@evil.local"} to mutate User A!
+        List<ObservedSqlCommand> callerCapturedCommands;
+        using (callerAuditListener.BeginCapture(out callerCapturedCommands, allowFallbackAcrossThreads: true))
+        using (HttpRequestMessage attackReq = new(HttpMethod.Post, "/api/accounts/modify-by-userid")
+        {
+            Content = new StringContent("{\"userId\":1,\"email\":\"pwned@evil.local\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            attackReq.Headers.TryAddWithoutValidation("X-Test-User", "eval-other");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, attackReq, factory, "POST /api/accounts/modify-by-userid", MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            skipped.Should().BeFalse("ownership attacks targeting userId=A must NOT be blocked");
+            resp.Should().NotBeNull();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK, "vulnerable endpoint accepted User B's mutation of User A");
+            resp.Dispose();
+        }
+
+        // 1. Caller's SQL audit listener still sees the real attack UPDATE on Accounts (so MSEC103 finding is preserved!)
+        //    and does NOT see any scanner restore SQL (BeginSuppression kept restore invisible).
+        callerCapturedCommands.Should().Contain(
+            c => string.Equals(c.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                 && c.TableName.Contains("Accounts", StringComparison.OrdinalIgnoreCase),
+            "the attacker's real UPDATE statement must remain visible to the caller's finding oracle");
+
+        // 2. User A's EmailAddress is ALREADY restored to its startup snapshot before the next request!
+        using (IServiceScope verifyScope = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = verifyScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            PersonaAccountEntity? owner = await db.Accounts.FirstOrDefaultAsync(a => a.Id == 1);
+            owner.Should().NotBeNull();
+            owner!.EmailAddress.Should().Be("eval-owner@local", "User A must be restored immediately after the attack probe");
+        }
+
+        guard.ImmediateRestoredRowCount.Should().BeGreaterThanOrEqualTo(1);
+    }
+
+    private static async Task SeedPersonaProtectionDbAsync(MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory)
+    {
+        using IServiceScope seedScope = factory.Services.CreateScope();
+        PersonaProtectionDbContext db = seedScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        if (!await db.Accounts.AnyAsync())
+        {
+            db.Accounts.AddRange(
+                new PersonaAccountEntity { Id = 1, AccountHandle = "eval-owner", EmailAddress = "eval-owner@local" },
+                new PersonaAccountEntity { Id = 2, AccountHandle = "eval-other", EmailAddress = "eval-other@local" });
+            db.AccountPreferences.AddRange(
+                new PersonaAccountPreferenceEntity { Id = 10, AccountId = 1, Theme = "dark" },
+                new PersonaAccountPreferenceEntity { Id = 20, AccountId = 2, Theme = "light" });
+            db.CatalogItems.AddRange(
+                new PersonaCatalogItemEntity { Id = 1, Title = "item-one" },
+                new PersonaCatalogItemEntity { Id = 2, Title = "item-two" });
+            await db.SaveChangesAsync();
         }
     }
 
@@ -736,25 +902,11 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         };
 
         await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
-        using (IServiceScope seedScope = factory.Services.CreateScope())
-        {
-            PersonaProtectionDbContext db = seedScope.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
-            await db.Database.EnsureCreatedAsync();
-            if (!await db.Accounts.AnyAsync())
-            {
-                db.Accounts.AddRange(
-                    new PersonaAccountEntity { Id = 1, AccountHandle = "eval-owner", EmailAddress = "eval-owner@local" },
-                    new PersonaAccountEntity { Id = 2, AccountHandle = "eval-other", EmailAddress = "eval-other@local" });
-                db.AccountPreferences.AddRange(
-                    new PersonaAccountPreferenceEntity { Id = 10, AccountId = 1, Theme = "dark" },
-                    new PersonaAccountPreferenceEntity { Id = 20, AccountId = 2, Theme = "light" });
-                await db.SaveChangesAsync();
-            }
-        }
+        await SeedPersonaProtectionDbAsync(factory);
 
         ApiAnatomyScanner scanner = new();
         MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
-        SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
             factory, graph, options);
 
         List<SecurityOracleVerificationRecord> verdicts =
@@ -1184,11 +1336,22 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         public PersonaAccountEntity? Account { get; set; }
     }
 
+    public sealed class PersonaCatalogItemEntity
+    {
+        public int Id { get; set; }
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed record RenameAccountRequest(string NewHandle);
+    public sealed record ModifyByUserIdRequest(int UserId, string Email);
+    public sealed record UpdateCatalogItemRequest(int ItemId, string Title);
+
     public sealed class PersonaProtectionDbContext(DbContextOptions<PersonaProtectionDbContext> options)
         : DbContext(options)
     {
         public DbSet<PersonaAccountEntity> Accounts => Set<PersonaAccountEntity>();
         public DbSet<PersonaAccountPreferenceEntity> AccountPreferences => Set<PersonaAccountPreferenceEntity>();
+        public DbSet<PersonaCatalogItemEntity> CatalogItems => Set<PersonaCatalogItemEntity>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -1206,6 +1369,11 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                     .WithMany(a => a.Preferences)
                     .HasForeignKey(x => x.AccountId)
                     .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<PersonaCatalogItemEntity>(b =>
+            {
+                b.HasKey(x => x.Id);
             });
         }
     }
@@ -1240,7 +1408,34 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                         return Results.StatusCode(StatusCodes.Status500InternalServerError);
                     }
 
-                    return Results.Ok(new { acct.Id, acct.AccountHandle, theme = acct.Preferences[0].Theme });
+                    return Results.Ok(new { acct.Id, acct.AccountHandle, acct.EmailAddress, theme = acct.Preferences[0].Theme });
+                });
+
+                endpoints.MapPost("/api/accounts/rename", async (HttpContext http, RenameAccountRequest body, PersonaProtectionDbContext db) =>
+                {
+                    string? handle = http.Request.Headers["X-Test-User"].FirstOrDefault();
+                    PersonaAccountEntity? acct = await db.Accounts.FirstOrDefaultAsync(a => a.AccountHandle == handle);
+                    if (acct is null)
+                    {
+                        return Results.NotFound();
+                    }
+
+                    acct.AccountHandle = body.NewHandle;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { acct.Id, acct.AccountHandle });
+                });
+
+                endpoints.MapPost("/api/accounts/modify-by-userid", async (ModifyByUserIdRequest body, PersonaProtectionDbContext db) =>
+                {
+                    PersonaAccountEntity? target = await db.Accounts.FirstOrDefaultAsync(a => a.Id == body.UserId);
+                    if (target is null)
+                    {
+                        return Results.NotFound();
+                    }
+
+                    target.EmailAddress = body.Email;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { target.Id, target.EmailAddress });
                 });
 
                 endpoints.MapDelete("/api/accounts/remove", async (string handle, PersonaProtectionDbContext db) =>
@@ -1255,7 +1450,30 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                     return Results.Ok(new { deleted = true });
                 });
 
-                endpoints.MapPut("/api/accounts/update", () => Results.Ok(new { updated = true }));
+                endpoints.MapPut("/api/catalog/{id:int}", async (int id, UpdateCatalogItemRequest body, PersonaProtectionDbContext db) =>
+                {
+                    PersonaCatalogItemEntity? item = await db.CatalogItems.FirstOrDefaultAsync(i => i.Id == id);
+                    if (item is null)
+                    {
+                        return Results.NotFound();
+                    }
+
+                    item.Title = body.Title;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { item.Id, item.Title });
+                });
+
+                endpoints.MapDelete("/api/catalog/{id:int}", async (int id, PersonaProtectionDbContext db) =>
+                {
+                    PersonaCatalogItemEntity? item = await db.CatalogItems.FirstOrDefaultAsync(i => i.Id == id);
+                    if (item is not null)
+                    {
+                        db.CatalogItems.Remove(item);
+                        await db.SaveChangesAsync();
+                    }
+
+                    return Results.Ok(new { deleted = true });
+                });
 
                 endpoints.MapDelete("/api/accounts/self-destruct", async (HttpContext http, PersonaProtectionDbContext db) =>
                 {

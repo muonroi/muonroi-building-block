@@ -160,6 +160,23 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
             int success2xxCount = outcomes.Count(static o => o.StatusCode is >= 200 and < 300);
             int server5xxCount = outcomes.Count(static o => o.StatusCode is >= 500 and < 600);
             int exceptionCount = outcomes.Count(static o => !string.IsNullOrWhiteSpace(o.ExceptionMessage));
+
+            if (success2xxCount > 0)
+            {
+                SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(context.HostContext);
+                if (personaGuard is not null)
+                {
+                    _ = await personaGuard
+                        .VerifyCanariesAndRestoreIfLostAsync(
+                            context.HostContext,
+                            context.Client,
+                            oracleVerifications: null,
+                            findings,
+                            logger: null,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
             bool isSingleUse = BusinessLogicScenarioHelper.RouteMatchesKeywords(
                 endpoint.Transport.RouteTemplate,
                 SingleUseActionKeywords);
@@ -248,6 +265,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
                         }
 
                         using HttpResponseMessage response = maybeResponse;
+                        if (SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+                        {
+                            return new BurstProbeOutcome(null, null);
+                        }
+
                         return new BurstProbeOutcome((int)response.StatusCode, null);
                     }
                 }

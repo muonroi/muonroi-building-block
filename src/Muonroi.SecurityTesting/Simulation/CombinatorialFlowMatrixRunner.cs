@@ -13438,27 +13438,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                     }
 
-                    // Defect B2: After any successful mutating step that touched a user/persona table,
-                    // immediately re-verify per-persona canaries and restore + invalidate verdicts if lost.
-                    if (stepResult.IsSuccess
-                        && (method == HttpMethod.Post || method == HttpMethod.Put || method == HttpMethod.Patch || method == HttpMethod.Delete)
-                        && localSqlWriteTables.Count > 0)
-                    {
-                        SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(state.Context.HostContext);
-                        if (personaGuard is not null && personaGuard.TouchesUserTable(localSqlWriteTables))
-                        {
-                            _ = await personaGuard
-                                .VerifyCanariesAndRestoreIfLostAsync(
-                                    state.Context.HostContext,
-                                    state.Context.Client,
-                                    state.OracleVerifications,
-                                    state.Findings,
-                                    state.Logger,
-                                    cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                    }
-
                     // H4: Promote any non-owner authenticated persona to operational live upon observing any clean HTTP 2xx.
                     if (stepResult.IsSuccess
                         && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(responseBody)

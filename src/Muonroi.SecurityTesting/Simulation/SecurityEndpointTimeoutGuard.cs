@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
@@ -363,11 +366,22 @@ public static class SecurityEndpointTimeoutGuard
     public static bool IsTimeoutEnabled(TimeSpan timeout)
         => timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan;
 
+    private static readonly ConditionalWeakTable<HttpResponseMessage, StrongBox<bool>> s_dependencyBlockedResponses = new();
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="response"/> was a 5xx response correlated by
+    /// <c>TraceId</c> or <c>CorrelationId</c> to a recorded blocked or escaped outbound call.
+    /// </summary>
+    public static bool WasDependencyBlockedByScan(HttpResponseMessage? response)
+        => response is not null
+           && s_dependencyBlockedResponses.TryGetValue(response, out StrongBox<bool>? flag)
+           && flag.Value;
+
     /// <summary>
     /// Sends <paramref name="request"/> through <paramref name="client"/> bounded by the resolved
-    /// <c>PerRequestTimeout</c>. Propagates endpoint/persona headers so in-process escapes are attributed
-    /// cleanly. If <paramref name="endpointId"/> is already skipped (by timeout threshold or outbound escape),
-    /// returns immediately with <c>TimedOut = true</c> without issuing an HTTP request.
+    /// <c>PerRequestTimeout</c>. Automatically propagates correlation/W3C trace headers so outbound blocks and
+    /// escapes correlate cleanly, runs statement-driven persona restoration immediately after mutating requests,
+    /// and tags 5xx responses caused by recorded blocked/escaped outbound calls as <c>DependencyBlockedByScan</c>.
     /// </summary>
     public static async Task<(HttpResponseMessage? Response, bool TimedOut)> SendAsync(
         HttpClient client,
@@ -388,12 +402,8 @@ public static class SecurityEndpointTimeoutGuard
             return (null, true);
         }
 
-        SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(hostContext);
-        if (personaGuard is not null
-            && personaGuard.ShouldBlockMutatingRequest(request, endpointId, ruleId, persona, rawJsonBodyHint: null, logger))
-        {
-            return (null, true);
-        }
+        string correlationId = EnsureCorrelationIdHeader(request);
+        (Activity? ownedActivity, string traceId) = EnsureW3CTraceActivity(request);
 
         if (!string.IsNullOrWhiteSpace(endpointId)
             && !request.Headers.Contains(SecurityProbeCorrelationContext.ProbeEndpointHeaderName))
@@ -411,68 +421,190 @@ public static class SecurityEndpointTimeoutGuard
                 persona.Trim());
         }
 
-        using IDisposable endpointScope = SecurityProbeCorrelationContext.BeginScope(
-            correlationId: null,
-            traceId: null,
+        SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(hostContext);
+        bool isMutatingRequest = IsMutatingHttpMethod(request.Method);
+
+        using (ownedActivity)
+        using (SecurityProbeCorrelationContext.BeginScope(
+            correlationId: correlationId,
+            traceId: traceId,
             endpointId: endpointId,
-            persona: persona);
-
-        TimeSpan timeout = ResolveEffectiveTimeout(hostContext, timeoutOverride);
-        if (!IsTimeoutEnabled(timeout))
+            persona: persona))
+        using (SecurityPersonaProtectionGuard.MutatingRequestCapture? personaCapture = isMutatingRequest && personaGuard is not null
+            ? personaGuard.BeginMutatingRequestCapture()
+            : null)
         {
-            HttpResponseMessage unboundedResponse = await client
-                .SendAsync(request, outerCancellationToken)
-                .ConfigureAwait(false);
-            TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
-            return (unboundedResponse, false);
-        }
+            TimeSpan timeout = ResolveEffectiveTimeout(hostContext, timeoutOverride);
+            if (!IsTimeoutEnabled(timeout))
+            {
+                HttpResponseMessage unboundedResponse = await client
+                    .SendAsync(request, outerCancellationToken)
+                    .ConfigureAwait(false);
+                TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
 
-        CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellationToken);
-        linkedCts.CancelAfter(timeout);
+                if (personaGuard is not null && personaCapture is not null)
+                {
+                    _ = await personaGuard
+                        .RestoreIfMutatedAsync(hostContext, personaCapture, logger, outerCancellationToken)
+                        .ConfigureAwait(false);
+                }
 
-        Task<HttpResponseMessage> sendTask = client.SendAsync(request, linkedCts.Token);
-        Task timeoutTask = Task.Delay(timeout, outerCancellationToken);
-        Task completed = await Task.WhenAny(sendTask, timeoutTask).ConfigureAwait(false);
+                CheckAndTagDependencyBlockedByScan(hostContext, unboundedResponse, endpointId, ruleId, persona, traceId, correlationId);
+                return (unboundedResponse, false);
+            }
 
-        if (ReferenceEquals(completed, sendTask))
-        {
+            CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(outerCancellationToken);
+            linkedCts.CancelAfter(timeout);
+
+            Task<HttpResponseMessage> sendTask = client.SendAsync(request, linkedCts.Token);
+            Task timeoutTask = Task.Delay(timeout, outerCancellationToken);
+            Task completed = await Task.WhenAny(sendTask, timeoutTask).ConfigureAwait(false);
+
+            if (ReferenceEquals(completed, sendTask))
+            {
+                try
+                {
+                    HttpResponseMessage response = await sendTask.ConfigureAwait(false);
+                    TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
+
+                    if (personaGuard is not null && personaCapture is not null)
+                    {
+                        _ = await personaGuard
+                            .RestoreIfMutatedAsync(hostContext, personaCapture, logger, outerCancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    CheckAndTagDependencyBlockedByScan(hostContext, response, endpointId, ruleId, persona, traceId, correlationId);
+                    return (response, false);
+                }
+                catch (OperationCanceledException ex) when (!outerCancellationToken.IsCancellationRequested)
+                {
+                    if (personaGuard is not null && personaCapture is not null)
+                    {
+                        _ = await personaGuard
+                            .RestoreIfMutatedAsync(hostContext, personaCapture, logger, outerCancellationToken)
+                            .ConfigureAwait(false);
+                    }
+
+                    RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, ex);
+                    return (null, true);
+                }
+                finally
+                {
+                    linkedCts.Dispose();
+                }
+            }
+
+            outerCancellationToken.ThrowIfCancellationRequested();
+
+            // Timeout elapsed while the in-process handler is still running (for example an endpoint that
+            // ignores HttpContext.RequestAborted). Signal cancellation, observe the abandoned task in the
+            // background so no unobserved exception leaks, and return immediately without awaiting the app.
             try
             {
-                HttpResponseMessage response = await sendTask.ConfigureAwait(false);
-                TryGetRegistry(hostContext)?.RecordCompletedProbe(endpointId);
-                return (response, false);
+                linkedCts.Cancel();
             }
-            catch (OperationCanceledException ex) when (!outerCancellationToken.IsCancellationRequested)
+            catch (ObjectDisposedException ex)
             {
-                RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, ex);
-                return (null, true);
+                (logger ?? NullLogger.Instance).LogDebug(
+                    ex,
+                    "[SecurityEndpointTimeoutGuard] Timeout cancellation token source already disposed on '{EndpointId}'.",
+                    endpointId ?? "unknown");
             }
-            finally
+
+            ObserveAbandonedSendTask(sendTask, linkedCts, endpointId, logger);
+            RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, cause: null);
+            return (null, true);
+        }
+    }
+
+    private static bool IsMutatingHttpMethod(HttpMethod method)
+        => method == HttpMethod.Post
+           || method == HttpMethod.Put
+           || method == HttpMethod.Patch
+           || method == HttpMethod.Delete;
+
+    private static string EnsureCorrelationIdHeader(HttpRequestMessage request)
+    {
+        if (request.Headers.TryGetValues(SecurityProbeCorrelationContext.CorrelationHeaderName, out IEnumerable<string>? existingValues)
+            && existingValues is not null)
+        {
+            string? existing = existingValues.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))?.Trim();
+            if (!string.IsNullOrWhiteSpace(existing))
             {
-                linkedCts.Dispose();
+                return existing;
             }
         }
 
-        outerCancellationToken.ThrowIfCancellationRequested();
+        string? ambient = SecurityProbeCorrelationContext.CurrentProbeCorrelationId;
+        string correlationId = !string.IsNullOrWhiteSpace(ambient)
+            ? ambient.Trim()
+            : $"msec-{Guid.NewGuid():N}"[..13];
 
-        // Timeout elapsed while the in-process handler is still running (for example an endpoint that
-        // ignores HttpContext.RequestAborted). Signal cancellation, observe the abandoned task in the
-        // background so no unobserved exception leaks, and return immediately without awaiting the app.
-        try
+        request.Headers.TryAddWithoutValidation(SecurityProbeCorrelationContext.CorrelationHeaderName, correlationId);
+        return correlationId;
+    }
+
+    private static (Activity? OwnedActivity, string TraceId) EnsureW3CTraceActivity(HttpRequestMessage request)
+    {
+        Activity? current = Activity.Current;
+        Activity? owned = null;
+        string traceId;
+
+        if (current is not null && current.TraceId != default)
         {
-            linkedCts.Cancel();
+            traceId = current.TraceId.ToString();
+            if (!request.Headers.Contains("traceparent") && !string.IsNullOrWhiteSpace(current.Id))
+            {
+                request.Headers.TryAddWithoutValidation("traceparent", current.Id);
+            }
         }
-        catch (ObjectDisposedException ex)
+        else
         {
-            (logger ?? NullLogger.Instance).LogDebug(
-                ex,
-                "[SecurityEndpointTimeoutGuard] Timeout cancellation token source already disposed on '{EndpointId}'.",
-                endpointId ?? "unknown");
+            owned = new Activity("Muonroi.SecurityProbe")
+                .SetIdFormat(ActivityIdFormat.W3C)
+                .Start();
+            traceId = owned.TraceId.ToString();
+            if (!request.Headers.Contains("traceparent") && !string.IsNullOrWhiteSpace(owned.Id))
+            {
+                request.Headers.TryAddWithoutValidation("traceparent", owned.Id);
+            }
         }
 
-        ObserveAbandonedSendTask(sendTask, linkedCts, endpointId, logger);
-        RecordTimeoutAndLog(hostContext, endpointId, ruleId, persona, timeout, request.RequestUri?.ToString(), logger, cause: null);
-        return (null, true);
+        return (owned, traceId);
+    }
+
+    private static void CheckAndTagDependencyBlockedByScan(
+        ISecurityTestHostContext? hostContext,
+        HttpResponseMessage response,
+        string? endpointId,
+        string ruleId,
+        string persona,
+        string traceId,
+        string correlationId)
+    {
+        int statusCode = (int)response.StatusCode;
+        if (statusCode < 500 || hostContext is null)
+        {
+            return;
+        }
+
+        if (RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+            hostContext,
+            probeCorrelationId: correlationId,
+            probeTraceId: traceId))
+        {
+            s_dependencyBlockedResponses.AddOrUpdate(response, new StrongBox<bool>(true));
+            if (!string.IsNullOrWhiteSpace(endpointId))
+            {
+                _ = GetOrCreateRegistry(hostContext).TryRecordDependencyBlockedByScan(
+                    endpointId,
+                    ruleId,
+                    persona,
+                    statusCode,
+                    $"TraceId={traceId}; CorrelationId={correlationId}");
+            }
+        }
     }
 
     private static void ObserveAbandonedSendTask(

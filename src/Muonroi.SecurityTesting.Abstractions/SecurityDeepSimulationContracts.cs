@@ -277,8 +277,8 @@ public static class SimulationPropertyKeys
     public const string OutboundEscapedCalls = "Muonroi.SecurityTesting.OutboundEscapedCalls";
 
     /// <summary>
-    /// Host context property key storing the active per-audit persona protection guard (persona row snapshot,
-    /// <c>WouldDestroyPersona</c> mutating-request filter, and persona canary / <c>PersonaLost</c> restoration).
+    /// Host context property key storing the active per-audit statement-driven persona protection guard
+    /// (persona/child row snapshot, immediate post-write restoration, and fallback canary / <c>PersonaLost</c>).
     /// </summary>
     public const string PersonaProtectionGuard = "Muonroi.SecurityTesting.PersonaProtectionGuard";
 }

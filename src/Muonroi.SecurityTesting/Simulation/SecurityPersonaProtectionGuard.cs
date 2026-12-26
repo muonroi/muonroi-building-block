@@ -8,34 +8,38 @@ using Muonroi.SecurityTesting.Options;
 namespace Muonroi.SecurityTesting.Simulation;
 
 /// <summary>
-/// Generic, zero-hardcoded-name persona protection guard for security audits:
+/// Generic, statement-driven persona protection guard (Aspect 2 — Step 1c):
 /// <list type="number">
 /// <item>
-/// <strong>Pre-request protection (<c>WouldDestroyPersona</c>):</strong> Discovers user/persona tables and rows
-/// structurally from EF Core <see cref="IModel"/> (<c>IdentityUser&lt;&gt;</c>, <c>UserManager&lt;TUser&gt;</c>,
-/// or PK/unique-index match against authenticated persona identities), snapshots each persona row plus its
-/// referencing FK child rows, and blocks mutating requests whose route, query, or JSON body values aim at a
-/// protected persona's primary key or unique column values (substituting a disposable row when available or
-/// recording <c>NotEvaluated</c> with reason <see cref="WouldDestroyPersonaReason"/>).
+/// <strong>Startup discovery &amp; snapshot:</strong> Discovers user/persona tables structurally from EF Core
+/// <see cref="IModel"/> (<c>UserManager&lt;TUser&gt;</c>, <c>IdentityUser&lt;&gt;</c>, or PK/unique-index match
+/// against authenticated persona identities), and snapshots matched persona rows plus referencing FK descendant
+/// rows (up to depth 2 in topological parent-to-child order).
 /// </item>
 /// <item>
-/// <strong>Canary &amp; snapshot restoration (<c>PersonaLost</c>):</strong> Captures one working authenticated
-/// <c>GET</c> request per persona at audit start, re-verifies after successful mutating requests that touch a
-/// user table and at the end of each audit phase, restores deleted/mutated persona rows (and referencing FK child
-/// rows) from the startup snapshot if any canary fails, and marks verdicts since the last good canary as
-/// <c>NotEvaluated</c> with reason <see cref="PersonaLostReason"/>.
+/// <strong>Immediate statement-driven restore (zero request blocking):</strong> Captures SQL statements executed
+/// during each mutating HTTP request (<c>POST</c>/<c>PUT</c>/<c>PATCH</c>/<c>DELETE</c>). Whenever an
+/// <c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>, or <c>REPLACE</c> statement touches a snapshotted user or child
+/// table, the guard immediately restores the affected persona row(s) and their referencing FK child rows from the
+/// startup snapshot before the next request is sent. The request's own HTTP response, SQL evidence, and findings
+/// remain completely intact.
+/// </item>
+/// <item>
+/// <strong>Fallback canary verification (<c>PersonaLost</c>):</strong> Retains one working authenticated
+/// <c>GET</c> canary per persona verified at phase boundaries and after parallel bursts. <c>PersonaLost</c> is
+/// emitted only if a canary still fails after restoration or during a parallel burst.
 /// </item>
 /// </list>
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
-public sealed class SecurityPersonaProtectionGuard
+public sealed class SecurityPersonaProtectionGuard : IDisposable
 {
-    /// <summary>Canonical oracle reason emitted when a mutating probe would target a protected persona row.</summary>
-    public const string WouldDestroyPersonaReason = "WouldDestroyPersona";
-
-    /// <summary>Canonical oracle reason emitted when a persona canary fails and verdicts since the last good canary are invalidated.</summary>
+    /// <summary>Canonical oracle reason emitted when a persona canary fails despite statement-driven restoration or after a parallel burst.</summary>
     public const string PersonaLostReason = "PersonaLost";
+
+    private const int MaxChildSnapshotDepth = 2;
+    private const int MaxSnapshottedRowsPerChildTable = 256;
 
     private static readonly SecurityPersonaDescriptor[] ProtectedPersonas =
     [
@@ -62,7 +66,12 @@ public sealed class SecurityPersonaProtectionGuard
     private sealed record SnapshottedRow(
         Type DbContextType,
         string TableName,
+        string NormalizedTableName,
         string? SchemaName,
+        int Depth,
+        string RootPersonaKey,
+        string? ParentForeignKeyColumnName,
+        string? ParentForeignKeyValue,
         bool HasIdentityPrimaryKey,
         IReadOnlyList<string> ColumnNames,
         IReadOnlyList<object?> ColumnValues,
@@ -75,44 +84,83 @@ public sealed class SecurityPersonaProtectionGuard
         string RequestUri,
         SecurityAuthEnvelope Envelope);
 
+    /// <summary>
+    /// Represents an active per-request SQL statement capture opened around a single mutating HTTP probe.
+    /// </summary>
+    internal sealed class MutatingRequestCapture : IDisposable
+    {
+        private readonly IDisposable _scope;
+        private readonly List<ObservedSqlCommand> _commands;
+        private int _completed;
+
+        internal MutatingRequestCapture(IDisposable scope, List<ObservedSqlCommand> commands)
+        {
+            _scope = scope;
+            _commands = commands;
+        }
+
+        internal IReadOnlyList<ObservedSqlCommand> Complete()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                _scope.Dispose();
+            }
+
+            lock (_commands)
+            {
+                return [.. _commands];
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                _scope.Dispose();
+            }
+        }
+    }
+
     private readonly object _sync = new();
-    private readonly HashSet<string> _userTableNames = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _userEntityTypeNames = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _userKeyAndUniqueColumnNames = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _protectedUniqueStringValues = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _protectedPrimaryKeyValues = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<SnapshottedRow> _parentRowSnapshots = [];
-    private readonly List<SnapshottedRow> _childRowSnapshots = [];
+    private readonly SemaphoreSlim _restoreGate = new(1, 1);
+    private readonly HashSet<string> _snapshottedTableNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<SnapshottedRow> _allSnapshots = [];
     private readonly Dictionary<SecurityPersonaDescriptor, PersonaCanaryEntry> _canaries = [];
     private readonly ConcurrentDictionary<string, SecurityOracleVerificationRecord> _guardOracleRecords =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private ScopedEfSqlAuditListener? _sqlListener;
     private int _lastGoodOracleCount;
     private int _lastGoodFindingCount;
+    private int _immediateRestoredRowCount;
+    private int _disposed;
 
-    /// <summary>Gets the discovered user/persona table names (parent + referencing FK child tables).</summary>
+    /// <summary>Gets the discovered user/persona table names (parent + snapshotted referencing FK child tables).</summary>
     public IReadOnlyCollection<string> UserTableNames
     {
         get
         {
             lock (_sync)
             {
-                return [.. _userTableNames];
+                return [.. _snapshottedTableNames];
             }
         }
     }
 
-    /// <summary>Gets the number of snapshotted persona parent + child rows held for restoration.</summary>
+    /// <summary>Gets the total number of snapshotted persona parent + descendant rows held for restoration.</summary>
     public int SnapshottedRowCount
     {
         get
         {
             lock (_sync)
             {
-                return _parentRowSnapshots.Count + _childRowSnapshots.Count;
+                return _allSnapshots.Count;
             }
         }
     }
+
+    /// <summary>Gets the number of rows immediately restored from the startup snapshot after mutating requests.</summary>
+    public int ImmediateRestoredRowCount => Volatile.Read(ref _immediateRestoredRowCount);
 
     /// <summary>Gets the number of captured per-persona canary requests.</summary>
     public int CapturedCanaryCount
@@ -126,7 +174,7 @@ public sealed class SecurityPersonaProtectionGuard
         }
     }
 
-    /// <summary>Gets all <c>WouldDestroyPersona</c> and <c>PersonaLost</c> oracle records emitted by this guard.</summary>
+    /// <summary>Gets all <c>PersonaLost</c> oracle records emitted by this guard.</summary>
     public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications => [.. _guardOracleRecords.Values];
 
     /// <summary>Retrieves the active <see cref="SecurityPersonaProtectionGuard"/> from <paramref name="hostContext"/>, if initialized.</summary>
@@ -144,7 +192,8 @@ public sealed class SecurityPersonaProtectionGuard
     }
 
     /// <summary>
-    /// Initializes persona row snapshots and working per-persona canary requests at the start of an audit.
+    /// Initializes persona row snapshots, host-scoped SQL statement listener, and working per-persona GET canaries
+    /// at the start of an audit.
     /// </summary>
     public static async Task<SecurityPersonaProtectionGuard> InitializeAsync(
         ISecurityTestHostContext hostContext,
@@ -233,6 +282,11 @@ public sealed class SecurityPersonaProtectionGuard
                     effectiveLogger,
                     cancellationToken)
                 .ConfigureAwait(false);
+
+            if (guard.SnapshottedRowCount > 0)
+            {
+                guard._sqlListener = ScopedEfSqlAuditListener.ForHost(hostContext.Services);
+            }
         }
 
         // 3. Capture one working authenticated GET canary per operational persona.
@@ -249,19 +303,15 @@ public sealed class SecurityPersonaProtectionGuard
         }
 
         effectiveLogger.LogInformation(
-            "[SecurityPersonaProtectionGuard] Initialized: UserTables={UserTableCount}, SnapshottedRows={RowCount}, ProtectedUniqueValues={UniqueCount}, ProtectedPkValues={PkCount}, Canaries={CanaryCount}.",
+            "[SecurityPersonaProtectionGuard] Initialized (statement-driven): SnapshottedTables={TableCount}, SnapshottedRows={RowCount}, Canaries={CanaryCount}.",
             guard.UserTableNames.Count,
             guard.SnapshottedRowCount,
-            guard._protectedUniqueStringValues.Count,
-            guard._protectedPrimaryKeyValues.Count,
             guard.CapturedCanaryCount);
 
         return guard;
     }
 
-    /// <summary>
-    /// Updates the last-known-good oracle/finding indices after a clean phase boundary or startup.
-    /// </summary>
+    /// <summary>Updates the last-known-good oracle/finding indices after a clean phase boundary or startup.</summary>
     public void MarkGoodCheckpoint(int oracleCount, int findingCount)
     {
         lock (_sync)
@@ -271,9 +321,7 @@ public sealed class SecurityPersonaProtectionGuard
         }
     }
 
-    /// <summary>
-    /// Registers an additional working GET canary for <paramref name="persona"/> if none was captured yet.
-    /// </summary>
+    /// <summary>Registers an additional working GET canary for <paramref name="persona"/> if none was captured yet.</summary>
     public void TryRegisterCanary(
         SecurityPersonaDescriptor persona,
         string endpointId,
@@ -295,8 +343,8 @@ public sealed class SecurityPersonaProtectionGuard
     }
 
     /// <summary>
-    /// Returns <see langword="true"/> if any table name in <paramref name="writtenTables"/> matches a discovered
-    /// user/persona table (or its referencing FK child tables).
+    /// Returns <see langword="true"/> if any table name in <paramref name="writtenTables"/> matches a snapshotted
+    /// user/persona table (or its snapshotted referencing FK child tables).
     /// </summary>
     public bool TouchesUserTable(IEnumerable<string>? writtenTables)
     {
@@ -307,20 +355,15 @@ public sealed class SecurityPersonaProtectionGuard
 
         lock (_sync)
         {
-            if (_userTableNames.Count == 0)
+            if (_snapshottedTableNames.Count == 0)
             {
                 return false;
             }
 
-            foreach (string table in writtenTables)
+            foreach (string rawTable in writtenTables)
             {
-                if (string.IsNullOrWhiteSpace(table))
-                {
-                    continue;
-                }
-
-                string normalized = NormalizeTableName(table);
-                if (_userTableNames.Contains(normalized))
+                if (!string.IsNullOrWhiteSpace(rawTable)
+                    && _snapshottedTableNames.Contains(NormalizeTableName(rawTable)))
                 {
                     return true;
                 }
@@ -331,76 +374,115 @@ public sealed class SecurityPersonaProtectionGuard
     }
 
     /// <summary>
-    /// Checks whether a mutating HTTP request (<c>DELETE</c>, <c>PUT</c>, <c>PATCH</c>, <c>POST</c>) aims at any
-    /// protected persona's primary key or unique column values across route segments, query parameters, and JSON body.
-    /// When matched, records <c>NotEvaluated</c> (<see cref="WouldDestroyPersonaReason"/>) and returns <see langword="true"/>.
+    /// Begins capturing SQL statements for a single mutating HTTP probe. Returns <see langword="null"/> when no
+    /// persona rows were snapshotted for this host.
     /// </summary>
-    public bool ShouldBlockMutatingRequest(
-        HttpRequestMessage request,
-        string? endpointId,
-        string ruleId,
-        string persona,
-        string? rawJsonBodyHint = null,
-        ILogger? logger = null)
+    internal MutatingRequestCapture? BeginMutatingRequestCapture()
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        if (!IsMutatingMethod(request.Method))
+        if (Volatile.Read(ref _disposed) != 0 || _sqlListener is null)
         {
-            return false;
+            return null;
         }
 
-        bool hasProtectedValues;
-        lock (_sync)
-        {
-            hasProtectedValues = _protectedUniqueStringValues.Count > 0 || _protectedPrimaryKeyValues.Count > 0;
-        }
-
-        if (!hasProtectedValues)
-        {
-            return false;
-        }
-
-        bool isDelete = request.Method == HttpMethod.Delete;
-        bool isUserTargetedEndpoint = IsUserTargetedEndpoint(endpointId, request.RequestUri);
-
-        if (TryFindMatchedPersonaValue(request, rawJsonBodyHint, isDelete, isUserTargetedEndpoint, out string? matchedValue, out string? matchLocation))
-        {
-            string effectiveEndpoint = !string.IsNullOrWhiteSpace(endpointId)
-                ? endpointId.Trim()
-                : $"{request.Method.Method} {request.RequestUri?.AbsolutePath ?? "/"}";
-            string effectiveRule = string.IsNullOrWhiteSpace(ruleId) ? "MSEC000" : ruleId.Trim();
-            string key = $"{effectiveRule}|{effectiveEndpoint}|{matchedValue}";
-
-            SecurityOracleVerificationRecord record = new(
-                RuleId: effectiveRule,
-                Persona: string.IsNullOrWhiteSpace(persona) ? "Unknown" : persona.Trim(),
-                EndpointId: effectiveEndpoint,
-                Outcome: "NotEvaluated",
-                StatusCode: 0,
-                Reason: WouldDestroyPersonaReason,
-                Details: $"MatchedPersonaValue={matchedValue}; Location={matchLocation}; Method={request.Method.Method}");
-            _guardOracleRecords.TryAdd(key, record);
-
-            (logger ?? NullLogger.Instance).LogWarning(
-                "[SecurityPersonaProtectionGuard] Blocked mutating probe ({RuleId}) on '{EndpointId}' ({Persona}) targeting protected persona value '{Value}' at {Location} -> NotEvaluated ({Reason}).",
-                effectiveRule,
-                effectiveEndpoint,
-                persona,
-                matchedValue,
-                matchLocation,
-                WouldDestroyPersonaReason);
-
-            return true;
-        }
-
-        return false;
+        IDisposable scope = _sqlListener.BeginCapture(
+            out List<ObservedSqlCommand> commands,
+            allowFallbackAcrossThreads: true);
+        return new MutatingRequestCapture(scope, commands);
     }
 
     /// <summary>
-    /// Re-sends every captured per-persona canary request. If any canary fails (non-2xx or structured error envelope),
-    /// restores all snapshotted persona rows (and referencing FK child rows) from the startup snapshot and converts
-    /// all verdicts recorded since the last good canary to <c>NotEvaluated</c> (<see cref="PersonaLostReason"/>).
+    /// Inspects SQL statements executed by a mutating request and immediately restores any modified or deleted
+    /// snapshotted persona rows (and their referencing FK child rows) from the startup snapshot before the next
+    /// request is issued. Runs inside <see cref="ScopedEfSqlAuditListener.BeginSuppression"/> so restore SQL never
+    /// pollutes probe telemetry.
+    /// </summary>
+    internal async Task<int> RestoreIfMutatedAsync(
+        ISecurityTestHostContext? hostContext,
+        MutatingRequestCapture? capture,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (capture is null || hostContext?.Services is null || Volatile.Read(ref _disposed) != 0)
+        {
+            capture?.Dispose();
+            return 0;
+        }
+
+        IReadOnlyList<ObservedSqlCommand> commands = capture.Complete();
+        if (commands.Count == 0)
+        {
+            return 0;
+        }
+
+        // Fast path: inspect only UPDATE/DELETE/MERGE/REPLACE statements touching a snapshotted user or child table.
+        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantWrites = [];
+        lock (_sync)
+        {
+            if (_snapshottedTableNames.Count == 0 || _allSnapshots.Count == 0)
+            {
+                return 0;
+            }
+
+            foreach (ObservedSqlCommand cmd in commands)
+            {
+                if (!IsModifyingOrDeletingOperation(cmd.Operation))
+                {
+                    continue;
+                }
+
+                string normalized = NormalizeTableName(cmd.TableName);
+                if (!string.IsNullOrWhiteSpace(normalized) && _snapshottedTableNames.Contains(normalized))
+                {
+                    relevantWrites.Add((normalized, cmd));
+                }
+            }
+        }
+
+        if (relevantWrites.Count == 0)
+        {
+            return 0;
+        }
+
+        ILogger effectiveLogger = logger ?? NullLogger.Instance;
+        List<SnapshottedRow> targetRows = ResolveRowsToVerifyAndRestore(relevantWrites);
+        if (targetRows.Count == 0)
+        {
+            return 0;
+        }
+
+        await _restoreGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+            int restored = await RestoreRowsIfDifferentAsync(
+                    hostContext.Services,
+                    targetRows,
+                    effectiveLogger,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (restored > 0)
+            {
+                Interlocked.Add(ref _immediateRestoredRowCount, restored);
+                effectiveLogger.LogInformation(
+                    "[SecurityPersonaProtectionGuard] Statement-driven restore repaired {RestoredCount} snapshotted persona/child row(s) immediately after mutating request (TouchedTables={Tables}).",
+                    restored,
+                    string.Join(",", relevantWrites.Select(static w => w.NormalizedTable).Distinct(StringComparer.OrdinalIgnoreCase)));
+            }
+
+            return restored;
+        }
+        finally
+        {
+            _restoreGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Fallback canary check for phase boundaries and parallel bursts. If any captured persona canary fails:
+    /// restores all differing snapshotted rows from the startup snapshot, re-verifies the failed canaries, and
+    /// emits <c>NotEvaluated</c> (<see cref="PersonaLostReason"/>) + invalidates verdicts since the last good
+    /// checkpoint.
     /// </summary>
     public async Task<bool> VerifyCanariesAndRestoreIfLostAsync(
         ISecurityTestHostContext hostContext,
@@ -457,8 +539,30 @@ public sealed class SecurityPersonaProtectionGuard
         int restoredRows = 0;
         if (hostContext.Services is not null)
         {
-            restoredRows = await RestorePersonaSnapshotAsync(hostContext.Services, effectiveLogger, cancellationToken)
-                .ConfigureAwait(false);
+            List<SnapshottedRow> allRows;
+            lock (_sync)
+            {
+                allRows = [.. _allSnapshots];
+            }
+
+            if (allRows.Count > 0)
+            {
+                await _restoreGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+                    restoredRows = await RestoreRowsIfDifferentAsync(
+                            hostContext.Services,
+                            allRows,
+                            effectiveLogger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    _restoreGate.Release();
+                }
+            }
         }
 
         string lostSummary = string.Join(
@@ -539,11 +643,236 @@ public sealed class SecurityPersonaProtectionGuard
         return false;
     }
 
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _sqlListener?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityPersonaProtectionGuard] Error disposing SQL statement listener: {Message}",
+                ex.Message);
+        }
+
+        _restoreGate.Dispose();
+    }
+
+    private List<SnapshottedRow> ResolveRowsToVerifyAndRestore(
+        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantWrites)
+    {
+        List<SnapshottedRow> allSnapshots;
+        lock (_sync)
+        {
+            allSnapshots = [.. _allSnapshots];
+        }
+
+        HashSet<SnapshottedRow> selected = [];
+        HashSet<string> affectedRootPersonaKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string normalizedTable, ObservedSqlCommand cmd) in relevantWrites)
+        {
+            List<SnapshottedRow> rowsForTable = allSnapshots
+                .Where(r => string.Equals(r.NormalizedTableName, normalizedTable, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (rowsForTable.Count == 0)
+            {
+                continue;
+            }
+
+            List<SnapshottedRow> keyMatchedRows = MatchRowsByStatementKeys(rowsForTable, cmd);
+            if (keyMatchedRows.Count > 0)
+            {
+                foreach (SnapshottedRow row in keyMatchedRows)
+                {
+                    selected.Add(row);
+                    if (row.Depth == 0)
+                    {
+                        // Deleting or mutating a parent persona row may cascade to its FK descendants.
+                        affectedRootPersonaKeys.Add(row.RootPersonaKey);
+                    }
+                    else
+                    {
+                        // Also include direct parent row (to satisfy FK constraints if deleted) and child descendants.
+                        affectedRootPersonaKeys.Add(row.RootPersonaKey);
+                    }
+                }
+            }
+            else
+            {
+                // Statement had no readable key matching a snapshotted PK/FK (e.g. WHERE on Email/UserName
+                // or unfiltered bulk UPDATE/DELETE): compare every snapshotted row on this table against DB.
+                foreach (SnapshottedRow row in rowsForTable)
+                {
+                    selected.Add(row);
+                    affectedRootPersonaKeys.Add(row.RootPersonaKey);
+                }
+            }
+        }
+
+        if (affectedRootPersonaKeys.Count > 0)
+        {
+            foreach (SnapshottedRow row in allSnapshots)
+            {
+                if (affectedRootPersonaKeys.Contains(row.RootPersonaKey))
+                {
+                    selected.Add(row);
+                }
+            }
+        }
+
+        // Topological parent-to-child ordering (Depth 0 -> 1 -> 2) ensures FK integrity when re-inserting cascade-deleted rows.
+        return selected
+            .OrderBy(static r => r.Depth)
+            .ToList();
+    }
+
+    private static List<SnapshottedRow> MatchRowsByStatementKeys(
+        List<SnapshottedRow> rowsForTable,
+        ObservedSqlCommand cmd)
+    {
+        List<SnapshottedRow> matched = [];
+        IReadOnlyList<SqlWherePredicateTerm>? predicates = cmd.Statement?.WherePredicates;
+
+        if (predicates is { Count: > 0 })
+        {
+            foreach (SnapshottedRow row in rowsForTable)
+            {
+                if (RowMatchesWherePredicates(row, predicates))
+                {
+                    matched.Add(row);
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                return matched;
+            }
+        }
+
+        // Fallback to flat WHERE parameter / referenced ID tokens when predicates did not bind a named column.
+        HashSet<string> candidateValues = new(StringComparer.OrdinalIgnoreCase);
+        if (cmd.WhereParameterValues is not null)
+        {
+            foreach (string v in cmd.WhereParameterValues)
+            {
+                if (!string.IsNullOrWhiteSpace(v))
+                {
+                    candidateValues.Add(v.Trim());
+                }
+            }
+        }
+
+        if (cmd.ReferencedIdValues is not null)
+        {
+            foreach (string v in cmd.ReferencedIdValues)
+            {
+                if (!string.IsNullOrWhiteSpace(v))
+                {
+                    candidateValues.Add(v.Trim());
+                }
+            }
+        }
+
+        if (cmd.Statement?.ReferencedIds is not null)
+        {
+            foreach (string v in cmd.Statement.ReferencedIds)
+            {
+                if (!string.IsNullOrWhiteSpace(v))
+                {
+                    candidateValues.Add(v.Trim());
+                }
+            }
+        }
+
+        if (candidateValues.Count == 0)
+        {
+            return matched;
+        }
+
+        foreach (SnapshottedRow row in rowsForTable)
+        {
+            bool pkMatch = false;
+            foreach (object? pkVal in row.PrimaryKeyValues)
+            {
+                string? pkStr = ConvertKeyValueToString(pkVal);
+                if (!string.IsNullOrWhiteSpace(pkStr) && candidateValues.Contains(pkStr))
+                {
+                    pkMatch = true;
+                    break;
+                }
+            }
+
+            bool fkMatch = !pkMatch
+                && !string.IsNullOrWhiteSpace(row.ParentForeignKeyValue)
+                && candidateValues.Contains(row.ParentForeignKeyValue);
+
+            if (pkMatch || fkMatch)
+            {
+                matched.Add(row);
+            }
+        }
+
+        return matched;
+    }
+
+    private static bool RowMatchesWherePredicates(
+        SnapshottedRow row,
+        IReadOnlyList<SqlWherePredicateTerm> predicates)
+    {
+        foreach (SqlWherePredicateTerm term in predicates)
+        {
+            if (term.IsEmptyOrNull || string.IsNullOrWhiteSpace(term.Value))
+            {
+                continue;
+            }
+
+            string normalizedCol = NormalizeTableName(term.ColumnName);
+            string val = term.Value.Trim();
+
+            for (int i = 0; i < row.PrimaryKeyColumnNames.Count; i++)
+            {
+                if (string.Equals(NormalizeTableName(row.PrimaryKeyColumnNames[i]), normalizedCol, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? pkStr = ConvertKeyValueToString(row.PrimaryKeyValues[i]);
+                    if (!string.IsNullOrWhiteSpace(pkStr) && string.Equals(pkStr, val, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(row.ParentForeignKeyColumnName)
+                && !string.IsNullOrWhiteSpace(row.ParentForeignKeyValue)
+                && string.Equals(NormalizeTableName(row.ParentForeignKeyColumnName), normalizedCol, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(row.ParentForeignKeyValue, val, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsModifyingOrDeletingOperation(string? operation)
+        => string.Equals(operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsTerminalInfrastructureReason(string? reason)
         => string.Equals(reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase)
            || string.Equals(reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.OrdinalIgnoreCase)
            || string.Equals(reason, RuntimeFailureClassifier.DependencyBlockedByScanReason, StringComparison.OrdinalIgnoreCase)
-           || string.Equals(reason, WouldDestroyPersonaReason, StringComparison.OrdinalIgnoreCase)
            || string.Equals(reason, PersonaLostReason, StringComparison.OrdinalIgnoreCase);
 
     private static async Task<(bool Alive, int StatusCode)> ProbeCanaryAsync(
@@ -700,8 +1029,6 @@ public sealed class SecurityPersonaProtectionGuard
             return;
         }
 
-        // Prioritize any endpoint that already succeeded as a fast canary for an earlier persona,
-        // and avoid re-probing endpoints that already timed out during startup canary discovery.
         List<MApiSecurityEndpointNode> orderedCandidates = [.. candidateGets];
         HashSet<string> timedOutDuringDiscovery = new(StringComparer.OrdinalIgnoreCase);
 
@@ -782,8 +1109,6 @@ public sealed class SecurityPersonaProtectionGuard
                 IModel model = dbContext.Model;
                 List<IEntityType> userEntities = DiscoverUserEntityTypes(model, registeredUserClrType);
 
-                // Structural fallback for non-Identity apps: scan entity types that have unique indexes/PKs
-                // matching authenticated persona identity tokens.
                 if (userEntities.Count == 0 && personaIdentityTokens.Count > 0)
                 {
                     userEntities = await DiscoverUserEntityTypesByIdentityMatchAsync(
@@ -797,7 +1122,7 @@ public sealed class SecurityPersonaProtectionGuard
 
                 foreach (IEntityType userEntity in userEntities)
                 {
-                    await SnapshotUserEntityAndChildrenAsync(
+                    await SnapshotUserEntityAndDescendantsAsync(
                             dbContext,
                             dbContextType,
                             userEntity,
@@ -822,7 +1147,7 @@ public sealed class SecurityPersonaProtectionGuard
         }
     }
 
-    private async Task SnapshotUserEntityAndChildrenAsync(
+    private async Task SnapshotUserEntityAndDescendantsAsync(
         DbContext dbContext,
         Type dbContextType,
         IEntityType userEntity,
@@ -836,6 +1161,7 @@ public sealed class SecurityPersonaProtectionGuard
             return;
         }
 
+        string normalizedTable = NormalizeTableName(tableName);
         string? schemaName = userEntity.GetSchema();
         StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, schemaName);
         IKey? primaryKey = userEntity.FindPrimaryKey();
@@ -854,8 +1180,7 @@ public sealed class SecurityPersonaProtectionGuard
         {
             foreach (IProperty prop in index.Properties)
             {
-                string col = prop.GetColumnName(storeId) ?? prop.Name;
-                uniqueCols.Add(col);
+                uniqueCols.Add(prop.GetColumnName(storeId) ?? prop.Name);
             }
         }
 
@@ -863,18 +1188,7 @@ public sealed class SecurityPersonaProtectionGuard
         {
             foreach (IProperty prop in altKey.Properties)
             {
-                string col = prop.GetColumnName(storeId) ?? prop.Name;
-                uniqueCols.Add(col);
-            }
-        }
-
-        lock (_sync)
-        {
-            _userTableNames.Add(NormalizeTableName(tableName));
-            _userEntityTypeNames.Add(userEntity.ClrType.Name);
-            foreach (string col in uniqueCols)
-            {
-                _userKeyAndUniqueColumnNames.Add(col);
+                uniqueCols.Add(prop.GetColumnName(storeId) ?? prop.Name);
             }
         }
 
@@ -900,8 +1214,7 @@ public sealed class SecurityPersonaProtectionGuard
             }
 
             // Match rows belonging to authenticated personas; if no identity token matched (for example custom
-            // header auth where identity tokens were not present in JWT), protect ALL existing seed user rows
-            // so startup users are never deleted.
+            // header auth where identity tokens were not present in JWT), protect all existing seed user rows.
             List<Dictionary<string, object?>> matchedPersonaRows = [];
             if (personaIdentityTokens.Count > 0)
             {
@@ -919,18 +1232,30 @@ public sealed class SecurityPersonaProtectionGuard
                 matchedPersonaRows.AddRange(allUserRows);
             }
 
-            HashSet<string> protectedSinglePkStrings = new(StringComparer.OrdinalIgnoreCase);
+            // Maps current-level entity PK value -> RootPersonaKey for BFS child snapshotting.
+            Dictionary<string, string> rootKeysByParentPk = new(StringComparer.OrdinalIgnoreCase);
+
+            lock (_sync)
+            {
+                _snapshottedTableNames.Add(normalizedTable);
+            }
 
             foreach (Dictionary<string, object?> row in matchedPersonaRows)
             {
                 List<string> cols = [.. row.Keys];
                 List<object?> vals = [.. cols.Select(c => row[c])];
                 List<object?> pkVals = [.. pkCols.Select(c => row.TryGetValue(c, out object? v) ? v : null)];
+                string rootKey = string.Join("|", pkVals.Select(static v => ConvertKeyValueToString(v) ?? string.Empty));
 
                 SnapshottedRow snapshot = new(
                     dbContextType,
                     tableName,
+                    normalizedTable,
                     schemaName,
+                    Depth: 0,
+                    RootPersonaKey: rootKey,
+                    ParentForeignKeyColumnName: null,
+                    ParentForeignKeyValue: null,
                     hasIdentityPk,
                     cols,
                     vals,
@@ -939,122 +1264,150 @@ public sealed class SecurityPersonaProtectionGuard
 
                 lock (_sync)
                 {
-                    _parentRowSnapshots.Add(snapshot);
-                    foreach (object? pkVal in pkVals)
-                    {
-                        string? str = ConvertKeyValueToString(pkVal);
-                        if (!string.IsNullOrWhiteSpace(str))
-                        {
-                            _protectedPrimaryKeyValues.Add(str);
-                            protectedSinglePkStrings.Add(str);
-                            if (IsUnambiguousUniqueString(str))
-                            {
-                                _protectedUniqueStringValues.Add(str);
-                            }
-                        }
-                    }
+                    _allSnapshots.Add(snapshot);
+                }
 
-                    foreach (string uniqueCol in uniqueCols)
+                if (pkCols.Count == 1)
+                {
+                    string? pkStr = ConvertKeyValueToString(pkVals[0]);
+                    if (!string.IsNullOrWhiteSpace(pkStr))
                     {
-                        if (!row.TryGetValue(uniqueCol, out object? rawVal))
-                        {
-                            continue;
-                        }
-
-                        string? str = ConvertKeyValueToString(rawVal);
-                        if (!string.IsNullOrWhiteSpace(str) && IsUnambiguousUniqueString(str))
-                        {
-                            _protectedUniqueStringValues.Add(str);
-                        }
+                        rootKeysByParentPk[pkStr] = rootKey;
                     }
                 }
             }
 
-            // Snapshot immediate referencing FK child tables (e.g., AspNetUserRoles, AspNetUserClaims, preferences)
-            // discovered generically from EF Core IModel.GetReferencingForeignKeys().
-            if (pkCols.Count == 1 && protectedSinglePkStrings.Count > 0)
+            // BFS over referencing foreign keys up to MaxChildSnapshotDepth so cascade-deleted child & grandchild
+            // rows (e.g. AspNetUserRoles, preferences, reading lists) are restored in strict topological order.
+            if (pkCols.Count == 1 && rootKeysByParentPk.Count > 0)
             {
-                foreach (IForeignKey fk in userEntity.GetReferencingForeignKeys())
+                HashSet<string> visitedTables = new(StringComparer.OrdinalIgnoreCase) { normalizedTable };
+                Queue<(IEntityType Entity, int Depth, Dictionary<string, string> ParentPkToRootKey)> frontier = new();
+                frontier.Enqueue((userEntity, 0, rootKeysByParentPk));
+
+                while (frontier.Count > 0)
                 {
-                    if (fk.Properties.Count != 1)
+                    (IEntityType currentEntity, int currentDepth, Dictionary<string, string> currentPkMap) = frontier.Dequeue();
+                    if (currentDepth >= MaxChildSnapshotDepth || currentPkMap.Count == 0)
                     {
                         continue;
                     }
 
-                    IEntityType childEntity = fk.DeclaringEntityType;
-                    string? childTable = childEntity.GetTableName();
-                    if (string.IsNullOrWhiteSpace(childTable)
-                        || string.Equals(childTable, tableName, StringComparison.OrdinalIgnoreCase))
+                    foreach (IForeignKey fk in currentEntity.GetReferencingForeignKeys())
                     {
-                        continue;
-                    }
-
-                    string? childSchema = childEntity.GetSchema();
-                    StoreObjectIdentifier childStore = StoreObjectIdentifier.Table(childTable, childSchema);
-                    IKey? childPk = childEntity.FindPrimaryKey();
-                    if (childPk is null || childPk.Properties.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    string fkColName = fk.Properties[0].GetColumnName(childStore) ?? fk.Properties[0].Name;
-                    List<string> childPkCols = childPk.Properties
-                        .Select(p => p.GetColumnName(childStore) ?? p.Name)
-                        .ToList();
-                    bool childIdentityPk = childPk.Properties.Any(static p => p.ValueGenerated == ValueGenerated.OnAdd);
-
-                    lock (_sync)
-                    {
-                        _userTableNames.Add(NormalizeTableName(childTable));
-                    }
-
-                    try
-                    {
-                        List<Dictionary<string, object?>> childRows = await ReadAllRowsAsync(
-                                conn,
-                                childTable,
-                                childSchema,
-                                cancellationToken)
-                            .ConfigureAwait(false);
-
-                        foreach (Dictionary<string, object?> childRow in childRows)
+                        if (fk.Properties.Count != 1)
                         {
-                            if (!childRow.TryGetValue(fkColName, out object? fkVal))
-                            {
-                                continue;
-                            }
+                            continue;
+                        }
 
-                            string? fkStr = ConvertKeyValueToString(fkVal);
-                            if (string.IsNullOrWhiteSpace(fkStr) || !protectedSinglePkStrings.Contains(fkStr))
-                            {
-                                continue;
-                            }
+                        IEntityType childEntity = fk.DeclaringEntityType;
+                        string? childTable = childEntity.GetTableName();
+                        if (string.IsNullOrWhiteSpace(childTable))
+                        {
+                            continue;
+                        }
 
-                            List<string> cCols = [.. childRow.Keys];
-                            List<object?> cVals = [.. cCols.Select(c => childRow[c])];
-                            List<object?> cPkVals = [.. childPkCols.Select(c => childRow.TryGetValue(c, out object? v) ? v : null)];
+                        string normalizedChildTable = NormalizeTableName(childTable);
+                        if (!visitedTables.Add(normalizedChildTable))
+                        {
+                            continue;
+                        }
 
-                            lock (_sync)
-                            {
-                                _childRowSnapshots.Add(new SnapshottedRow(
-                                    dbContextType,
+                        string? childSchema = childEntity.GetSchema();
+                        StoreObjectIdentifier childStore = StoreObjectIdentifier.Table(childTable, childSchema);
+                        IKey? childPk = childEntity.FindPrimaryKey();
+                        if (childPk is null || childPk.Properties.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        string fkColName = fk.Properties[0].GetColumnName(childStore) ?? fk.Properties[0].Name;
+                        List<string> childPkCols = childPk.Properties
+                            .Select(p => p.GetColumnName(childStore) ?? p.Name)
+                            .ToList();
+                        bool childIdentityPk = childPk.Properties.Any(static p => p.ValueGenerated == ValueGenerated.OnAdd);
+
+                        try
+                        {
+                            List<Dictionary<string, object?>> childRows = await ReadAllRowsAsync(
+                                    conn,
                                     childTable,
                                     childSchema,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            Dictionary<string, string> nextLevelPkMap = new(StringComparer.OrdinalIgnoreCase);
+                            int addedForChildTable = 0;
+
+                            foreach (Dictionary<string, object?> childRow in childRows)
+                            {
+                                if (addedForChildTable >= MaxSnapshottedRowsPerChildTable)
+                                {
+                                    break;
+                                }
+
+                                if (!childRow.TryGetValue(fkColName, out object? fkVal))
+                                {
+                                    continue;
+                                }
+
+                                string? fkStr = ConvertKeyValueToString(fkVal);
+                                if (string.IsNullOrWhiteSpace(fkStr)
+                                    || !currentPkMap.TryGetValue(fkStr, out string? rootKey))
+                                {
+                                    continue;
+                                }
+
+                                List<string> cCols = [.. childRow.Keys];
+                                List<object?> cVals = [.. cCols.Select(c => childRow[c])];
+                                List<object?> cPkVals = [.. childPkCols.Select(c => childRow.TryGetValue(c, out object? v) ? v : null)];
+
+                                SnapshottedRow childSnapshot = new(
+                                    dbContextType,
+                                    childTable,
+                                    normalizedChildTable,
+                                    childSchema,
+                                    Depth: currentDepth + 1,
+                                    RootPersonaKey: rootKey,
+                                    ParentForeignKeyColumnName: fkColName,
+                                    ParentForeignKeyValue: fkStr,
                                     childIdentityPk,
                                     cCols,
                                     cVals,
                                     childPkCols,
-                                    cPkVals));
+                                    cPkVals);
+
+                                lock (_sync)
+                                {
+                                    _snapshottedTableNames.Add(normalizedChildTable);
+                                    _allSnapshots.Add(childSnapshot);
+                                }
+
+                                addedForChildTable++;
+
+                                if (childPkCols.Count == 1)
+                                {
+                                    string? childPkStr = ConvertKeyValueToString(cPkVals[0]);
+                                    if (!string.IsNullOrWhiteSpace(childPkStr))
+                                    {
+                                        nextLevelPkMap[childPkStr] = rootKey;
+                                    }
+                                }
+                            }
+
+                            if (nextLevelPkMap.Count > 0 && currentDepth + 1 < MaxChildSnapshotDepth)
+                            {
+                                frontier.Enqueue((childEntity, currentDepth + 1, nextLevelPkMap));
                             }
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogDebug(
-                            ex,
-                            "[SecurityPersonaProtectionGuard] Could not snapshot referencing child table '{ChildTable}': {Message}",
-                            childTable,
-                            ex.Message);
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(
+                                ex,
+                                "[SecurityPersonaProtectionGuard] Could not snapshot referencing child table '{ChildTable}': {Message}",
+                                childTable,
+                                ex.Message);
+                        }
                     }
                 }
             }
@@ -1068,20 +1421,13 @@ public sealed class SecurityPersonaProtectionGuard
         }
     }
 
-    private async Task<int> RestorePersonaSnapshotAsync(
+    private static async Task<int> RestoreRowsIfDifferentAsync(
         IServiceProvider rootServices,
+        IReadOnlyList<SnapshottedRow> targetRows,
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        List<SnapshottedRow> parents;
-        List<SnapshottedRow> children;
-        lock (_sync)
-        {
-            parents = [.. _parentRowSnapshots];
-            children = [.. _childRowSnapshots];
-        }
-
-        if (parents.Count == 0 && children.Count == 0)
+        if (targetRows.Count == 0)
         {
             return 0;
         }
@@ -1093,10 +1439,11 @@ public sealed class SecurityPersonaProtectionGuard
         }
 
         int restoredCount = 0;
-        IEnumerable<IGrouping<Type, SnapshottedRow>> allByContext = parents.Concat(children)
+        IEnumerable<IGrouping<Type, SnapshottedRow>> grouped = targetRows
+            .OrderBy(static r => r.Depth)
             .GroupBy(static r => r.DbContextType);
 
-        foreach (IGrouping<Type, SnapshottedRow> group in allByContext)
+        foreach (IGrouping<Type, SnapshottedRow> group in grouped)
         {
             try
             {
@@ -1116,9 +1463,9 @@ public sealed class SecurityPersonaProtectionGuard
                 try
                 {
                     SqlDialect dialect = DetectDialect(conn);
-                    foreach (SnapshottedRow row in group)
+                    foreach (SnapshottedRow row in group.OrderBy(static r => r.Depth))
                     {
-                        bool restored = await UpsertSnapshottedRowAsync(conn, dialect, row, logger, cancellationToken)
+                        bool restored = await EnsureRowMatchesSnapshotAsync(conn, dialect, row, logger, cancellationToken)
                             .ConfigureAwait(false);
                         if (restored)
                         {
@@ -1147,7 +1494,7 @@ public sealed class SecurityPersonaProtectionGuard
         return restoredCount;
     }
 
-    private static async Task<bool> UpsertSnapshottedRowAsync(
+    private static async Task<bool> EnsureRowMatchesSnapshotAsync(
         DbConnection conn,
         SqlDialect dialect,
         SnapshottedRow row,
@@ -1157,21 +1504,49 @@ public sealed class SecurityPersonaProtectionGuard
         try
         {
             string qualifiedTable = FormatQualifiedTable(row.SchemaName, row.TableName, dialect);
-            bool exists;
+            bool exists = false;
+            bool differs = false;
 
-            using (DbCommand checkCmd = conn.CreateCommand())
+            // 1. Read current DB row by PK and compare every column against the startup snapshot.
+            using (DbCommand selectCmd = conn.CreateCommand())
             {
+                List<string> selectCols = [.. row.ColumnNames.Select(c => QuoteIdent(c, dialect))];
                 List<string> whereParts = [];
                 for (int i = 0; i < row.PrimaryKeyColumnNames.Count; i++)
                 {
                     string paramName = $"@pk{i}";
                     whereParts.Add($"{QuoteIdent(row.PrimaryKeyColumnNames[i], dialect)} = {paramName}");
-                    AddParameter(checkCmd, paramName, row.PrimaryKeyValues[i]);
+                    AddParameter(selectCmd, paramName, row.PrimaryKeyValues[i]);
                 }
 
-                checkCmd.CommandText = $"SELECT COUNT(1) FROM {qualifiedTable} WHERE {string.Join(" AND ", whereParts)}";
-                object? scalar = await checkCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                exists = scalar is not null && Convert.ToInt64(scalar, CultureInfo.InvariantCulture) > 0;
+                selectCmd.CommandText = $"SELECT {string.Join(", ", selectCols)} FROM {qualifiedTable} WHERE {string.Join(" AND ", whereParts)}";
+                using DbDataReader reader = await selectCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    exists = true;
+                    HashSet<string> pkSet = new(row.PrimaryKeyColumnNames, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < row.ColumnNames.Count; i++)
+                    {
+                        if (pkSet.Contains(row.ColumnNames[i]))
+                        {
+                            continue;
+                        }
+
+                        object? currentVal = await reader.IsDBNullAsync(i, cancellationToken).ConfigureAwait(false)
+                            ? null
+                            : reader.GetValue(i);
+                        if (!AreDbValuesEqual(currentVal, row.ColumnValues[i]))
+                        {
+                            differs = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (exists && !differs)
+            {
+                return false;
             }
 
             if (exists)
@@ -1209,333 +1584,100 @@ public sealed class SecurityPersonaProtectionGuard
                 _ = await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 return true;
             }
-            else
+
+            await InsertSnapshottedRowAsync(conn, dialect, qualifiedTable, row, overridingSystemValue: false, cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (dialect == SqlDialect.AnsiQuoted
+            && row.HasIdentityPrimaryKey
+            && ex.Message.Contains("OVERRIDING SYSTEM VALUE", StringComparison.OrdinalIgnoreCase))
+        {
+            try
             {
-                using DbCommand insertCmd = conn.CreateCommand();
-                List<string> quotedCols = [];
-                List<string> paramNames = [];
-                for (int i = 0; i < row.ColumnNames.Count; i++)
-                {
-                    quotedCols.Add(QuoteIdent(row.ColumnNames[i], dialect));
-                    string pName = $"@p{i}";
-                    paramNames.Add(pName);
-                    AddParameter(insertCmd, pName, row.ColumnValues[i]);
-                }
-
-                string insertSql = $"INSERT INTO {qualifiedTable} ({string.Join(", ", quotedCols)}) VALUES ({string.Join(", ", paramNames)})";
-                if (dialect == SqlDialect.SqlServer && row.HasIdentityPrimaryKey)
-                {
-                    insertSql = $"SET IDENTITY_INSERT {qualifiedTable} ON; {insertSql}; SET IDENTITY_INSERT {qualifiedTable} OFF;";
-                }
-
-                insertCmd.CommandText = insertSql;
-                _ = await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                string qualifiedTable = FormatQualifiedTable(row.SchemaName, row.TableName, dialect);
+                await InsertSnapshottedRowAsync(conn, dialect, qualifiedTable, row, overridingSystemValue: true, cancellationToken)
+                    .ConfigureAwait(false);
                 return true;
+            }
+            catch (Exception retryEx)
+            {
+                logger.LogDebug(
+                    retryEx,
+                    "[SecurityPersonaProtectionGuard] Failed re-inserting snapshotted row with OVERRIDING SYSTEM VALUE in '{TableName}': {Message}",
+                    row.TableName,
+                    retryEx.Message);
+                return false;
             }
         }
         catch (Exception ex)
         {
             logger.LogDebug(
                 ex,
-                "[SecurityPersonaProtectionGuard] Failed upserting snapshotted row in '{TableName}': {Message}",
+                "[SecurityPersonaProtectionGuard] Failed restoring snapshotted row in '{TableName}': {Message}",
                 row.TableName,
                 ex.Message);
             return false;
         }
     }
 
-    private bool TryFindMatchedPersonaValue(
-        HttpRequestMessage request,
-        string? rawJsonBodyHint,
-        bool isDelete,
-        bool isUserTargetedEndpoint,
-        out string? matchedValue,
-        out string? matchLocation)
+    private static async Task InsertSnapshottedRowAsync(
+        DbConnection conn,
+        SqlDialect dialect,
+        string qualifiedTable,
+        SnapshottedRow row,
+        bool overridingSystemValue,
+        CancellationToken cancellationToken)
     {
-        matchedValue = null;
-        matchLocation = null;
-
-        Uri? uri = request.RequestUri;
-        if (uri is not null)
+        using DbCommand insertCmd = conn.CreateCommand();
+        List<string> quotedCols = [];
+        List<string> paramNames = [];
+        for (int i = 0; i < row.ColumnNames.Count; i++)
         {
-            string pathAndQuery = uri.IsAbsoluteUri ? uri.PathAndQuery : uri.OriginalString;
-            string[] split = pathAndQuery.Split('?', 2);
-            string path = split[0];
-            string query = split.Length > 1 ? split[1] : string.Empty;
-
-            // 1. Route segments
-            string[] segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < segments.Length; i++)
-            {
-                string decoded = Uri.UnescapeDataString(segments[i]).Trim();
-                if (MatchesProtectedValue(decoded, keyName: null, allowPrimaryKeyMatch: isDelete || isUserTargetedEndpoint))
-                {
-                    matchedValue = decoded;
-                    matchLocation = $"route[{i}]";
-                    return true;
-                }
-            }
-
-            // 2. Query string parameters
-            if (!string.IsNullOrWhiteSpace(query))
-            {
-                foreach (string pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string[] kv = pair.Split('=', 2);
-                    string key = Uri.UnescapeDataString(kv[0]).Trim();
-                    string val = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]).Trim() : string.Empty;
-                    bool allowPk = isDelete || isUserTargetedEndpoint || IsUserKeyParameterName(key);
-                    if (MatchesProtectedValue(val, key, allowPk))
-                    {
-                        matchedValue = val;
-                        matchLocation = $"query:{key}";
-                        return true;
-                    }
-                }
-            }
+            quotedCols.Add(QuoteIdent(row.ColumnNames[i], dialect));
+            string pName = $"@p{i}";
+            paramNames.Add(pName);
+            AddParameter(insertCmd, pName, row.ColumnValues[i]);
         }
 
-        // 3. JSON body values
-        string? jsonBody = rawJsonBodyHint;
-        if (jsonBody is null && request.Content is StringContent sc)
+        string overridingClause = overridingSystemValue ? " OVERRIDING SYSTEM VALUE" : string.Empty;
+        string insertSql = $"INSERT INTO {qualifiedTable} ({string.Join(", ", quotedCols)}){overridingClause} VALUES ({string.Join(", ", paramNames)})";
+        if (dialect == SqlDialect.SqlServer && row.HasIdentityPrimaryKey)
         {
-            try
-            {
-                jsonBody = sc.ReadAsStringAsync().GetAwaiter().GetResult();
-            }
-            catch (Exception ex)
-            {
-                NullLogger.Instance.LogDebug(
-                    ex,
-                    "[SecurityPersonaProtectionGuard] Could not inspect StringContent body for persona protection: {Message}",
-                    ex.Message);
-            }
+            insertSql = $"SET IDENTITY_INSERT {qualifiedTable} ON; {insertSql}; SET IDENTITY_INSERT {qualifiedTable} OFF;";
         }
 
-        if (!string.IsNullOrWhiteSpace(jsonBody) && jsonBody.TrimStart().StartsWith('{'))
-        {
-            try
-            {
-                using JsonDocument doc = JsonDocument.Parse(jsonBody);
-                if (TryFindMatchInJsonElement(
-                        doc.RootElement,
-                        parentKey: null,
-                        isDelete,
-                        isUserTargetedEndpoint,
-                        out matchedValue,
-                        out matchLocation))
-                {
-                    return true;
-                }
-            }
-            catch (JsonException ex)
-            {
-                NullLogger.Instance.LogDebug(
-                    ex,
-                    "[SecurityPersonaProtectionGuard] Skipping non-JSON body during persona check: {Message}",
-                    ex.Message);
-            }
-        }
-
-        return false;
+        insertCmd.CommandText = insertSql;
+        _ = await insertCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private bool TryFindMatchInJsonElement(
-        JsonElement element,
-        string? parentKey,
-        bool isDelete,
-        bool isUserTargetedEndpoint,
-        out string? matchedValue,
-        out string? matchLocation)
+    private static bool AreDbValuesEqual(object? left, object? right)
     {
-        matchedValue = null;
-        matchLocation = null;
-
-        switch (element.ValueKind)
+        bool leftNull = left is null || left == DBNull.Value;
+        bool rightNull = right is null || right == DBNull.Value;
+        if (leftNull && rightNull)
         {
-            case JsonValueKind.Object:
-                foreach (JsonProperty prop in element.EnumerateObject())
-                {
-                    if (TryFindMatchInJsonElement(
-                            prop.Value,
-                            prop.Name,
-                            isDelete,
-                            isUserTargetedEndpoint,
-                            out matchedValue,
-                            out matchLocation))
-                    {
-                        return true;
-                    }
-                }
-
-                break;
-
-            case JsonValueKind.Array:
-                foreach (JsonElement item in element.EnumerateArray())
-                {
-                    if (TryFindMatchInJsonElement(
-                            item,
-                            parentKey,
-                            isDelete,
-                            isUserTargetedEndpoint,
-                            out matchedValue,
-                            out matchLocation))
-                    {
-                        return true;
-                    }
-                }
-
-                break;
-
-            case JsonValueKind.String:
-                string? sVal = element.GetString()?.Trim();
-                bool allowPkStr = isDelete || isUserTargetedEndpoint || IsUserKeyParameterName(parentKey);
-                if (!string.IsNullOrWhiteSpace(sVal) && MatchesProtectedValue(sVal, parentKey, allowPkStr))
-                {
-                    matchedValue = sVal;
-                    matchLocation = $"body:{parentKey ?? "$"}";
-                    return true;
-                }
-
-                break;
-
-            case JsonValueKind.Number:
-                string numStr = element.GetRawText().Trim();
-                bool allowPkNum = isDelete || isUserTargetedEndpoint || IsUserKeyParameterName(parentKey);
-                if (MatchesProtectedValue(numStr, parentKey, allowPkNum))
-                {
-                    matchedValue = numStr;
-                    matchLocation = $"body:{parentKey ?? "$"}";
-                    return true;
-                }
-
-                break;
+            return true;
         }
 
-        return false;
-    }
-
-    private bool MatchesProtectedValue(string? value, string? keyName, bool allowPrimaryKeyMatch)
-    {
-        if (string.IsNullOrWhiteSpace(value))
+        if (leftNull || rightNull)
         {
             return false;
         }
 
-        string trimmed = value.Trim();
-        lock (_sync)
+        if (left is byte[] lb && right is byte[] rb)
         {
-            if (_protectedUniqueStringValues.Contains(trimmed))
-            {
-                return true;
-            }
-
-            if (allowPrimaryKeyMatch && _protectedPrimaryKeyValues.Contains(trimmed))
-            {
-                return true;
-            }
-
-            if (!string.IsNullOrWhiteSpace(keyName)
-                && _userKeyAndUniqueColumnNames.Contains(keyName.Trim())
-                && _protectedPrimaryKeyValues.Contains(trimmed))
-            {
-                return true;
-            }
+            return lb.AsSpan().SequenceEqual(rb);
         }
 
-        return false;
-    }
-
-    private bool IsUserTargetedEndpoint(string? endpointId, Uri? requestUri)
-    {
-        string target = !string.IsNullOrWhiteSpace(endpointId)
-            ? endpointId
-            : (requestUri?.IsAbsoluteUri == true ? requestUri.AbsolutePath : (requestUri?.OriginalString ?? string.Empty));
-        if (string.IsNullOrWhiteSpace(target))
+        if (Equals(left, right))
         {
-            return false;
+            return true;
         }
 
-        string[] segments = target.Split(['/', ' ', '-', '_', '?'], StringSplitOptions.RemoveEmptyEntries);
-        lock (_sync)
-        {
-            foreach (string seg in segments)
-            {
-                string singular = seg.EndsWith("s", StringComparison.OrdinalIgnoreCase) && seg.Length > 3
-                    ? seg[..^1]
-                    : seg;
-
-                foreach (string entityName in _userEntityTypeNames)
-                {
-                    if (entityName.Contains(singular, StringComparison.OrdinalIgnoreCase) && singular.Length >= 4)
-                    {
-                        return true;
-                    }
-                }
-
-                foreach (string tableName in _userTableNames)
-                {
-                    if (tableName.Contains(singular, StringComparison.OrdinalIgnoreCase) && singular.Length >= 4)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private bool IsUserKeyParameterName(string? keyName)
-    {
-        if (string.IsNullOrWhiteSpace(keyName))
-        {
-            return false;
-        }
-
-        string normalized = keyName.Trim();
-        lock (_sync)
-        {
-            if (_userKeyAndUniqueColumnNames.Contains(normalized))
-            {
-                return true;
-            }
-
-            foreach (string entityName in _userEntityTypeNames)
-            {
-                if (normalized.Equals(entityName + "Id", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return normalized.Equals("userId", StringComparison.OrdinalIgnoreCase)
-            || normalized.Equals("targetUserId", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsMutatingMethod(HttpMethod method)
-        => method == HttpMethod.Delete
-           || method == HttpMethod.Put
-           || method == HttpMethod.Patch
-           || method == HttpMethod.Post;
-
-    private static bool IsUnambiguousUniqueString(string value)
-    {
-        if (value.Length < 3)
-        {
-            return false;
-        }
-
-        // Pure small integers (e.g. 0..999) are matched only via PK/user-targeted context so unrelated
-        // numeric fields like pageSize=1 or quantity=1 are never false-blocked.
-        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int num)
-            && num >= 0 && num < 1000)
-        {
-            return false;
-        }
-
-        return true;
+        string? ls = ConvertKeyValueToString(left);
+        string? rs = ConvertKeyValueToString(right);
+        return string.Equals(ls, rs, StringComparison.Ordinal);
     }
 
     private static bool RowMatchesAnyIdentityToken(

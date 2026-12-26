@@ -194,6 +194,11 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
             using HttpResponseMessage response = maybeResponse;
 
             int statusCode = (int)response.StatusCode;
+            if (statusCode >= 500 && SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+            {
+                return 1;
+            }
+
             string body = await response.Content
                 .ReadAsStringAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -330,6 +335,11 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
                 using HttpResponseMessage response = maybeResponse;
 
                 int statusCode = (int)response.StatusCode;
+                if (statusCode >= 500 && SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+                {
+                    return 1;
+                }
+
                 if (statusCode >= 500)
                 {
                     string body = await response.Content
