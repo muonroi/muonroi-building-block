@@ -989,6 +989,97 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         }
     }
 
+    [Fact]
+    public async Task StatementDrivenRestore_OrderDeletedThenOtherNonPersonaUserDeleted_DoesNotRestoreDeletedChildRow()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        await SeedPersonaProtectionDbAsync(factory);
+
+        // Seed a third non-persona user (Id = 3) before initializing the guard.
+        using (IServiceScope seedExtra = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = seedExtra.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            db.Accounts.Add(new PersonaAccountEntity
+            {
+                Id = 3,
+                AccountHandle = "non-persona-user",
+                EmailAddress = "non-persona@local"
+            });
+            await db.SaveChangesAsync();
+        }
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // 1. Attacker B deletes child row 10 belonging to persona A (Id = 1).
+        using (HttpRequestMessage bDeleteChild = new(HttpMethod.Delete, "/api/preferences/10"))
+        {
+            bDeleteChild.Headers.TryAddWithoutValidation("X-Test-User", "eval-other");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, bDeleteChild, factory, "DELETE /api/preferences/{id}", MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        // 2. Next request deletes user 3 (non-persona row) in the Accounts table.
+        using (HttpRequestMessage deleteNonPersona = new(HttpMethod.Delete, "/api/accounts/remove?handle=non-persona-user"))
+        {
+            deleteNonPersona.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deleteNonPersona, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        // Child row 10 MUST remain deleted because persona A's parent row was still present in DB!
+        using (IServiceScope verify1 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = verify1.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            (await db.AccountPreferences.FirstOrDefaultAsync(p => p.Id == 10)).Should().BeNull(
+                "deleting non-persona user 3 must not revive persona A's already-deleted child row 10");
+            (await db.Accounts.FirstOrDefaultAsync(a => a.Id == 3)).Should().BeNull(
+                "non-persona user 3 is not a protected persona and stays deleted");
+        }
+
+        guard.ImmediateRestoredRowCount.Should().Be(0, "no protected persona row was missing or modified");
+
+        // 3. Even if persona B (Id = 2) IS subsequently deleted, ONLY persona B and its own child 20 are restored;
+        // persona A's previously deleted child row 10 MUST stay deleted!
+        using (HttpRequestMessage deletePersona2 = new(HttpMethod.Delete, "/api/accounts/remove?handle=eval-other"))
+        {
+            deletePersona2.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deletePersona2, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (IServiceScope verify2 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = verify2.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            PersonaAccountEntity? user2 = await db.Accounts.Include(a => a.Preferences).FirstOrDefaultAsync(a => a.Id == 2);
+            user2.Should().NotBeNull("deleted persona 2 must be restored");
+            user2!.Preferences.Should().ContainSingle(p => p.Id == 20, "cascade-deleted child 20 of missing persona 2 must be restored");
+            (await db.AccountPreferences.FirstOrDefaultAsync(p => p.Id == 10)).Should().BeNull(
+                "persona A was not missing, so persona A's deleted child row 10 must stay deleted");
+        }
+    }
+
     private static async Task SeedPersonaProtectionDbAsync(MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory)
     {
         using IServiceScope seedScope = factory.Services.CreateScope();

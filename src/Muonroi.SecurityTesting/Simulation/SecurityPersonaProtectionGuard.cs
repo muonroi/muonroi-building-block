@@ -136,6 +136,18 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
     private int _immediateRestoredRowCount;
     private int _disposed;
 
+    /// <summary>Gets the discovered Depth-0 user/persona table names (parent user tables only).</summary>
+    public IReadOnlyCollection<string> ParentPersonaTableNames
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return [.. _parentTableNames];
+            }
+        }
+    }
+
     /// <summary>Gets the discovered user/persona table names (parent + snapshotted referencing FK child tables).</summary>
     public IReadOnlyCollection<string> UserTableNames
     {
@@ -447,10 +459,16 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         }
 
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
-        List<SnapshottedRow> targetRows = ResolveRowsToVerifyAndRestore(relevantParentWrites);
-        if (targetRows.Count == 0)
+        List<SnapshottedRow> targetParentRows = ResolveRowsToVerifyAndRestore(relevantParentWrites);
+        if (targetParentRows.Count == 0)
         {
             return 0;
+        }
+
+        List<SnapshottedRow> allSnapshots;
+        lock (_sync)
+        {
+            allSnapshots = [.. _allSnapshots];
         }
 
         await _restoreGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -459,8 +477,9 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
             int restored = await RestoreRowsIfDifferentAsync(
                     hostContext.Services,
-                    targetRows,
+                    targetParentRows,
                     onlyReinsertMissingChildren: true,
+                    allSnapshotsForMissingParentChildren: allSnapshots,
                     effectiveLogger,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -559,6 +578,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                             hostContext.Services,
                             allRows,
                             onlyReinsertMissingChildren: false,
+                            allSnapshotsForMissingParentChildren: null,
                             effectiveLogger,
                             cancellationToken)
                         .ConfigureAwait(false);
@@ -680,8 +700,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             allSnapshots = [.. _allSnapshots];
         }
 
-        HashSet<SnapshottedRow> selected = [];
-        HashSet<string> deletedRootPersonaKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<SnapshottedRow> selectedParents = [];
 
         foreach ((string normalizedTable, ObservedSqlCommand cmd) in relevantParentWrites)
         {
@@ -695,7 +714,6 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                 continue;
             }
 
-            bool isDelete = string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase);
             List<SnapshottedRow> keyMatchedRows = MatchRowsByStatementKeys(parentRowsForTable, cmd);
             IEnumerable<SnapshottedRow> affectedParents = keyMatchedRows.Count > 0
                 ? keyMatchedRows
@@ -703,31 +721,15 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
             foreach (SnapshottedRow parentRow in affectedParents)
             {
-                selected.Add(parentRow);
-                if (isDelete)
-                {
-                    // Child rows are restored ONLY when a persona row was deleted by the same request
-                    // (recovering cascade-deleted or explicitly co-deleted child rows).
-                    deletedRootPersonaKeys.Add(parentRow.RootPersonaKey);
-                }
+                selectedParents.Add(parentRow);
             }
         }
 
-        if (deletedRootPersonaKeys.Count > 0)
-        {
-            foreach (SnapshottedRow row in allSnapshots)
-            {
-                if (row.Depth > 0 && deletedRootPersonaKeys.Contains(row.RootPersonaKey))
-                {
-                    selected.Add(row);
-                }
-            }
-        }
-
-        // Topological parent-to-child ordering (Depth 0 -> 1 -> 2) ensures FK integrity when re-inserting cascade-deleted rows.
-        return selected
-            .OrderBy(static r => r.Depth)
-            .ToList();
+        // Only Depth-0 persona rows are returned here. Child rows are re-inserted in
+        // RestoreRowsIfDifferentAsync ONLY for personas whose Depth-0 parent row was actually
+        // missing in the database when compared (covering keyed DELETE, unkeyed DELETE, MERGE, etc.,
+        // without reviving deleted child rows when a non-persona user row was deleted).
+        return [.. selectedParents];
     }
 
     private static List<SnapshottedRow> MatchRowsByStatementKeys(
@@ -1420,6 +1422,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         IServiceProvider rootServices,
         IReadOnlyList<SnapshottedRow> targetRows,
         bool onlyReinsertMissingChildren,
+        IReadOnlyList<SnapshottedRow>? allSnapshotsForMissingParentChildren,
         ILogger logger,
         CancellationToken cancellationToken)
     {
@@ -1435,6 +1438,8 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         }
 
         int restoredCount = 0;
+        HashSet<string> missingParentPersonaKeys = new(StringComparer.OrdinalIgnoreCase);
+
         IEnumerable<IGrouping<Type, SnapshottedRow>> grouped = targetRows
             .OrderBy(static r => r.Depth)
             .GroupBy(static r => r.DbContextType);
@@ -1462,7 +1467,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                     foreach (SnapshottedRow row in group.OrderBy(static r => r.Depth))
                     {
                         bool onlyIfMissing = onlyReinsertMissingChildren && row.Depth > 0;
-                        bool restored = await EnsureRowMatchesSnapshotAsync(
+                        (bool restored, bool wasMissing) = await EnsureRowMatchesSnapshotAsync(
                                 conn,
                                 dialect,
                                 row,
@@ -1473,6 +1478,11 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                         if (restored)
                         {
                             restoredCount++;
+                        }
+
+                        if (row.Depth == 0 && wasMissing)
+                        {
+                            missingParentPersonaKeys.Add(row.RootPersonaKey);
                         }
                     }
                 }
@@ -1494,10 +1504,76 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             }
         }
 
+        // Re-insert missing child rows ONLY for personas whose Depth-0 parent row was actually
+        // missing in the database during comparison (topological Depth 1 -> Depth 2 order).
+        if (onlyReinsertMissingChildren
+            && missingParentPersonaKeys.Count > 0
+            && allSnapshotsForMissingParentChildren is { Count: > 0 })
+        {
+            List<SnapshottedRow> childrenToCheck = allSnapshotsForMissingParentChildren
+                .Where(r => r.Depth > 0 && missingParentPersonaKeys.Contains(r.RootPersonaKey))
+                .OrderBy(static r => r.Depth)
+                .ToList();
+
+            foreach (IGrouping<Type, SnapshottedRow> childGroup in childrenToCheck.GroupBy(static r => r.DbContextType))
+            {
+                try
+                {
+                    using IServiceScope scope = scopeFactory.CreateScope();
+                    if (scope.ServiceProvider.GetService(childGroup.Key) is not DbContext dbContext)
+                    {
+                        continue;
+                    }
+
+                    DbConnection conn = dbContext.Database.GetDbConnection();
+                    bool openedHere = conn.State != ConnectionState.Open;
+                    if (openedHere)
+                    {
+                        await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    try
+                    {
+                        SqlDialect dialect = DetectDialect(conn);
+                        foreach (SnapshottedRow childRow in childGroup.OrderBy(static r => r.Depth))
+                        {
+                            (bool restored, _) = await EnsureRowMatchesSnapshotAsync(
+                                    conn,
+                                    dialect,
+                                    childRow,
+                                    onlyIfMissing: true,
+                                    logger,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                            if (restored)
+                            {
+                                restoredCount++;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (openedHere && conn.State == ConnectionState.Open)
+                        {
+                            await conn.CloseAsync().ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "[SecurityPersonaProtectionGuard] Failed restoring cascade-deleted child snapshot on DbContext '{DbContextType}': {Message}",
+                        childGroup.Key.Name,
+                        ex.Message);
+                }
+            }
+        }
+
         return restoredCount;
     }
 
-    private static async Task<bool> EnsureRowMatchesSnapshotAsync(
+    private static async Task<(bool Restored, bool WasMissing)> EnsureRowMatchesSnapshotAsync(
         DbConnection conn,
         SqlDialect dialect,
         SnapshottedRow row,
@@ -1553,7 +1629,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
             if (exists && (onlyIfMissing || !differs))
             {
-                return false;
+                return (false, false);
             }
 
             if (exists)
@@ -1576,7 +1652,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
                 if (setParts.Count == 0)
                 {
-                    return false;
+                    return (false, false);
                 }
 
                 List<string> whereParts = [];
@@ -1589,12 +1665,12 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
                 updateCmd.CommandText = $"UPDATE {qualifiedTable} SET {string.Join(", ", setParts)} WHERE {string.Join(" AND ", whereParts)}";
                 _ = await updateCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                return true;
+                return (true, false);
             }
 
             await InsertSnapshottedRowAsync(conn, dialect, qualifiedTable, row, overridingSystemValue: false, cancellationToken)
                 .ConfigureAwait(false);
-            return true;
+            return (true, true);
         }
         catch (Exception ex) when (dialect == SqlDialect.AnsiQuoted
             && row.HasIdentityPrimaryKey
@@ -1605,7 +1681,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                 string qualifiedTable = FormatQualifiedTable(row.SchemaName, row.TableName, dialect);
                 await InsertSnapshottedRowAsync(conn, dialect, qualifiedTable, row, overridingSystemValue: true, cancellationToken)
                     .ConfigureAwait(false);
-                return true;
+                return (true, true);
             }
             catch (Exception retryEx)
             {
@@ -1614,7 +1690,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                     "[SecurityPersonaProtectionGuard] Failed re-inserting snapshotted row with OVERRIDING SYSTEM VALUE in '{TableName}': {Message}",
                     row.TableName,
                     retryEx.Message);
-                return false;
+                return (false, true);
             }
         }
         catch (Exception ex)
@@ -1624,7 +1700,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                 "[SecurityPersonaProtectionGuard] Failed restoring snapshotted row in '{TableName}': {Message}",
                 row.TableName,
                 ex.Message);
-            return false;
+            return (false, false);
         }
     }
 
@@ -1957,10 +2033,15 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         Type? cur = clrType;
         while (cur is not null && cur != typeof(object))
         {
-            if (cur.Namespace?.StartsWith("Microsoft.AspNetCore.Identity", StringComparison.Ordinal) == true
-                && cur.Name.StartsWith("IdentityUser", StringComparison.Ordinal))
+            if (cur.Namespace?.StartsWith("Microsoft.AspNetCore.Identity", StringComparison.Ordinal) == true)
             {
-                return true;
+                string rawName = cur.Name;
+                int genericTick = rawName.IndexOf('`');
+                string simpleName = genericTick >= 0 ? rawName[..genericTick] : rawName;
+                if (string.Equals(simpleName, "IdentityUser", StringComparison.Ordinal))
+                {
+                    return true;
+                }
             }
 
             cur = cur.BaseType;
