@@ -123,6 +123,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
     private readonly object _sync = new();
     private readonly SemaphoreSlim _restoreGate = new(1, 1);
+    private readonly HashSet<string> _parentTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _snapshottedTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<SnapshottedRow> _allSnapshots = [];
     private readonly Dictionary<SecurityPersonaDescriptor, PersonaCanaryEntry> _canaries = [];
@@ -414,11 +415,13 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             return 0;
         }
 
-        // Fast path: inspect only UPDATE/DELETE/MERGE/REPLACE statements touching a snapshotted user or child table.
-        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantWrites = [];
+        // Fast path (Step 1d): react ONLY to UPDATE/DELETE/MERGE/REPLACE statements touching a Depth-0
+        // persona table. Child-only writes (business data belonging to a persona, e.g. orders, streams,
+        // filters, collections) are never reverted so before/after checks and multi-step flows keep state.
+        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantParentWrites = [];
         lock (_sync)
         {
-            if (_snapshottedTableNames.Count == 0 || _allSnapshots.Count == 0)
+            if (_parentTableNames.Count == 0 || _allSnapshots.Count == 0)
             {
                 return 0;
             }
@@ -431,20 +434,20 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                 }
 
                 string normalized = NormalizeTableName(cmd.TableName);
-                if (!string.IsNullOrWhiteSpace(normalized) && _snapshottedTableNames.Contains(normalized))
+                if (!string.IsNullOrWhiteSpace(normalized) && _parentTableNames.Contains(normalized))
                 {
-                    relevantWrites.Add((normalized, cmd));
+                    relevantParentWrites.Add((normalized, cmd));
                 }
             }
         }
 
-        if (relevantWrites.Count == 0)
+        if (relevantParentWrites.Count == 0)
         {
             return 0;
         }
 
         ILogger effectiveLogger = logger ?? NullLogger.Instance;
-        List<SnapshottedRow> targetRows = ResolveRowsToVerifyAndRestore(relevantWrites);
+        List<SnapshottedRow> targetRows = ResolveRowsToVerifyAndRestore(relevantParentWrites);
         if (targetRows.Count == 0)
         {
             return 0;
@@ -457,6 +460,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             int restored = await RestoreRowsIfDifferentAsync(
                     hostContext.Services,
                     targetRows,
+                    onlyReinsertMissingChildren: true,
                     effectiveLogger,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -465,9 +469,9 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
             {
                 Interlocked.Add(ref _immediateRestoredRowCount, restored);
                 effectiveLogger.LogInformation(
-                    "[SecurityPersonaProtectionGuard] Statement-driven restore repaired {RestoredCount} snapshotted persona/child row(s) immediately after mutating request (TouchedTables={Tables}).",
+                    "[SecurityPersonaProtectionGuard] Statement-driven restore repaired {RestoredCount} snapshotted persona/cascade-deleted child row(s) immediately after mutating request (TouchedPersonaTables={Tables}).",
                     restored,
-                    string.Join(",", relevantWrites.Select(static w => w.NormalizedTable).Distinct(StringComparer.OrdinalIgnoreCase)));
+                    string.Join(",", relevantParentWrites.Select(static w => w.NormalizedTable).Distinct(StringComparer.OrdinalIgnoreCase)));
             }
 
             return restored;
@@ -554,6 +558,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                     restoredRows = await RestoreRowsIfDifferentAsync(
                             hostContext.Services,
                             allRows,
+                            onlyReinsertMissingChildren: false,
                             effectiveLogger,
                             cancellationToken)
                         .ConfigureAwait(false);
@@ -667,7 +672,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
     }
 
     private List<SnapshottedRow> ResolveRowsToVerifyAndRestore(
-        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantWrites)
+        List<(string NormalizedTable, ObservedSqlCommand Command)> relevantParentWrites)
     {
         List<SnapshottedRow> allSnapshots;
         lock (_sync)
@@ -676,54 +681,43 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         }
 
         HashSet<SnapshottedRow> selected = [];
-        HashSet<string> affectedRootPersonaKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> deletedRootPersonaKeys = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach ((string normalizedTable, ObservedSqlCommand cmd) in relevantWrites)
+        foreach ((string normalizedTable, ObservedSqlCommand cmd) in relevantParentWrites)
         {
-            List<SnapshottedRow> rowsForTable = allSnapshots
-                .Where(r => string.Equals(r.NormalizedTableName, normalizedTable, StringComparison.OrdinalIgnoreCase))
+            List<SnapshottedRow> parentRowsForTable = allSnapshots
+                .Where(r => r.Depth == 0
+                            && string.Equals(r.NormalizedTableName, normalizedTable, StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
-            if (rowsForTable.Count == 0)
+            if (parentRowsForTable.Count == 0)
             {
                 continue;
             }
 
-            List<SnapshottedRow> keyMatchedRows = MatchRowsByStatementKeys(rowsForTable, cmd);
-            if (keyMatchedRows.Count > 0)
+            bool isDelete = string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase);
+            List<SnapshottedRow> keyMatchedRows = MatchRowsByStatementKeys(parentRowsForTable, cmd);
+            IEnumerable<SnapshottedRow> affectedParents = keyMatchedRows.Count > 0
+                ? keyMatchedRows
+                : parentRowsForTable;
+
+            foreach (SnapshottedRow parentRow in affectedParents)
             {
-                foreach (SnapshottedRow row in keyMatchedRows)
+                selected.Add(parentRow);
+                if (isDelete)
                 {
-                    selected.Add(row);
-                    if (row.Depth == 0)
-                    {
-                        // Deleting or mutating a parent persona row may cascade to its FK descendants.
-                        affectedRootPersonaKeys.Add(row.RootPersonaKey);
-                    }
-                    else
-                    {
-                        // Also include direct parent row (to satisfy FK constraints if deleted) and child descendants.
-                        affectedRootPersonaKeys.Add(row.RootPersonaKey);
-                    }
-                }
-            }
-            else
-            {
-                // Statement had no readable key matching a snapshotted PK/FK (e.g. WHERE on Email/UserName
-                // or unfiltered bulk UPDATE/DELETE): compare every snapshotted row on this table against DB.
-                foreach (SnapshottedRow row in rowsForTable)
-                {
-                    selected.Add(row);
-                    affectedRootPersonaKeys.Add(row.RootPersonaKey);
+                    // Child rows are restored ONLY when a persona row was deleted by the same request
+                    // (recovering cascade-deleted or explicitly co-deleted child rows).
+                    deletedRootPersonaKeys.Add(parentRow.RootPersonaKey);
                 }
             }
         }
 
-        if (affectedRootPersonaKeys.Count > 0)
+        if (deletedRootPersonaKeys.Count > 0)
         {
             foreach (SnapshottedRow row in allSnapshots)
             {
-                if (affectedRootPersonaKeys.Contains(row.RootPersonaKey))
+                if (row.Depth > 0 && deletedRootPersonaKeys.Contains(row.RootPersonaKey))
                 {
                     selected.Add(row);
                 }
@@ -1237,6 +1231,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
 
             lock (_sync)
             {
+                _parentTableNames.Add(normalizedTable);
                 _snapshottedTableNames.Add(normalizedTable);
             }
 
@@ -1424,6 +1419,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
     private static async Task<int> RestoreRowsIfDifferentAsync(
         IServiceProvider rootServices,
         IReadOnlyList<SnapshottedRow> targetRows,
+        bool onlyReinsertMissingChildren,
         ILogger logger,
         CancellationToken cancellationToken)
     {
@@ -1465,7 +1461,14 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                     SqlDialect dialect = DetectDialect(conn);
                     foreach (SnapshottedRow row in group.OrderBy(static r => r.Depth))
                     {
-                        bool restored = await EnsureRowMatchesSnapshotAsync(conn, dialect, row, logger, cancellationToken)
+                        bool onlyIfMissing = onlyReinsertMissingChildren && row.Depth > 0;
+                        bool restored = await EnsureRowMatchesSnapshotAsync(
+                                conn,
+                                dialect,
+                                row,
+                                onlyIfMissing,
+                                logger,
+                                cancellationToken)
                             .ConfigureAwait(false);
                         if (restored)
                         {
@@ -1498,6 +1501,7 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
         DbConnection conn,
         SqlDialect dialect,
         SnapshottedRow row,
+        bool onlyIfMissing,
         ILogger logger,
         CancellationToken cancellationToken)
     {
@@ -1524,27 +1528,30 @@ public sealed class SecurityPersonaProtectionGuard : IDisposable
                 if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     exists = true;
-                    HashSet<string> pkSet = new(row.PrimaryKeyColumnNames, StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < row.ColumnNames.Count; i++)
+                    if (!onlyIfMissing)
                     {
-                        if (pkSet.Contains(row.ColumnNames[i]))
+                        HashSet<string> pkSet = new(row.PrimaryKeyColumnNames, StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < row.ColumnNames.Count; i++)
                         {
-                            continue;
-                        }
+                            if (pkSet.Contains(row.ColumnNames[i]))
+                            {
+                                continue;
+                            }
 
-                        object? currentVal = await reader.IsDBNullAsync(i, cancellationToken).ConfigureAwait(false)
-                            ? null
-                            : reader.GetValue(i);
-                        if (!AreDbValuesEqual(currentVal, row.ColumnValues[i]))
-                        {
-                            differs = true;
-                            break;
+                            object? currentVal = await reader.IsDBNullAsync(i, cancellationToken).ConfigureAwait(false)
+                                ? null
+                                : reader.GetValue(i);
+                            if (!AreDbValuesEqual(currentVal, row.ColumnValues[i]))
+                            {
+                                differs = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
 
-            if (exists && !differs)
+            if (exists && (onlyIfMissing || !differs))
             {
                 return false;
             }

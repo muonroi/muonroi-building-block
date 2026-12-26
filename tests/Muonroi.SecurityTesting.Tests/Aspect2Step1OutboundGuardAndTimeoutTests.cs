@@ -870,6 +870,125 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
         guard.ImmediateRestoredRowCount.Should().BeGreaterThanOrEqualTo(1);
     }
 
+    [Fact]
+    public async Task StatementDrivenPersonaGuard_ChildOnlyUpdateOrDelete_IsNotReverted_WhilePersonaDeleteStillRestoresCascadeDeletedChildren()
+    {
+        MuonroiSecurityTestOptions options = new()
+        {
+            DatabaseProvider = SecurityDatabaseProvider.SqliteInMemory,
+            AuthAdapter = new PersonaProtectionTestAuthAdapter(),
+            EnableBoundaryValidationRunner = false,
+            EnableDeepRuntimeSimulation = false
+        };
+
+        await using MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory = new(options);
+        await SeedPersonaProtectionDbAsync(factory);
+
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(factory.Services, options);
+
+        using SecurityPersonaProtectionGuard guard = await SecurityPersonaProtectionGuard.InitializeAsync(
+            factory, graph, options);
+        using HttpClient client = factory.CreateSecurityClient();
+
+        // Case 1: Attacker B updates child row (AccountPreferences Id=10) belonging to A -> new state MUST persist!
+        using (HttpRequestMessage bUpdateChild = new(HttpMethod.Put, "/api/preferences/10")
+        {
+            Content = new StringContent("{\"theme\":\"solarized\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            bUpdateChild.Headers.TryAddWithoutValidation("X-Test-User", "eval-other");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, bUpdateChild, factory, "PUT /api/preferences/{id}", MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (IServiceScope s1 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = s1.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            (await db.AccountPreferences.FirstAsync(p => p.Id == 10)).Theme.Should().Be(
+                "solarized",
+                "Step 1d: child-only UPDATE by B must stay persisted for before/after checks");
+        }
+
+        // Case 2: Owner A updates own child row -> new state MUST persist!
+        using (HttpRequestMessage aUpdateChild = new(HttpMethod.Put, "/api/preferences/10")
+        {
+            Content = new StringContent("{\"theme\":\"nord\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            aUpdateChild.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, aUpdateChild, factory, "PUT /api/preferences/{id}", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (IServiceScope s2 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = s2.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            (await db.AccountPreferences.FirstAsync(p => p.Id == 10)).Theme.Should().Be(
+                "nord",
+                "Step 1d: child-only UPDATE by A must keep multi-step flow state");
+        }
+
+        // Case 3: Attacker B deletes child row of A -> child row MUST stay gone!
+        using (HttpRequestMessage bDeleteChild = new(HttpMethod.Delete, "/api/preferences/10"))
+        {
+            bDeleteChild.Headers.TryAddWithoutValidation("X-Test-User", "eval-other");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, bDeleteChild, factory, "DELETE /api/preferences/{id}", MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (IServiceScope s3 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = s3.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            (await db.AccountPreferences.FirstOrDefaultAsync(p => p.Id == 10)).Should().BeNull(
+                "Step 1d: child-only DELETE must NOT be silently restored");
+        }
+
+        guard.ImmediateRestoredRowCount.Should().Be(0, "no persona row was touched in cases 1-3");
+
+        // Case 4 & 5: Update child row of user 2, then delete user 2 (cascade deletes child row 20) ->
+        // both user 2 AND cascade-deleted child row 20 are immediately restored!
+        using (HttpRequestMessage updateChild2 = new(HttpMethod.Put, "/api/preferences/20")
+        {
+            Content = new StringContent("{\"theme\":\"dracula\"}", Encoding.UTF8, "application/json")
+        })
+        {
+            updateChild2.Headers.TryAddWithoutValidation("X-Test-User", "eval-other");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, updateChild2, factory, "PUT /api/preferences/{id}", MSecurityRuleIds.MSEC103, "CrossTenantAttacker");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (HttpRequestMessage deleteUser2 = new(HttpMethod.Delete, "/api/accounts/remove?handle=eval-other"))
+        {
+            deleteUser2.Headers.TryAddWithoutValidation("X-Test-User", "eval-owner");
+            (HttpResponseMessage? resp, bool skipped) = await SecurityEndpointTimeoutGuard.SendAsync(
+                client, deleteUser2, factory, "DELETE /api/accounts/remove", MSecurityRuleIds.MSEC103, "AuthorizedOwner");
+            skipped.Should().BeFalse();
+            resp!.StatusCode.Should().Be(HttpStatusCode.OK);
+            resp.Dispose();
+        }
+
+        using (IServiceScope s4 = factory.Services.CreateScope())
+        {
+            PersonaProtectionDbContext db = s4.ServiceProvider.GetRequiredService<PersonaProtectionDbContext>();
+            PersonaAccountEntity? user2 = await db.Accounts.Include(a => a.Preferences).FirstOrDefaultAsync(a => a.Id == 2);
+            user2.Should().NotBeNull("deleted persona row 2 must be restored");
+            user2!.Preferences.Should().ContainSingle(p => p.Id == 20, "cascade-deleted child row 20 must be restored together with persona 2");
+        }
+    }
+
     private static async Task SeedPersonaProtectionDbAsync(MuonroiSecurityWebAppFactory<PersonaProtectionAppStartup> factory)
     {
         using IServiceScope seedScope = factory.Services.CreateScope();
@@ -1345,6 +1464,7 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
     public sealed record RenameAccountRequest(string NewHandle);
     public sealed record ModifyByUserIdRequest(int UserId, string Email);
     public sealed record UpdateCatalogItemRequest(int ItemId, string Title);
+    public sealed record UpdatePreferenceRequest(string Theme);
 
     public sealed class PersonaProtectionDbContext(DbContextOptions<PersonaProtectionDbContext> options)
         : DbContext(options)
@@ -1469,6 +1589,31 @@ public sealed class Aspect2Step1OutboundGuardAndTimeoutTests
                     if (item is not null)
                     {
                         db.CatalogItems.Remove(item);
+                        await db.SaveChangesAsync();
+                    }
+
+                    return Results.Ok(new { deleted = true });
+                });
+
+                endpoints.MapPut("/api/preferences/{id:int}", async (int id, UpdatePreferenceRequest body, PersonaProtectionDbContext db) =>
+                {
+                    PersonaAccountPreferenceEntity? pref = await db.AccountPreferences.FirstOrDefaultAsync(p => p.Id == id);
+                    if (pref is null)
+                    {
+                        return Results.NotFound();
+                    }
+
+                    pref.Theme = body.Theme;
+                    await db.SaveChangesAsync();
+                    return Results.Ok(new { pref.Id, pref.Theme });
+                });
+
+                endpoints.MapDelete("/api/preferences/{id:int}", async (int id, PersonaProtectionDbContext db) =>
+                {
+                    PersonaAccountPreferenceEntity? pref = await db.AccountPreferences.FirstOrDefaultAsync(p => p.Id == id);
+                    if (pref is not null)
+                    {
+                        db.AccountPreferences.Remove(pref);
                         await db.SaveChangesAsync();
                     }
 
