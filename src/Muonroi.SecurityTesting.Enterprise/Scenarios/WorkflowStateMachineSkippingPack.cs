@@ -87,7 +87,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 ? SecurityPersonaDescriptor.Anonymous
                 : SecurityPersonaDescriptor.AuthorizedOwner;
 
-            (int? firstStatus, bool firstLogicalOk) = await SendTransitionCallAsync(
+            (int? firstStatus, bool firstLogicalOk, bool firstHitVirtualDownstream, bool firstObservedSql) = await SendTransitionCallAsync(
                 context,
                 endpoint,
                 method,
@@ -108,7 +108,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 continue;
             }
 
-            (int? secondStatus, bool secondLogicalOk) = await SendTransitionCallAsync(
+            (int? secondStatus, bool secondLogicalOk, bool secondHitVirtualDownstream, bool secondObservedSql) = await SendTransitionCallAsync(
                 context,
                 endpoint,
                 method,
@@ -124,6 +124,19 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
             }
 
             probesExecuted++;
+
+            // V1: Never report High MSEC204 when the endpoint delegates state transitions to a stateless
+            // virtualized HTTP/gRPC downstream stub with no local SQL evidence (stub always returns 200 OK).
+            if (secondLogicalOk
+                && (firstHitVirtualDownstream || secondHitVirtualDownstream)
+                && !firstObservedSql
+                && !secondObservedSql)
+            {
+                _logger?.Debug(
+                    "[WorkflowStateMachineSkippingPack] Skipping MSEC204 on '{EndpointId}': transition response was sourced from a stateless virtualized downstream stub with no observed SQL evidence.",
+                    endpoint.EndpointId);
+                continue;
+            }
 
             if (secondLogicalOk)
             {
@@ -151,7 +164,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         };
     }
 
-    private async Task<(int? StatusCode, bool IsLogicalSuccess)> SendTransitionCallAsync(
+    private async Task<(int? StatusCode, bool IsLogicalSuccess, bool HitVirtualDownstream, bool ObservedSql)> SendTransitionCallAsync(
         SecurityScenarioContext context,
         MApiSecurityEndpointNode endpoint,
         HttpMethod method,
@@ -171,8 +184,14 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
         if (request is null)
         {
-            return (null, false);
+            return (null, false, false, false);
         }
+
+        int virtualHttpBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(context.HostContext);
+        long virtualGrpcBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
+        Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor =
+            context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor>();
+        int sqlObsBefore = dbInterceptor?.Observations.Count ?? 0;
 
         try
         {
@@ -180,16 +199,21 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 .SendAsync(request, cancellationToken)
                 .ConfigureAwait(false);
 
+            bool hitVirtualDownstream =
+                Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(context.HostContext) > virtualHttpBefore
+                || Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
+            bool observedSql = dbInterceptor is not null && dbInterceptor.Observations.Count > sqlObsBefore;
+
             int statusCode = (int)response.StatusCode;
             if (statusCode is < 200 or >= 300)
             {
-                return (statusCode, false);
+                return (statusCode, false, hitVirtualDownstream, observedSql);
             }
 
             string body = await response.Content
                 .ReadAsStringAsync(cancellationToken)
                 .ConfigureAwait(false);
-            return (statusCode, !IsLogicalFailureEnvelope(body));
+            return (statusCode, !IsLogicalFailureEnvelope(body), hitVirtualDownstream, observedSql);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -202,7 +226,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                 attemptNumber,
                 endpoint.EndpointId,
                 ex.Message);
-            return (null, false);
+            return (null, false, false, false);
         }
     }
 

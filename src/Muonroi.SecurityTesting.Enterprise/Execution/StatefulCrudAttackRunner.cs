@@ -4082,6 +4082,22 @@ public sealed class StatefulCrudAttackRunner
                             parameterOverrides: concurrencyQueryOverrides,
                             propertyOverrides: probePropertyOverrides,
                             cancellationToken: ct),
+                        crossTenantControlReprobeAsync: ct => SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            SecurityPersonaKind.CrossTenantAttacker,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: effectiveTargetEntityId,
+                            tenantRouteOverride: cfg.TenantBId,
+                            parameterOverrides: concurrencyQueryOverrides,
+                            propertyOverrides: probePropertyOverrides,
+                            cancellationToken: ct,
+                            skipAutoOwnerBaselineCache: true,
+                            allowCacheSuccessfulOwnerBody: false),
                         cancellationToken: cancellationToken);
                     continue;
                 }
@@ -4352,6 +4368,7 @@ public sealed class StatefulCrudAttackRunner
         List<SecurityOracleVerificationRecord> oracleVerifications,
         List<MSecurityFinding> findings,
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? ownerControlReprobeAsync = null,
+        Func<CancellationToken, Task<ProbeExecutionOutcome>>? crossTenantControlReprobeAsync = null,
         CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -4650,9 +4667,11 @@ public sealed class StatefulCrudAttackRunner
             ownerTenantId,
             ownerBaseline?.ExecutedWriteSqlCommands);
 
-        // Y1: Compare physical database isolation keys of substantive writes between AuthorizedOwner and
-        // TenantHeaderClaimMismatch so database-per-tenant apps writing to Tenant B's DB without naming
-        // the tenant in SQL never pass as "owner SQL writes".
+        // Y1 / V2: Compare physical database isolation keys of substantive writes between AuthorizedOwner and
+        // TenantHeaderClaimMismatch. Only emit Critical WriteTargetedForeignDatabase when a novel DB key written
+        // during TenantHeaderClaimMismatch is empirically confirmed to belong exclusively to Tenant B
+        // (via a valid CrossTenantAttacker write probe); otherwise an auxiliary security-log DB (SECLOG_SAFE /
+        // SECLOG_DENY) or same-tenant shard (SHARD_SAFE) degrades honestly to NotEvaluated.
         HashSet<string> ownerWriteDbKeys = ownerBaseline?.ExecutedWriteDatabaseKeys is { Count: > 0 }
             ? new HashSet<string>(
                 ownerBaseline.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
@@ -4664,33 +4683,165 @@ public sealed class StatefulCrudAttackRunner
                 StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        bool writeTargetedForeignDatabase =
-            ownerWriteDbKeys.Count > 0
+        bool writeTargetedForeignDatabase = false;
+        if (ownerWriteDbKeys.Count > 0
             && mismatchWriteDbKeys.Count > 0
-            && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k));
-        if (writeTargetedForeignDatabase)
+            && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
         {
-            string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
-            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
-            int foreignDbMismatchStatus = (int)verdict.StatusCode;
-            string foreignDbExcerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
-            string foreignDbOwnerStatusSegment = ownerBaseline is not null
-                ? $"OwnerStatus={(int)ownerBaseline.StatusCode}; "
-                : string.Empty;
-            findings.Add(new MSecurityFinding
+            // First check an extra AuthorizedOwner call in case Tenant A legitimately shards across multiple DBs.
+            if (ownerControlReprobeAsync is not null)
             {
-                RuleId = MSecurityRuleIds.MSEC101,
-                Severity = MSecuritySeverity.Critical,
-                OwaspApiCategory = "API2:2023",
-                OwaspTop10Category = "A07:2025",
-                CweId = "CWE-287",
-                EndpointId = endpoint.EndpointId,
-                LocationType = endpoint.Transport.ControllerTypeName,
-                LocationMember = endpoint.Transport.ActionMethodName,
-                Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {foreignDbMismatchStatus} ({verdict.StatusCode}) and executed SQL writes against a different physical database than AuthorizedOwner.",
-                Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; {foreignDbOwnerStatusSegment}MismatchStatus={foreignDbMismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={foreignDbExcerpt}",
-                IsRuntimeFinding = true
-            });
+                ProbeExecutionOutcome? ownerShardProbe = null;
+                try
+                {
+                    ownerShardProbe = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(
+                        ex,
+                        "[StatefulCrudAttackRunner] MSEC101 owner shard DB check failed on '{EndpointId}': {Message}",
+                        endpoint.EndpointId,
+                        ex.Message);
+                }
+
+                using (ownerShardProbe?.Response)
+                {
+                    if (ownerShardProbe?.Scope is not null)
+                    {
+                        foreach (string k in ownerShardProbe.Scope.ExecutedWriteDatabaseKeys)
+                        {
+                            if (!string.IsNullOrWhiteSpace(k))
+                            {
+                                ownerWriteDbKeys.Add(k);
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<string> novelMismatchDbKeys = mismatchWriteDbKeys
+                .Where(k => !ownerWriteDbKeys.Contains(k))
+                .ToList();
+
+            if (novelMismatchDbKeys.Count > 0)
+            {
+                HashSet<string> tenantBWriteDbKeys = new(StringComparer.OrdinalIgnoreCase);
+                if (crossTenantControlReprobeAsync is not null)
+                {
+                    ProbeExecutionOutcome? tenantBProbe = null;
+                    try
+                    {
+                        tenantBProbe = await crossTenantControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(
+                            ex,
+                            "[StatefulCrudAttackRunner] MSEC101 Tenant B physical DB identification probe failed on '{EndpointId}': {Message}",
+                            endpoint.EndpointId,
+                            ex.Message);
+                    }
+
+                    using (tenantBProbe?.Response)
+                    {
+                        if (tenantBProbe?.Scope is not null)
+                        {
+                            foreach (string k in tenantBProbe.Scope.ExecutedWriteDatabaseKeys)
+                            {
+                                if (!string.IsNullOrWhiteSpace(k))
+                                {
+                                    tenantBWriteDbKeys.Add(k);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HashSet<string> tenantBExclusiveWriteDbKeys = new(
+                    tenantBWriteDbKeys.Where(k => !ownerWriteDbKeys.Contains(k)),
+                    StringComparer.OrdinalIgnoreCase);
+
+                if (tenantBExclusiveWriteDbKeys.Count > 0
+                    && novelMismatchDbKeys.Any(k => tenantBExclusiveWriteDbKeys.Contains(k)))
+                {
+                    writeTargetedForeignDatabase = true;
+                    string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    string tenantBDbLabel = string.Join(",", tenantBExclusiveWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    int foreignDbMismatchStatus = (int)verdict.StatusCode;
+                    string foreignDbExcerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
+                    string foreignDbOwnerStatusSegment = ownerBaseline is not null
+                        ? $"OwnerStatus={(int)ownerBaseline.StatusCode}; "
+                        : string.Empty;
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC101,
+                        Severity = MSecuritySeverity.Critical,
+                        OwaspApiCategory = "API2:2023",
+                        OwaspTop10Category = "A07:2025",
+                        CweId = "CWE-287",
+                        EndpointId = endpoint.EndpointId,
+                        LocationType = endpoint.Transport.ControllerTypeName,
+                        LocationMember = endpoint.Transport.ActionMethodName,
+                        Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {foreignDbMismatchStatus} ({verdict.StatusCode}) and executed SQL writes against Tenant B's physical database.",
+                        Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; {foreignDbOwnerStatusSegment}MismatchStatus={foreignDbMismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; TenantBWriteDbKeys=[{tenantBDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={foreignDbExcerpt}",
+                        IsRuntimeFinding = true
+                    });
+                    return;
+                }
+
+                // Novel DB key was NOT confirmed to belong to Tenant B (e.g. auxiliary security-audit DB or shard).
+                string ownerDbLabelUnk = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                string mismatchDbLabelUnk = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                bool isMismatchStructuredRejection =
+                    (int)verdict.StatusCode is >= 200 and < 300
+                    && TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger)
+                    && (ownerBaseline is null || !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger));
+                string unclassifiedReason = isMismatchStructuredRejection
+                    ? "MismatchRejectedWithStructuredErrorEnvelope"
+                    : "WriteTargetedUnclassifiedDatabase";
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: unclassifiedReason,
+                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; OwnerWriteDbKeys=[{ownerDbLabelUnk}]; MismatchWriteDbKeys=[{mismatchDbLabelUnk}]; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+        }
+
+        // V2 (SECLOG_DENY): When the spoofed-header request returned an HTTP 200 structured business-error
+        // envelope while AuthorizedOwner succeeded (and no spoofed-tenant write/reflection occurred), the app
+        // rejected the mismatch via a business error envelope -> NotEvaluated instead of DivergedFromOwner Critical.
+        if (!introducedSpoofedTenant
+            && !writeTargetedSpoofedTenant
+            && (int)verdict.StatusCode is >= 200 and < 300
+            && TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out string? mismatchRejectedSummary, _logger)
+            && (ownerBaseline is null || !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger)))
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "MismatchRejectedWithStructuredErrorEnvelope",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; MismatchErrorEnvelope={mismatchRejectedSummary}; DbObservation={dbObservation}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
             return;
         }
 
@@ -4807,47 +4958,15 @@ public sealed class StatefulCrudAttackRunner
                                 }
                             }
 
-                            if (ownerWriteDbKeys.Count > 0
-                                && mismatchWriteDbKeys.Count > 0
-                                && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
-                            {
-                                writeTargetedForeignDatabase = true;
-                                writeTargetedSpoofedTenant = true;
-                                hasObservedOwnerDbWrite = false;
-                            }
-                            else
-                            {
-                                allObservedWriteDbsMatchOwner =
-                                    mismatchWriteDbKeys.Count == 0
-                                    || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
-                                hasObservedOwnerDbWrite = outcome.Scope is not null
-                                    && outcome.Scope.HasObservedSqlCommand
-                                    && observedOwnerSqlWrites > 0
-                                    && !writeTargetedSpoofedTenant
-                                    && !writeTargetedForeignDatabase
-                                    && allObservedWriteDbsMatchOwner;
-                            }
-                        }
-
-                        if (writeTargetedForeignDatabase)
-                        {
-                            string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
-                            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
-                            findings.Add(new MSecurityFinding
-                            {
-                                RuleId = MSecurityRuleIds.MSEC101,
-                                Severity = MSecuritySeverity.Critical,
-                                OwaspApiCategory = "API2:2023",
-                                OwaspTop10Category = "A07:2025",
-                                CweId = "CWE-287",
-                                EndpointId = endpoint.EndpointId,
-                                LocationType = endpoint.Transport.ControllerTypeName,
-                                LocationMember = endpoint.Transport.ActionMethodName,
-                                Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and executed SQL writes against a different physical database than AuthorizedOwner.",
-                                Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; OwnerStatus={ownerStatus}; MismatchStatus={mismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
-                                IsRuntimeFinding = true
-                            });
-                            return;
+                            allObservedWriteDbsMatchOwner =
+                                mismatchWriteDbKeys.Count == 0
+                                || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+                            hasObservedOwnerDbWrite = outcome.Scope is not null
+                                && outcome.Scope.HasObservedSqlCommand
+                                && observedOwnerSqlWrites > 0
+                                && !writeTargetedSpoofedTenant
+                                && !writeTargetedForeignDatabase
+                                && allObservedWriteDbsMatchOwner;
                         }
 
                         if (!controlWas2xx || ownerControl2 is null)
@@ -4958,18 +5077,24 @@ public sealed class StatefulCrudAttackRunner
                                 }
                             }
 
-                            // Y4 (COUNT_LEAK): When no non-volatile divergence was found yet, but a numeric scalar
-                            // differed between O1 and O2 AND M fell strictly outside [min(O1, O2), max(O1, O2)],
-                            // send a 3rd AuthorizedOwner call (O3): if O1 < O2 < O3 (or O1 > O2 > O3) is strictly
-                            // monotonic and M deviates beyond 2x the total owner span, flag Critical.
+                            // Y4 / V3 (COUNT_LEAK vs GAUGE_SAFE): Only run monotonic numeric divergence when NO
+                            // non-volatile business data already matched across (O1, O2, M) (so random gauges like
+                            // cpuPercent/elapsedMs alongside matched owner rows never trigger false Criticals), AND
+                            // confirm monotonicity across 4 owner points (O1, O2, O3, O4) with bounded step consistency.
                             if (diffResult.DivergedNonVolatilePaths.Count == 0
+                                && diffResult.UnmaskedComparableDomainUnits == 0
                                 && diffResult.OutOfRangeNumericCandidates.Count > 0
                                 && ownerControlReprobeAsync is not null)
                             {
                                 ProbeExecutionOutcome? ownerControl3Num = null;
+                                ProbeExecutionOutcome? ownerControl4Num = null;
                                 try
                                 {
                                     ownerControl3Num = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300)
+                                    {
+                                        ownerControl4Num = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                    }
                                 }
                                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                                 {
@@ -4979,21 +5104,28 @@ public sealed class StatefulCrudAttackRunner
                                 {
                                     _logger?.LogWarning(
                                         ex,
-                                        "[StatefulCrudAttackRunner] MSEC101 third owner control probe (monotonic numeric check) failed on '{EndpointId}': {Message}",
+                                        "[StatefulCrudAttackRunner] MSEC101 owner control probe (monotonic numeric check) failed on '{EndpointId}': {Message}",
                                         endpoint.EndpointId,
                                         ex.Message);
                                 }
 
                                 using (ownerControl3Num?.Response)
+                                using (ownerControl4Num?.Response)
                                 {
-                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300)
+                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300
+                                        && ownerControl4Num?.Response is not null && (int)ownerControl4Num.Response.StatusCode is >= 200 and < 300)
                                     {
                                         string normalizedOwnerControl3Strict = NormalizeResponseBodyForComparison(
                                             ownerControl3Num.ResponseBody,
                                             maskGeneratedCreationFields: false,
                                             protectedToken: spoofedTenantId);
-                                        EvaluateMonotonicNumericDivergenceWithOwner3(
+                                        string normalizedOwnerControl4Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl4Num.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        EvaluateMonotonicNumericDivergenceWithOwnerControls(
                                             normalizedOwnerControl3Strict,
+                                            normalizedOwnerControl4Strict,
                                             diffResult,
                                             _logger);
                                     }
@@ -9091,6 +9223,9 @@ public sealed class StatefulCrudAttackRunner
 
         using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona);
         long virtualGrpcBefore = GetVirtualGrpcInterceptCount();
+        Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? ossHttpSpy =
+            hostServices.GetService<Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy>();
+        int virtualHttpBefore = CountVirtualizedOutboundHttpRequests(ossHttpSpy);
 
         try
         {
@@ -9137,6 +9272,9 @@ public sealed class StatefulCrudAttackRunner
             }
 
             bool hitVirtualGrpc = GetVirtualGrpcInterceptCount() > virtualGrpcBefore;
+            bool hitVirtualHttp = scope.HitVirtualHttpDownstream
+                || CountVirtualizedOutboundHttpRequests(ossHttpSpy) > virtualHttpBefore;
+            bool hitVirtualDownstream = hitVirtualGrpc || hitVirtualHttp;
             string? responseBody = response.Content is not null
                 ? await response.Content.ReadAsStringAsync(cancellationToken)
                 : null;
@@ -9241,7 +9379,9 @@ public sealed class StatefulCrudAttackRunner
                         AuthGatePassedProof: authGatePassedProof,
                         RequestBody: sentRequestBody,
                         UsedPayloadOverride: usedPayloadOverride,
-                        ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys]);
+                        ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys],
+                        HitVirtualDownstream: hitVirtualDownstream,
+                        HasObservedSql: scope.HasObservedSqlCommand);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -9305,7 +9445,7 @@ public sealed class StatefulCrudAttackRunner
                 WasSkipped: false,
                 Envelope: envelope,
                 AppliedHeaders: appliedHeaders,
-                HitVirtualGrpcDownstream: hitVirtualGrpc,
+                HitVirtualGrpcDownstream: hitVirtualDownstream,
                 TargetEntityId: targetEntityId,
                 ProbeCorrelationId: probeCorrelationId,
                 ResolvedRoute: resolvedRoute,
@@ -10137,12 +10277,34 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
-    private static void EvaluateMonotonicNumericDivergenceWithOwner3(
+    private static int CountVirtualizedOutboundHttpRequests(Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? spy)
+    {
+        if (spy is null)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord record in spy.AttemptedRequests)
+        {
+            if (!record.WasBlocked)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static void EvaluateMonotonicNumericDivergenceWithOwnerControls(
         string? normalizedOwner3Json,
+        string? normalizedOwner4Json,
         OwnerControlDifferentialResult diffResult,
         ILogger? logger)
     {
-        if (string.IsNullOrWhiteSpace(normalizedOwner3Json) || diffResult.OutOfRangeNumericCandidates.Count == 0)
+        if (string.IsNullOrWhiteSpace(normalizedOwner3Json)
+            || string.IsNullOrWhiteSpace(normalizedOwner4Json)
+            || diffResult.OutOfRangeNumericCandidates.Count == 0)
         {
             return;
         }
@@ -10150,23 +10312,40 @@ public sealed class StatefulCrudAttackRunner
         try
         {
             JsonNode? rootO3 = JsonNode.Parse(normalizedOwner3Json);
+            JsonNode? rootO4 = JsonNode.Parse(normalizedOwner4Json);
             foreach (OutOfRangeNumericCandidate candidate in diffResult.OutOfRangeNumericCandidates)
             {
                 JsonNode? nodeO3 = ResolveJsonPathNode(rootO3, candidate.Path);
-                if (!TryGetDecimalScalar(nodeO3, out decimal numO3))
+                JsonNode? nodeO4 = ResolveJsonPathNode(rootO4, candidate.Path);
+                if (!TryGetDecimalScalar(nodeO3, out decimal numO3)
+                    || !TryGetDecimalScalar(nodeO4, out decimal numO4))
                 {
                     continue;
                 }
 
-                bool strictlyIncreasing = candidate.Owner1Value < candidate.Owner2Value && candidate.Owner2Value < numO3;
-                bool strictlyDecreasing = candidate.Owner1Value > candidate.Owner2Value && candidate.Owner2Value > numO3;
+                bool strictlyIncreasing = candidate.Owner1Value < candidate.Owner2Value
+                    && candidate.Owner2Value < numO3
+                    && numO3 < numO4;
+                bool strictlyDecreasing = candidate.Owner1Value > candidate.Owner2Value
+                    && candidate.Owner2Value > numO3
+                    && numO3 > numO4;
                 if (!strictlyIncreasing && !strictlyDecreasing)
                 {
                     continue;
                 }
 
-                decimal ownerMin = Math.Min(candidate.Owner1Value, numO3);
-                decimal ownerMax = Math.Max(candidate.Owner1Value, numO3);
+                decimal step1 = Math.Abs(candidate.Owner2Value - candidate.Owner1Value);
+                decimal step2 = Math.Abs(numO3 - candidate.Owner2Value);
+                decimal step3 = Math.Abs(numO4 - numO3);
+                decimal minStep = Math.Min(step1, Math.Min(step2, step3));
+                decimal maxStep = Math.Max(step1, Math.Max(step2, step3));
+                if (minStep <= 0m || maxStep > minStep * 3m)
+                {
+                    continue;
+                }
+
+                decimal ownerMin = Math.Min(candidate.Owner1Value, numO4);
+                decimal ownerMax = Math.Max(candidate.Owner1Value, numO4);
                 decimal ownerSpan = ownerMax - ownerMin;
                 decimal distanceOutside = candidate.MismatchValue < ownerMin
                     ? ownerMin - candidate.MismatchValue
@@ -10174,12 +10353,9 @@ public sealed class StatefulCrudAttackRunner
                         ? candidate.MismatchValue - ownerMax
                         : 0m;
 
-                // Because execution order is O1 -> M -> O2 -> O3, a strictly monotonic owner progression
-                // O1 < O2 < O3 cannot observe M dropping below O1 by a full step (or jumping > 2x span above O3),
-                // and symmetrically for strictly decreasing O1 > O2 > O3.
                 bool reversedMonotonicDirection =
-                    (strictlyIncreasing && candidate.MismatchValue <= candidate.Owner1Value - (numO3 - candidate.Owner2Value))
-                    || (strictlyDecreasing && candidate.MismatchValue >= candidate.Owner1Value + (candidate.Owner2Value - numO3));
+                    (strictlyIncreasing && candidate.MismatchValue <= candidate.Owner1Value - step2)
+                    || (strictlyDecreasing && candidate.MismatchValue >= candidate.Owner1Value + step2);
 
                 if (distanceOutside > ownerSpan * 2m || reversedMonotonicDirection)
                 {
@@ -10191,7 +10367,7 @@ public sealed class StatefulCrudAttackRunner
         {
             logger?.LogDebug(
                 ex,
-                "[StatefulCrudAttackRunner] Failed parsing third owner control JSON during monotonic numeric check: {Message}",
+                "[StatefulCrudAttackRunner] Failed parsing owner control JSON during monotonic numeric check: {Message}",
                 ex.Message);
         }
     }
@@ -14485,6 +14661,7 @@ public sealed class StatefulCrudAttackRunner
         int valid2xxCount = 0;
         int reachedWithoutOverridesCount = 0;
         int usingOverridesCount = 0;
+        int reachedViaVirtualDownstreamCount = 0;
         int validDataCount = 0;
         int errorEnvelopeCount = 0;
         int rejected401Or403Count = 0;
@@ -14504,6 +14681,8 @@ public sealed class StatefulCrudAttackRunner
             bool hasValid2xx = false;
             bool hasValid2xxWithoutOverride = false;
             bool hasValid2xxWithOverride = false;
+            bool hasValid2xxWithRealNonVirtualResponse = false;
+            bool hasValid2xxViaVirtualDownstream = false;
             bool hasValidData = false;
             int representativeStatus = 0;
             string? detectedErrorSummary = null;
@@ -14530,6 +14709,15 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     hasValid2xx = true;
+                    if (capture.HitVirtualDownstream && !capture.HasObservedSql)
+                    {
+                        hasValid2xxViaVirtualDownstream = true;
+                    }
+                    else
+                    {
+                        hasValid2xxWithRealNonVirtualResponse = true;
+                    }
+
                     if (capture.UsedPayloadOverride)
                     {
                         hasValid2xxWithOverride = true;
@@ -14569,6 +14757,11 @@ public sealed class StatefulCrudAttackRunner
             if (hasValid2xx)
             {
                 valid2xxCount++;
+                if (hasValid2xxViaVirtualDownstream && !hasValid2xxWithRealNonVirtualResponse)
+                {
+                    reachedViaVirtualDownstreamCount++;
+                }
+
                 if (hasValid2xxWithoutOverride)
                 {
                     reachedWithoutOverridesCount++;
@@ -14643,6 +14836,7 @@ public sealed class StatefulCrudAttackRunner
             AuthenticatedOwnerEndpointsReached = valid2xxCount,
             AuthenticatedOwnerEndpointsReachedWithoutOverrides = reachedWithoutOverridesCount,
             AuthenticatedOwnerEndpointsUsingOverrides = usingOverridesCount,
+            AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = reachedViaVirtualDownstreamCount,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             OwnerBaselineStatusDistribution = statusDistribution,
@@ -18385,7 +18579,9 @@ public sealed class StatefulCrudAttackRunner
         bool AuthGatePassedProof = false,
         string? RequestBody = null,
         bool UsedPayloadOverride = false,
-        IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null);
+        IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null,
+        bool HitVirtualDownstream = false,
+        bool HasObservedSql = false);
 
     private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
     {

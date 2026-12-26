@@ -489,9 +489,13 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             string database = connection.Database ?? string.Empty;
             string connStr = connection.ConnectionString ?? string.Empty;
 
+            bool connLooksInMemory =
+                string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
+                || connStr.Contains(":memory:", StringComparison.OrdinalIgnoreCase)
+                || connStr.Contains("Mode=Memory", StringComparison.OrdinalIgnoreCase);
+
             bool isPrivateInMemory =
-                (string.Equals(dataSource, ":memory:", StringComparison.OrdinalIgnoreCase)
-                 || string.IsNullOrWhiteSpace(dataSource))
+                connLooksInMemory
                 && (string.IsNullOrWhiteSpace(database)
                     || string.Equals(database, "main", StringComparison.OrdinalIgnoreCase))
                 && !connStr.Contains("Cache=Shared", StringComparison.OrdinalIgnoreCase);
@@ -511,7 +515,14 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                 return $"|{database}";
             }
 
-            return string.IsNullOrWhiteSpace(connStr) ? null : connStr;
+            if (string.IsNullOrWhiteSpace(connStr))
+            {
+                return null;
+            }
+
+            // V5: Never emit raw connection strings (which may include passwords) into security evidence; hash instead.
+            byte[] connHash = SHA256.HashData(Encoding.UTF8.GetBytes(connStr));
+            return $"connsha256:{Convert.ToHexString(connHash)[..16]}";
         }
         catch (Exception ex)
         {

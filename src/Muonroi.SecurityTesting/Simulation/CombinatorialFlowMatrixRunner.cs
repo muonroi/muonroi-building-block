@@ -2299,10 +2299,37 @@ public sealed class CombinatorialFlowMatrixRunner(
                         authRejectionInferenceSource: rejectionHonesty.InferenceSource,
                         isTransientRejection: rejectionHonesty.IsTransientRejection);
 
+                    // V1: Never assert a C1 post-transition violation from virtualized HTTP/gRPC downstream stubs
+                    // when no database state can be observed.
+                    bool c1SourcedFromVirtualDownstream = !delta.CanObserveDb
+                        && (mutateResult.HitVirtualGrpc
+                            || mutateResult.HitVirtualHttp
+                            || transitionResult.HitVirtualGrpc
+                            || transitionResult.HitVirtualHttp);
+                    if (c1SourcedFromVirtualDownstream)
+                    {
+                        state.RecordChainOutcome(
+                            "C1",
+                            completed: true,
+                            MSecurityRuleIds.MSEC303,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            mutator.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            mutateResult.StatusCode,
+                            "ResponseSourcedFromVirtualDownstreamStub",
+                            $"ChainType=C1; Endpoints={endpointsList}; StopStep=PostTransitionMutate; EntityId={createdId}; ObservationSource={delta.ObservationSource}; Law=Law4; VirtualHttpStub={mutateResult.HitVirtualHttp || transitionResult.HitVirtualHttp}; VirtualGrpcStub={mutateResult.HitVirtualGrpc || transitionResult.HitVirtualGrpc}");
+                        continue;
+                    }
+
                     // Support in-memory non-EF hosts (where CanObserveDb == false) when the mutation response
-                    // explicitly returns updated non-error domain state (not zero-effect / not-found / denial).
+                    // explicitly returns updated non-error domain state (not zero-effect / not-found / denial)
+                    // AND did not come from a virtualized downstream stub.
                     bool inMemoryConfirmedMutation = !delta.CanObserveDb
                         && mutateResult.IsSuccess
+                        && !mutateResult.HitVirtualGrpc
+                        && !mutateResult.HitVirtualHttp
+                        && !transitionResult.HitVirtualGrpc
+                        && !transitionResult.HitVirtualHttp
                         && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(mutateResult.ResponseBody)
                         && !FlowDataStateOracle.ContainsEntityNotFoundMarker(mutateResult.ResponseBody)
                         && !FlowDataStateOracle.HasZeroEffectResponseCounter(mutateResult.ResponseBody)
@@ -5438,9 +5465,12 @@ public sealed class CombinatorialFlowMatrixRunner(
             bool transitionCrashed = IsGenuineApplicationCrash5xx(raceTransition, transitionDiag, configuration);
             bool mutateCrashed = IsGenuineApplicationCrash5xx(raceMutate, mutateDiag, configuration);
 
-            // Z1: Only report a concurrency crash race when the crashing operation actually succeeds when executed solo.
+            // Z1 / V4: Only report a concurrency crash race when the crashing operation actually succeeds when executed solo.
+            // If solo confirmation could not be attempted (budget exhausted or fresh entity unavailable), record
+            // SoloBaselineConfirmationUnavailable instead of falsely claiming SoloBaselineAlsoFailed.
             if (transitionCrashed && !ctrlTransitionSucceeded)
             {
+                bool soloAttempted = false;
                 bool soloSucceeded = false;
                 bool soloBlockedDownstream = false;
                 if (state.HasBudget(2))
@@ -5454,6 +5484,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         .ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(soloId))
                     {
+                        soloAttempted = true;
                         string soloUrl = MaterializeRoute(transition.Endpoint, soloId);
                         string? soloBody = BuildTransitionOrEmptyBodyJson(transition.Endpoint);
                         StepExecutionResult soloTrans = await SendStepAsync(
@@ -5476,7 +5507,9 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (!soloSucceeded)
                 {
-                    string nonRaceReason = soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed";
+                    string nonRaceReason = !soloAttempted
+                        ? "SoloBaselineConfirmationUnavailable"
+                        : (soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed");
                     state.RecordChainOutcome(
                         "C6",
                         completed: true,
@@ -5486,13 +5519,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                         "NotEvaluated",
                         raceTransition.StatusCode,
                         nonRaceReason,
-                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloTransitionSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloAttempted={soloAttempted}; SoloTransitionSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
                     continue;
                 }
             }
 
             if (mutateCrashed)
             {
+                bool soloAttempted = false;
                 bool soloSucceeded = false;
                 bool soloBlockedDownstream = false;
                 if (state.HasBudget(2))
@@ -5506,6 +5540,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         .ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(soloId))
                     {
+                        soloAttempted = true;
                         string soloUrl = MaterializeRoute(mutator.Endpoint, soloId);
                         (string soloBody, _) = BuildPostTransitionMutationBodyJson(mutator.Endpoint, soloId);
                         StepExecutionResult soloMut = await SendStepAsync(
@@ -5528,7 +5563,9 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 if (!soloSucceeded)
                 {
-                    string nonRaceReason = soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed";
+                    string nonRaceReason = !soloAttempted
+                        ? "SoloBaselineConfirmationUnavailable"
+                        : (soloBlockedDownstream ? "DownstreamVirtualized" : "SoloBaselineAlsoFailed");
                     state.RecordChainOutcome(
                         "C6",
                         completed: true,
@@ -5538,7 +5575,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         "NotEvaluated",
                         raceMutate.StatusCode,
                         nonRaceReason,
-                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloMutateSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                        $"ChainType=C6; Endpoints={endpointsList}; StopStep=SoloCrashConfirmation; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; TransitionStatus={raceTransition.StatusCode}; MutateStatus={raceMutate.StatusCode}; SoloAttempted={soloAttempted}; SoloMutateSucceeded=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
                     continue;
                 }
             }
@@ -12745,6 +12782,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
 
                 int outboundBefore = GetOutboundHttpCount(state.Context.HostContext);
+                int virtualHttpBefore = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext);
                 long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext);
                 List<ObservedSqlCommand> localSqlCommands = [];
 
@@ -12821,6 +12859,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool hitVirtualHttp = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext) > virtualHttpBefore;
                     bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
                     IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
                         ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
@@ -12857,6 +12896,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         SkippedUnsupported: false,
                         ProbeId: probeId,
                         HitVirtualGrpc: hitVirtualGrpc,
+                        HitVirtualHttp: hitVirtualHttp,
                         TriggeredOutboundBlock: triggeredOutboundBlock,
                         VirtualGrpcCalls: virtualGrpcCalls,
                         CorrelationId: correlationId,
@@ -12979,6 +13019,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 catch (Exception ex)
                 {
                     bool triggeredOutboundBlock = GetOutboundHttpCount(state.Context.HostContext) > outboundBefore;
+                    bool hitVirtualHttp = RuntimeFailureClassifier.GetVirtualizedOutboundHttpCount(state.Context.HostContext) > virtualHttpBefore;
                     bool hitVirtualGrpc = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(state.Context.HostContext) > virtualGrpcBefore;
                     IReadOnlyList<Mesh.CapturedGrpcCallRecord> virtualGrpcCalls = hitVirtualGrpc
                         ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(state.Context.HostContext, virtualGrpcBefore)
@@ -13016,6 +13057,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         SkippedUnsupported: false,
                         ProbeId: probeId,
                         HitVirtualGrpc: hitVirtualGrpc,
+                        HitVirtualHttp: hitVirtualHttp,
                         TriggeredOutboundBlock: triggeredOutboundBlock,
                         VirtualGrpcCalls: virtualGrpcCalls,
                         CorrelationId: correlationId,
@@ -21609,7 +21651,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         if (mutatedFields.Count == 0 || string.IsNullOrWhiteSpace(responseBody))
         {
-            return true;
+            return false;
         }
 
         foreach (string field in mutatedFields)
@@ -21620,7 +21662,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        return true;
+        return false;
     }
 
     private static bool ResponseContainsNonEmptyDomainPayload(string? responseBody)
@@ -23231,6 +23273,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         bool SkippedUnsupported,
         string? ProbeId = null,
         bool HitVirtualGrpc = false,
+        bool HitVirtualHttp = false,
         bool TriggeredOutboundBlock = false,
         IReadOnlyList<Mesh.CapturedGrpcCallRecord>? VirtualGrpcCalls = null,
         string? CorrelationId = null,

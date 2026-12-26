@@ -2081,6 +2081,7 @@ public sealed class SecurityAuditOrchestrator
         int ownerTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0;
         int ownerReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0;
         int ownerUsingOverrides = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsUsingOverrides ?? 0;
+        int ownerReachedViaVirtualDownstream = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream ?? 0;
         int ownerReachedWithoutOverrides = ownerBaselineTelemetry is not null
             && (ownerBaselineTelemetry.AuthenticatedOwnerEndpointsReachedWithoutOverrides > 0
                 || ownerBaselineTelemetry.AuthenticatedOwnerEndpointsUsingOverrides > 0
@@ -2172,6 +2173,7 @@ public sealed class SecurityAuditOrchestrator
             AuthenticatedOwnerEndpointsReached = ownerReached,
             AuthenticatedOwnerEndpointsReachedWithoutOverrides = ownerReachedWithoutOverrides,
             AuthenticatedOwnerEndpointsUsingOverrides = ownerUsingOverrides,
+            AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = ownerReachedViaVirtualDownstream,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             FlowCoverageStatus = flowCoverageStatus,

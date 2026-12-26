@@ -123,6 +123,11 @@ public sealed class SsrfHttpSpyStore
             StringComparison.OrdinalIgnoreCase);
         bool shouldVirtualizeSuccess = !isVulnerable && !isGrpcOutbound && IsConfiguredDownstreamAuthority(uri);
 
+        if (shouldVirtualizeSuccess)
+        {
+            scope?.MarkVirtualHttpDownstreamHit();
+        }
+
         if (uri is not null)
         {
             _ossHttpSpy?.Record(

@@ -20,6 +20,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
     private int _reportedRowsAffected;
+    private int _hitVirtualHttpDownstream;
     private int _disposed;
 
     /// <summary>
@@ -107,6 +108,11 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// Gets the cumulative number of database rows reported as affected by non-passive mutating SQL commands during this probe.
     /// </summary>
     public int ReportedRowsAffected => Volatile.Read(ref _reportedRowsAffected);
+
+    /// <summary>Gets a value indicating whether any outbound HTTP call in this probe was satisfied by a virtualized 200 OK downstream stub (Wave 36 V1).</summary>
+    public bool HitVirtualHttpDownstream => Volatile.Read(ref _hitVirtualHttpDownstream) != 0;
+
+    internal void MarkVirtualHttpDownstreamHit() => Interlocked.Exchange(ref _hitVirtualHttpDownstream, 1);
 
     /// <summary>Gets a value indicating whether any state-mutating side effect occurred during this probe.</summary>
     public bool HasSideEffects =>

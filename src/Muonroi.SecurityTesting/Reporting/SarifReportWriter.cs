@@ -80,6 +80,7 @@ public sealed class SarifReportWriter
                         ["authenticatedOwnerEndpointsReached"] = report.Coverage.AuthenticatedOwnerEndpointsReached,
                         ["authenticatedOwnerEndpointsReachedWithoutOverrides"] = report.Coverage.AuthenticatedOwnerEndpointsReachedWithoutOverrides,
                         ["authenticatedOwnerEndpointsUsingOverrides"] = report.Coverage.AuthenticatedOwnerEndpointsUsingOverrides,
+                        ["authenticatedOwnerEndpointsReachedViaVirtualizedDownstream"] = report.Coverage.AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream,
                         ["authenticatedOwnerReachRatio"] = report.Coverage.AuthenticatedOwnerReachRatio,
                         ["authenticatedOwnerReachRatioWithoutOverrides"] = report.Coverage.AuthenticatedOwnerReachRatioWithoutOverrides,
                         ["flowCoverageStatus"] = report.Coverage.FlowCoverageStatus,

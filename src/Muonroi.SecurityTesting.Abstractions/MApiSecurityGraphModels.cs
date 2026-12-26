@@ -675,6 +675,9 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
     public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
 
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx via a virtualized downstream stub (HTTP/gRPC) without real SQL evidence.</summary>
+    public int AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream { get; set; }
+
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines (for example <c>"200" -&gt; 12</c>, <c>"400" -&gt; 3</c>).</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -776,6 +779,9 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
     public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
+
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx via a virtualized downstream stub (HTTP/gRPC) without real SQL evidence.</summary>
+    public int AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream { get; set; }
 
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines.</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);

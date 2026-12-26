@@ -382,6 +382,183 @@ public sealed class Wave35bChatbotZ1ToZ3Tests
         single.Evidence.Should().Contain("ObservedCount=3");
     }
 
+    [Fact]
+    public async Task V1_C1PostTransitionMutation_OverVirtualizedHttpStubWithoutDb_EmitsNotEvaluatedNeverCritical()
+    {
+        SandboxOutboundHttpSpy outboundSpy = new();
+        int nextId = 300;
+
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler((req, _) =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? "/";
+            if (req.Method == HttpMethod.Post && path.Equals("/api/v1/faqs", StringComparison.OrdinalIgnoreCase))
+            {
+                int id = Interlocked.Increment(ref nextId);
+                outboundSpy.Record("POST", new Uri("http://127.0.0.1:18000/faqs"), wasBlocked: false);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent($"{{\"id\":{id},\"status\":\"ok\"}}", Encoding.UTF8, "application/json")
+                });
+            }
+
+            // Both approve and PUT proxy to virtualized HTTP downstream (wasBlocked: false) with no DB.
+            outboundSpy.Record(req.Method.Method, new Uri($"http://127.0.0.1:18000{path}"), wasBlocked: false);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"ok\",\"success\":true}", Encoding.UTF8, "application/json")
+            });
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+        host.Properties[SandboxPropertyKeys.OutboundHttpRequests] = outboundSpy.AttemptedRequests;
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "VirtualizedHttpC1App",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/faqs",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/faqs" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/faqs/{id}/approve",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/faqs/{id}/approve" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/faqs/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/faqs/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                }
+            ]
+        };
+
+        MuonroiSecurityTestOptions options = new()
+        {
+            SimulationSeed = 3601UL,
+            EnableAdaptiveRandomWalk = false,
+            AuthAdapter = new StubOwnerAuthAdapter()
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(options, NullLogger<CombinatorialFlowMatrixRunner>.Instance);
+        SecurityScenarioContext ctx = new()
+        {
+            HostContext = host,
+            Client = host.CreateClient(),
+            Graph = graph,
+            AuthAdapter = options.AuthAdapter
+        };
+
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(ctx);
+
+        result.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303 && f.Severity >= MSecuritySeverity.High,
+            "V1: virtualized HTTP downstream responses without DB observation must NEVER emit Critical/High MSEC303");
+
+        result.OracleVerifications.Should().Contain(
+            v => v.RuleId == MSecurityRuleIds.MSEC303
+                 && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                 && string.Equals(v.Reason, "ResponseSourcedFromVirtualDownstreamStub", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task V4_C6Race_TrueConcurrencyCrashWhenSoloSucceeds_StillEmitsHighMsec303()
+    {
+        int nextId = 400;
+        int activeInFlightOnTarget = 0;
+
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? "/";
+            if (req.Method == HttpMethod.Post && path.Equals("/api/v1/orders", StringComparison.OrdinalIgnoreCase))
+            {
+                int id = Interlocked.Increment(ref nextId);
+                return new HttpResponseMessage(HttpStatusCode.Created)
+                {
+                    Content = new StringContent($"{{\"id\":{id},\"status\":\"Draft\"}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // Solo approve or PUT succeeds 200 OK; only genuinely overlapping concurrent calls trigger a 500 race crash.
+            int concurrent = Interlocked.Increment(ref activeInFlightOnTarget);
+            try
+            {
+                await Task.Delay(35, ct);
+                if (concurrent >= 2 && req.Method == HttpMethod.Put)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    {
+                        Content = new StringContent("{\"message\":\"DbUpdateConcurrencyException\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"status\":\"Approved\"}", Encoding.UTF8, "application/json")
+                };
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeInFlightOnTarget);
+            }
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "TrueConcurrencyCrashApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/orders",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/orders" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/orders/{id}/approve",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/orders/{id}/approve" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "PUT /api/v1/orders/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/orders/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true }
+                }
+            ]
+        };
+
+        MuonroiSecurityTestOptions options = new()
+        {
+            SimulationSeed = 3602UL,
+            EnableAdaptiveRandomWalk = false,
+            AuthAdapter = new StubOwnerAuthAdapter()
+        };
+
+        CombinatorialFlowMatrixRunner runner = new(options, NullLogger<CombinatorialFlowMatrixRunner>.Instance);
+        SecurityScenarioContext ctx = new()
+        {
+            HostContext = host,
+            Client = host.CreateClient(),
+            Graph = graph,
+            AuthAdapter = options.AuthAdapter
+        };
+
+        SecurityDeepSimulationModuleResult result = await runner.ExecuteAsync(ctx);
+
+        result.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303 && f.Severity == MSecuritySeverity.High,
+            "V4: genuine concurrent crash (solo succeeds 200 OK, concurrent overlap throws 500) must still emit High MSEC303");
+    }
+
     private sealed class StubOwnerAuthAdapter : ISecurityAuthAdapter
     {
         public string SchemeName => "StubOwner";

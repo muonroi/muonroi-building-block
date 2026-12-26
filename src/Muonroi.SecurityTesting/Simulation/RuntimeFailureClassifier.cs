@@ -966,4 +966,31 @@ public static class RuntimeFailureClassifier
 
         return 0;
     }
+
+    /// <summary>
+    /// Returns the number of virtualized (non-blocked 200 OK) outbound HTTP calls recorded on
+    /// <paramref name="hostContext"/> so oracles never treat synthetic downstream stub responses
+    /// as proof of a Pass or Fail verdict when no real database evidence exists (Wave 36 V1).
+    /// </summary>
+    public static int GetVirtualizedOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            int count = 0;
+            foreach (Sandbox.SandboxOutboundHttpRequestRecord record in records)
+            {
+                if (!record.WasBlocked)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        return 0;
+    }
 }
