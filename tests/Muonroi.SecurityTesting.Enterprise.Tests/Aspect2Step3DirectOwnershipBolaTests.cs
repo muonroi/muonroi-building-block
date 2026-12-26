@@ -648,9 +648,9 @@ public sealed class Aspect2Step3DirectOwnershipBolaTests
 
             summary.Findings.Should().Contain(f =>
                 f.RuleId == MSecurityRuleIds.MSEC103
-                && f.Severity == MSecuritySeverity.Critical
+                && f.Severity == MSecuritySeverity.High
                 && f.EndpointId == "GET /api/readinglist/child-items",
-                $"child-table-only unfiltered SELECT returning victim's ReadingListItem rows must be detected as MSEC103 Critical. Oracles: {oracleDump}");
+                $"child-table-only unfiltered SELECT matching owner response without parent row fields must be reported at High (Step 3b Item 2). Oracles: {oracleDump}");
 
             summary.OracleVerifications.Should().Contain(v =>
                 v.RuleId == MSecurityRuleIds.MSEC103
@@ -669,6 +669,344 @@ public sealed class Aspect2Step3DirectOwnershipBolaTests
                 f.RuleId == MSecurityRuleIds.MSEC103
                 && f.EndpointId == "GET /api/readinglist/by-username",
                 "exclusive AppUser.UserName == caller join filter must not produce MSEC103");
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("PRIVATE_NO_CHECK", false, true)]
+    [InlineData("SHARED_CHECK_IN_CODE", true, false)]
+    [InlineData("SHARED_FIRST_PRIVATE_BLOCKED", null, false)]
+    [InlineData("PUBLIC_LIST", false, false)]
+    [InlineData("RESTRICTED_LIST_CORROBORATES_TRUTHY_FLAG", true, true)]
+    public async Task Step3b_ReadPrivacyVerification_HandlesPrivateSharedCodeCheckPublicListAndRestrictedListCorroboration(
+        string mode,
+        bool? promoted,
+        bool expectCritical)
+    {
+        string dbPath = CreateTempSqlitePath();
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            SingleTenantHeaderAuthAdapter adapter = new(victimUserId: "1", attackerUserId: "2");
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor, _) = CreateRunner(CreateSingleTenantOptions(adapter));
+
+            ServiceCollection services = new();
+            services.AddDbContext<KavitaLikeDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+            {
+                KavitaLikeDbContext db = initScope.ServiceProvider.GetRequiredService<KavitaLikeDbContext>();
+                await db.Database.EnsureCreatedAsync();
+
+                db.AppUsers.AddRange(
+                    new Step3AppUser { Id = 1, UserName = "victim-reader", Email = "victim@example.test", PasswordHash = "hash-a" },
+                    new Step3AppUser { Id = 2, UserName = "attacker-reader", Email = "attacker@example.test", PasswordHash = "hash-b" });
+
+                db.ReadingLists.AddRange(
+                    new Step3ReadingList { Id = 10, Title = "Victim list ten", Summary = "Notes of victim alpha", IsPromoted = promoted ?? true, AppUserId = 1 },
+                    new Step3ReadingList { Id = 20, Title = "Attacker own list", Summary = "Attacker notes", IsPromoted = false, AppUserId = 2 });
+
+                if (promoted is null)
+                {
+                    db.ReadingLists.Add(new Step3ReadingList { Id = 11, Title = "Victim list eleven", Summary = "Notes of victim beta", IsPromoted = false, AppUserId = 1 });
+                }
+
+                await db.SaveChangesAsync();
+            }
+
+            Step3HostContext host = new(sp, () => new HttpClient(new Step3DelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCallerUserId(req, out int caller))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope scope = sp.CreateScope();
+                KavitaLikeDbContext db = scope.ServiceProvider.GetRequiredService<KavitaLikeDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+                if (path == "/api/readinglist")
+                {
+                    IQueryable<Step3ReadingList> q = mode == "RESTRICTED_LIST_CORROBORATES_TRUTHY_FLAG"
+                        ? db.ReadingLists.Where(l => l.AppUserId == caller)
+                        : db.ReadingLists;
+                    return OkJson(await q.Select(l => new { l.Id, l.Title, l.Summary }).ToListAsync(ct));
+                }
+
+                if (path.StartsWith("/api/readinglist/", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(path["/api/readinglist/".Length..], out int id))
+                {
+                    Step3ReadingList? list = await db.ReadingLists.FirstOrDefaultAsync(l => l.Id == id, ct);
+                    if (list is null)
+                    {
+                        return NotFoundJson();
+                    }
+
+                    if (mode.StartsWith("SHARED", StringComparison.Ordinal) && !list.IsPromoted && list.AppUserId != caller)
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.Forbidden);
+                    }
+
+                    return OkJson(new { list.Id, list.Title, list.Summary });
+                }
+
+                return NotFoundJson();
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            List<MApiSecurityEndpointNode> endpoints =
+            [
+                MakeEndpoint("GET", "/api/readinglist/{readingListId}", "ReadingListController", "GetReadingList",
+                    parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Route", TypeName = typeof(int).FullName! }])
+            ];
+            if (mode is "PUBLIC_LIST" or "RESTRICTED_LIST_CORROBORATES_TRUTHY_FLAG")
+            {
+                endpoints.Add(MakeEndpoint("GET", "/api/readinglist", "ReadingListController", "GetAll"));
+            }
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(
+                host,
+                new MApiSecurityGraph { ApplicationName = $"Step3b_{mode}", Endpoints = endpoints },
+                CancellationToken.None);
+
+            List<MSecurityFinding> msec103 = summary.Findings.Where(static f => f.RuleId == MSecurityRuleIds.MSEC103).ToList();
+            bool hasCritical = msec103.Any(static f => f.Severity == MSecuritySeverity.Critical);
+
+            hasCritical.Should().Be(
+                expectCritical,
+                $"mode={mode} findings=[{string.Join(", ", msec103.Select(f => $"{f.Severity}:{f.EndpointId}"))}]");
+
+            if (mode == "PUBLIC_LIST")
+            {
+                msec103.Should().BeEmpty("counter-fact public list must suppress MSEC103 findings");
+                summary.OracleVerifications.Should().Contain(v =>
+                    v.RuleId == MSecurityRuleIds.MSEC103
+                    && v.Outcome == "NotEvaluated"
+                    && v.Reason == "RowVisibleInAttackerListEndpoint");
+            }
+
+            if (mode == "SHARED_CHECK_IN_CODE")
+            {
+                msec103.Should().NotContain(static f => f.Severity >= MSecuritySeverity.High);
+            }
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task Step3b_DistinctIdsAcrossTables_BindsUserIdAndHeadNounAccurately_CapsMetadataToHigh_AndEmitsZeroSilentReturns()
+    {
+        string dbPath = CreateTempSqlitePath();
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            // Distinct non-overlapping IDs across EVERY table (none equal to 1!):
+            // AspNetUsers: victim=101, attacker=202
+            // AppUserProgresses: 301 (AppUserId=101)
+            // AppUserReadingSession: 401 (AppUserId=101)
+            // Chapter (unowned): 501
+            // AppUserChapterRating: 601 (AppUserId=101, ChapterId=501)
+            // AppUserSmartFilter: 701 (AppUserId=101)
+            // ReadingList: 801 (AppUserId=101) with 0 ReadingListItem rows
+            SingleTenantHeaderAuthAdapter adapter = new(victimUserId: "101", attackerUserId: "202");
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor, _) = CreateRunner(CreateSingleTenantOptions(adapter));
+
+            ServiceCollection services = new();
+            services.AddDbContext<DistinctIdDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            await using (AsyncServiceScope initScope = sp.CreateAsyncScope())
+            {
+                DistinctIdDbContext db = initScope.ServiceProvider.GetRequiredService<DistinctIdDbContext>();
+                await db.Database.EnsureCreatedAsync();
+
+                db.AppUsers.AddRange(
+                    new Step3AppUser { Id = 101, UserName = "victim-u", Email = "v@example.test", PasswordHash = "hv" },
+                    new Step3AppUser { Id = 202, UserName = "attacker-u", Email = "a@example.test", PasswordHash = "ha" });
+
+                db.Progresses.Add(new Step3Progress { Id = 301, AppUserId = 101, PagesRead = 42, FirstReadUtc = "2026-05-01T00:00:00Z" });
+                db.ReadingSessions.Add(new Step3ReadingSession { Id = 401, AppUserId = 101, WordsRead = 9000 });
+                db.Chapters.Add(new Step3Chapter { Id = 501, Number = "Ch-1", Pages = 24 });
+                db.ChapterRatings.Add(new Step3ChapterRating { Id = 601, AppUserId = 101, ChapterId = 501, Score = 5 });
+                db.SmartFilters.Add(new Step3SmartFilter { Id = 701, AppUserId = 101, Name = "Victim Saved Filter" });
+                db.ReadingLists.Add(new Step3ReadingList { Id = 801, AppUserId = 101, Title = "Victim Empty Reading List", Summary = "No items yet", IsPromoted = false });
+
+                await db.SaveChangesAsync();
+            }
+
+            List<string> observedChapterIds = [];
+            List<string> observedTimeZoneIds = [];
+            List<string> observedFirstProgressUserIds = [];
+
+            Step3HostContext host = new(sp, () => new HttpClient(new Step3DelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCallerUserId(req, out int caller))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope scope = sp.CreateScope();
+                DistinctIdDbContext db = scope.ServiceProvider.GetRequiredService<DistinctIdDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                Dictionary<string, string> query = ParseQuery(req.RequestUri?.Query);
+                string method = req.Method.Method.ToUpperInvariant();
+
+                // 1. User-ID read returning ONLY a date -> must bind userId=101 (NOT 301) and cap at High (NOT Critical)!
+                if (method == "GET" && path.Equals("/api/reader/first-progress-date", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("userId", out string? uStr))
+                    {
+                        observedFirstProgressUserIds.Add(uStr);
+                        if (int.TryParse(uStr, out int uid))
+                        {
+                            Step3Progress? p = await db.Progresses.FirstOrDefaultAsync(x => x.AppUserId == uid, ct);
+                            return p is null ? NotFoundJson() : OkJson(p.FirstReadUtc);
+                        }
+                    }
+                }
+
+                // 2. Stats endpoint with BOTH userId AND timeZoneId -> must bind userId=101 and NEVER timeZoneId=401!
+                if (method == "GET" && path.Equals("/api/stats/reading-activity", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("timeZoneId", out string? tz))
+                    {
+                        observedTimeZoneIds.Add(tz);
+                    }
+
+                    if (query.TryGetValue("userId", out string? uStr) && int.TryParse(uStr, out int uid))
+                    {
+                        List<Step3ReadingSession> sessions = await db.ReadingSessions.Where(s => s.AppUserId == uid).ToListAsync(ct);
+                        return sessions.Count == 0 ? NotFoundJson() : OkJson(new { totalWords = sessions.Sum(s => s.WordsRead) });
+                    }
+                }
+
+                // 3. Unowned Chapter endpoint: must NEVER receive chapterId=601 (AppUserChapterRating.Id)!
+                if (method == "GET" && path.StartsWith("/api/book/", StringComparison.OrdinalIgnoreCase) && path.EndsWith("/book-info", StringComparison.OrdinalIgnoreCase))
+                {
+                    string seg = path["/api/book/".Length..^"/book-info".Length];
+                    observedChapterIds.Add(seg);
+                    if (int.TryParse(seg, out int chId))
+                    {
+                        Step3Chapter? ch = await db.Chapters.FirstOrDefaultAsync(c => c.Id == chId, ct);
+                        return ch is null ? NotFoundJson() : OkJson(new { ch.Id, ch.Number, ch.Pages });
+                    }
+                }
+
+                // 4. Metadata-only counts endpoint: GET /api/readinglist/info?readingListId=801 -> High (NOT Critical)!
+                if (method == "GET" && path.Equals("/api/readinglist/info", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("readingListId", out string? rlStr) && int.TryParse(rlStr, out int rlId))
+                    {
+                        Step3ReadingList? rl = await db.ReadingLists.FirstOrDefaultAsync(r => r.Id == rlId, ct);
+                        return rl is null ? NotFoundJson() : OkJson(new { pages = 120, minHoursToRead = 4 });
+                    }
+                }
+
+                // 5. Empty owner baseline endpoint: GET /api/readinglist/items?readingListId=801 -> must record NotEvaluated: OwnerBaselineEmptyOrNull!
+                if (method == "GET" && path.Equals("/api/readinglist/items", StringComparison.OrdinalIgnoreCase))
+                {
+                    return OkJson(Array.Empty<object>());
+                }
+
+                // 6. Head-noun match: DELETE /api/filter?filterId=701 -> binds AppUserSmartFilter.Id=701 -> MSEC103 Critical!
+                if (method == "DELETE" && path.Equals("/api/filter", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (query.TryGetValue("filterId", out string? fStr) && int.TryParse(fStr, out int fid))
+                    {
+                        Step3SmartFilter? f = await db.SmartFilters.FirstOrDefaultAsync(x => x.Id == fid, ct);
+                        if (f is null)
+                        {
+                            return NotFoundJson();
+                        }
+
+                        db.SmartFilters.Remove(f);
+                        await db.SaveChangesAsync(ct);
+                        return OkJson(new { deleted = f.Id });
+                    }
+                }
+
+                return NotFoundJson();
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Step3bDistinctIdsApp",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/api/reader/first-progress-date", "ReaderController", "GetFirstProgressDate",
+                        parameters: [new MApiParameterDescriptor { Name = "userId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/stats/reading-activity", "StatsController", "GetReadingActivity",
+                        parameters:
+                        [
+                            new MApiParameterDescriptor { Name = "userId", Source = "Query", TypeName = typeof(int).FullName! },
+                            new MApiParameterDescriptor { Name = "timeZoneId", Source = "Query", TypeName = typeof(string).FullName!, IsOptional = true }
+                        ]),
+                    MakeEndpoint("GET", "/api/book/{chapterId}/book-info", "BookController", "GetBookInfo",
+                        parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Route", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/readinglist/info", "ReadingListController", "GetReadingListInfo",
+                        parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("GET", "/api/readinglist/items", "ReadingListController", "GetReadingListItems",
+                        parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                    MakeEndpoint("DELETE", "/api/filter", "FilterController", "DeleteFilter",
+                        parameters: [new MApiParameterDescriptor { Name = "filterId", Source = "Query", TypeName = typeof(int).FullName! }])
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // Item 3: Strict parameter-to-table binding (distinct IDs!).
+            observedFirstProgressUserIds.Should().Contain("101");
+            observedFirstProgressUserIds.Should().NotContain("301", "userId must bind to AspNetUsers.Id (101), never AppUserProgresses.Id (301)");
+            observedTimeZoneIds.Should().NotContain("401", "timeZoneId must never bind to AppUserReadingSession.Id (401)");
+            observedChapterIds.Should().NotContain("601", "chapterId must never bind to AppUserChapterRating.Id (601)");
+
+            // Item 2: Metadata/date/count disclosures are High, NEVER Critical.
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "GET /api/reader/first-progress-date");
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "GET /api/stats/reading-activity");
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "GET /api/readinglist/info");
+            summary.Findings.Should().NotContain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.Critical
+                && (f.EndpointId == "GET /api/reader/first-progress-date"
+                    || f.EndpointId == "GET /api/stats/reading-activity"
+                    || f.EndpointId == "GET /api/readinglist/info"));
+
+            // Unowned Chapter endpoint produces zero MSEC103.
+            summary.Findings.Should().NotContain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.EndpointId == "GET /api/book/{chapterId}/book-info");
+
+            // Head-noun DELETE /api/filter?filterId=701 catches Critical RowDeleted!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC103
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId == "DELETE /api/filter");
+
+            // Item 4: Zero silent returns — empty owner baseline on GET /api/readinglist/items is explicitly recorded!
+            summary.OracleVerifications.Should().Contain(v =>
+                v.RuleId == MSecurityRuleIds.MSEC103
+                && v.Persona == nameof(SecurityPersonaKind.IntraTenantNonOwner)
+                && v.EndpointId == "GET /api/readinglist/items"
+                && v.Outcome == "NotEvaluated"
+                && v.Reason == "OwnerBaselineEmptyOrNull");
         }
         finally
         {
@@ -950,6 +1288,100 @@ public sealed class Aspect2Step3DirectOwnershipBolaTests
             modelBuilder.Entity<Step3CblRemapRule>().ToTable("CblRemapRule")
                 .HasOne(c => c.AppUser).WithMany().HasForeignKey(c => c.AppUserId);
             modelBuilder.Entity<Step3SiteTheme>().ToTable("SiteTheme");
+        }
+    }
+
+    private sealed class Step3Progress
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public int PagesRead { get; set; }
+
+        public string FirstReadUtc { get; set; } = string.Empty;
+
+        public Step3AppUser? AppUser { get; set; }
+    }
+
+    private sealed class Step3ReadingSession
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public int WordsRead { get; set; }
+
+        public Step3AppUser? AppUser { get; set; }
+    }
+
+    private sealed class Step3Chapter
+    {
+        public int Id { get; set; }
+
+        public string Number { get; set; } = string.Empty;
+
+        public int Pages { get; set; }
+    }
+
+    private sealed class Step3ChapterRating
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public int ChapterId { get; set; }
+
+        public int Score { get; set; }
+
+        public Step3AppUser? AppUser { get; set; }
+
+        public Step3Chapter? Chapter { get; set; }
+    }
+
+    private sealed class Step3SmartFilter
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public Step3AppUser? AppUser { get; set; }
+    }
+
+    private sealed class DistinctIdDbContext(DbContextOptions<DistinctIdDbContext> options) : DbContext(options)
+    {
+        public DbSet<Step3AppUser> AppUsers => Set<Step3AppUser>();
+
+        public DbSet<Step3Progress> Progresses => Set<Step3Progress>();
+
+        public DbSet<Step3ReadingSession> ReadingSessions => Set<Step3ReadingSession>();
+
+        public DbSet<Step3Chapter> Chapters => Set<Step3Chapter>();
+
+        public DbSet<Step3ChapterRating> ChapterRatings => Set<Step3ChapterRating>();
+
+        public DbSet<Step3SmartFilter> SmartFilters => Set<Step3SmartFilter>();
+
+        public DbSet<Step3ReadingList> ReadingLists => Set<Step3ReadingList>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Step3AppUser>().ToTable("AspNetUsers");
+            modelBuilder.Entity<Step3Progress>().ToTable("AppUserProgresses")
+                .HasOne(p => p.AppUser).WithMany().HasForeignKey(p => p.AppUserId);
+            modelBuilder.Entity<Step3ReadingSession>().ToTable("AppUserReadingSession")
+                .HasOne(s => s.AppUser).WithMany().HasForeignKey(s => s.AppUserId);
+            modelBuilder.Entity<Step3Chapter>().ToTable("Chapter");
+            modelBuilder.Entity<Step3ChapterRating>().ToTable("AppUserChapterRating")
+                .HasOne(r => r.AppUser).WithMany().HasForeignKey(r => r.AppUserId);
+            modelBuilder.Entity<Step3ChapterRating>()
+                .HasOne(r => r.Chapter).WithMany().HasForeignKey(r => r.ChapterId);
+            modelBuilder.Entity<Step3SmartFilter>().ToTable("AppUserSmartFilter")
+                .HasOne(f => f.AppUser).WithMany().HasForeignKey(f => f.AppUserId);
+            modelBuilder.Entity<Step3ReadingList>().ToTable("ReadingList")
+                .HasOne(l => l.AppUser).WithMany().HasForeignKey(l => l.AppUserId);
         }
     }
 }

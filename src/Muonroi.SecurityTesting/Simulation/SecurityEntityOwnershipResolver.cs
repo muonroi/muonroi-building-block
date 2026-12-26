@@ -53,7 +53,8 @@ public sealed record TableUserOwnershipInfo(
     int UserOwnershipHopCount,
     IReadOnlyList<string> DirectUserFkColumns,
     IReadOnlyList<EntityOwnershipFkHop> OwnershipChainToUser,
-    IReadOnlyList<string> PrivilegeColumnNames)
+    IReadOnlyList<string> PrivilegeColumnNames,
+    IReadOnlyList<string>? BooleanColumnNames = null)
 {
     /// <summary>Gets a value indicating whether this mapped table has a structural FK path (hops 0..4) to a discovered user entity.</summary>
     public bool HasUserOwnershipPath => IsUserTable || UserOwnershipHopCount >= 0;
@@ -1161,6 +1162,20 @@ public sealed class SecurityEntityOwnershipResolver
                 .Where(static t => !t.IsUserTable && !t.IsRbacTable && t.UserOwnershipHopCount is >= 1 and <= 4)
                 .OrderBy(static t => t.UserOwnershipHopCount)
                 .ThenBy(static t => t.TableName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    /// <summary>
+    /// Returns all mapped EF Core tables discovered across indexed <see cref="DbContext"/> models (user, RBAC,
+    /// user-owned, and unowned/shared tables).
+    /// </summary>
+    public IReadOnlyList<TableUserOwnershipInfo> GetAllMappedTables()
+    {
+        lock (_sync)
+        {
+            return _tablesByNormalizedName.Values
+                .OrderBy(static t => t.TableName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
     }
@@ -3398,15 +3413,30 @@ public sealed class SecurityEntityOwnershipResolver
                 bool isRbac = rbacEntities.Contains(entity);
 
                 List<string> privilegeCols = [];
-                if (isUser)
+                List<string> booleanCols = [];
+                HashSet<string> fkAndPkCols = new(pkCols, StringComparer.OrdinalIgnoreCase);
+                foreach (IForeignKey anyFk in entity.GetForeignKeys())
                 {
-                    foreach (IProperty prop in entity.GetProperties())
+                    foreach (IProperty fkProp in anyFk.Properties)
                     {
-                        string colName = prop.GetColumnName(storeId) ?? prop.Name;
-                        if (IsPrivilegeColumnName(colName))
-                        {
-                            privilegeCols.Add(colName);
-                        }
+                        fkAndPkCols.Add(fkProp.GetColumnName(storeId) ?? fkProp.Name);
+                    }
+                }
+
+                foreach (IProperty prop in entity.GetProperties())
+                {
+                    string colName = prop.GetColumnName(storeId) ?? prop.Name;
+                    if (isUser && IsPrivilegeColumnName(colName))
+                    {
+                        privilegeCols.Add(colName);
+                    }
+
+                    Type underlyingPropType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+                    if (underlyingPropType == typeof(bool)
+                        && !fkAndPkCols.Contains(colName)
+                        && !booleanCols.Contains(colName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        booleanCols.Add(colName);
                     }
                 }
 
@@ -3485,7 +3515,8 @@ public sealed class SecurityEntityOwnershipResolver
                     hopCount,
                     directFkCols,
                     shortestChain,
-                    privilegeCols);
+                    privilegeCols,
+                    booleanCols);
 
                 _tablesByNormalizedName[normalizedTable] = info;
                 _tablesByEntityTypeName[NormalizeIdentifier(entity.ClrType.Name)] = info;
