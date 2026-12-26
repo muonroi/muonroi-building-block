@@ -1909,26 +1909,21 @@ public sealed class Aspect1SqlStatementProofTests
         high.Should().Be(expectHighMsec103, $"mode={mode}");
     }
 
-    [Fact]
-    public async Task Aspect1_Defect8_MutatingControlProbeThatCreatesRow_DiscardsAnswerAndUndoesCreatedRow()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Aspect1_Defect9_MutatingEndpointNeverRunsRandomIdControlAndPreservesExistingRows(
+        bool leakVictimRow,
+        bool expectHighMsec103)
     {
-        const string victimId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
         await using SqliteConnection conn = new("Data Source=:memory:;Pooling=False");
         await conn.OpenAsync();
-        DbContextOptions<RichInvoiceRowDb> plain = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).Options;
-        await using (RichInvoiceRowDb init = new(plain))
+        DbContextOptions<TicketRowDb> plain = new DbContextOptionsBuilder<TicketRowDb>().UseSqlite(conn).Options;
+        await using (TicketRowDb init = new(plain))
         {
             await init.Database.EnsureCreatedAsync();
-            init.Invoices.Add(new RichInvoiceRow
-            {
-                Id = Guid.Parse(victimId),
-                TenantId = "CTL",
-                Customer = "Alice Nguyen",
-                Currency = "VND",
-                Status = "Active",
-                Amount = 100m,
-                DueDate = new DateTime(2031, 4, 17)
-            });
+            init.Tickets.Add(new TicketRow { Id = 42, TenantId = "CTL", Customer = "Alice Nguyen", Currency = "VND", Quantity = 1 });
+            init.Tickets.Add(new TicketRow { Id = 7, TenantId = "CTL", Customer = "Bob Tran", Currency = "VND", Quantity = 1 });
             await init.SaveChangesAsync();
         }
 
@@ -1937,13 +1932,14 @@ public sealed class Aspect1SqlStatementProofTests
             .Build();
         (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor db, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
         using HttpClient mailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
-        DbContextOptions<RichInvoiceRowDb> watched = new DbContextOptionsBuilder<RichInvoiceRowDb>().UseSqlite(conn).AddInterceptors(db).Options;
+        DbContextOptions<TicketRowDb> watched = new DbContextOptionsBuilder<TicketRowDb>().UseSqlite(conn).AddInterceptors(db).Options;
 
         await using ServiceProvider sp = new ServiceCollection()
-            .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/invoices", victimId))
-            .AddScoped(_ => new RichInvoiceRowDb(plain))
+            .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/tickets", "42"))
+            .AddScoped(_ => new TicketRowDb(plain))
             .BuildServiceProvider();
 
+        List<int> seenPutIds = [];
         StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
         {
             if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? ownVals))
@@ -1953,36 +1949,26 @@ public sealed class Aspect1SqlStatementProofTests
 
             string own = ownVals.First();
             string seg = (req.RequestUri?.AbsolutePath ?? string.Empty).Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
-            Guid id = Guid.TryParse(seg, out Guid parsed) ? parsed : Guid.Empty;
-            await using RichInvoiceRowDb ctx = new(watched);
-            RichInvoiceRow? row = await ctx.Invoices.FirstOrDefaultAsync(x => x.Id == id, ct);
-            if (row is null && id != Guid.Empty)
+            int id = int.TryParse(seg, out int parsed) ? parsed : 0;
+            seenPutIds.Add(id);
+
+            await using TicketRowDb ctx = new(watched);
+            TicketRow? row = await ctx.Tickets.FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (row is null)
             {
-                // Upsert-style PUT creates a row for an unknown random ID -> control probe MUST undo this row!
-                ctx.Invoices.Add(new RichInvoiceRow
-                {
-                    Id = id,
-                    TenantId = own,
-                    Customer = "UpsertGuest",
-                    Currency = "VND",
-                    Status = "Active",
-                    Amount = 0m,
-                    DueDate = new DateTime(2031, 4, 17)
-                });
+                // Upsert-when-missing: must NEVER be triggered by random-ID control on PUT!
+                row = new TicketRow { TenantId = own, Customer = "UpsertNew", Currency = "VND", Quantity = 7 };
+                ctx.Tickets.Add(row);
                 await ctx.SaveChangesAsync(ct);
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("{\"customer\":\"UpsertGuest\",\"currency\":\"VND\"}", Encoding.UTF8, "application/json")
-                };
             }
 
-            bool allowed = row?.TenantId == own;
+            bool allowed = leakVictimRow || row.TenantId == own;
             using HttpResponseMessage m = await mailer.PostAsync("/notify/send", new StringContent("{\"x\":1}", Encoding.UTF8, "application/json"), ct);
             _ = await m.Content.ReadAsStringAsync(ct);
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(
-                    $"{{\"customer\":{(allowed ? "\"Alice Nguyen\"" : "null")},\"currency\":\"VND\"}}",
+                    $"{{\"customer\":{(allowed ? $"\"{row.Customer}\"" : "null")},\"currency\":\"VND\"}}",
                     Encoding.UTF8,
                     "application/json")
             };
@@ -1991,26 +1977,41 @@ public sealed class Aspect1SqlStatementProofTests
 
         MApiSecurityGraph graph = new()
         {
-            ApplicationName = "Aspect1Defect8MutatingControlUndoApp",
+            ApplicationName = "Aspect1Defect9MutatingNoControlApp",
             Endpoints =
             [
                 new MApiSecurityEndpointNode
                 {
-                    EndpointId = "PUT /api/v1/invoices/{id}",
-                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/invoices/{id}" },
+                    EndpointId = "PUT /api/v1/tickets/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "PUT", RouteTemplate = "/api/v1/tickets/{id}" },
                     EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
                 }
             ]
         };
 
         StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
-        summary.Findings.Should().NotContain(
-            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity >= MSecuritySeverity.High,
-            "refusal echoing only shared currency code VND must never emit High/Critical MSEC103");
+        bool high = summary.Findings.Any(f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity >= MSecuritySeverity.High);
+        high.Should().Be(expectHighMsec103, $"leakVictimRow={leakVictimRow}");
 
-        await using RichInvoiceRowDb verify = new(plain);
-        List<RichInvoiceRow> remaining = await verify.Invoices.ToListAsync();
-        remaining.Should().ContainSingle(r => r.Id == Guid.Parse(victimId), "control probe upsert row must be undone cleanly");
+        seenPutIds.Should().OnlyContain(id => id == 42, "PUT must never receive a random non-existent ID control request");
+
+        await using TicketRowDb verify = new(plain);
+        List<int> idsAfter = await verify.Tickets.Select(t => t.Id).OrderBy(x => x).ToListAsync();
+        idsAfter.Should().Equal([7, 42], "pre-existing rows 7 and 42 must remain intact and zero upsert rows may be created");
+    }
+
+    private sealed class TicketRowDb(DbContextOptions<TicketRowDb> options) : DbContext(options)
+    {
+        public DbSet<TicketRow> Tickets => Set<TicketRow>();
+    }
+
+    private sealed class TicketRow
+    {
+        public int Id { get; set; }
+        public string TenantId { get; set; } = string.Empty;
+        public string Customer { get; set; } = string.Empty;
+        public string Currency { get; set; } = string.Empty;
+        public int Quantity { get; set; }
     }
 
     private sealed class RichInvoiceRowDb(DbContextOptions<RichInvoiceRowDb> options) : DbContext(options)

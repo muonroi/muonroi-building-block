@@ -21068,7 +21068,6 @@ public sealed class StatefulCrudAttackRunner
                         attackerPersona,
                         targetEntityId,
                         bodyIdFieldName,
-                        positiveTargetTables,
                         cancellationToken).ConfigureAwait(false);
 
                     if (controlUsable)
@@ -21104,7 +21103,6 @@ public sealed class StatefulCrudAttackRunner
                     attackerPersona,
                     targetEntityId,
                     bodyIdFieldName,
-                    positiveTargetTables,
                     cancellationToken).ConfigureAwait(false);
 
                 if (missingProbeOk)
@@ -21454,7 +21452,6 @@ public sealed class StatefulCrudAttackRunner
         SecurityPersonaKind persona,
         string targetEntityId,
         string? bodyIdFieldName,
-        HashSet<string> positiveTargetTables,
         CancellationToken cancellationToken)
     {
         string cacheKey = $"{endpoint.EndpointId}|{persona}";
@@ -21464,7 +21461,13 @@ public sealed class StatefulCrudAttackRunner
         }
 
         HashSet<string> constants = new(StringComparer.OrdinalIgnoreCase);
-        if (hostServices is null)
+
+        // Defect 9: Only run the random-ID control for safe read-only verbs (GET and HEAD).
+        // For POST/PUT/PATCH/DELETE, never send a random-ID request (so nothing is ever written
+        // and no undo is ever needed); caller applies Rule 2 (require all owner row values in attacker response).
+        bool isSafeReadVerb = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+        if (!isSafeReadVerb || hostServices is null)
         {
             runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
             return (false, constants);
@@ -21475,9 +21478,6 @@ public sealed class StatefulCrudAttackRunner
             : long.TryParse(targetEntityId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
                 ? "999888777"
                 : $"msec-nonexistent-{Guid.NewGuid():N}"[..28];
-
-        bool isMutatingVerb = !string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
 
         try
         {
@@ -21503,32 +21503,6 @@ public sealed class StatefulCrudAttackRunner
 
             using (missingOutcome.Response)
             {
-                // Defect 8: For POST/PUT/PATCH/DELETE, a random ID must NOT create or mutate a row.
-                // If the control run wrote anything, discard its answer and undo the written row.
-                bool controlWroteDb = (missingOutcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0) > 0
-                    || (missingOutcome.Scope?.ExecutedSqlStatements.Any(
-                            static s => s.IsProbeAttributed
-                                && SqlStatementSqlParser.IsWriteOperation(s.Operation)
-                                && s.RowsAffected is > 0)
-                        ?? false)
-                    || InspectCorrelatedRealPeerMeshCalls(hostServices, missingOutcome.ProbeCorrelationId)
-                        .Any(static c => !c.IsVirtualized && c.PeerSqlWriteCount > 0);
-
-                if (isMutatingVerb && controlWroteDb)
-                {
-                    await TryUndoControlProbeWriteAsync(
-                        hostServices,
-                        positiveTargetTables,
-                        endpoint.Transport.RouteTemplate,
-                        endpoint.Transport.ControllerTypeName,
-                        randomMissingId,
-                        targetEntityId,
-                        missingOutcome,
-                        cancellationToken).ConfigureAwait(false);
-                    runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
-                    return (false, constants);
-                }
-
                 bool is2xx = missingOutcome.Response is not null
                     && (int)missingOutcome.Response.StatusCode is >= 200 and < 300
                     && !TryDetectStructuredErrorEnvelope(missingOutcome.ResponseBody, out _, _logger);
@@ -21558,120 +21532,6 @@ public sealed class StatefulCrudAttackRunner
 
         runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
         return (false, constants);
-    }
-
-    private async Task TryUndoControlProbeWriteAsync(
-        IServiceProvider hostServices,
-        HashSet<string> positiveTargetTables,
-        string? routeTemplate,
-        string? controllerTypeName,
-        string randomMissingId,
-        string victimTargetEntityId,
-        ProbeExecutionOutcome controlOutcome,
-        CancellationToken cancellationToken)
-    {
-        HashSet<string> idsToRemove = new(StringComparer.OrdinalIgnoreCase) { randomMissingId };
-        if (controlOutcome.Scope?.ExecutedSqlStatements is { Count: > 0 } stmts)
-        {
-            foreach (SqlStatementEvidenceRecord s in stmts)
-            {
-                if (!string.Equals(s.Operation, "INSERT", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                foreach (string id in s.ReferencedIds)
-                {
-                    if (!string.IsNullOrWhiteSpace(id)
-                        && !string.Equals(id.Trim(), victimTargetEntityId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        idsToRemove.Add(id.Trim());
-                    }
-                }
-            }
-        }
-
-        idsToRemove.Remove(victimTargetEntityId);
-        if (idsToRemove.Count == 0)
-        {
-            return;
-        }
-
-        HashSet<string> routeTokens = SqlStatementProofOracle.ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
-        List<IServiceProvider> providers = [hostServices];
-        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
-        if (meshHost is not null)
-        {
-            foreach (IServiceProvider peerProvider in meshHost.PeerServiceProviders.Values)
-            {
-                providers.Add(peerProvider);
-            }
-        }
-
-        foreach (IServiceProvider provider in providers)
-        {
-            try
-            {
-                using IServiceScope scope = provider.CreateScope();
-                IReadOnlyList<DbContext> contexts = ResolveScopedDbContextsResilient(scope.ServiceProvider, "Aspect1ControlUndo");
-                foreach (DbContext dbContext in contexts)
-                {
-                    foreach (Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType in dbContext.Model.GetEntityTypes())
-                    {
-                        Microsoft.EntityFrameworkCore.Metadata.IKey? pk = entityType.FindPrimaryKey();
-                        if (pk is null || pk.Properties.Count != 1)
-                        {
-                            continue;
-                        }
-
-                        string bareTable = SqlStatementProofOracle.StripSchemaAndQuotes(entityType.GetTableName());
-                        if (string.IsNullOrWhiteSpace(bareTable))
-                        {
-                            continue;
-                        }
-
-                        bool matchesTarget = positiveTargetTables.Count > 0
-                            ? positiveTargetTables.Contains(bareTable)
-                            : routeTokens.Count > 0
-                                && (routeTokens.Contains(SqlStatementProofOracle.NormalizeResourceToken(SqlStatementProofOracle.StripLegacyTablePrefix(bareTable)))
-                                    || routeTokens.Contains(SqlStatementProofOracle.NormalizeResourceToken(entityType.ClrType.Name)));
-                        if (!matchesTarget)
-                        {
-                            continue;
-                        }
-
-                        Microsoft.EntityFrameworkCore.Metadata.IProperty pkProp = pk.Properties[0];
-                        foreach (string idToDelete in idsToRemove)
-                        {
-                            if (!TryConvertStringToKeyType(idToDelete, pkProp.ClrType, out object? typedKey) || typedKey is null)
-                            {
-                                continue;
-                            }
-
-                            object? entity = await FindEntityRowIgnoringFiltersAsync(
-                                dbContext,
-                                entityType.ClrType,
-                                pkProp.Name,
-                                pkProp.ClrType,
-                                typedKey,
-                                cancellationToken).ConfigureAwait(false);
-                            if (entity is not null)
-                            {
-                                dbContext.Remove(entity);
-                                _ = await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger?.Debug(
-                    "[StatefulCrudAttackRunner] Best-effort undo of control probe write for '{MissingId}' failed: {Message}",
-                    randomMissingId,
-                    ex.Message);
-            }
-        }
     }
 
     private static HashSet<string> CollectMatchingVictimRowValues(
