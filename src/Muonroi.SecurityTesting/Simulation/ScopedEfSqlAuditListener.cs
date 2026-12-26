@@ -65,6 +65,9 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private static readonly string EfCoreSaveChangesStartingEvent = CoreEventId.SaveChangesStarting.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesStarting";
     private static readonly string EfCoreSaveChangesCompletedEvent = CoreEventId.SaveChangesCompleted.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesCompleted";
     private static readonly string EfCoreSaveChangesFailedEvent = CoreEventId.SaveChangesFailed.Name ?? "Microsoft.EntityFrameworkCore.Update.SaveChangesFailed";
+    private static readonly string EfCoreTransactionCommittedEvent = RelationalEventId.TransactionCommitted.Name ?? "Microsoft.EntityFrameworkCore.Database.Transaction.TransactionCommitted";
+    private static readonly string EfCoreTransactionRolledBackEvent = RelationalEventId.TransactionRolledBack.Name ?? "Microsoft.EntityFrameworkCore.Database.Transaction.TransactionRolledBack";
+    private static readonly string EfCoreTransactionDisposedEvent = RelationalEventId.TransactionDisposed.Name ?? "Microsoft.EntityFrameworkCore.Database.Transaction.TransactionDisposed";
     private const string SqlClientListenerName = "SqlClientDiagnosticListener";
     private const string MicrosoftSqlClientWriteCommandBeforeEvent = "Microsoft.Data.SqlClient.WriteCommandBefore";
     private const string SystemSqlClientWriteCommandBeforeEvent = "System.Data.SqlClient.WriteCommandBefore";
@@ -290,6 +293,24 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return;
         }
 
+        if (string.Equals(value.Key, EfCoreTransactionCommittedEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreTransactionCommitted(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreTransactionRolledBackEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreTransactionRolledBack(state, value.Value);
+            return;
+        }
+
+        if (string.Equals(value.Key, EfCoreTransactionDisposedEvent, StringComparison.Ordinal))
+        {
+            TryHandleEfCoreTransactionDisposed(state, value.Value);
+            return;
+        }
+
         if (string.Equals(value.Key, MicrosoftSqlClientWriteCommandAfterEvent, StringComparison.Ordinal)
             || string.Equals(value.Key, SystemSqlClientWriteCommandAfterEvent, StringComparison.Ordinal))
         {
@@ -346,6 +367,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         Guid efCommandId = value.Value is CommandEventData cmdEv ? cmdEv.CommandId : Guid.Empty;
+        bool isFromSaveChanges = value.Value is CommandEventData cmdSrcEv && cmdSrcEv.CommandSource == CommandSource.SaveChanges;
         Guid sqlClientOpId = isSqlClientEvent
             && value.Value.GetType().GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(value.Value) is Guid opId
                 ? opId
@@ -412,7 +434,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             {
                 if (isEfCoreEvent)
                 {
-                    state.TrackEfCoreCommand(efCommandId, dbCommand, efContext, trackedIndices, trackedParsed);
+                    state.TrackEfCoreCommand(efCommandId, dbCommand, efContext, isFromSaveChanges, trackedIndices, trackedParsed);
                 }
                 else if (isSqlClientEvent)
                 {
@@ -725,6 +747,45 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         lock (state.Commands)
         {
             state.ApplySaveChangesFailed(failed.Context);
+        }
+    }
+
+    private static void TryHandleEfCoreTransactionCommitted(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not TransactionEventData txData)
+        {
+            return;
+        }
+
+        lock (state.Commands)
+        {
+            state.ApplyTransactionCommitted(txData.Transaction, txData.Context);
+        }
+    }
+
+    private static void TryHandleEfCoreTransactionRolledBack(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not TransactionEventData txData)
+        {
+            return;
+        }
+
+        lock (state.Commands)
+        {
+            state.ApplyTransactionRolledBack(txData.Transaction, txData.Context, onlyIfUncommitted: false);
+        }
+    }
+
+    private static void TryHandleEfCoreTransactionDisposed(CaptureBufferState state, object eventPayload)
+    {
+        if (eventPayload is not TransactionEventData txData)
+        {
+            return;
+        }
+
+        lock (state.Commands)
+        {
+            state.ApplyTransactionRolledBack(txData.Transaction, txData.Context, onlyIfUncommitted: true);
         }
     }
 
@@ -1909,6 +1970,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         private readonly List<TrackedEfCommandEntry> _efCommandTrackers = [];
         private readonly List<TrackedSqlClientEntry> _sqlClientTrackers = [];
         private readonly List<PendingSaveChangesEntry> _pendingSaveChanges = [];
+        private readonly List<TrackedTransactionEntry> _trackedTransactions = [];
 
         public List<ObservedSqlCommand> Commands { get; } = commands;
 
@@ -1918,6 +1980,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             Guid commandId,
             DbCommand dbCommand,
             DbContext? dbContext,
+            bool isFromSaveChanges,
             List<int> commandIndices,
             List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
         {
@@ -1925,8 +1988,36 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                 commandId,
                 new WeakReference<DbCommand>(dbCommand),
                 dbContext is not null ? new WeakReference<DbContext>(dbContext) : null,
+                isFromSaveChanges,
                 commandIndices,
                 parsedStatements));
+
+            DbTransaction? tx = dbCommand.Transaction;
+            if (tx is not null)
+            {
+                List<int> dmlIndices = [];
+                for (int i = 0; i < commandIndices.Count; i++)
+                {
+                    if (SqlStatementSqlParser.IsWriteOperation(parsedStatements[i].Operation))
+                    {
+                        dmlIndices.Add(commandIndices[i]);
+                    }
+                }
+
+                if (dmlIndices.Count > 0)
+                {
+                    TrackedTransactionEntry? txEntry = FindTrackedTransaction(tx);
+                    if (txEntry is null)
+                    {
+                        txEntry = new TrackedTransactionEntry(
+                            new WeakReference<DbTransaction>(tx),
+                            dbContext is not null ? new WeakReference<DbContext>(dbContext) : null);
+                        _trackedTransactions.Add(txEntry);
+                    }
+
+                    txEntry.DmlIndices.AddRange(dmlIndices);
+                }
+            }
         }
 
         public void TrackSqlClientCommand(
@@ -2122,11 +2213,21 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             _ = PopSaveChangesEntry(context);
             List<TrackedEfCommandEntry> contextCommands = FindPendingCommandsForContext(context);
 
-            // Aspect 1: EntitiesSavedCount is the total for one SaveChanges; use it ONLY when
-            // exactly one DML statement was sent in that SaveChanges, otherwise leave RowsAffected unknown (null).
+            // Aspect 1 (Defect 7): Only commands with CommandSource.SaveChanges belong to SaveChanges.
+            // - If EntitiesSavedCount <= 0: zero any unknown RowsAffected.
+            // - If exactly 1 DML statement ran in SaveChanges: assign EntitiesSavedCount.
+            // - In a multi-statement EF SaveChanges batch: EF Core checks affected rows of every UPDATE/DELETE
+            //   it generates and throws DbUpdateConcurrencyException if count != 1. Therefore any UPDATE/DELETE
+            //   whose WHERE clause binds the entity's full primary key in context.Model affected exactly 1 row
+            //   (and is still zeroed out later if an explicit enclosing transaction rolls back).
             List<int> allDmlIndicesInSaveChanges = [];
             foreach (TrackedEfCommandEntry cmdEntry in contextCommands)
             {
+                if (!cmdEntry.IsFromSaveChanges)
+                {
+                    continue;
+                }
+
                 foreach (int idx in GetDmlIndices(cmdEntry))
                 {
                     allDmlIndicesInSaveChanges.Add(idx);
@@ -2151,10 +2252,29 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     SetStatementRowsAffected(idx, entitiesSavedCount);
                 }
             }
+            else if (allDmlIndicesInSaveChanges.Count > 1)
+            {
+                foreach (int idx in allDmlIndicesInSaveChanges)
+                {
+                    if (idx >= 0 && idx < Commands.Count)
+                    {
+                        SqlStatementEvidenceRecord? stmt = Commands[idx].Statement;
+                        if (stmt is not null
+                            && stmt.RowsAffected is null
+                            && SqlStatementSqlParser.StatementWhereHoldsFullPrimaryKey(stmt, context))
+                        {
+                            SetStatementRowsAffected(idx, 1);
+                        }
+                    }
+                }
+            }
 
             foreach (TrackedEfCommandEntry cmdEntry in contextCommands)
             {
-                _efCommandTrackers.Remove(cmdEntry);
+                if (cmdEntry.IsFromSaveChanges)
+                {
+                    _efCommandTrackers.Remove(cmdEntry);
+                }
             }
         }
 
@@ -2163,6 +2283,11 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             _ = PopSaveChangesEntry(context);
             foreach (TrackedEfCommandEntry cmdEntry in FindPendingCommandsForContext(context))
             {
+                if (!cmdEntry.IsFromSaveChanges)
+                {
+                    continue;
+                }
+
                 foreach (int idx in GetDmlIndices(cmdEntry))
                 {
                     SetStatementRowsAffected(idx, 0);
@@ -2170,6 +2295,75 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
 
                 _efCommandTrackers.Remove(cmdEntry);
             }
+        }
+
+        public void ApplyTransactionCommitted(DbTransaction? tx, DbContext? context)
+        {
+            for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+            {
+                TrackedTransactionEntry entry = _trackedTransactions[i];
+                if (MatchesTransaction(entry, tx, context))
+                {
+                    entry.Committed = true;
+                }
+            }
+        }
+
+        public void ApplyTransactionRolledBack(DbTransaction? tx, DbContext? context, bool onlyIfUncommitted)
+        {
+            for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+            {
+                TrackedTransactionEntry entry = _trackedTransactions[i];
+                if (!MatchesTransaction(entry, tx, context))
+                {
+                    continue;
+                }
+
+                if (!onlyIfUncommitted || !entry.Committed)
+                {
+                    foreach (int idx in entry.DmlIndices)
+                    {
+                        SetStatementRowsAffected(idx, 0);
+                    }
+                }
+
+                _trackedTransactions.RemoveAt(i);
+            }
+        }
+
+        private TrackedTransactionEntry? FindTrackedTransaction(DbTransaction tx)
+        {
+            for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+            {
+                if (_trackedTransactions[i].TransactionRef.TryGetTarget(out DbTransaction? target)
+                    && ReferenceEquals(target, tx))
+                {
+                    return _trackedTransactions[i];
+                }
+            }
+
+            return null;
+        }
+
+        private static bool MatchesTransaction(TrackedTransactionEntry entry, DbTransaction? tx, DbContext? context)
+        {
+            if (tx is not null
+                && entry.TransactionRef.TryGetTarget(out DbTransaction? trackedTx)
+                && ReferenceEquals(trackedTx, tx))
+            {
+                return true;
+            }
+
+            if (tx is null
+                && context is not null
+                && entry.ContextRef is not null
+                && entry.ContextRef.TryGetTarget(out DbContext? trackedCtx)
+                && ReferenceEquals(trackedCtx, context))
+            {
+                return true;
+            }
+
+            return false;
         }
 
         public void ApplySqlClientCommandAfter(Guid operationId, DbCommand? dbCommand, int? rowsAffected)
@@ -2342,16 +2536,28 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             Guid commandId,
             WeakReference<DbCommand> commandRef,
             WeakReference<DbContext>? contextRef,
+            bool isFromSaveChanges,
             List<int> commandIndices,
             List<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements)
         {
             public Guid CommandId { get; } = commandId;
             public WeakReference<DbCommand> CommandRef { get; } = commandRef;
             public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+            public bool IsFromSaveChanges { get; } = isFromSaveChanges;
             public List<int> CommandIndices { get; } = commandIndices;
             public List<SqlStatementSqlParser.ParsedBatchStatement> ParsedStatements { get; } = parsedStatements;
             public bool? HasRows { get; set; }
             public int? ReaderRecordsAffected { get; set; }
+        }
+
+        private sealed class TrackedTransactionEntry(
+            WeakReference<DbTransaction> transactionRef,
+            WeakReference<DbContext>? contextRef)
+        {
+            public WeakReference<DbTransaction> TransactionRef { get; } = transactionRef;
+            public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+            public List<int> DmlIndices { get; } = [];
+            public bool Committed { get; set; }
         }
 
         private sealed class TrackedSqlClientEntry(

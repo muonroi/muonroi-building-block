@@ -98,13 +98,15 @@ internal sealed class ThreadSafeSandboxList<T> : IReadOnlyList<T>
 /// <param name="TraceId">Optional distributed <see cref="System.Diagnostics.Activity"/> TraceId active when the outbound call occurred.</param>
 /// <param name="WasBlocked">Whether the sandbox returned a blocking error response (403/502) rather than a virtualized 200 OK response.</param>
 /// <param name="CorrelationId">Optional probe correlation ID positively attributed from request headers or the probe's async flow; <see langword="null"/> when unattributed.</param>
+/// <param name="SequenceNumber">Monotonic process-wide sequence number captured when this outbound HTTP call started (Aspect 1).</param>
 public sealed record SandboxOutboundHttpRequestRecord(
     string HttpMethod,
     Uri RequestUri,
     DateTimeOffset InterceptedAtUtc,
     string? TraceId = null,
     bool WasBlocked = true,
-    string? CorrelationId = null);
+    string? CorrelationId = null,
+    long SequenceNumber = 0);
 
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
@@ -157,7 +159,8 @@ public sealed class SandboxOutboundHttpSpy
             DateTimeOffset.UtcNow,
             resolvedTraceId,
             wasBlocked,
-            resolvedCorrelationId));
+            resolvedCorrelationId,
+            SqlStatementSqlParser.NextSequenceNumber()));
     }
 
     /// <summary>

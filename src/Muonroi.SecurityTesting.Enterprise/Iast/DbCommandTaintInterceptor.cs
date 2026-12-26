@@ -21,7 +21,7 @@ public sealed record SqlCommandObservation(
 /// EF Core <see cref="DbCommandInterceptor"/> that detects unparameterized SQL taint sinks (<c>MSEC105</c>)
 /// using benign deterministic canary tokens (<c>__MUONROI_TAINT_{fieldName}__</c>) and tracks SQL activity for the Layer Oracle.
 /// </summary>
-public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
+public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransactionInterceptor
 {
     /// <summary>
     /// Benign canary prefix injected into string inputs during <c>MSEC105</c> taint verification.
@@ -42,6 +42,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     private readonly object _statementTrackingSync = new();
     private readonly List<TrackedLocalStatementCommand> _trackedStatementCommands = [];
     private readonly List<PendingLocalSaveChanges> _pendingSaveChanges = [];
+    private readonly List<TrackedLocalTransaction> _trackedTransactions = [];
     private readonly List<SqlStatementEvidenceRecord> _globalSqlStatements = [];
 
     /// <summary>
@@ -163,6 +164,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _globalSqlStatements.Clear();
             _trackedStatementCommands.Clear();
             _pendingSaveChanges.Clear();
+            _trackedTransactions.Clear();
         }
     }
 
@@ -172,7 +174,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<DbDataReader> result)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.ReaderExecuting(command, eventData, result);
     }
 
@@ -183,7 +185,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<DbDataReader> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -218,7 +220,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<int> result)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.NonQueryExecuting(command, eventData, result);
     }
 
@@ -229,7 +231,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -262,7 +264,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         CommandEventData eventData,
         InterceptionResult<object> result)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.ScalarExecuting(command, eventData, result);
     }
 
@@ -273,7 +275,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         InterceptionResult<object> result,
         CancellationToken cancellationToken = default)
     {
-        InspectCommand(command, eventData.CommandId, eventData.Context);
+        InspectCommand(command, eventData.CommandId, eventData.Context, eventData.CommandSource);
         return base.ScalarExecutingAsync(command, eventData, result, cancellationToken);
     }
 
@@ -327,6 +329,38 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         return base.DataReaderDisposing(command, eventData, result);
     }
 
+    /// <inheritdoc />
+    public void TransactionCommitted(DbTransaction transaction, TransactionEndEventData eventData)
+    {
+        RecordEfTransactionCommitted(transaction, eventData.Context);
+    }
+
+    /// <inheritdoc />
+    public Task TransactionCommittedAsync(
+        DbTransaction transaction,
+        TransactionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        RecordEfTransactionCommitted(transaction, eventData.Context);
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public void TransactionRolledBack(DbTransaction transaction, TransactionEndEventData eventData)
+    {
+        RecordEfTransactionRolledBack(transaction, eventData.Context, onlyIfUncommitted: false);
+    }
+
+    /// <inheritdoc />
+    public Task TransactionRolledBackAsync(
+        DbTransaction transaction,
+        TransactionEndEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        RecordEfTransactionRolledBack(transaction, eventData.Context, onlyIfUncommitted: false);
+        return Task.CompletedTask;
+    }
+
     /// <summary>
     /// Inspects a <see cref="DbCommand"/> pre-execution for raw canary taint in <see cref="DbCommand.CommandText"/>
     /// versus safe <see cref="DbParameter"/> binding, deduplicating by <paramref name="commandId"/>.
@@ -335,7 +369,12 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
     /// <param name="command">The ADO.NET command being executed.</param>
     /// <param name="commandId">Optional EF Core command execution correlation ID.</param>
     /// <param name="dbContext">Optional EF Core <see cref="DbContext"/> executing the command.</param>
-    internal void InspectCommand(DbCommand? command, Guid commandId, DbContext? dbContext = null)
+    /// <param name="commandSource">EF Core <see cref="CommandSource"/> identifying whether this command originated from <c>SaveChanges</c>.</param>
+    internal void InspectCommand(
+        DbCommand? command,
+        Guid commandId,
+        DbContext? dbContext = null,
+        CommandSource commandSource = CommandSource.Unknown)
     {
         if (command is null)
         {
@@ -363,11 +402,16 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         state.ObservedTimestamp = Stopwatch.GetTimestamp();
         state.IsInFlight = true;
 
-        TrackSqlStatementsBeforeExecution(command, commandId, dbContext, sql);
+        TrackSqlStatementsBeforeExecution(command, commandId, dbContext, commandSource == CommandSource.SaveChanges, sql);
         InspectSqlCore(sql);
     }
 
-    private void TrackSqlStatementsBeforeExecution(DbCommand command, Guid commandOrOpId, DbContext? dbContext, string sql)
+    private void TrackSqlStatementsBeforeExecution(
+        DbCommand command,
+        Guid commandOrOpId,
+        DbContext? dbContext,
+        bool isFromSaveChanges,
+        string sql)
     {
         IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsed = SqlStatementSqlParser.ParseBatchStatements(sql);
         if (parsed.Count == 0)
@@ -410,10 +454,40 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                 commandOrOpId,
                 new WeakReference<DbCommand>(command),
                 dbContext is not null ? new WeakReference<DbContext>(dbContext) : null,
+                isFromSaveChanges,
                 scope,
                 scopeIndices,
                 globalIndices,
                 parsed));
+
+            DbTransaction? tx = command.Transaction;
+            if (tx is not null)
+            {
+                List<(SecurityProbeCaptureScope? Scope, int ScopeIndex, int GlobalIndex)> dmlRefs = [];
+                for (int i = 0; i < parsed.Count; i++)
+                {
+                    if (SqlStatementSqlParser.IsWriteOperation(parsed[i].Operation))
+                    {
+                        int sIdx = scope is not null && i < scopeIndices.Count ? scopeIndices[i] : -1;
+                        int gIdx = i < globalIndices.Count ? globalIndices[i] : -1;
+                        dmlRefs.Add((scope, sIdx, gIdx));
+                    }
+                }
+
+                if (dmlRefs.Count > 0)
+                {
+                    TrackedLocalTransaction? txEntry = FindTrackedLocalTransaction(tx);
+                    if (txEntry is null)
+                    {
+                        txEntry = new TrackedLocalTransaction(
+                            new WeakReference<DbTransaction>(tx),
+                            dbContext is not null ? new WeakReference<DbContext>(dbContext) : null);
+                        _trackedTransactions.Add(txEntry);
+                    }
+
+                    txEntry.DmlRefs.AddRange(dmlRefs);
+                }
+            }
         }
     }
 
@@ -736,11 +810,18 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _ = PopPendingSaveChanges(context);
             List<TrackedLocalStatementCommand> pendingCmds = FindTrackedCommandsForContext(context);
 
-            // Aspect 1: EntitiesSavedCount is the total for one SaveChanges; use it ONLY when
-            // exactly one DML statement was sent in that SaveChanges, otherwise leave RowsAffected unknown (null).
+            // Aspect 1 (Defect 7): Only commands with CommandSource.SaveChanges belong to SaveChanges.
+            // In a multi-statement EF SaveChanges batch, EF Core verifies affected rows of every UPDATE/DELETE
+            // it generates and throws DbUpdateConcurrencyException if count != 1; thus any UPDATE/DELETE whose
+            // WHERE holds the full primary key from context.Model affected exactly 1 row (zeroed later on rollback).
             List<(TrackedLocalStatementCommand Entry, int Pos)> allDmlInSaveChanges = [];
             foreach (TrackedLocalStatementCommand cmdEntry in pendingCmds)
             {
+                if (!cmdEntry.IsFromSaveChanges)
+                {
+                    continue;
+                }
+
                 foreach (int pos in GetDmlPositions(cmdEntry))
                 {
                     allDmlInSaveChanges.Add((cmdEntry, pos));
@@ -767,10 +848,26 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                     UpdateTrackedStatement(entry, pos, s => s with { RowsAffected = entitiesSavedCount });
                 }
             }
+            else if (allDmlInSaveChanges.Count > 1)
+            {
+                foreach ((TrackedLocalStatementCommand entry, int pos) in allDmlInSaveChanges)
+                {
+                    SqlStatementEvidenceRecord? stmt = GetTrackedStatement(entry, pos);
+                    if (stmt is not null
+                        && stmt.RowsAffected is null
+                        && SqlStatementSqlParser.StatementWhereHoldsFullPrimaryKey(stmt, context))
+                    {
+                        UpdateTrackedStatement(entry, pos, static s => s with { RowsAffected = 1 });
+                    }
+                }
+            }
 
             foreach (TrackedLocalStatementCommand cmdEntry in pendingCmds)
             {
-                _trackedStatementCommands.Remove(cmdEntry);
+                if (cmdEntry.IsFromSaveChanges)
+                {
+                    _trackedStatementCommands.Remove(cmdEntry);
+                }
             }
         }
     }
@@ -787,6 +884,11 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _ = PopPendingSaveChanges(context);
             foreach (TrackedLocalStatementCommand cmdEntry in FindTrackedCommandsForContext(context))
             {
+                if (!cmdEntry.IsFromSaveChanges)
+                {
+                    continue;
+                }
+
                 foreach (int pos in GetDmlPositions(cmdEntry))
                 {
                     UpdateTrackedStatement(cmdEntry, pos, static s => s with { RowsAffected = 0 });
@@ -795,6 +897,88 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
                 _trackedStatementCommands.Remove(cmdEntry);
             }
         }
+    }
+
+    internal void RecordEfTransactionCommitted(DbTransaction? transaction, DbContext? context)
+    {
+        lock (_statementTrackingSync)
+        {
+            for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+            {
+                if (MatchesLocalTransaction(_trackedTransactions[i], transaction, context))
+                {
+                    _trackedTransactions[i].Committed = true;
+                }
+            }
+        }
+    }
+
+    internal void RecordEfTransactionRolledBack(DbTransaction? transaction, DbContext? context, bool onlyIfUncommitted)
+    {
+        lock (_statementTrackingSync)
+        {
+            for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+            {
+                TrackedLocalTransaction entry = _trackedTransactions[i];
+                if (!MatchesLocalTransaction(entry, transaction, context))
+                {
+                    continue;
+                }
+
+                if (!onlyIfUncommitted || !entry.Committed)
+                {
+                    foreach ((SecurityProbeCaptureScope? scope, int scopeIndex, int globalIndex) in entry.DmlRefs)
+                    {
+                        if (scope is not null && scopeIndex >= 0)
+                        {
+                            scope.UpdateSqlStatementRecord(scopeIndex, static s => s with { RowsAffected = 0 });
+                        }
+
+                        if (globalIndex >= 0 && globalIndex < _globalSqlStatements.Count)
+                        {
+                            _globalSqlStatements[globalIndex] = _globalSqlStatements[globalIndex] with { RowsAffected = 0 };
+                        }
+                    }
+                }
+
+                _trackedTransactions.RemoveAt(i);
+            }
+        }
+    }
+
+    private TrackedLocalTransaction? FindTrackedLocalTransaction(DbTransaction tx)
+    {
+        for (int i = _trackedTransactions.Count - 1; i >= 0; i--)
+        {
+            if (_trackedTransactions[i].TransactionRef.TryGetTarget(out DbTransaction? target)
+                && ReferenceEquals(target, tx))
+            {
+                return _trackedTransactions[i];
+            }
+        }
+
+        return null;
+    }
+
+    private static bool MatchesLocalTransaction(TrackedLocalTransaction entry, DbTransaction? tx, DbContext? context)
+    {
+        if (tx is not null
+            && entry.TransactionRef.TryGetTarget(out DbTransaction? trackedTx)
+            && ReferenceEquals(trackedTx, tx))
+        {
+            return true;
+        }
+
+        if (tx is null
+            && context is not null
+            && entry.ContextRef is not null
+            && entry.ContextRef.TryGetTarget(out DbContext? trackedCtx)
+            && ReferenceEquals(trackedCtx, context))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private TrackedLocalStatementCommand? FindTrackedStatementCommand(Guid commandId, DbCommand command)
@@ -865,6 +1049,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         Guid commandId,
         WeakReference<DbCommand> commandRef,
         WeakReference<DbContext>? contextRef,
+        bool isFromSaveChanges,
         SecurityProbeCaptureScope? scope,
         List<int> scopeIndices,
         List<int> globalIndices,
@@ -873,12 +1058,23 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
         public Guid CommandId { get; } = commandId;
         public WeakReference<DbCommand> CommandRef { get; } = commandRef;
         public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+        public bool IsFromSaveChanges { get; } = isFromSaveChanges;
         public SecurityProbeCaptureScope? Scope { get; } = scope;
         public List<int> ScopeIndices { get; } = scopeIndices;
         public List<int> GlobalIndices { get; } = globalIndices;
         public IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> ParsedStatements { get; } = parsedStatements;
         public bool? HasRows { get; set; }
         public int? ReaderRecordsAffected { get; set; }
+    }
+
+    private sealed class TrackedLocalTransaction(
+        WeakReference<DbTransaction> transactionRef,
+        WeakReference<DbContext>? contextRef)
+    {
+        public WeakReference<DbTransaction> TransactionRef { get; } = transactionRef;
+        public WeakReference<DbContext>? ContextRef { get; } = contextRef;
+        public List<(SecurityProbeCaptureScope? Scope, int ScopeIndex, int GlobalIndex)> DmlRefs { get; } = [];
+        public bool Committed { get; set; }
     }
 
     private sealed record PendingLocalSaveChanges(
@@ -926,7 +1122,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor
             _seenAdoNetBeforeOperationIds.Clear();
         }
 
-        TrackSqlStatementsBeforeExecution(command, operationId, dbContext: null, sql);
+        TrackSqlStatementsBeforeExecution(command, operationId, dbContext: null, isFromSaveChanges: false, sql);
         InspectSqlCore(sql);
     }
 
@@ -1538,7 +1734,11 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
         if (value.Value is CommandEventData commandEventData &&
             value.Key.EndsWith(".CommandExecuting", StringComparison.Ordinal))
         {
-            _interceptor.InspectCommand(commandEventData.Command, commandEventData.CommandId, commandEventData.Context);
+            _interceptor.InspectCommand(
+                commandEventData.Command,
+                commandEventData.CommandId,
+                commandEventData.Context,
+                commandEventData.CommandSource);
             return;
         }
 
@@ -1560,6 +1760,27 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
             value.Key.EndsWith(".SaveChangesFailed", StringComparison.Ordinal))
         {
             _interceptor.RecordEfSaveChangesFailed(saveFailed.Context);
+            return;
+        }
+
+        if (value.Value is TransactionEventData txCommitted &&
+            value.Key.EndsWith(".TransactionCommitted", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfTransactionCommitted(txCommitted.Transaction, txCommitted.Context);
+            return;
+        }
+
+        if (value.Value is TransactionEventData txRolledBack &&
+            value.Key.EndsWith(".TransactionRolledBack", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfTransactionRolledBack(txRolledBack.Transaction, txRolledBack.Context, onlyIfUncommitted: false);
+            return;
+        }
+
+        if (value.Value is TransactionEventData txDisposed &&
+            value.Key.EndsWith(".TransactionDisposed", StringComparison.Ordinal))
+        {
+            _interceptor.RecordEfTransactionRolledBack(txDisposed.Transaction, txDisposed.Context, onlyIfUncommitted: true);
             return;
         }
 

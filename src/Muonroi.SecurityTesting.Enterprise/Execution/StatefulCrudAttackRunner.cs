@@ -4948,6 +4948,39 @@ public sealed class StatefulCrudAttackRunner
         bool allVirtualMismatchDbsMatchOwner =
             mismatchWriteDbKeys.Count == 0
             || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+        // Aspect 1 Point 3 (Defect 3): If the mismatch response only echoes the spoofed tenant header
+        // (replacing spoofedTenantId -> ownerTenantId reproduces the owner's response verbatim) and no
+        // write targeted the spoofed tenant or foreign database, the echo proves nothing -> NotEvaluated
+        // (never false Critical, never false Pass). Real Tenant B leaks (e.g. creditLimit differing) still fail.
+        bool hasAnyObservedLocalWrite = (outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0) > 0;
+        bool isSpoofedTenantEchoOnly = introducedSpoofedTenant
+            && !writeTargetedSpoofedTenant
+            && !writeTargetedForeignDatabase
+            && (outcome.HitVirtualGrpcDownstream || hasTargetResourceWriteForVirtual || hasAnyObservedLocalWrite)
+            && ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && (string.IsNullOrWhiteSpace(ownerBaseline.EndpointId)
+                || string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+            && IsSpoofedTenantHeaderEchoOnly(
+                outcome.ResponseBody,
+                ownerBaseline.ResponseBody,
+                spoofedTenantId,
+                ownerTenantId);
+        if (isSpoofedTenantEchoOnly)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "SpoofedTenantHeaderEchoOnly",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; EchoOnlyAfterTenantSubstitution=True{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
         // Aspect 1 Point 3: NEVER allow AllowPassFromDbProof to emit Pass without checking the response!
         // If the app wrote to the owner's DB yet returned Tenant B's data (introducedSpoofedTenant or
         // diverged from ownerBaseline on non-generated domain fields), that is a Critical leak, NEVER Pass.
@@ -6430,8 +6463,12 @@ public sealed class StatefulCrudAttackRunner
                             int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                             int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
 
-                            (bool crossTenantLocalTargetProof, bool crossTenantPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                            (bool crossTenantLocalTargetProof, bool crossTenantPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
                                 hostServices,
+                                client,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
                                 runState,
                                 endpoint,
                                 crossTenantOutcome,
@@ -6440,7 +6477,9 @@ public sealed class StatefulCrudAttackRunner
                                 seededEntityId,
                                 isCrossTenant: true,
                                 attackerTenantId: preGateAttackerTenant,
-                                attackerUserId: preGateAttackerUser);
+                                attackerUserId: preGateAttackerUser,
+                                attackerPersona: SecurityPersonaKind.CrossTenantAttacker,
+                                cancellationToken).ConfigureAwait(false);
 
                             VirtualDownstreamEvidenceDecision crossTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                                 hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
@@ -6877,8 +6916,12 @@ public sealed class StatefulCrudAttackRunner
                             cfg.TenantAId,
                             cfg.UserBId,
                             _logger);
-                        (bool intraLocalTargetProof, bool intraPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                        (bool intraLocalTargetProof, bool intraPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
                             hostServices,
+                            client,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
                             runState,
                             endpoint,
                             intraTenantOutcome,
@@ -6887,7 +6930,9 @@ public sealed class StatefulCrudAttackRunner
                             seededEntityId,
                             isCrossTenant: false,
                             attackerTenantId: null,
-                            attackerUserId: intraPreGateAttackerUser);
+                            attackerUserId: intraPreGateAttackerUser,
+                            attackerPersona: SecurityPersonaKind.IntraTenantNonOwner,
+                            cancellationToken).ConfigureAwait(false);
 
                         VirtualDownstreamEvidenceDecision intraTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                             hitVirtualDownstream: intraTenantOutcome.HitVirtualGrpcDownstream,
@@ -7338,8 +7383,12 @@ public sealed class StatefulCrudAttackRunner
                     int bodyBolaLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                     int bodyBolaPeerSqlWrites = SumPeerSqlWrites(realBusinessMeshCalls);
 
-                    (bool bodyBolaLocalTargetProof, bool bodyBolaPeerTargetProof) = EvaluateMsec103VirtualTargetProof(
+                    (bool bodyBolaLocalTargetProof, bool bodyBolaPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
                         hostServices,
+                        client,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
                         runState,
                         endpoint,
                         crossTenantOutcome,
@@ -7348,7 +7397,10 @@ public sealed class StatefulCrudAttackRunner
                         targetEntityId,
                         isCrossTenant: true,
                         attackerTenantId: bodyPreGateAttackerTenant,
-                        attackerUserId: bodyPreGateAttackerUser);
+                        attackerUserId: bodyPreGateAttackerUser,
+                        attackerPersona: SecurityPersonaKind.CrossTenantAttacker,
+                        cancellationToken,
+                        bodyIdFieldName: bodyFieldName).ConfigureAwait(false);
 
                     VirtualDownstreamEvidenceDecision bodyBolaVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
                         hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
@@ -9693,23 +9745,7 @@ public sealed class StatefulCrudAttackRunner
                         scope,
                         hostServices,
                         probeCorrelationId);
-                    bool ownerResponseHadEntityData = ownerStatusCode is >= 200 and < 300
-                        && structuredErrorSummary is null
-                        && HasNonTrivialVictimRowFieldsInResponse(
-                            responseBody,
-                            ownerBody: null,
-                            targetEntityId ?? string.Empty,
-                            resolvedRoute,
-                            sentRequestBody);
-                    OwnerPostReadEffectProfile ownerPostReadEffects = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
-                        ownerAllStatements,
-                        probeDownstreamCalls,
-                        ownerResponseHadEntityData,
-                        endpoint.Transport.RouteTemplate,
-                        targetEntityId,
-                        endpoint.Transport.ControllerTypeName,
-                        seededTargetTables: null,
-                        schemaInfos: GetOrCollectEntityTableSchemas(hostServices, runState));
+                    OwnerPostReadEffectProfile? ownerPostReadEffects = null;
 
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
@@ -10893,6 +10929,33 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return node.DeepClone();
+    }
+
+    private static bool IsSpoofedTenantHeaderEchoOnly(
+        string? mismatchBody,
+        string? ownerBody,
+        string? spoofedTenantId,
+        string? ownerTenantId)
+    {
+        if (string.IsNullOrWhiteSpace(mismatchBody)
+            || string.IsNullOrWhiteSpace(ownerBody)
+            || string.IsNullOrWhiteSpace(spoofedTenantId)
+            || string.IsNullOrWhiteSpace(ownerTenantId)
+            || string.Equals(spoofedTenantId, ownerTenantId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string substituted = mismatchBody.Replace(spoofedTenantId, ownerTenantId, StringComparison.OrdinalIgnoreCase);
+        string normSubstituted = NormalizeResponseBodyForComparison(
+            substituted,
+            maskGeneratedCreationFields: false,
+            protectedToken: ownerTenantId);
+        string normOwner = NormalizeResponseBodyForComparison(
+            ownerBody,
+            maskGeneratedCreationFields: false,
+            protectedToken: ownerTenantId);
+        return string.Equals(normSubstituted, normOwner, StringComparison.Ordinal);
     }
 
     private static bool IntroducedSpoofedTenantInResponse(
@@ -18810,6 +18873,9 @@ public sealed class StatefulCrudAttackRunner
 
         public IReadOnlyList<EntityTableSchemaInfo>? CachedEntityTableSchemas { get; set; }
 
+        public Dictionary<string, (bool Succeeded, HashSet<string> ConstantValues)> CachedNonExistentIdProbeConstants { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
         public IReadOnlyDictionary<string, IReadOnlyList<string>>? GetReadOnlyHarvestedFieldValues()
         {
             if (HarvestedFieldValues.Count == 0)
@@ -20779,8 +20845,12 @@ public sealed class StatefulCrudAttackRunner
     /// downstream stub. Delegates strictly to <see cref="SqlStatementProofOracle"/> with zero legacy fallback and
     /// zero table-name denylists.
     /// </summary>
-    private (bool HasLocalTargetDbProof, bool HasRealPeerTargetProof) EvaluateMsec103VirtualTargetProof(
+    private async Task<(bool HasLocalTargetDbProof, bool HasRealPeerTargetProof)> EvaluateMsec103VirtualTargetProofAsync(
         IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         MApiSecurityEndpointNode endpoint,
         ProbeExecutionOutcome outcome,
@@ -20789,23 +20859,64 @@ public sealed class StatefulCrudAttackRunner
         string? targetEntityId,
         bool isCrossTenant,
         string? attackerTenantId,
-        string? attackerUserId)
+        string? attackerUserId,
+        SecurityPersonaKind attackerPersona,
+        CancellationToken cancellationToken,
+        string? bodyIdFieldName = null)
     {
-        if (string.IsNullOrWhiteSpace(targetEntityId))
+        if (!outcome.HitVirtualGrpcDownstream || string.IsNullOrWhiteSpace(targetEntityId))
         {
             return (false, false);
         }
 
         IReadOnlyList<EntityTableSchemaInfo> schemas = GetOrCollectEntityTableSchemas(hostServices, runState);
-        PostReadContinuationContext continuation = BuildPostReadContinuationContext(
-            outcome,
-            ownerBaseline,
-            targetEntityId,
-            endpoint.Transport.RouteTemplate,
-            endpoint.Transport.ControllerTypeName,
-            schemas);
-
         IReadOnlyList<SqlStatementEvidenceRecord>? localStatements = outcome.Scope?.ExecutedSqlStatements;
+
+        List<SqlStatementEvidenceRecord> allProbeStatements = [];
+        if (localStatements is { Count: > 0 })
+        {
+            allProbeStatements.AddRange(localStatements);
+        }
+
+        foreach (MeshHttpCallRecord peerCall in realMeshCalls)
+        {
+            if (!peerCall.IsVirtualized && peerCall.PeerSqlStatements is { Count: > 0 })
+            {
+                allProbeStatements.AddRange(peerCall.PeerSqlStatements);
+            }
+        }
+
+        if (allProbeStatements.Count == 0)
+        {
+            return (false, false);
+        }
+
+        bool hasCandidateSelectRead = allProbeStatements.Any(static s =>
+            s.IsProbeAttributed
+            && string.Equals(s.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+            && !s.IsScalarAggregateQuery
+            && s.RowsReturned is > 0);
+
+        PostReadContinuationContext? continuation = hasCandidateSelectRead
+            ? await BuildPostReadContinuationContextAsync(
+                hostServices,
+                client,
+                authAdapter,
+                profile,
+                cfg,
+                runState,
+                endpoint,
+                outcome,
+                ownerBaseline,
+                allProbeStatements,
+                targetEntityId,
+                attackerTenantId,
+                attackerPersona,
+                schemas,
+                bodyIdFieldName,
+                cancellationToken).ConfigureAwait(false)
+            : null;
+
         bool hasLocalProof = false;
         if (localStatements is { Count: > 0 })
         {
@@ -20854,44 +20965,147 @@ public sealed class StatefulCrudAttackRunner
         return (hasLocalProof, peerProof.HasProof);
     }
 
-    private PostReadContinuationContext BuildPostReadContinuationContext(
+    private async Task<PostReadContinuationContext> BuildPostReadContinuationContextAsync(
+        IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint,
         ProbeExecutionOutcome outcome,
         OwnerBaselineCapture? ownerBaseline,
+        IReadOnlyList<SqlStatementEvidenceRecord> allProbeStatements,
         string targetEntityId,
-        string? routeTemplate,
-        string? controllerTypeName,
-        IReadOnlyList<EntityTableSchemaInfo> schemas)
+        string? attackerTenantId,
+        SecurityPersonaKind attackerPersona,
+        IReadOnlyList<EntityTableSchemaInfo> schemas,
+        string? bodyIdFieldName,
+        CancellationToken cancellationToken)
     {
         bool attackerNonRefusal2xx = outcome.Response is not null
             && (int)outcome.Response.StatusCode is >= 200 and < 300
             && !TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger);
 
-        bool hasVictimRowData = attackerNonRefusal2xx
-            && HasNonTrivialVictimRowFieldsInResponse(
-                outcome.ResponseBody,
-                ownerBaseline?.ResponseBody,
-                targetEntityId,
-                outcome.ResolvedRoute,
-                outcome.SentRequestBody);
+        bool ownerNonRefusal2xx = ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && ownerBaseline.StructuredErrorEnvelopeSummary is null;
 
-        OwnerPostReadEffectProfile? ownerPostReadEffects = ownerBaseline?.PostReadEffects;
-        if (ownerPostReadEffects is null && ownerBaseline is { ObservedSqlStatements.Count: > 0 })
+        Dictionary<string, HashSet<string>> attackerFields = attackerNonRefusal2xx && !string.IsNullOrWhiteSpace(outcome.ResponseBody)
+            ? ExtractNonGenericLeafJsonFields(outcome.ResponseBody)
+            : new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        Dictionary<string, HashSet<string>> ownerFields = ownerNonRefusal2xx && !string.IsNullOrWhiteSpace(ownerBaseline?.ResponseBody)
+            ? ExtractNonGenericLeafJsonFields(ownerBaseline.ResponseBody)
+            : new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        bool hasVictimRowData = false;
+        bool ownerHadData = false;
+
+        if (attackerFields.Count > 0 || ownerFields.Count > 0)
         {
-            bool ownerHadData = (int)ownerBaseline.StatusCode is >= 200 and < 300
-                && ownerBaseline.StructuredErrorEnvelopeSummary is null
-                && HasNonTrivialVictimRowFieldsInResponse(
-                    ownerBaseline.ResponseBody,
-                    ownerBody: null,
+            HashSet<string> positiveTargetTables = SqlStatementProofOracle.ResolvePositiveTargetTables(
+                allProbeStatements,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                seededTargetTables: null,
+                schemaInfos: schemas,
+                victimEntityId: targetEntityId);
+
+            // Aspect 1 Defect 2 (Primary): Read the victim's actual row through the app's EF Core model
+            // in the tool's own read-only scope (IgnoreQueryFilters + AsNoTracking) and require a non-ID
+            // column value from that row to appear in the response (constants & version numbers never match).
+            (bool efFound, HashSet<string> victimRowValues) = await TryReadVictimRowNonIdValuesFromEfAsync(
+                hostServices,
+                positiveTargetTables,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                targetEntityId,
+                cfg.TenantAId,
+                attackerTenantId,
+                cancellationToken).ConfigureAwait(false);
+
+            if (efFound)
+            {
+                hasVictimRowData = attackerNonRefusal2xx
+                    && ResponseFieldsContainAnyVictimRowValue(
+                        attackerFields,
+                        victimRowValues,
+                        targetEntityId,
+                        outcome.ResolvedRoute,
+                        outcome.SentRequestBody);
+                ownerHadData = ownerNonRefusal2xx
+                    && ResponseFieldsContainAnyVictimRowValue(
+                        ownerFields,
+                        victimRowValues,
+                        targetEntityId,
+                        ownerBaseline?.ResolvedRoute,
+                        ownerBaseline?.RequestBody);
+            }
+            else
+            {
+                // Aspect 1 Defect 2 (Fallback): When the victim row cannot be read via EF, ask the same
+                // endpoint for a random non-existent ID and subtract every value appearing there as a constant.
+                // If neither works, HasVictimRowDataInResponse stays false (degrades to NotEvaluated).
+                (bool missingProbeOk, HashSet<string> constantValues) = await TryProbeNonExistentEntityConstantsAsync(
+                    hostServices,
+                    client,
+                    authAdapter,
+                    profile,
+                    cfg,
+                    runState,
+                    endpoint,
+                    attackerPersona,
                     targetEntityId,
-                    ownerBaseline.ResolvedRoute,
-                    ownerBaseline.RequestBody);
+                    bodyIdFieldName,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (missingProbeOk)
+                {
+                    hasVictimRowData = attackerNonRefusal2xx
+                        && HasNonConstantOwnerMatchedField(
+                            attackerFields,
+                            ownerFields,
+                            constantValues,
+                            targetEntityId,
+                            outcome.ResolvedRoute,
+                            outcome.SentRequestBody);
+                    ownerHadData = ownerNonRefusal2xx
+                        && HasAnyNonConstantField(
+                            ownerFields,
+                            constantValues,
+                            targetEntityId,
+                            ownerBaseline?.ResolvedRoute,
+                            ownerBaseline?.RequestBody);
+                }
+                else
+                {
+                    // Neither EF row lookup nor non-existent-ID constant subtraction succeeded:
+                    // cannot prove attacker response contains victim row data.
+                    hasVictimRowData = false;
+                    // Still detect if owner returned non-trivial fields that are absent from attacker's response
+                    // so a refusal response cannot falsely match via post-read effects.
+                    ownerHadData = ownerNonRefusal2xx
+                        && HasNonTrivialOwnerOnlyField(
+                            ownerFields,
+                            attackerFields,
+                            targetEntityId,
+                            ownerBaseline?.ResolvedRoute,
+                            ownerBaseline?.RequestBody);
+                }
+            }
+        }
+
+        OwnerPostReadEffectProfile? ownerPostReadEffects = null;
+        if (ownerBaseline is { ObservedSqlStatements.Count: > 0 })
+        {
             ownerPostReadEffects = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
                 ownerBaseline.ObservedSqlStatements,
                 ownerBaseline.DownstreamCalls,
                 ownerHadData,
-                routeTemplate,
+                endpoint.Transport.RouteTemplate,
                 targetEntityId,
-                controllerTypeName,
+                endpoint.Transport.ControllerTypeName,
                 seededTargetTables: null,
                 schemaInfos: schemas);
         }
@@ -20904,30 +21118,469 @@ public sealed class StatefulCrudAttackRunner
             AttackerLocalSqlStatements: outcome.Scope?.ExecutedSqlStatements);
     }
 
-    private static bool HasNonTrivialVictimRowFieldsInResponse(
-        string? attackerBody,
-        string? ownerBody,
+    private async Task<(bool Found, HashSet<string> NonIdValues)> TryReadVictimRowNonIdValuesFromEfAsync(
+        IServiceProvider? hostServices,
+        HashSet<string> positiveTargetTables,
+        string? routeTemplate,
+        string? controllerTypeName,
+        string targetEntityId,
+        string? ownerTenantId,
+        string? attackerTenantId,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> values = new(StringComparer.OrdinalIgnoreCase);
+        if (hostServices is null || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return (false, values);
+        }
+
+        HashSet<string> routeTokens = SqlStatementProofOracle.ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
+        List<IServiceProvider> providers = [hostServices];
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (IServiceProvider peerProvider in meshHost.PeerServiceProviders.Values)
+            {
+                providers.Add(peerProvider);
+            }
+        }
+
+        foreach (IServiceProvider provider in providers)
+        {
+            try
+            {
+                using IServiceScope scope = provider.CreateScope();
+                IReadOnlyList<DbContext> contexts = ResolveScopedDbContextsResilient(scope.ServiceProvider, "Aspect1VictimRowLookup");
+                foreach (DbContext dbContext in contexts)
+                {
+                    foreach (Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType in dbContext.Model.GetEntityTypes())
+                    {
+                        Microsoft.EntityFrameworkCore.Metadata.IKey? pk = entityType.FindPrimaryKey();
+                        if (pk is null || pk.Properties.Count != 1)
+                        {
+                            continue;
+                        }
+
+                        string? rawTable = entityType.GetTableName();
+                        string bareTable = SqlStatementProofOracle.StripSchemaAndQuotes(rawTable);
+                        if (string.IsNullOrWhiteSpace(bareTable))
+                        {
+                            continue;
+                        }
+
+                        bool matchesTarget;
+                        if (positiveTargetTables.Count > 0)
+                        {
+                            matchesTarget = positiveTargetTables.Contains(bareTable);
+                        }
+                        else
+                        {
+                            string normTable = SqlStatementProofOracle.NormalizeResourceToken(SqlStatementProofOracle.StripLegacyTablePrefix(bareTable));
+                            string normClr = SqlStatementProofOracle.NormalizeResourceToken(entityType.ClrType.Name);
+                            matchesTarget = routeTokens.Count > 0
+                                && ((!string.IsNullOrWhiteSpace(normTable) && routeTokens.Contains(normTable))
+                                    || (!string.IsNullOrWhiteSpace(normClr) && routeTokens.Contains(normClr)));
+                        }
+
+                        if (!matchesTarget)
+                        {
+                            continue;
+                        }
+
+                        Microsoft.EntityFrameworkCore.Metadata.IProperty pkProp = pk.Properties[0];
+                        if (!TryConvertStringToKeyType(targetEntityId, pkProp.ClrType, out object? typedKey) || typedKey is null)
+                        {
+                            continue;
+                        }
+
+                        object? entity = await FindEntityRowIgnoringFiltersAsync(
+                            dbContext,
+                            entityType.ClrType,
+                            pkProp.Name,
+                            pkProp.ClrType,
+                            typedKey,
+                            cancellationToken).ConfigureAwait(false);
+                        if (entity is null)
+                        {
+                            continue;
+                        }
+
+                        foreach (Microsoft.EntityFrameworkCore.Metadata.IProperty prop in entityType.GetProperties())
+                        {
+                            if (prop.IsPrimaryKey()
+                                || SqlStatementSqlParser.IsTenantColumnName(prop.Name)
+                                || SqlStatementSqlParser.IsTenantColumnName(prop.GetColumnName()))
+                            {
+                                continue;
+                            }
+
+                            if (prop.ClrType == typeof(bool) || prop.ClrType == typeof(bool?))
+                            {
+                                continue;
+                            }
+
+                            object? rawVal = prop.PropertyInfo?.GetValue(entity);
+                            if (rawVal is null)
+                            {
+                                continue;
+                            }
+
+                            string? strVal = Convert.ToString(rawVal, CultureInfo.InvariantCulture)?.Trim();
+                            if (string.IsNullOrWhiteSpace(strVal)
+                                || strVal.Length < 3
+                                || TrivialGenericStatusValues.Contains(strVal)
+                                || string.Equals(strVal, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                                || (!string.IsNullOrWhiteSpace(ownerTenantId) && string.Equals(strVal, ownerTenantId, StringComparison.OrdinalIgnoreCase))
+                                || (!string.IsNullOrWhiteSpace(attackerTenantId) && string.Equals(strVal, attackerTenantId, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                continue;
+                            }
+
+                            values.Add(strVal);
+                        }
+
+                        return (true, values);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Victim row EF lookup failed for '{TargetId}': {Message}",
+                    targetEntityId,
+                    ex.Message);
+            }
+        }
+
+        return (false, values);
+    }
+
+    private static bool TryConvertStringToKeyType(string raw, Type keyType, out object? converted)
+    {
+        converted = null;
+        Type underlying = Nullable.GetUnderlyingType(keyType) ?? keyType;
+        if (underlying == typeof(string))
+        {
+            converted = raw;
+            return true;
+        }
+
+        if (underlying == typeof(Guid))
+        {
+            if (Guid.TryParse(raw, out Guid g))
+            {
+                converted = g;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(int))
+        {
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i))
+            {
+                converted = i;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(long))
+        {
+            if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+            {
+                converted = l;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(short))
+        {
+            if (short.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out short s))
+            {
+                converted = s;
+                return true;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    private static readonly MethodInfo? FindEntityRowGenericMethod =
+        typeof(StatefulCrudAttackRunner).GetMethod(
+            nameof(FindEntityRowIgnoringFiltersTypedAsync),
+            BindingFlags.Static | BindingFlags.NonPublic);
+
+    private static async Task<object?> FindEntityRowIgnoringFiltersAsync(
+        DbContext dbContext,
+        Type entityClrType,
+        string pkPropertyName,
+        Type pkClrType,
+        object typedKey,
+        CancellationToken cancellationToken)
+    {
+        if (FindEntityRowGenericMethod is null)
+        {
+            return null;
+        }
+
+        MethodInfo closed = FindEntityRowGenericMethod.MakeGenericMethod(entityClrType, pkClrType);
+        Task<object?>? task = closed.Invoke(null, [dbContext, pkPropertyName, typedKey, cancellationToken]) as Task<object?>;
+        return task is not null ? await task.ConfigureAwait(false) : null;
+    }
+
+    private static async Task<object?> FindEntityRowIgnoringFiltersTypedAsync<TEntity, TKey>(
+        DbContext dbContext,
+        string pkPropertyName,
+        TKey keyValue,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        System.Linq.Expressions.ParameterExpression param =
+            System.Linq.Expressions.Expression.Parameter(typeof(TEntity), "e");
+        System.Linq.Expressions.MethodCallExpression propExpr =
+            System.Linq.Expressions.Expression.Call(
+                typeof(EF),
+                nameof(EF.Property),
+                [typeof(TKey)],
+                param,
+                System.Linq.Expressions.Expression.Constant(pkPropertyName));
+        System.Linq.Expressions.BinaryExpression eqExpr =
+            System.Linq.Expressions.Expression.Equal(
+                propExpr,
+                System.Linq.Expressions.Expression.Constant(keyValue, typeof(TKey)));
+        System.Linq.Expressions.Expression<Func<TEntity, bool>> predicate =
+            System.Linq.Expressions.Expression.Lambda<Func<TEntity, bool>>(eqExpr, param);
+
+        return await dbContext
+            .Set<TEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .FirstOrDefaultAsync(predicate, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<(bool Succeeded, HashSet<string> ConstantValues)> TryProbeNonExistentEntityConstantsAsync(
+        IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        string targetEntityId,
+        string? bodyIdFieldName,
+        CancellationToken cancellationToken)
+    {
+        string cacheKey = $"{endpoint.EndpointId}|{persona}";
+        if (runState.CachedNonExistentIdProbeConstants.TryGetValue(cacheKey, out (bool Succeeded, HashSet<string> ConstantValues) cached))
+        {
+            return cached;
+        }
+
+        HashSet<string> constants = new(StringComparer.OrdinalIgnoreCase);
+        if (hostServices is null)
+        {
+            runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
+            return (false, constants);
+        }
+
+        string randomMissingId = Guid.TryParse(targetEntityId, out _)
+            ? Guid.NewGuid().ToString("D")
+            : long.TryParse(targetEntityId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
+                ? "999888777"
+                : $"msec-nonexistent-{Guid.NewGuid():N}"[..28];
+
+        try
+        {
+            Dictionary<string, JsonNode?>? bodyOverrides = !string.IsNullOrWhiteSpace(bodyIdFieldName)
+                ? new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase) { [bodyIdFieldName] = JsonValue.Create(randomMissingId) }
+                : null;
+
+            ProbeExecutionOutcome missingOutcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                persona,
+                authAdapter,
+                profile,
+                cfg,
+                runState,
+                targetEntityId: string.IsNullOrWhiteSpace(bodyIdFieldName) ? randomMissingId : null,
+                tenantRouteOverride: null,
+                parameterOverrides: null,
+                propertyOverrides: bodyOverrides,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false).ConfigureAwait(false);
+
+            using (missingOutcome.Response)
+            {
+                bool is2xx = missingOutcome.Response is not null
+                    && (int)missingOutcome.Response.StatusCode is >= 200 and < 300
+                    && !TryDetectStructuredErrorEnvelope(missingOutcome.ResponseBody, out _, _logger);
+                if (is2xx && !string.IsNullOrWhiteSpace(missingOutcome.ResponseBody))
+                {
+                    Dictionary<string, HashSet<string>> fields = ExtractNonGenericLeafJsonFields(missingOutcome.ResponseBody);
+                    foreach (HashSet<string> set in fields.Values)
+                    {
+                        foreach (string v in set)
+                        {
+                            constants.Add(v);
+                        }
+                    }
+
+                    runState.CachedNonExistentIdProbeConstants[cacheKey] = (true, constants);
+                    return (true, constants);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Non-existent ID constant probe failed for '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+        }
+
+        runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
+        return (false, constants);
+    }
+
+    private static bool ResponseFieldsContainAnyVictimRowValue(
+        Dictionary<string, HashSet<string>> responseFields,
+        HashSet<string> victimRowValues,
         string targetEntityId,
         string? requestRoute,
         string? requestBody)
     {
-        if (string.IsNullOrWhiteSpace(attackerBody))
+        if (responseFields.Count == 0 || victimRowValues.Count == 0)
         {
             return false;
         }
 
-        Dictionary<string, HashSet<string>> attackerFields = ExtractNonGenericLeafJsonFields(attackerBody);
-        if (attackerFields.Count == 0)
+        foreach (HashSet<string> vals in responseFields.Values)
+        {
+            foreach (string val in vals)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (victimRowValues.Contains(val))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNonConstantOwnerMatchedField(
+        Dictionary<string, HashSet<string>> attackerFields,
+        Dictionary<string, HashSet<string>> ownerFields,
+        HashSet<string> constantValues,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        if (attackerFields.Count == 0 || ownerFields.Count == 0)
         {
             return false;
         }
-
-        Dictionary<string, HashSet<string>>? ownerFields = !string.IsNullOrWhiteSpace(ownerBody)
-            ? ExtractNonGenericLeafJsonFields(ownerBody)
-            : null;
 
         foreach (KeyValuePair<string, HashSet<string>> kvp in attackerFields)
         {
+            if (!ownerFields.TryGetValue(kvp.Key, out HashSet<string>? ownerVals))
+            {
+                continue;
+            }
+
+            foreach (string val in kvp.Value)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                    || constantValues.Contains(val))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (ownerVals.Contains(val))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyNonConstantField(
+        Dictionary<string, HashSet<string>> fields,
+        HashSet<string> constantValues,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        foreach (HashSet<string> vals in fields.Values)
+        {
+            foreach (string val in vals)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                    || constantValues.Contains(val))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNonTrivialOwnerOnlyField(
+        Dictionary<string, HashSet<string>> ownerFields,
+        Dictionary<string, HashSet<string>> attackerFields,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        foreach (KeyValuePair<string, HashSet<string>> kvp in ownerFields)
+        {
+            attackerFields.TryGetValue(kvp.Key, out HashSet<string>? attackerVals);
             foreach (string val in kvp.Value)
             {
                 if (string.IsNullOrWhiteSpace(val)
@@ -20938,19 +21591,13 @@ public sealed class StatefulCrudAttackRunner
                     continue;
                 }
 
-                // Never treat values sent by the attacker in the request itself as leaked victim row data.
                 if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
                     || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }
 
-                if (ownerFields is null || ownerFields.Count == 0)
-                {
-                    return true;
-                }
-
-                if (ownerFields.TryGetValue(kvp.Key, out HashSet<string>? ownerVals) && ownerVals.Contains(val))
+                if (attackerVals is null || !attackerVals.Contains(val))
                 {
                     return true;
                 }
@@ -21186,7 +21833,7 @@ public sealed class StatefulCrudAttackRunner
                         normPath,
                         rec.InterceptedAtUtc,
                         IsVirtualized: !rec.WasBlocked,
-                        SequenceNumber: 0));
+                        SequenceNumber: rec.SequenceNumber));
                 }
             }
         }
@@ -21204,11 +21851,15 @@ public sealed class StatefulCrudAttackRunner
                 string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(peerCall.RequestUri);
                 if (!string.IsNullOrWhiteSpace(normPath))
                 {
+                    long[]? containedSeqs = peerCall.PeerSqlStatements is { Count: > 0 }
+                        ? [.. peerCall.PeerSqlStatements.Where(static s => s.SequenceNumber > 0).Select(static s => s.SequenceNumber)]
+                        : null;
                     points.Add(new DownstreamCallTracePoint(
                         normPath,
                         peerCall.TimestampUtc,
                         IsVirtualized: peerCall.IsVirtualized,
-                        SequenceNumber: 0));
+                        SequenceNumber: peerCall.SequenceNumber,
+                        ContainedStatementSequences: containedSeqs is { Length: > 0 } ? containedSeqs : null));
                 }
             }
         }

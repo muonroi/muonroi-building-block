@@ -1022,11 +1022,21 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ?? ExtractJwtClaimValue(step.AppliedAuthorizationHeader, "tid"))?.Trim();
         string? callerUserId = state.GetCachedOrExtractCallerUserId(step.AppliedAuthorizationHeader)?.Trim();
 
+        string? routeTemplate = null;
+        if (!string.IsNullOrWhiteSpace(step.EndpointId))
+        {
+            int spIdx = step.EndpointId.IndexOf(' ');
+            routeTemplate = spIdx >= 0 && spIdx + 1 < step.EndpointId.Length
+                ? step.EndpointId[(spIdx + 1)..].Trim()
+                : step.EndpointId.Trim();
+        }
+
         return SqlStatementProofOracle.EvaluateTenantScopeProof(
             step.LocalSqlStatements,
             step.PeerCalls,
             callerTenantId,
-            callerUserId);
+            callerUserId,
+            routeTemplate: routeTemplate);
     }
 
     private static Task<string> EvaluateTenantScopeProofAsync(

@@ -11,12 +11,14 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="NormalizedTargetPath">Normalized service/method or URI path (query stripped, lowercased).</param>
 /// <param name="TimestampUtc">UTC timestamp when the downstream call was intercepted or completed.</param>
 /// <param name="IsVirtualized">Whether this downstream call was served by a virtualized stub.</param>
-/// <param name="SequenceNumber">Optional monotonic sequence number shared with <see cref="SqlStatementEvidenceRecord.SequenceNumber"/>.</param>
+/// <param name="SequenceNumber">Monotonic sequence number captured when this downstream call started, shared with <see cref="SqlStatementEvidenceRecord.SequenceNumber"/>.</param>
+/// <param name="ContainedStatementSequences">Optional sequence numbers of SQL statements executed inside this peer call itself; a call can never count as a post-read effect of a statement executed inside it.</param>
 public sealed record DownstreamCallTracePoint(
     string NormalizedTargetPath,
     DateTimeOffset TimestampUtc,
     bool IsVirtualized,
-    long SequenceNumber = 0);
+    long SequenceNumber = 0,
+    IReadOnlyCollection<long>? ContainedStatementSequences = null);
 
 /// <summary>
 /// Normalized write signature (<c>TableName</c>, <c>Operation</c>) representing a post-read SQL write effect
@@ -408,17 +410,12 @@ public static class SqlStatementProofOracle
                 continue;
             }
 
-            // Condition 2c: Must NOT be filtered to attacker's tenant (cross-tenant) or owner (intra-tenant).
+            // Condition 2c: Must NOT be filtered to attacker's own tenant (cross-tenant) or owner (intra-tenant).
+            // A tenant filter naming the victim's tenant (e.g. TenantId = 'CTL' when attacker is 'TCTT') is NOT a safe filter;
+            // an unknown filter value is not proof either way.
             if (isCrossTenant)
             {
-                if (stmt.HasTenantPredicate)
-                {
-                    continue;
-                }
-
-                if (trimmedAttackerTenant is not null
-                    && !string.Equals(trimmedAttackerTenant, trimmedVictim, StringComparison.OrdinalIgnoreCase)
-                    && StatementWhereBindsValue(stmt, trimmedAttackerTenant))
+                if (StatementHasEffectiveTenantFilter(stmt, trimmedVictim, trimmedAttackerTenant))
                 {
                     continue;
                 }
@@ -534,42 +531,88 @@ public static class SqlStatementProofOracle
 
     /// <summary>
     /// Evaluates per-statement SQL tenant scoping for flow-matrix verification (<c>SqlTenantPredicate</c> / <c>SqlTenantInsert</c>),
-    /// inspecting individual statements instead of request-aggregated boolean flags.
+    /// inspecting individual attributed statements with zero table-name denylists and requiring the bound value
+    /// to match the caller's own tenant (an unknown value is not proof either way).
     /// </summary>
     public static string EvaluateTenantScopeProof(
         IReadOnlyList<SqlStatementEvidenceRecord>? localStatements,
         IReadOnlyList<MeshHttpCallRecord>? peerCalls,
         string? callerTenantId,
-        string? callerUserId)
+        string? callerUserId) =>
+        EvaluateTenantScopeProof(
+            localStatements,
+            peerCalls,
+            callerTenantId,
+            callerUserId,
+            routeTemplate: null,
+            controllerTypeName: null,
+            seededTargetTables: null,
+            schemaInfos: null);
+
+    /// <summary>
+    /// Evaluates per-statement SQL tenant scoping scoped to positively resolved target tables when route/schema
+    /// context is provided, with zero table-name denylists.
+    /// </summary>
+    public static string EvaluateTenantScopeProof(
+        IReadOnlyList<SqlStatementEvidenceRecord>? localStatements,
+        IReadOnlyList<MeshHttpCallRecord>? peerCalls,
+        string? callerTenantId,
+        string? callerUserId,
+        string? routeTemplate,
+        string? controllerTypeName = null,
+        IReadOnlyCollection<string>? seededTargetTables = null,
+        IReadOnlyCollection<EntityTableSchemaInfo>? schemaInfos = null)
     {
         string? trimmedTenant = string.IsNullOrWhiteSpace(callerTenantId) ? null : callerTenantId.Trim();
-        string? trimmedUser = string.IsNullOrWhiteSpace(callerUserId) ? null : callerUserId.Trim();
-        bool hasDistinctTenant = trimmedTenant is not null
-            && !string.Equals(trimmedTenant, trimmedUser, StringComparison.OrdinalIgnoreCase);
+        if (trimmedTenant is null)
+        {
+            // Unknown caller tenant value is not proof either way.
+            return "None";
+        }
 
-        IEnumerable<SqlStatementEvidenceRecord> allStatements = EnumerateNonPassiveStatements(localStatements, peerCalls);
+        string? trimmedUser = string.IsNullOrWhiteSpace(callerUserId) ? null : callerUserId.Trim();
+        bool hasDistinctTenant = !string.Equals(trimmedTenant, trimmedUser, StringComparison.OrdinalIgnoreCase);
+
+        List<SqlStatementEvidenceRecord> allStatements = [.. EnumerateAttributedStatements(localStatements, peerCalls)];
+        if (allStatements.Count == 0)
+        {
+            return "None";
+        }
+
+        HashSet<string>? positiveTargetTables = null;
+        if (!string.IsNullOrWhiteSpace(routeTemplate)
+            || !string.IsNullOrWhiteSpace(controllerTypeName)
+            || seededTargetTables is { Count: > 0 }
+            || schemaInfos is { Count: > 0 })
+        {
+            HashSet<string> resolved = ResolvePositiveTargetTables(
+                allStatements,
+                routeTemplate,
+                controllerTypeName,
+                seededTargetTables,
+                schemaInfos);
+            if (resolved.Count > 0)
+            {
+                positiveTargetTables = resolved;
+            }
+        }
 
         bool sawTenantInsert = false;
         foreach (SqlStatementEvidenceRecord stmt in allStatements)
         {
-            if (stmt.HasTenantPredicate)
+            if (positiveTargetTables is not null && !StatementTouchesTargetTable(stmt, positiveTargetTables))
+            {
+                continue;
+            }
+
+            if (StatementExplicitlyFiltersToTenant(stmt, trimmedTenant, hasDistinctTenant))
             {
                 return "SqlTenantPredicate";
             }
 
-            if (hasDistinctTenant && trimmedTenant is not null && StatementWhereBindsValue(stmt, trimmedTenant))
-            {
-                return "SqlTenantPredicate";
-            }
-
-            if (stmt.HasTenantInsert)
-            {
-                sawTenantInsert = true;
-            }
-            else if (hasDistinctTenant
-                && trimmedTenant is not null
-                && stmt.InsertParameterValues is { Count: > 0 }
-                && stmt.InsertParameterValues.Any(v => string.Equals(v, trimmedTenant, StringComparison.OrdinalIgnoreCase)))
+            if (stmt.InsertParameterValues is { Count: > 0 }
+                && (stmt.HasTenantInsert || hasDistinctTenant)
+                && stmt.InsertParameterValues.Any(v => string.Equals(v?.Trim(), trimmedTenant, StringComparison.OrdinalIgnoreCase)))
             {
                 sawTenantInsert = true;
             }
@@ -615,7 +658,8 @@ public static class SqlStatementProofOracle
         for (int i = 0; i < ownerStatements.Count; i++)
         {
             SqlStatementEvidenceRecord stmt = ownerStatements[i];
-            if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+            if (!stmt.IsProbeAttributed
+                || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
                 || stmt.IsScalarAggregateQuery)
             {
                 continue;
@@ -653,7 +697,8 @@ public static class SqlStatementProofOracle
             }
 
             SqlStatementEvidenceRecord candidate = ownerStatements[j];
-            if (!SqlStatementSqlParser.IsWriteOperation(candidate.Operation)
+            if (!candidate.IsProbeAttributed
+                || !SqlStatementSqlParser.IsWriteOperation(candidate.Operation)
                 || candidate.RowsAffected is null or <= 0)
             {
                 continue;
@@ -757,7 +802,8 @@ public static class SqlStatementProofOracle
             }
 
             SqlStatementEvidenceRecord candidate = allStatements[j];
-            if (!SqlStatementSqlParser.IsWriteOperation(candidate.Operation)
+            if (!candidate.IsProbeAttributed
+                || !SqlStatementSqlParser.IsWriteOperation(candidate.Operation)
                 || candidate.RowsAffected is null or <= 0)
             {
                 continue;
@@ -777,7 +823,8 @@ public static class SqlStatementProofOracle
         {
             foreach (SqlStatementEvidenceRecord localCandidate in continuation.AttackerLocalSqlStatements)
             {
-                if (!SqlStatementSqlParser.IsWriteOperation(localCandidate.Operation)
+                if (!localCandidate.IsProbeAttributed
+                    || !SqlStatementSqlParser.IsWriteOperation(localCandidate.Operation)
                     || localCandidate.RowsAffected is null or <= 0)
                 {
                     continue;
@@ -838,37 +885,112 @@ public static class SqlStatementProofOracle
             return candidate.SequenceNumber > readStmt.SequenceNumber;
         }
 
-        if (candidate.ObservedAtUtc != default && readStmt.ObservedAtUtc != default)
+        // No clock comparison for proof: only accept list order when both statements are from the same ordered list.
+        if (readIndex >= 0 && candidateIndex >= 0 && candidateIndex != int.MaxValue)
         {
-            if (candidate.ObservedAtUtc > readStmt.ObservedAtUtc)
-            {
-                return true;
-            }
-
-            if (candidate.ObservedAtUtc == readStmt.ObservedAtUtc && readIndex >= 0)
-            {
-                return candidateIndex > readIndex;
-            }
-
-            return false;
+            return candidateIndex > readIndex;
         }
 
-        return readIndex >= 0 && candidateIndex > readIndex;
+        return false;
     }
 
     private static bool IsStrictlyAfterStatement(DownstreamCallTracePoint call, SqlStatementEvidenceRecord stmt)
     {
+        // A peer call can never count as a post-read effect of an SQL statement executed inside that peer call itself.
+        if (stmt.SequenceNumber > 0
+            && call.ContainedStatementSequences is { Count: > 0 }
+            && call.ContainedStatementSequences.Contains(stmt.SequenceNumber))
+        {
+            return false;
+        }
+
         if (call.SequenceNumber > 0 && stmt.SequenceNumber > 0)
         {
             return call.SequenceNumber > stmt.SequenceNumber;
         }
 
-        if (call.TimestampUtc != default && stmt.ObservedAtUtc != default)
+        // No clock comparison for proof; an unknown order is never proof.
+        return false;
+    }
+
+    private static bool StatementHasEffectiveTenantFilter(
+        SqlStatementEvidenceRecord stmt,
+        string victimEntityId,
+        string? attackerTenantId)
+    {
+        // Explicit attacker tenant value bound anywhere in WHERE (distinct from victim ID) proves attacker-tenant filtering.
+        if (attackerTenantId is not null
+            && !string.Equals(attackerTenantId, victimEntityId, StringComparison.OrdinalIgnoreCase)
+            && StatementWhereBindsValue(stmt, attackerTenantId))
         {
-            return call.TimestampUtc >= stmt.ObservedAtUtc;
+            return true;
         }
 
-        return false;
+        bool sawAnyTenantTerm = false;
+        bool sawUnknownTenantTermValue = false;
+        if (stmt.WherePredicates is { Count: > 0 })
+        {
+            foreach (SqlWherePredicateTerm term in stmt.WherePredicates)
+            {
+                if (!SqlStatementSqlParser.IsTenantColumnName(term.ColumnName)
+                    || term.IsEmptyOrNull
+                    || string.Equals(term.Operator, "IS NULL", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                sawAnyTenantTerm = true;
+                if (string.IsNullOrWhiteSpace(term.Value) || attackerTenantId is null)
+                {
+                    sawUnknownTenantTermValue = true;
+                    continue;
+                }
+
+                if (string.Equals(term.Value.Trim(), attackerTenantId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                // Known non-matching tenant value (for example victim's tenant 'CTL' when attacker is 'TCTT')
+                // is NOT a safe filter to the attacker's own tenant.
+            }
+        }
+
+        if (sawAnyTenantTerm)
+        {
+            // Unknown value is not proof either way -> conservatively treat as non-proven (do not emit High).
+            return sawUnknownTenantTermValue;
+        }
+
+        // HasTenantPredicate without parsed WHERE term values => unknown value => not proof either way.
+        return stmt.HasTenantPredicate;
+    }
+
+    private static bool StatementExplicitlyFiltersToTenant(
+        SqlStatementEvidenceRecord stmt,
+        string expectedTenantId,
+        bool hasDistinctTenant)
+    {
+        if (stmt.WherePredicates is { Count: > 0 })
+        {
+            foreach (SqlWherePredicateTerm term in stmt.WherePredicates)
+            {
+                if (!SqlStatementSqlParser.IsTenantColumnName(term.ColumnName)
+                    || term.IsEmptyOrNull
+                    || string.Equals(term.Operator, "IS NULL", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(term.Value)
+                    && string.Equals(term.Value.Trim(), expectedTenantId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return hasDistinctTenant && StatementWhereBindsValue(stmt, expectedTenantId);
     }
 
     private static bool StatementHasEffectiveOwnerFilter(
@@ -1038,7 +1160,7 @@ public static class SqlStatementProofOracle
         return false;
     }
 
-    private static IEnumerable<SqlStatementEvidenceRecord> EnumerateNonPassiveStatements(
+    private static IEnumerable<SqlStatementEvidenceRecord> EnumerateAttributedStatements(
         IReadOnlyList<SqlStatementEvidenceRecord>? localStatements,
         IReadOnlyList<MeshHttpCallRecord>? peerCalls)
     {
@@ -1046,7 +1168,7 @@ public static class SqlStatementProofOracle
         {
             foreach (SqlStatementEvidenceRecord stmt in localStatements)
             {
-                if (stmt.IsProbeAttributed && !PassiveWriteTableClassifier.IsPassiveTable(stmt.TableName))
+                if (stmt.IsProbeAttributed)
                 {
                     yield return stmt;
                 }
@@ -1064,7 +1186,7 @@ public static class SqlStatementProofOracle
 
                 foreach (SqlStatementEvidenceRecord stmt in call.PeerSqlStatements)
                 {
-                    if (stmt.IsProbeAttributed && !PassiveWriteTableClassifier.IsPassiveTable(stmt.TableName))
+                    if (stmt.IsProbeAttributed)
                     {
                         yield return stmt;
                     }

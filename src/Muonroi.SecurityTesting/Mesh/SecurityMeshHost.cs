@@ -35,6 +35,7 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlWriteEvents">Optional chronologically ordered substantive SQL write events (with global monotonic sequence numbers, UTC ticks, table names, operations, updated columns, and referenced IDs) executed by the target peer service during this hop.</param>
 /// <param name="PeerSqlReadTables">Optional distinct ordered list of substantive table names read via SQL <c>SELECT</c> commands by the target peer service during this hop, or <see langword="null"/> when no substantive reads occurred.</param>
 /// <param name="PeerSqlStatements">Optional chronologically ordered per-statement SQL evidence records executed by the target peer service during this hop (Aspect 1 / S2).</param>
+/// <param name="SequenceNumber">Monotonic process-wide sequence number captured when this peer call started, strictly before any SQL executed inside the peer (Aspect 1).</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -60,7 +61,8 @@ public sealed record MeshHttpCallRecord(
     IReadOnlyList<string>? PeerSqlInsertReferencedIds = null,
     IReadOnlyList<PeerSqlWriteEventRecord>? PeerSqlWriteEvents = null,
     IReadOnlyList<string>? PeerSqlReadTables = null,
-    IReadOnlyList<SqlStatementEvidenceRecord>? PeerSqlStatements = null);
+    IReadOnlyList<SqlStatementEvidenceRecord>? PeerSqlStatements = null,
+    long SequenceNumber = 0);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -1005,6 +1007,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         }
 
         IReadOnlyList<ObservedSqlCommand> capturedPeerSql = [];
+        long callSequenceNumber = SqlStatementSqlParser.NextSequenceNumber();
         Stopwatch sw = Stopwatch.StartNew();
         try
         {
@@ -1058,7 +1061,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
-                PeerSqlStatements: peerSqlSummary.Statements);
+                PeerSqlStatements: peerSqlSummary.Statements,
+                SequenceNumber: callSequenceNumber);
 
             lock (_sync)
             {
@@ -1109,7 +1113,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlInsertReferencedIds: peerSqlSummary.InsertReferencedIds,
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
-                PeerSqlStatements: peerSqlSummary.Statements);
+                PeerSqlStatements: peerSqlSummary.Statements,
+                SequenceNumber: callSequenceNumber);
 
             lock (_sync)
             {

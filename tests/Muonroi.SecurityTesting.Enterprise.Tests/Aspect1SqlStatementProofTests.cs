@@ -1112,6 +1112,148 @@ public sealed class Aspect1SqlStatementProofTests
             stmts.Should().Contain(
                 s => s.Operation == "SELECT" && s.IsScalarAggregateQuery && s.RowsReturned == null,
                 "Npgsql EF Core AnyAsync scalar query must keep RowsReturned=null (unknown)");
+
+            // -----------------------------------------------------------------
+            // Defect 7 (PostgreSQL EF Core Batching — tested on BOTH local DbCommandTaintInterceptor AND peer ScopedEfSqlAuditListener):
+            //   (a) Two changed entities in one SaveChanges (committed) -> UPDATE with full PK gets RowsAffected=1 (HasProof=True).
+            //   (b) Same two changed entities in one SaveChanges followed by transaction RollbackAsync -> RowsAffected=0 (HasProof=False).
+            //   (c) Concurrency failure (DbUpdateConcurrencyException) swallowed by app -> RowsAffected=0 (HasProof=False).
+            //   (d) Raw two-statement batch via ExecuteSqlRawAsync -> CommandSource != SaveChanges -> RowsAffected=null (HasProof=False).
+            // -----------------------------------------------------------------
+            using ScopedEfSqlAuditListener peerListener = new();
+            int batchId1;
+            int batchId2;
+            await using (PgReportDb seed = new(options))
+            {
+                PgReportRow r1 = new() { TenantId = "CTL", Title = "Batch1" };
+                PgReportRow r2 = new() { TenantId = "CTL", Title = "Batch2" };
+                seed.Reports.AddRange(r1, r2);
+                await seed.SaveChangesAsync();
+                batchId1 = r1.Id;
+                batchId2 = r2.Id;
+            }
+
+            // (a) Two changed entities in ONE SaveChanges batch (committed) -> MUST prove target write!
+            using (SecurityProbeCaptureScope batchScope = captureCtx.BeginScope(endpoint, SecurityPersonaKind.CrossTenantAttacker))
+            {
+                List<ObservedSqlCommand> peerCmds;
+                using (peerListener.BeginCapture(out peerCmds))
+                {
+                    await using PgReportDb db = new(options);
+                    PgReportRow e1 = await db.Reports.SingleAsync(r => r.Id == batchId1);
+                    PgReportRow e2 = await db.Reports.SingleAsync(r => r.Id == batchId2);
+                    e1.Title = "Batch1-Updated";
+                    e2.Title = "Batch2-Updated";
+                    int saved = await db.SaveChangesAsync();
+                    saved.Should().Be(2);
+                }
+
+                ScopedSqlCommandSummary peerSummary = ScopedEfSqlAuditListener.SummarizeCommands(peerCmds);
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    batchScope.ExecutedSqlStatements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeTrue("local DbCommandTaintInterceptor must prove full-PK UPDATE in completed EF SaveChanges batch");
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    peerSummary.Statements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeTrue("peer ScopedEfSqlAuditListener must prove full-PK UPDATE in completed EF SaveChanges batch");
+            }
+
+            // (b) Two changed entities in one SaveChanges inside explicit transaction rolled back later -> MUST NOT prove!
+            using (SecurityProbeCaptureScope rollbackScope = captureCtx.BeginScope(endpoint, SecurityPersonaKind.CrossTenantAttacker))
+            {
+                List<ObservedSqlCommand> peerCmds;
+                using (peerListener.BeginCapture(out peerCmds))
+                {
+                    await using PgReportDb db = new(options);
+                    await using Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction tx = await db.Database.BeginTransactionAsync();
+                    PgReportRow e1 = await db.Reports.SingleAsync(r => r.Id == batchId1);
+                    PgReportRow e2 = await db.Reports.SingleAsync(r => r.Id == batchId2);
+                    e1.Title = "Batch1-RolledBack";
+                    e2.Title = "Batch2-RolledBack";
+                    int saved = await db.SaveChangesAsync();
+                    saved.Should().Be(2);
+                    await tx.RollbackAsync();
+                }
+
+                ScopedSqlCommandSummary peerSummary = ScopedEfSqlAuditListener.SummarizeCommands(peerCmds);
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    rollbackScope.ExecutedSqlStatements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("rolled-back EF SaveChanges batch must zero RowsAffected and never be proof (local)");
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    peerSummary.Statements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("rolled-back EF SaveChanges batch must zero RowsAffected and never be proof (peer)");
+            }
+
+            // (c) Concurrency failure (DbUpdateConcurrencyException) swallowed by app -> MUST NOT prove!
+            using (SecurityProbeCaptureScope concurrencyScope = captureCtx.BeginScope(endpoint, SecurityPersonaKind.CrossTenantAttacker))
+            {
+                List<ObservedSqlCommand> peerCmds;
+                using (peerListener.BeginCapture(out peerCmds))
+                {
+                    await using PgReportDb db = new(options);
+                    PgReportRow e1 = await db.Reports.SingleAsync(r => r.Id == batchId1);
+                    PgReportRow ghost = new() { Id = 999999, TenantId = "CTL", Title = "Ghost" };
+                    db.Reports.Attach(ghost);
+                    e1.Title = "Batch1-Concurrency";
+                    ghost.Title = "Ghost-Updated";
+                    bool caughtConcurrency = false;
+                    try
+                    {
+                        await db.SaveChangesAsync();
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        caughtConcurrency = true;
+                    }
+
+                    caughtConcurrency.Should().BeTrue("EF Core must throw DbUpdateConcurrencyException for missing batched entity");
+                }
+
+                ScopedSqlCommandSummary peerSummary = ScopedEfSqlAuditListener.SummarizeCommands(peerCmds);
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    concurrencyScope.ExecutedSqlStatements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("swallowed DbUpdateConcurrencyException must never count as write proof (local)");
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    peerSummary.Statements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("swallowed DbUpdateConcurrencyException must never count as write proof (peer)");
+            }
+
+            // (d) Raw two-statement batch via ExecuteSqlRawAsync -> CommandSource != SaveChanges -> MUST NOT prove!
+            using (SecurityProbeCaptureScope rawBatchScope = captureCtx.BeginScope(endpoint, SecurityPersonaKind.CrossTenantAttacker))
+            {
+                List<ObservedSqlCommand> peerCmds;
+                using (peerListener.BeginCapture(out peerCmds))
+                {
+                    await using PgReportDb db = new(options);
+                    _ = await db.Database.ExecuteSqlRawAsync(
+                        "UPDATE \"Reports\" SET \"Title\" = 'Raw1' WHERE \"Id\" = {0}; UPDATE \"Reports\" SET \"Title\" = 'Raw2' WHERE \"Id\" = {1};",
+                        batchId1,
+                        batchId2);
+                }
+
+                ScopedSqlCommandSummary peerSummary = ScopedEfSqlAuditListener.SummarizeCommands(peerCmds);
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    rawBatchScope.ExecutedSqlStatements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("raw multi-statement ExecuteSqlRaw batch has CommandSource != SaveChanges and unknown per-statement count (local)");
+                SqlStatementProofOracle.EvaluateTargetWriteProof(
+                    peerSummary.Statements,
+                    "/api/v1/reports/{id}",
+                    victimEntityId: batchId1.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .HasProof.Should().BeFalse("raw multi-statement ExecuteSqlRaw batch has CommandSource != SaveChanges and unknown per-statement count (peer)");
+            }
         }
         finally
         {
@@ -1251,6 +1393,426 @@ public sealed class Aspect1SqlStatementProofTests
             }
         }
     }
+
+    // =========================================================================
+    // Wave 40 Review Regression Tests (Defects 1–6)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("CrossTenantRoute", "CALL_ENDS_AFTER_READ_SAFE", false)]
+    [InlineData("IntraTenantRoute", "CALL_ENDS_AFTER_READ_SAFE", false)]
+    [InlineData("CrossTenantBodyId", "CALL_ENDS_AFTER_READ_SAFE", false)]
+    [InlineData("CrossTenantRoute", "SAME_TICK_LEAK", true)]
+    [InlineData("IntraTenantRoute", "SAME_TICK_LEAK", true)]
+    [InlineData("CrossTenantBodyId", "SAME_TICK_LEAK", true)]
+    public async Task Aspect1_Defect1_PeerCallCannotCountAsOwnPostReadEffect_AndOrderUsesMonotonicSequenceNeverClock(
+        string branch,
+        string peerMode,
+        bool expectHighMsec103)
+    {
+        const string victimId = "eeeeeeee-1111-4111-8111-111111111101";
+        string dbf = Path.Combine(Path.GetTempPath(), $"a1-d1-{Guid.NewGuid():N}.db");
+        try
+        {
+            DbContextOptions<PeerDb> dbo = new DbContextOptionsBuilder<PeerDb>()
+                .UseSqlite($"Data Source={dbf};Pooling=False")
+                .Options;
+            await using (PeerDb init = new(dbo))
+            {
+                await init.Database.EnsureCreatedAsync();
+                init.Accounts.Add(new AccountRow { Id = Guid.Parse(victimId), TenantId = "CTL", OwnerId = "u-ctl" });
+                await init.SaveChangesAsync();
+            }
+
+            using ScopedEfSqlAuditListener listener = new();
+            IConfiguration cfg = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["Mailer:BaseUrl"] = "http://127.0.0.1:18000" })
+                .Build();
+            (StatefulCrudAttackRunner runner, _, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
+            using HttpClient virtualMailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
+            using SecurityMeshHost meshHost = new();
+
+            bool isBodyIdBranch = branch == "CrossTenantBodyId";
+            bool isIntraBranch = branch == "IntraTenantRoute";
+            string routeTemplate = isBodyIdBranch ? "/api/v1/account/renew-password" : "/api/v1/accounts/{id}";
+            string httpMethod = isBodyIdBranch ? "POST" : "PUT";
+            string seederKey = isBodyIdBranch ? "/api/v1/account" : "/api/v1/accounts";
+
+            await using ServiceProvider sp = new ServiceCollection()
+                .AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder(seederKey, victimId))
+                .AddSingleton(meshHost)
+                .BuildServiceProvider();
+
+            StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+            {
+                if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? claim))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                string correlationId = req.Headers.TryGetValues("X-Correlation-Id", out IEnumerable<string>? corr)
+                    ? corr.First()
+                    : string.Empty;
+
+                if (peerMode == "CALL_ENDS_AFTER_READ_SAFE")
+                {
+                    using HttpResponseMessage preCall = await virtualMailer.PostAsync(
+                        "/notify/send-email",
+                        new StringContent("{}", Encoding.UTF8, "application/json"),
+                        ct);
+                }
+
+                if (!string.IsNullOrWhiteSpace(correlationId))
+                {
+                    string who = req.Headers.TryGetValues("X-Dev-User-Id", out IEnumerable<string>? u) ? u.First() : string.Empty;
+                    string t = claim.First();
+                    Guid vid = Guid.Parse(victimId);
+                    List<ObservedSqlCommand> cmds;
+                    using (listener.BeginCapture(out cmds))
+                    {
+                        await using PeerDb p = new(dbo);
+                        _ = await p.Accounts.FirstOrDefaultAsync(x => x.Id == vid, ct);
+                    }
+
+                    ScopedSqlCommandSummary q = ScopedEfSqlAuditListener.SummarizeCommands(cmds);
+                    DateTimeOffset ts = peerMode == "SAME_TICK_LEAK"
+                        ? q.Statements![0].ObservedAtUtc.AddMilliseconds(t == "TCTT" || who == "u-tctt" ? -1 : 0)
+                        : DateTimeOffset.UtcNow.AddMilliseconds(5);
+                    RecordMeshCall(meshHost, new MeshHttpCallRecord(
+                        SourceService: "auth-agg",
+                        TargetService: "auth-service",
+                        Method: "POST",
+                        RequestUri: "http://auth-service.internal/TCIS.ePort.Authenticate.Services.v1.Auth/RenewPassword",
+                        HadAuthorizationHeader: true,
+                        TenantHeaderValue: t,
+                        StatusCode: 200,
+                        GrpcStatus: "0",
+                        TimestampUtc: ts,
+                        CorrelationId: correlationId,
+                        IsVirtualized: false,
+                        PeerSqlReadCount: q.ReadCount,
+                        PeerSqlWriteCount: q.WriteCount,
+                        PeerSqlReferencedIds: q.ReferencedIds,
+                        PeerSqlReadTables: q.ReadTables,
+                        PeerSqlStatements: q.Statements));
+                }
+
+                if (peerMode == "CALL_ENDS_AFTER_READ_SAFE")
+                {
+                    bool isOwner = claim.First() == "CTL"
+                        && req.Headers.TryGetValues("X-Dev-User-Id", out IEnumerable<string>? me)
+                        && me.First() == "u-ctl";
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            $"{{\"isSuccess\":true,\"data\":{(isOwner ? "true" : "false")}}}",
+                            Encoding.UTF8,
+                            "application/json")
+                    };
+                }
+
+                using HttpResponseMessage mailResp = await virtualMailer.PostAsync(
+                    "/notify/send-email",
+                    new StringContent("{\"sent\":true}", Encoding.UTF8, "application/json"),
+                    ct);
+                _ = await mailResp.Content.ReadAsStringAsync(ct);
+
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"isSuccess\":true,\"data\":true}", Encoding.UTF8, "application/json")
+                };
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            if (isBodyIdBranch)
+            {
+                host.Properties[SecurityOwnerBaselineTelemetry.DisposableTargetEntityIdsPropertyKey] =
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["userId"] = victimId };
+            }
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "Aspect1Defect1PeerOrderApp",
+                Endpoints =
+                [
+                    new MApiSecurityEndpointNode
+                    {
+                        EndpointId = $"{httpMethod} {routeTemplate}",
+                        Transport = new MApiTransportMetadata
+                        {
+                            HttpMethod = httpMethod,
+                            RouteTemplate = routeTemplate,
+                            RequestBodyTypeName = isBodyIdBranch ? typeof(RenewPasswordBodyDto).AssemblyQualifiedName : null
+                        },
+                        EndpointAuth = new MEndpointAuthMetadata
+                        {
+                            HasAuthorizeAttribute = true,
+                            RequiresTenantIsolation = true,
+                            IsOwnerScoped = isIntraBranch
+                        }
+                    }
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
+            bool hasHigh = summary.Findings.Any(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                    && f.Severity >= MSecuritySeverity.High
+                    && (!isIntraBranch || f.Message.Contains("Intra-Tenant", StringComparison.OrdinalIgnoreCase)));
+            hasHigh.Should().Be(expectHighMsec103, $"branch={branch}, peerMode={peerMode}");
+        }
+        finally
+        {
+            if (File.Exists(dbf))
+            {
+                File.Delete(dbf);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("NO_CHECK_LEAK", true, true)]
+    [InlineData("VICTIM_TENANT_FILTER_LEAK", true, true)]
+    [InlineData("LOAD_CHECK_BARE_SAFE", true, false)]
+    [InlineData("LOAD_CHECK_CONSTANT_FIELD_SAFE", true, false)]
+    [InlineData("LOAD_CHECK_VERSION_NUMBER_SAFE", true, false)]
+    [InlineData("LOAD_CHECK_STUB_FIELD_SAFE", true, false)]
+    [InlineData("LOAD_CHECK_AUDIT_SAFE", true, false)]
+    [InlineData("LOAD_CHECK_CONSTANT_FIELD_SAFE", false, false)]
+    [InlineData("NO_CHECK_LEAK", false, true)]
+    public async Task Aspect1_Defects2And6_VictimRowProofRejectsConstantsAndCatchesVictimTenantFilter(
+        string mode,
+        bool registerEfDbInDi,
+        bool expectHighMsec103)
+    {
+        const string victimId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        await using SqliteConnection conn = new("Data Source=:memory:;Pooling=False");
+        await conn.OpenAsync();
+        DbContextOptions<InvoiceRowDb> plain = new DbContextOptionsBuilder<InvoiceRowDb>().UseSqlite(conn).Options;
+        await using (InvoiceRowDb init = new(plain))
+        {
+            await init.Database.EnsureCreatedAsync();
+            init.Invoices.Add(new InvoiceRow { Id = Guid.Parse(victimId), TenantId = "CTL", Customer = "Alice Nguyen" });
+            await init.SaveChangesAsync();
+        }
+
+        IConfiguration cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Mailer:BaseUrl"] = "http://127.0.0.1:18000" })
+            .Build();
+        (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor db, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
+        using HttpClient mailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
+        DbContextOptions<InvoiceRowDb> watched = new DbContextOptionsBuilder<InvoiceRowDb>().UseSqlite(conn).AddInterceptors(db).Options;
+
+        ServiceCollection sc = new();
+        sc.AddSingleton<ISecurityDataSeeder>(new StaticEntitySeeder("/api/v1/invoices", victimId));
+        if (registerEfDbInDi)
+        {
+            sc.AddScoped(_ => new InvoiceRowDb(plain));
+        }
+
+        await using ServiceProvider sp = sc.BuildServiceProvider();
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? ownVals))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string own = ownVals.First();
+            string routeSeg = (req.RequestUri?.AbsolutePath ?? string.Empty).Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? string.Empty;
+            Guid id = Guid.TryParse(routeSeg, out Guid parsed) ? parsed : Guid.Empty;
+            await using InvoiceRowDb ctx = new(watched);
+            InvoiceRow? row = mode == "VICTIM_TENANT_FILTER_LEAK"
+                ? await ctx.Invoices.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == "CTL", ct)
+                : await ctx.Invoices.FirstOrDefaultAsync(x => x.Id == id, ct);
+
+            bool allowed = row is not null && (mode.EndsWith("_LEAK", StringComparison.Ordinal) || row.TenantId == own);
+            if (!allowed && mode == "LOAD_CHECK_AUDIT_SAFE")
+            {
+                ctx.MailLogs.Add(new MailLogRow { Text = "refused" });
+                await ctx.SaveChangesAsync(ct);
+            }
+
+            using HttpResponseMessage m = await mailer.PostAsync("/notify/send", new StringContent("{\"x\":1}", Encoding.UTF8, "application/json"), ct);
+            string stub = await m.Content.ReadAsStringAsync(ct);
+            string extra = mode switch
+            {
+                "LOAD_CHECK_CONSTANT_FIELD_SAFE" => ",\"provider\":\"smtp-gateway-01\"",
+                "LOAD_CHECK_VERSION_NUMBER_SAFE" => ",\"schemaRevision\":20260",
+                "LOAD_CHECK_STUB_FIELD_SAFE" => $",\"mailer\":{(string.IsNullOrWhiteSpace(stub) ? "null" : stub)}",
+                _ => string.Empty
+            };
+            string customer = allowed && row is not null ? $"\"{row.Customer}\"" : "null";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"{{\"customer\":{customer}{extra}}}", Encoding.UTF8, "application/json")
+            };
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Aspect1Defects2And6App",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/invoices/{id}",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/invoices/{id}" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
+        bool hasHigh = summary.Findings.Any(f => f.RuleId == MSecurityRuleIds.MSEC103 && f.Severity >= MSecuritySeverity.High);
+        hasHigh.Should().Be(expectHighMsec103, $"mode={mode}, registerEfDbInDi={registerEfDbInDi}");
+    }
+
+    [Theory]
+    [InlineData("ECHO_REQUESTED_SITE", false, false)]
+    [InlineData("ECHO_REQUESTED_SITE", true, false)]
+    [InlineData("TENANT_B_DATA_LEAK", false, true)]
+    [InlineData("TENANT_B_DATA_LEAK", true, true)]
+    public async Task Aspect1_Defect3_Msec101_HeaderEchoOnlyIsNotEvaluatedWhileTenantBDataLeakStaysCritical(
+        string mode,
+        bool stub,
+        bool expectCritical)
+    {
+        await using SqliteConnection a = new("Data Source=:memory:;Pooling=False");
+        await a.OpenAsync();
+        await using (SqliteCommand initCmd = a.CreateCommand())
+        {
+            initCmd.CommandText = "CREATE TABLE Orders (Id INTEGER PRIMARY KEY AUTOINCREMENT, OrderNo TEXT NOT NULL, Status TEXT NOT NULL);";
+            await initCmd.ExecuteNonQueryAsync();
+        }
+
+        IConfiguration cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Mailer:BaseUrl"] = "http://127.0.0.1:18000" })
+            .Build();
+        (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor db, SsrfHttpSpyStore store) = CreateRunner(CreateDefaultOptions(), cfg);
+        using HttpClient mailer = new(new SsrfHttpSpyHandler(store)) { BaseAddress = new Uri("http://127.0.0.1:18000") };
+        await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
+
+        StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
+        {
+            if (!req.Headers.TryGetValues("X-Dev-Tenant-Id", out IEnumerable<string>? ownVals))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            string own = ownVals.First();
+            string site = req.Headers.TryGetValues("X-Site-Code", out IEnumerable<string>? s) ? s.First() : own;
+            await using (OrderRowDb ctx = new(new DbContextOptionsBuilder<OrderRowDb>().UseSqlite(a).AddInterceptors(db).Options))
+            {
+                ctx.Orders.Add(new OrderRow { OrderNo = "SO-1", Status = "New" });
+                await ctx.SaveChangesAsync(ct);
+            }
+
+            if (stub)
+            {
+                using HttpResponseMessage m = await mailer.PostAsync("/notify/send", new StringContent("{\"x\":1}", Encoding.UTF8, "application/json"), ct);
+            }
+
+            string json = mode switch
+            {
+                "ECHO_REQUESTED_SITE" => $"{{\"orderNo\":\"SO-1\",\"tenantId\":\"{own}\",\"warning\":\"header site {site} ignored\"}}",
+                _ => $"{{\"orderNo\":\"SO-1\",\"tenantId\":\"{site}\",\"creditLimit\":{(site == "TCTT" ? 900 : 100)}}}"
+            };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            };
+        }))
+        { BaseAddress = new Uri("http://localhost") });
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Aspect1Defect3App",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "POST /api/v1/orders",
+                    Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/v1/orders" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                }
+            ]
+        };
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph);
+        bool critical = summary.Findings.Any(f => f.RuleId == MSecurityRuleIds.MSEC101 && f.Severity == MSecuritySeverity.Critical);
+        critical.Should().Be(expectCritical, $"mode={mode}, stub={stub}");
+        if (!expectCritical)
+        {
+            (summary.OracleVerifications ?? []).Should().Contain(
+                v => v.RuleId == MSecurityRuleIds.MSEC101
+                    && v.Persona == nameof(SecurityPersonaKind.TenantHeaderClaimMismatch)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Aspect1_Defect4_UnattributedBackgroundWriteIsNeverPostReadEffect(bool attributed, bool expected)
+    {
+        const string victimId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+        SqlStatementEvidenceRecord read = new(
+            "SELECT", "Invoices", ["Invoices"], [new SqlWherePredicateTerm("Id", "=", victimId)], [victimId],
+            false, false, false, 1, null, DateTimeOffset.UtcNow, 10, IsProbeAttributed: true);
+        SqlStatementEvidenceRecord write = new(
+            "INSERT", "Heartbeats", ["Heartbeats"], [], [],
+            false, false, false, null, 1, DateTimeOffset.UtcNow, 11, IsProbeAttributed: attributed);
+        OwnerPostReadEffectProfile owner = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
+            [read, write], null, false, "/api/v1/invoices/{id}", victimId);
+        bool proof = SqlStatementProofOracle.EvaluateTargetReadProof(
+            [read, write],
+            "/api/v1/invoices/{id}",
+            victimId,
+            true,
+            new PostReadContinuationContext(true, false, null, owner)).HasProof;
+        proof.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("Invoices")]
+    [InlineData("AuditPlans")]
+    [InlineData("InboxItems")]
+    public void Aspect1_Defects5And6_TenantScopeProofUsesNoTableNameDenylistAndRequiresMatchingTenantValue(string table)
+    {
+        SqlStatementEvidenceRecord matchingRead = new(
+            "SELECT", table, [table], [new SqlWherePredicateTerm("TenantId", "=", "CTL")], ["CTL"],
+            true, false, false, 1, null, DateTimeOffset.UtcNow, 10, IsProbeAttributed: true);
+        SqlStatementProofOracle.EvaluateTenantScopeProof([matchingRead], null, "CTL", "u-ctl")
+            .Should().Be("SqlTenantPredicate");
+
+        // Unknown value or mismatched victim tenant must NOT prove caller tenant scope.
+        SqlStatementEvidenceRecord wrongTenantRead = matchingRead with
+        {
+            WherePredicates = [new SqlWherePredicateTerm("TenantId", "=", "TCTT")],
+            ReferencedIds = ["TCTT"]
+        };
+        SqlStatementProofOracle.EvaluateTenantScopeProof([wrongTenantRead], null, "CTL", "u-ctl")
+            .Should().Be("None");
+
+        SqlStatementEvidenceRecord unknownValueRead = matchingRead with
+        {
+            WherePredicates = [new SqlWherePredicateTerm("TenantId", "=", null)],
+            ReferencedIds = []
+        };
+        SqlStatementProofOracle.EvaluateTenantScopeProof([unknownValueRead], null, "CTL", "u-ctl")
+            .Should().Be("None");
+    }
+
+    private sealed class InvoiceRowDb(DbContextOptions<InvoiceRowDb> options) : DbContext(options)
+    {
+        public DbSet<InvoiceRow> Invoices => Set<InvoiceRow>();
+        public DbSet<MailLogRow> MailLogs => Set<MailLogRow>();
+    }
+
+    private sealed class InvoiceRow { public Guid Id { get; set; } public string TenantId { get; set; } = string.Empty; public string Customer { get; set; } = string.Empty; }
+    private sealed class MailLogRow { public int Id { get; set; } public string Text { get; set; } = string.Empty; }
 
     private sealed class PeerDb(DbContextOptions<PeerDb> options) : DbContext(options)
     {

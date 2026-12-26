@@ -292,10 +292,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         List<Muonroi.SecurityTesting.Simulation.SqlStatementEvidenceRecord> slice = new(all.Count - statementsBefore);
         for (int i = statementsBefore; i < all.Count; i++)
         {
-            if (!Muonroi.SecurityTesting.Simulation.PassiveWriteTableClassifier.IsPassiveTable(all[i].TableName))
-            {
-                slice.Add(all[i]);
-            }
+            slice.Add(all[i]);
         }
 
         if (slice.Count == 0)

@@ -149,11 +149,11 @@ internal static class SqlStatementSqlParser
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ColEqualsValRegex = new(
-        @"(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?<col>[A-Za-z_][A-Za-z0-9_]*)[""`\[\]]?\s*=\s*(?<val>[@:$?][A-Za-z0-9_]+|'[^']*'|-?\d+|NULL|TRUE|FALSE)\b",
+        @"(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?<col>[A-Za-z_][A-Za-z0-9_]*)[""`\[\]]?\s*=\s*(?<val>[@:$?][A-Za-z0-9_]+\b|N?'[^']*'|-?\d+\b|(?:NULL|TRUE|FALSE)\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValEqualsColRegex = new(
-        @"(?<val>[@:$?][A-Za-z0-9_]+|'[^']*'|-?\d+)\s*=\s*(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?<col>[A-Za-z_][A-Za-z0-9_]*)[""`\[\]]?",
+        @"(?<val>[@:$?][A-Za-z0-9_]+\b|N?'[^']*'|-?\d+\b)\s*=\s*(?:[""`\[\]]?[A-Za-z0-9_]+[""`\[\]]?\.)?[""`\[\]]?(?<col>[A-Za-z_][A-Za-z0-9_]*)[""`\[\]]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ColIsNullRegex = new(
@@ -183,6 +183,9 @@ internal static class SqlStatementSqlParser
     private static long s_globalStatementSequence;
 
     internal static long NextSequenceNumber() => Interlocked.Increment(ref s_globalStatementSequence);
+
+    internal static bool IsTenantColumnName(string? columnName) =>
+        !string.IsNullOrWhiteSpace(columnName) && TenantColumnNames.Contains(columnName.Trim());
 
     internal sealed record ParsedBatchStatement(
         string StatementSql,
@@ -369,6 +372,103 @@ internal static class SqlStatementSqlParser
         return dotIdx >= 0 && dotIdx + 1 < cleaned.Length
             ? cleaned[(dotIdx + 1)..].Trim()
             : cleaned.Trim();
+    }
+
+    /// <summary>
+    /// Verifies whether an <c>UPDATE</c> or <c>DELETE</c> statement's <c>WHERE</c> clause binds
+    /// equality predicates for every primary key column of its entity table in <paramref name="dbContext"/>.
+    /// Used strictly for completed EF Core <c>CommandSource.SaveChanges</c> batches where EF Core enforces
+    /// single-row concurrency checks (Aspect 1 Defect 7).
+    /// </summary>
+    internal static bool StatementWhereHoldsFullPrimaryKey(
+        SqlStatementEvidenceRecord? stmt,
+        DbContext? dbContext)
+    {
+        if (stmt is null || dbContext is null)
+        {
+            return false;
+        }
+
+        bool isUpdateOrDelete =
+            string.Equals(stmt.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(stmt.Operation, "DELETE", StringComparison.OrdinalIgnoreCase);
+        if (!isUpdateOrDelete || stmt.WherePredicates is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        string bareTable = SqlStatementProofOracle.StripSchemaAndQuotes(stmt.TableName);
+        if (string.IsNullOrWhiteSpace(bareTable))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+            {
+                string? rawTable = entityType.GetTableName();
+                if (string.IsNullOrWhiteSpace(rawTable))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(
+                        SqlStatementProofOracle.StripSchemaAndQuotes(rawTable),
+                        bareTable,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                IKey? pk = entityType.FindPrimaryKey();
+                if (pk is null || pk.Properties.Count == 0)
+                {
+                    continue;
+                }
+
+                StoreObjectIdentifier storeObj = StoreObjectIdentifier.Table(rawTable, entityType.GetSchema());
+                bool allPkColsBound = true;
+                foreach (IProperty pkProp in pk.Properties)
+                {
+                    string? colName = pkProp.GetColumnName(storeObj) ?? pkProp.GetColumnName();
+                    bool found = false;
+                    foreach (SqlWherePredicateTerm term in stmt.WherePredicates)
+                    {
+                        if (!string.Equals(term.Operator, "=", StringComparison.Ordinal) || term.IsEmptyOrNull)
+                        {
+                            continue;
+                        }
+
+                        if ((!string.IsNullOrWhiteSpace(colName)
+                                && string.Equals(term.ColumnName, colName, StringComparison.OrdinalIgnoreCase))
+                            || string.Equals(term.ColumnName, pkProp.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    if (!found)
+                    {
+                        allPkColsBound = false;
+                        break;
+                    }
+                }
+
+                if (allPkColsBound)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // Model inspection unavailable -> never infer primary key coverage.
+            return false;
+        }
+
+        return false;
     }
 
     internal static IReadOnlyList<EntityTableSchemaInfo> ExtractSchemaInfoFromDbContexts(
@@ -696,6 +796,12 @@ internal static class SqlStatementSqlParser
         if (string.Equals(trimmed, "NULL", StringComparison.OrdinalIgnoreCase))
         {
             return (null, true);
+        }
+
+        if (trimmed.Length >= 3 && (trimmed[0] == 'N' || trimmed[0] == 'n') && trimmed[1] == '\'' && trimmed[^1] == '\'')
+        {
+            string inner = trimmed[2..^1];
+            return (inner, string.IsNullOrWhiteSpace(inner));
         }
 
         if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
