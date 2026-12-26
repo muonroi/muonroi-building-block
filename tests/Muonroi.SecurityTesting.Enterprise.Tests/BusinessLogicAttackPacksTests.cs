@@ -29,6 +29,7 @@ public sealed class BusinessLogicAttackPacksTests
     public async Task ConcurrencyRaceConditionPack_VulnerableVoucherRedeem_DetectsCriticalMSEC201_AndExportsInEvidencePack()
     {
         ConcurrentDictionary<string, bool> redeemedVouchers = new(StringComparer.OrdinalIgnoreCase);
+        ConcurrentDictionary<string, VoucherRaceWindow> raceWindows = new(StringComparer.OrdinalIgnoreCase);
         string evidenceDir = Path.Combine(Path.GetTempPath(), $"muonroi-msec201-{Guid.NewGuid():N}");
 
         try
@@ -42,7 +43,8 @@ public sealed class BusinessLogicAttackPacksTests
                 },
                 mapEndpoints: app =>
                 {
-                    // Vulnerable TOCTOU check-then-act with a 15ms async race window before marking redeemed.
+                    // Vulnerable TOCTOU check-then-act: deterministic race window where the first request
+                    // that passes the check waits until a second request passes it too (bounded timeout).
                     app.MapPost("/api/vouchers/redeem", async (HttpContext http, RedeemVoucherRequest req) =>
                     {
                         IResult? authFailure = EnforceAuthenticatedTenant(http);
@@ -56,7 +58,16 @@ public sealed class BusinessLogicAttackPacksTests
                             return Results.Conflict(new { error = "Already redeemed" });
                         }
 
-                        await Task.Delay(15);
+                        VoucherRaceWindow window = raceWindows.GetOrAdd(req.VoucherCode, static _ => new VoucherRaceWindow());
+                        if (Interlocked.Increment(ref window.EnteredCount) >= 2)
+                        {
+                            window.TwoEntered.TrySetResult();
+                        }
+                        else
+                        {
+                            await Task.WhenAny(window.TwoEntered.Task, Task.Delay(TimeSpan.FromSeconds(3)));
+                        }
+
                         redeemedVouchers[req.VoucherCode] = true;
                         return Results.Ok(new { redeemed = true, code = req.VoucherCode });
                     });
@@ -433,6 +444,12 @@ public sealed class BusinessLogicAttackPacksTests
     private sealed class VoucherRedemptionSlot
     {
         public int RedeemedFlag;
+    }
+
+    private sealed class VoucherRaceWindow
+    {
+        public int EnteredCount;
+        public TaskCompletionSource TwoEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class FixedOrderSeeder : ISecurityDataSeeder

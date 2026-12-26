@@ -470,7 +470,8 @@ public sealed class Wave35bChatbotZ1ToZ3Tests
     public async Task V4_C6Race_TrueConcurrencyCrashWhenSoloSucceeds_StillEmitsHighMsec303()
     {
         int nextId = 400;
-        int activeInFlightOnTarget = 0;
+        System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, TaskCompletionSource Gate)> orderGates = new(StringComparer.OrdinalIgnoreCase);
+        object gateSync = new();
 
         await using ServiceProvider sp = new ServiceCollection().BuildServiceProvider();
         StubHostContext host = new(sp, () => new HttpClient(new DelegateHttpMessageHandler(async (req, ct) =>
@@ -485,12 +486,38 @@ public sealed class Wave35bChatbotZ1ToZ3Tests
                 };
             }
 
-            // Solo approve or PUT succeeds 200 OK; only genuinely overlapping concurrent calls trigger a 500 race crash.
-            int concurrent = Interlocked.Increment(ref activeInFlightOnTarget);
+            // Solo approve or PUT succeeds 200 OK; overlapping concurrent calls on the same order ID
+            // synchronize via a deterministic gate and trigger a 500 race crash on PUT.
+            string[] segs = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            string orderKey = segs.Length >= 4 ? segs[3] : path;
+            TaskCompletionSource gate;
+            bool overlapped;
+            lock (gateSync)
+            {
+                if (!orderGates.TryGetValue(orderKey, out (int Count, TaskCompletionSource Gate) slot))
+                {
+                    slot = (0, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                }
+
+                int count = slot.Count + 1;
+                gate = slot.Gate;
+                orderGates[orderKey] = (count, gate);
+                overlapped = count >= 2;
+                if (overlapped)
+                {
+                    gate.TrySetResult();
+                }
+            }
+
             try
             {
-                await Task.Delay(35, ct);
-                if (concurrent >= 2 && req.Method == HttpMethod.Put)
+                if (!overlapped)
+                {
+                    await Task.WhenAny(gate.Task, Task.Delay(TimeSpan.FromMilliseconds(500), ct)).ConfigureAwait(false);
+                    overlapped = gate.Task.IsCompletedSuccessfully;
+                }
+
+                if (overlapped && req.Method == HttpMethod.Put)
                 {
                     return new HttpResponseMessage(HttpStatusCode.InternalServerError)
                     {
@@ -505,7 +532,21 @@ public sealed class Wave35bChatbotZ1ToZ3Tests
             }
             finally
             {
-                Interlocked.Decrement(ref activeInFlightOnTarget);
+                lock (gateSync)
+                {
+                    if (orderGates.TryGetValue(orderKey, out (int Count, TaskCompletionSource Gate) slot))
+                    {
+                        int remaining = slot.Count - 1;
+                        if (remaining <= 0)
+                        {
+                            orderGates.TryRemove(orderKey, out _);
+                        }
+                        else
+                        {
+                            orderGates[orderKey] = (remaining, slot.Gate);
+                        }
+                    }
+                }
             }
         }))
         { BaseAddress = new Uri("http://localhost") });
