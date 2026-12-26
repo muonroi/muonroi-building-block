@@ -42,7 +42,7 @@ public sealed record StatefulCrudAttackRunSummary(
 /// Enterprise attack matrix (<c>MSEC101</c> Broken Auth, <c>MSEC102</c> BFLA, <c>MSEC103</c> Cross-Tenant &amp; Intra-Tenant BOLA,
 /// <c>MSEC104</c> Mass Assignment, <c>MSEC105</c> SQL Taint, <c>MSEC106</c> SSRF, and <c>MSEC107</c> Sensitive Data Leak).
 /// </summary>
-public sealed class StatefulCrudAttackRunner
+public sealed partial class StatefulCrudAttackRunner
 {
     private static readonly Regex JwtRedactRegex = new(
         @"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
@@ -960,6 +960,20 @@ public sealed class StatefulCrudAttackRunner
                     cancellationToken);
             }
         }
+
+        // Phase 3C (Aspect 2 — Step 3): EF Core model-driven direct-ownership intra-tenant BOLA (MSEC103)
+        // across Route, Query, and Body entity-ID parameters without requiring [MOwnerScoped] or RequiresTenantIsolation.
+        personaProbes += await ExecuteDirectOwnershipBolaPhaseAsync(
+            client,
+            hostContext.Services,
+            graph,
+            nonPublicEndpoints,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            cancellationToken);
 
         // Phase 2B: Destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA) after Phase 3 BOLA completes.
         foreach (MApiSecurityEndpointNode endpoint in destructiveEndpoints)

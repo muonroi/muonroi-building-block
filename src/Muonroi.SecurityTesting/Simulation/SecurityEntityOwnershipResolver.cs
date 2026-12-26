@@ -163,6 +163,23 @@ public sealed class PreProbeOwnershipSnapshot
 }
 
 /// <summary>
+/// A live database row belonging to a victim user discovered from a mapped user-owned EF Core table (hops 1..4).
+/// Used by direct-ownership intra-tenant BOLA probing (Aspect 2 — Step 3) to target concrete victim rows across
+/// Route, Query, and Body parameters without hardcoded table or route lists.
+/// </summary>
+/// <param name="TableInfo">EF Core ownership metadata for the table containing this row.</param>
+/// <param name="PrimaryKeyColumn">Primary key column name for the row.</param>
+/// <param name="PrimaryKeyValue">Serialized primary key value of the victim row.</param>
+/// <param name="OwnerUserId">Resolved owner user identifier (hop-0 principal) matching the victim persona.</param>
+/// <param name="Snapshot">Full column snapshot of the row at discovery time.</param>
+public sealed record UserOwnedTargetRowSample(
+    TableUserOwnershipInfo TableInfo,
+    string PrimaryKeyColumn,
+    string PrimaryKeyValue,
+    string OwnerUserId,
+    FlowEntityRowSnapshot Snapshot);
+
+/// <summary>
 /// Authoritative, zero-hardcoded-table-name owner resolver built from EF Core <see cref="IModel"/> foreign keys
 /// (hops 0..4), pre-attack DB snapshots, and 2-pair empirical corroboration (Aspect 2 — Step 2).
 /// Shared across OSS (<see cref="FlowDataStateOracle"/>, <see cref="CrossTenantVerdictGate"/>,
@@ -1130,6 +1147,756 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         return foundValidSharedConjunct;
+    }
+
+    /// <summary>
+    /// Returns all mapped EF Core domain tables that have a structural ownership FK path (hops 1..4) to a discovered
+    /// user entity (excluding the hop-0 user table itself and RBAC tables).
+    /// </summary>
+    public IReadOnlyList<TableUserOwnershipInfo> GetAllUserOwnedTables()
+    {
+        lock (_sync)
+        {
+            return _tablesByNormalizedName.Values
+                .Where(static t => !t.IsUserTable && !t.IsRbacTable && t.UserOwnershipHopCount is >= 1 and <= 4)
+                .OrderBy(static t => t.UserOwnershipHopCount)
+                .ThenBy(static t => t.TableName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    /// <summary>
+    /// Resolves any discovered user-table primary keys matching <paramref name="identityHints"/> (such as JWT
+    /// <c>nameid</c>, <c>sub</c>, <c>unique_name</c>, username, or email) so callers whose auth envelope exposes a
+    /// username or email still match integer/GUID foreign keys in user-owned tables.
+    /// </summary>
+    public async Task<IReadOnlySet<string>> ResolveUserPrimaryKeyTokensAsync(
+        IServiceProvider? services,
+        IReadOnlySet<string>? identityHints,
+        CancellationToken cancellationToken = default)
+    {
+        HashSet<string> resolved = new(StringComparer.OrdinalIgnoreCase);
+        if (identityHints is null || identityHints.Count == 0)
+        {
+            return resolved;
+        }
+
+        foreach (string hint in identityHints)
+        {
+            if (!string.IsNullOrWhiteSpace(hint))
+            {
+                resolved.Add(hint.Trim());
+            }
+        }
+
+        if (services is null)
+        {
+            return resolved;
+        }
+
+        IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return resolved;
+        }
+
+        List<TableUserOwnershipInfo> userTables;
+        lock (_sync)
+        {
+            userTables = _tablesByNormalizedName.Values
+                .Where(static t => t.IsUserTable && t.PrimaryKeyColumns.Count == 1)
+                .ToList();
+        }
+
+        if (userTables.Count == 0)
+        {
+            return resolved;
+        }
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        foreach (IGrouping<Type, TableUserOwnershipInfo> group in userTables.GroupBy(static t => t.DbContextType))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(group.Key) is not DbContext dbContext)
+                {
+                    continue;
+                }
+
+                DbConnection conn = dbContext.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    SqlDialect dialect = DetectDialect(conn);
+                    foreach (TableUserOwnershipInfo userTable in group)
+                    {
+                        string pkCol = userTable.PrimaryKeyColumns[0];
+                        List<Dictionary<string, object?>> rows = await ReadRowsLimitedAsync(
+                                conn,
+                                dialect,
+                                userTable.SchemaName,
+                                userTable.TableName,
+                                maxRows: 256,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+
+                        foreach (Dictionary<string, object?> row in rows)
+                        {
+                            if (!row.TryGetValue(pkCol, out object? pkObj))
+                            {
+                                continue;
+                            }
+
+                            string? pkVal = ConvertToKeyString(pkObj);
+                            if (string.IsNullOrWhiteSpace(pkVal))
+                            {
+                                continue;
+                            }
+
+                            bool matchesRow = resolved.Contains(pkVal);
+                            if (!matchesRow)
+                            {
+                                foreach (KeyValuePair<string, object?> kvp in row)
+                                {
+                                    if (!IsUserIdentityLookupColumn(kvp.Key))
+                                    {
+                                        continue;
+                                    }
+
+                                    string? cellVal = ConvertToKeyString(kvp.Value);
+                                    if (!string.IsNullOrWhiteSpace(cellVal) && resolved.Contains(cellVal))
+                                    {
+                                        matchesRow = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (matchesRow)
+                            {
+                                resolved.Add(pkVal);
+                                foreach (KeyValuePair<string, object?> kvp in row)
+                                {
+                                    if (!IsUserIdentityLookupColumn(kvp.Key))
+                                    {
+                                        continue;
+                                    }
+
+                                    string? cellVal = ConvertToKeyString(kvp.Value);
+                                    if (!string.IsNullOrWhiteSpace(cellVal))
+                                    {
+                                        resolved.Add(cellVal);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[SecurityEntityOwnershipResolver] Could not resolve user PK tokens from DbContext '{DbContext}': {Message}",
+                    group.Key.Name,
+                    ex.Message);
+            }
+        }
+
+        return resolved;
+    }
+
+    private static bool IsUserIdentityLookupColumn(string columnName)
+    {
+        string norm = NormalizeIdentifier(columnName);
+        return string.Equals(norm, "UserName", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "NormalizedUserName", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "Email", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "NormalizedEmail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "EmailAddress", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "AccountHandle", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "UserGuid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(norm, "LoginName", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when EVERY probe-attributed <c>SELECT</c> statement touching
+    /// <paramref name="tableName"/> (at least one such <c>SELECT</c> must exist) enforces a top-level conjunctive
+    /// (<c>AND</c>-only, zero top-level <c>OR</c>) owner-FK equality predicate bound to <paramref name="callerUserId"/>
+    /// (either directly on <paramref name="tableName"/> for hop-1 tables, or on an ownership-chain parent table joined
+    /// in the same query for hop-2..4 tables).
+    /// </summary>
+    public bool HasExclusiveCallerOwnerFilterWithoutOr(
+        string? tableName,
+        IReadOnlyList<SqlStatementEvidenceRecord>? sqlStatements,
+        string? callerUserId,
+        IReadOnlySet<string>? callerIdentityTokens = null)
+    {
+        if (string.IsNullOrWhiteSpace(tableName)
+            || sqlStatements is null
+            || sqlStatements.Count == 0
+            || string.IsNullOrWhiteSpace(callerUserId))
+        {
+            return false;
+        }
+
+        TableUserOwnershipInfo? tableInfo = GetTableOwnership(tableName);
+        if (tableInfo is null || !tableInfo.HasUserOwnershipPath || tableInfo.IsUserTable)
+        {
+            return false;
+        }
+
+        // Collect all valid owner-FK columns on this table (hop 1) or on the final hop-1 ancestor in its ownership chain (hop 2..4).
+        HashSet<string> candidateOwnerFkCols = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string col in tableInfo.DirectUserFkColumns)
+        {
+            candidateOwnerFkCols.Add(col);
+        }
+
+        if (candidateOwnerFkCols.Count == 0 && tableInfo.OwnershipChainToUser.Count > 0)
+        {
+            EntityOwnershipFkHop lastHop = tableInfo.OwnershipChainToUser[^1];
+            if (!string.IsNullOrWhiteSpace(lastHop.ForeignKeyColumn))
+            {
+                candidateOwnerFkCols.Add(lastHop.ForeignKeyColumn);
+            }
+        }
+
+        if (candidateOwnerFkCols.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> effectiveCallerTokens = new(StringComparer.OrdinalIgnoreCase)
+        {
+            callerUserId.Trim()
+        };
+        if (callerIdentityTokens is not null)
+        {
+            foreach (string token in callerIdentityTokens)
+            {
+                if (!string.IsNullOrWhiteSpace(token))
+                {
+                    effectiveCallerTokens.Add(token.Trim());
+                }
+            }
+        }
+
+        HashSet<string> userTableLookupCols = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Id",
+            "UserName",
+            "NormalizedUserName",
+            "Email",
+            "NormalizedEmail",
+            "EmailAddress",
+            "AccountHandle",
+            "UserGuid",
+            "LoginName"
+        };
+
+        List<string> fkColumnList = [.. candidateOwnerFkCols];
+        List<string> fkOrUserLookupCols = [.. candidateOwnerFkCols, .. userTableLookupCols];
+        int matchingSelectCount = 0;
+
+        foreach (SqlStatementEvidenceRecord stmt in sqlStatements)
+        {
+            if (!stmt.IsProbeAttributed
+                || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool referencesTable = string.Equals(NormalizeIdentifier(stmt.TableName), tableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
+                || stmt.TablesReferenced.Any(t => string.Equals(NormalizeIdentifier(t), tableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase));
+            if (!referencesTable)
+            {
+                continue;
+            }
+
+            matchingSelectCount++;
+
+            if (string.IsNullOrWhiteSpace(stmt.CommandText))
+            {
+                return false;
+            }
+
+            string? whereClause = ExtractTopLevelWhereClause(stmt.CommandText);
+            if (string.IsNullOrWhiteSpace(whereClause))
+            {
+                return false;
+            }
+
+            // A top-level OR weakens caller exclusivity (e.g. WHERE AppUserId = @caller OR IsGlobal = 1).
+            if (SplitTopLevelBooleanOperator(whereClause, "OR").Count > 1)
+            {
+                return false;
+            }
+
+            bool joinsUserTable = stmt.TablesReferenced.Any(t => _userTableNames.Contains(NormalizeIdentifier(t)));
+            List<string> allowedCols = joinsUserTable ? fkOrUserLookupCols : fkColumnList;
+
+            bool hasCallerBoundFkPredicate = false;
+            foreach (SqlWherePredicateTerm pred in stmt.WherePredicates)
+            {
+                if (pred.IsEmptyOrNull || string.IsNullOrWhiteSpace(pred.Value))
+                {
+                    continue;
+                }
+
+                string normCol = NormalizeIdentifier(pred.ColumnName);
+                if (allowedCols.Any(fk => string.Equals(NormalizeIdentifier(fk), normCol, StringComparison.OrdinalIgnoreCase))
+                    && effectiveCallerTokens.Contains(pred.Value.Trim()))
+                {
+                    hasCallerBoundFkPredicate = true;
+                    break;
+                }
+            }
+
+            if (!hasCallerBoundFkPredicate)
+            {
+                return false;
+            }
+
+            List<string> conjuncts = SplitTopLevelBooleanOperator(whereClause, "AND");
+            bool hasDirectTopLevelOwnerConjunct = conjuncts.Any(c => IsDirectOwnerFkEqualityBranch(c, allowedCols));
+            if (!hasDirectTopLevelOwnerConjunct)
+            {
+                return false;
+            }
+        }
+
+        return matchingSelectCount > 0;
+    }
+
+    /// <summary>
+    /// Reads live database rows belonging strictly to the victim user (<paramref name="victimIdentityTokens"/>)
+    /// and NOT to the attacker user (<paramref name="attackerIdentityTokens"/>) across all EF Core user-owned tables
+    /// (hops 1..4). Suppressed from probe SQL attribution via <see cref="ScopedEfSqlAuditListener.BeginSuppression"/>.
+    /// </summary>
+    public async Task<IReadOnlyList<UserOwnedTargetRowSample>> ReadUserOwnedVictimRowsAsync(
+        IServiceProvider? services,
+        IReadOnlySet<string> victimIdentityTokens,
+        IReadOnlySet<string> attackerIdentityTokens,
+        int maxRowsPerTable = 4,
+        CancellationToken cancellationToken = default)
+    {
+        if (services is null
+            || victimIdentityTokens is null
+            || victimIdentityTokens.Count == 0
+            || maxRowsPerTable <= 0)
+        {
+            return [];
+        }
+
+        IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return [];
+        }
+
+        IReadOnlyList<TableUserOwnershipInfo> userOwnedTables = GetAllUserOwnedTables();
+        if (userOwnedTables.Count == 0)
+        {
+            return [];
+        }
+
+        List<UserOwnedTargetRowSample> samples = [];
+        int scanLimit = Math.Max(maxRowsPerTable * 16, 64);
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        foreach (IGrouping<Type, TableUserOwnershipInfo> group in userOwnedTables.GroupBy(static t => t.DbContextType))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(group.Key) is not DbContext dbContext)
+                {
+                    continue;
+                }
+
+                DbConnection conn = dbContext.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    SqlDialect dialect = DetectDialect(conn);
+                    foreach (TableUserOwnershipInfo table in group)
+                    {
+                        if (table.PrimaryKeyColumns.Count != 1)
+                        {
+                            continue;
+                        }
+
+                        string pkCol = table.PrimaryKeyColumns[0];
+                        List<Dictionary<string, object?>> rawRows;
+                        try
+                        {
+                            rawRows = await ReadRowsLimitedAsync(conn, dialect, table.SchemaName, table.TableName, scanLimit, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            NullLogger.Instance.LogDebug(
+                                ex,
+                                "[SecurityEntityOwnershipResolver] Could not read rows from user-owned table '{Table}': {Message}",
+                                table.TableName,
+                                ex.Message);
+                            continue;
+                        }
+
+                        int collectedForTable = 0;
+                        foreach (Dictionary<string, object?> rawRow in rawRows)
+                        {
+                            if (collectedForTable >= maxRowsPerTable)
+                            {
+                                break;
+                            }
+
+                            if (!rawRow.TryGetValue(pkCol, out object? pkObj))
+                            {
+                                continue;
+                            }
+
+                            string? pkVal = ConvertToKeyString(pkObj);
+                            if (string.IsNullOrWhiteSpace(pkVal))
+                            {
+                                continue;
+                            }
+
+                            string? ownerUserId = await ResolveRowOwnerWithinOpenConnectionAsync(
+                                    conn,
+                                    dialect,
+                                    table,
+                                    rawRow,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (string.IsNullOrWhiteSpace(ownerUserId)
+                                || !victimIdentityTokens.Contains(ownerUserId)
+                                || (attackerIdentityTokens is not null && attackerIdentityTokens.Contains(ownerUserId)))
+                            {
+                                continue;
+                            }
+
+                            FlowEntityRowSnapshot snapshot = BuildRowSnapshot(table, pkVal, rawRow);
+                            samples.Add(new UserOwnedTargetRowSample(
+                                TableInfo: table,
+                                PrimaryKeyColumn: pkCol,
+                                PrimaryKeyValue: pkVal,
+                                OwnerUserId: ownerUserId,
+                                Snapshot: snapshot));
+                            collectedForTable++;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[SecurityEntityOwnershipResolver] Could not inspect victim rows for DbContext '{DbContext}': {Message}",
+                    group.Key.Name,
+                    ex.Message);
+            }
+        }
+
+        return samples;
+    }
+
+    /// <summary>
+    /// Captures a live single-row <see cref="FlowEntityRowSnapshot"/> for <paramref name="primaryKeyValue"/> in
+    /// <paramref name="tableInfo"/> inside <see cref="ScopedEfSqlAuditListener.BeginSuppression"/> so pre-probe and
+    /// post-probe DB state can be compared without polluting probe SQL telemetry.
+    /// </summary>
+    public async Task<FlowEntityRowSnapshot> CaptureLiveRowSnapshotAsync(
+        IServiceProvider? services,
+        TableUserOwnershipInfo? tableInfo,
+        string? primaryKeyValue,
+        CancellationToken cancellationToken = default)
+    {
+        if (services is null
+            || tableInfo is null
+            || tableInfo.PrimaryKeyColumns.Count != 1
+            || string.IsNullOrWhiteSpace(primaryKeyValue))
+        {
+            return new FlowEntityRowSnapshot(
+                Found: false,
+                ObservationSource: "DirectSnapshotSkipped",
+                TableName: tableInfo?.TableName,
+                EntityTypeName: tableInfo?.EntityClrTypeName,
+                KeyValue: primaryKeyValue,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+        }
+
+        IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return new FlowEntityRowSnapshot(
+                Found: false,
+                ObservationSource: "DirectSnapshotNoScopeFactory",
+                TableName: tableInfo.TableName,
+                EntityTypeName: tableInfo.EntityClrTypeName,
+                KeyValue: primaryKeyValue,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+        }
+
+        string pkCol = tableInfo.PrimaryKeyColumns[0];
+        string trimmedPk = primaryKeyValue.Trim();
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        try
+        {
+            using IServiceScope scope = scopeFactory.CreateScope();
+            if (scope.ServiceProvider.GetService(tableInfo.DbContextType) is not DbContext dbContext)
+            {
+                return new FlowEntityRowSnapshot(
+                    Found: false,
+                    ObservationSource: "DirectSnapshotNoDbContext",
+                    TableName: tableInfo.TableName,
+                    EntityTypeName: tableInfo.EntityClrTypeName,
+                    KeyValue: trimmedPk,
+                    ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+            }
+
+            DbConnection conn = dbContext.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                SqlDialect dialect = DetectDialect(conn);
+                string qualified = FormatQualifiedTable(tableInfo.SchemaName, tableInfo.TableName, dialect);
+                object typedPkValue = CoercePrimaryKeyParameterForModel(dbContext.Model, tableInfo, pkCol, trimmedPk);
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT * FROM {qualified} WHERE {QuoteIdent(pkCol, dialect)} = @pk";
+                AddParameter(cmd, "@pk", typedPkValue);
+
+                using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return new FlowEntityRowSnapshot(
+                        Found: false,
+                        ObservationSource: $"DirectSnapshotMissing:{tableInfo.TableName}.{pkCol}={trimmedPk}",
+                        TableName: tableInfo.TableName,
+                        EntityTypeName: tableInfo.EntityClrTypeName,
+                        KeyValue: trimmedPk,
+                        ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+                }
+
+                Dictionary<string, object?> rawRow = new(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < reader.FieldCount; i++)
+                {
+                    rawRow[reader.GetName(i)] = await reader.IsDBNullAsync(i, cancellationToken).ConfigureAwait(false)
+                        ? null
+                        : reader.GetValue(i);
+                }
+
+                return BuildRowSnapshot(tableInfo, trimmedPk, rawRow);
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityEntityOwnershipResolver] Could not capture live row snapshot for '{Table}' ({Pk}={Val}): {Message}",
+                tableInfo.TableName,
+                pkCol,
+                trimmedPk,
+                ex.Message);
+            return new FlowEntityRowSnapshot(
+                Found: false,
+                ObservationSource: $"DirectSnapshotError:{ex.GetType().Name}",
+                TableName: tableInfo.TableName,
+                EntityTypeName: tableInfo.EntityClrTypeName,
+                KeyValue: trimmedPk,
+                ColumnValues: new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase));
+        }
+    }
+
+    private static FlowEntityRowSnapshot BuildRowSnapshot(
+        TableUserOwnershipInfo tableInfo,
+        string pkVal,
+        Dictionary<string, object?> rawRow)
+    {
+        Dictionary<string, string?> stringValues = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, object?> kvp in rawRow)
+        {
+            stringValues[kvp.Key] = ConvertToKeyString(kvp.Value);
+        }
+
+        return new FlowEntityRowSnapshot(
+            Found: true,
+            ObservationSource: $"EfModelDirectSnapshot:{tableInfo.TableName}({tableInfo.PrimaryKeyColumns[0]}={pkVal})",
+            TableName: tableInfo.TableName,
+            EntityTypeName: tableInfo.EntityClrTypeName,
+            KeyValue: pkVal,
+            ColumnValues: stringValues);
+    }
+
+    private static async Task<string?> ResolveRowOwnerWithinOpenConnectionAsync(
+        DbConnection conn,
+        SqlDialect dialect,
+        TableUserOwnershipInfo tableInfo,
+        Dictionary<string, object?> rawRow,
+        CancellationToken cancellationToken)
+    {
+        if (tableInfo.UserOwnershipHopCount == 1 && tableInfo.DirectUserFkColumns.Count > 0)
+        {
+            foreach (string fkCol in tableInfo.DirectUserFkColumns)
+            {
+                if (rawRow.TryGetValue(fkCol, out object? val))
+                {
+                    string? ownerId = ConvertToKeyString(val);
+                    if (!string.IsNullOrWhiteSpace(ownerId))
+                    {
+                        return ownerId;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        if (tableInfo.UserOwnershipHopCount >= 2 && tableInfo.OwnershipChainToUser.Count > 0)
+        {
+            EntityOwnershipFkHop firstHop = tableInfo.OwnershipChainToUser[0];
+            if (!rawRow.TryGetValue(firstHop.ForeignKeyColumn, out object? firstFkObj))
+            {
+                return null;
+            }
+
+            string? currentKey = ConvertToKeyString(firstFkObj);
+            if (string.IsNullOrWhiteSpace(currentKey))
+            {
+                return null;
+            }
+
+            for (int hopIdx = 1; hopIdx < tableInfo.OwnershipChainToUser.Count; hopIdx++)
+            {
+                EntityOwnershipFkHop hop = tableInfo.OwnershipChainToUser[hopIdx];
+                string? nextKey = await ReadSingleColumnValueAsync(
+                        conn,
+                        dialect,
+                        hop.SchemaName,
+                        hop.TableName,
+                        hop.ForeignKeyColumn,
+                        tableInfo.OwnershipChainToUser[hopIdx - 1].PrincipalKeyColumn,
+                        currentKey,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(nextKey))
+                {
+                    return null;
+                }
+
+                currentKey = nextKey;
+            }
+
+            return currentKey;
+        }
+
+        return null;
+    }
+
+    private static object CoercePrimaryKeyParameterForModel(
+        IModel model,
+        TableUserOwnershipInfo tableInfo,
+        string pkCol,
+        string rawValue)
+    {
+        foreach (IEntityType entity in model.GetEntityTypes())
+        {
+            string? entityTable = entity.GetTableName();
+            if (string.IsNullOrWhiteSpace(entityTable)
+                || !string.Equals(NormalizeIdentifier(entityTable), tableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(entityTable, entity.GetSchema());
+            IKey? pk = entity.FindPrimaryKey();
+            if (pk is null || pk.Properties.Count != 1)
+            {
+                continue;
+            }
+
+            IProperty prop = pk.Properties[0];
+            string colName = prop.GetColumnName(storeId) ?? prop.Name;
+            if (!string.Equals(NormalizeIdentifier(colName), NormalizeIdentifier(pkCol), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Type underlying = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            if (underlying == typeof(int) && int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i32))
+            {
+                return i32;
+            }
+
+            if (underlying == typeof(long) && long.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long i64))
+            {
+                return i64;
+            }
+
+            if (underlying == typeof(Guid) && Guid.TryParse(rawValue, out Guid guid))
+            {
+                return guid;
+            }
+
+            break;
+        }
+
+        return rawValue;
     }
 
     private sealed record ConstantColumnPredicate(

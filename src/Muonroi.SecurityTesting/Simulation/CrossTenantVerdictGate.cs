@@ -313,14 +313,16 @@ public static class CrossTenantVerdictGate
         string? targetEntityId = null,
         SecurityEntityOwnershipResolver? entityOwnershipResolver = null,
         IReadOnlyList<SqlStatementEvidenceRecord>? attackerSqlStatements = null,
-        IReadOnlyList<FlowEntityRowSnapshot>? additionalLeakedRowSnapshots = null)
+        IReadOnlyList<FlowEntityRowSnapshot>? additionalLeakedRowSnapshots = null,
+        EntityRowOwnerResolution? preResolvedModelOwner = null)
     {
         string? normalizedVictimUser = string.IsNullOrWhiteSpace(victimUserId) ? null : victimUserId.Trim();
         string? normalizedAttackerUser = string.IsNullOrWhiteSpace(attackerUserId) ? null : attackerUserId.Trim();
         string? normalizedVictimTenant = string.IsNullOrWhiteSpace(victimTenantId) ? null : victimTenantId.Trim();
         string tableLabel = ownerSnapshot?.TableName ?? ownerSnapshot?.EntityTypeName ?? "unknown";
+        EntityRowOwnerResolution? resolvedModelOwner = null;
 
-        // Aspect 2 Step 2 (Model-First Owner Resolver):
+        // Aspect 2 Step 2/3 (Model-First Owner Resolver):
         // Check EF Core IModel ownership BEFORE Proof (b) or Proof (c) can approve:
         // 1. If the table is mapped in EF IModel with NO FK path to User (unowned shared catalog, e.g. SiteTheme),
         //    and the endpoint does not explicitly declare auth/ownership scope, reject as NotEvaluated (TableHasNoUserOwner).
@@ -331,10 +333,12 @@ public static class CrossTenantVerdictGate
         //    branch (e.g. WHERE AppUserId = @userId OR IsGlobal = 1), return NotEvaluated (belongs to A, explicitly shared).
         if (ownerSnapshot is { Found: true } && entityOwnershipResolver is { HasDiscoveredUserTables: true })
         {
-            EntityRowOwnerResolution modelOwner = entityOwnershipResolver.ResolveRowOwnerFromSnapshot(
-                ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
-                ownerSnapshot.ColumnValues,
-                targetEntityId ?? ownerSnapshot.KeyValue);
+            EntityRowOwnerResolution modelOwner = preResolvedModelOwner
+                ?? entityOwnershipResolver.ResolveRowOwnerFromSnapshot(
+                    ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                    ownerSnapshot.ColumnValues,
+                    targetEntityId ?? ownerSnapshot.KeyValue);
+            resolvedModelOwner = modelOwner;
 
             if (modelOwner.Kind == EntityRowOwnerKind.UnownedOrShared && !endpointDeclaresAuthOrOwnershipScope)
             {
@@ -410,6 +414,25 @@ public static class CrossTenantVerdictGate
                 Reason: "DeclaredAuthOrOwnershipScope",
                 ProofSource: "DeclaredEndpointScope",
                 GateEvidence: $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=DeclaredEndpointScope");
+        }
+
+        // Proof (a2): EF Core IModel FK chain (hops 1..4) positively resolved row ownership to victimUserId != attackerUserId
+        // (and passed all shared-visibility & attacker-mismatch guards above).
+        if (resolvedModelOwner is { Kind: EntityRowOwnerKind.UserOwned, HopCount: >= 1 and <= 4 }
+            && !string.IsNullOrWhiteSpace(resolvedModelOwner.OwnerUserId)
+            && !string.IsNullOrWhiteSpace(normalizedVictimUser)
+            && string.Equals(resolvedModelOwner.OwnerUserId, normalizedVictimUser, StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                || !string.Equals(resolvedModelOwner.OwnerUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new SameTenantGateDecision(
+                HasOwnershipOrAuthProof: true,
+                Verdict: "Approved",
+                RecommendedSeverity: MSecuritySeverity.Critical,
+                Reason: "EfModelFkOwnershipMatched",
+                ProofSource: "EfModelOwnershipChain",
+                GateEvidence:
+                    $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=EfModelOwnershipChain; Path={resolvedModelOwner.ResolutionPath}; Hops={resolvedModelOwner.HopCount}; VictimUser={normalizedVictimUser}");
         }
 
         // Proof (b): Target DB row carries a non-audit user-ownership column whose value equals victimUserId (and != attackerUserId).
