@@ -55,6 +55,7 @@ public sealed class SsrfHttpSpyStore
     private readonly HashSet<string> _configuredDownstreamAuthorities;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
+    private long _virtualizedHttpHitCount;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SsrfHttpSpyStore"/> class.
@@ -84,6 +85,9 @@ public sealed class SsrfHttpSpyStore
 
     /// <summary>Gets all outbound HTTP requests intercepted by <see cref="SsrfHttpSpyHandler"/>.</summary>
     public IReadOnlyCollection<SsrfSinkHit> RecordedHits => _hits;
+
+    /// <summary>Gets the count of outbound HTTP requests answered with a virtualized downstream stub response.</summary>
+    internal long VirtualizedHttpHitCount => Interlocked.Read(ref _virtualizedHttpHitCount);
 
     /// <summary>Gets all <c>MSEC106</c> SSRF findings detected by <see cref="SsrfHttpSpyHandler"/>.</summary>
     public IReadOnlyCollection<MSecurityFinding> Findings => _findings;
@@ -125,6 +129,7 @@ public sealed class SsrfHttpSpyStore
 
         if (shouldVirtualizeSuccess)
         {
+            Interlocked.Increment(ref _virtualizedHttpHitCount);
             scope?.MarkVirtualHttpDownstreamHit();
         }
 

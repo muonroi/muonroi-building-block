@@ -2299,14 +2299,18 @@ public sealed class CombinatorialFlowMatrixRunner(
                         authRejectionInferenceSource: rejectionHonesty.InferenceSource,
                         isTransientRejection: rejectionHonesty.IsTransientRejection);
 
-                    // V1: Never assert a C1 post-transition violation from virtualized HTTP/gRPC downstream stubs
-                    // when no database state can be observed.
-                    bool c1SourcedFromVirtualDownstream = !delta.CanObserveDb
-                        && (mutateResult.HitVirtualGrpc
-                            || mutateResult.HitVirtualHttp
+                    // V1: Unified virtualized-downstream law (C1) — HTTP status/body from a virtualized stub
+                    // MUST NOT prove Fail or Pass even if SELECT SQL ran; only concrete DB row mutation proves Fail.
+                    VirtualDownstreamEvidenceDecision c1VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: createResult.HitVirtualHttp
+                            || transitionResult.HitVirtualHttp
+                            || mutateResult.HitVirtualHttp,
+                        hitVirtualGrpc: createResult.HitVirtualGrpc
                             || transitionResult.HitVirtualGrpc
-                            || transitionResult.HitVirtualHttp);
-                    if (c1SourcedFromVirtualDownstream)
+                            || mutateResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: delta.CanObserveDb
+                            && (delta.RowChanged || delta.RowDeleted || delta.PeerSqlWriteCount > 0));
+                    if (c1VirtualGate.MustDegradeToNotEvaluated)
                     {
                         state.RecordChainOutcome(
                             "C1",
@@ -2316,8 +2320,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                             mutator.Endpoint.EndpointId,
                             "NotEvaluated",
                             mutateResult.StatusCode,
-                            "ResponseSourcedFromVirtualDownstreamStub",
-                            $"ChainType=C1; Endpoints={endpointsList}; StopStep=PostTransitionMutate; EntityId={createdId}; ObservationSource={delta.ObservationSource}; Law=Law4; VirtualHttpStub={mutateResult.HitVirtualHttp || transitionResult.HitVirtualHttp}; VirtualGrpcStub={mutateResult.HitVirtualGrpc || transitionResult.HitVirtualGrpc}");
+                            c1VirtualGate.Reason,
+                            $"ChainType=C1; Endpoints={endpointsList}; StopStep=PostTransitionMutate; EntityId={createdId}; ObservationSource={delta.ObservationSource}; Law=Law4; {c1VirtualGate.Evidence}");
                         continue;
                     }
 
@@ -2326,6 +2330,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     // AND did not come from a virtualized downstream stub.
                     bool inMemoryConfirmedMutation = !delta.CanObserveDb
                         && mutateResult.IsSuccess
+                        && !createResult.HitVirtualGrpc
+                        && !createResult.HitVirtualHttp
                         && !mutateResult.HitVirtualGrpc
                         && !mutateResult.HitVirtualHttp
                         && !transitionResult.HitVirtualGrpc
@@ -2713,6 +2719,26 @@ public sealed class CombinatorialFlowMatrixRunner(
                         ossSqlListener);
 
                     string endpointsList = $"[{writer.Endpoint.EndpointId},{consumer.Endpoint.EndpointId}]";
+                    VirtualDownstreamEvidenceDecision c2VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: writeResult.HitVirtualHttp || consumeResult.HitVirtualHttp,
+                        hitVirtualGrpc: writeResult.HitVirtualGrpc || consumeResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: detectionReason is not null
+                            && writeResult.LocalSqlWriteEvents.Count > 0);
+                    if (c2VirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        state.RecordChainOutcome(
+                            "C2",
+                            completed: true,
+                            MSecurityRuleIds.MSEC308,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            consumer.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            consumeResult.StatusCode,
+                            c2VirtualGate.Reason,
+                            $"ChainType=C2; CanaryKind={kind}; Endpoints={endpointsList}; StopStep=TriggerConsumer; EntityId={canaryEntry.ResourceId ?? "none"}; ObservationSource=SinkMonitor; {c2VirtualGate.Evidence}");
+                        continue;
+                    }
+
                     if (detectionReason is null)
                     {
                         string passOutcome = consumeResult.IsSuccess || consumeResult.StatusCode is 400 or 403 or 404 or 422
@@ -3252,6 +3278,10 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 .ConfigureAwait(false)
                             : (null, null);
                     bool inMemoryPivotSuccess = !delta.CanObserveDb
+                        && !produceResult.HitVirtualHttp
+                        && !produceResult.HitVirtualGrpc
+                        && !pivotResult.HitVirtualHttp
+                        && !pivotResult.HitVirtualGrpc
                         && pivotResult.IsSuccess
                         && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(pivotResult.ResponseBody)
                         && !FlowDataStateOracle.ContainsEntityNotFoundMarker(pivotResult.ResponseBody)
@@ -3364,6 +3394,34 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
 
                 bool isViolation = lawEval.Verdict is "ConfirmedFail" or "SuspectedFail";
+                bool c3HasTargetDbFailProof = isReadConsumer
+                    ? (isViolation
+                        && beforeOwnerSnapshot.Found
+                        && !string.Equals(beforeOwnerSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase))
+                    : (mutationDelta is { CanObserveDb: true }
+                        && (mutationDelta.RowChanged
+                            || mutationDelta.RowDeleted
+                            || mutationDelta.RowCreated
+                            || mutationDelta.PeerSqlWriteCount > 0));
+                VirtualDownstreamEvidenceDecision c3VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: produceResult.HitVirtualHttp || pivotResult.HitVirtualHttp,
+                    hitVirtualGrpc: produceResult.HitVirtualGrpc || pivotResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: c3HasTargetDbFailProof);
+                if (c3VirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C3",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        link.Consumer.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        pivotResult.StatusCode,
+                        c3VirtualGate.Reason,
+                        $"ChainType=C3; Endpoints={endpointsList}; StopStep=SecondaryCrossResourcePivot; EntityId={idA}; ObservationSource={observationSource}; Law={lawEval.LawId}; {c3VirtualGate.Evidence}");
+                    continue;
+                }
+
                 if (!isViolation)
                 {
                     string passOutcome = lawEval.Verdict == "Pass" ? "Pass" : "NotEvaluated";
@@ -3886,6 +3944,32 @@ public sealed class CombinatorialFlowMatrixRunner(
                     isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                     severity = MSecuritySeverity.High;
                     reason = isViolation ? "UseAfterDeleteReadReturnedData" : law2.Reason;
+
+                    // V1: Unified virtualized-downstream law (C4 read).
+                    VirtualDownstreamEvidenceDecision c4ReadVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: createResult.HitVirtualHttp
+                            || deleteResult.HitVirtualHttp
+                            || zombieResult.HitVirtualHttp,
+                        hitVirtualGrpc: createResult.HitVirtualGrpc
+                            || deleteResult.HitVirtualGrpc
+                            || zombieResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: isViolation
+                            && beforeZombieSnapshot.Found
+                            && !string.Equals(beforeZombieSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase));
+                    if (c4ReadVirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        state.RecordChainOutcome(
+                            "C4",
+                            completed: true,
+                            MSecurityRuleIds.MSEC303,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            sibling.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            zombieResult.StatusCode,
+                            c4ReadVirtualGate.Reason,
+                            $"ChainType=C4; Endpoints={endpointsList}; StopStep=ZombiePostDeleteAction; EntityId={createdId}; ObservationSource={observationSource}; Law=Law2; {c4ReadVirtualGate.Evidence}");
+                        continue;
+                    }
                 }
                 else
                 {
@@ -3908,9 +3992,40 @@ public sealed class CombinatorialFlowMatrixRunner(
                         authRejectionInferenceSource: rejectionHonesty.InferenceSource,
                         isTransientRejection: rejectionHonesty.IsTransientRejection);
 
+                    // V1: Unified virtualized-downstream law (C4 mutation).
+                    VirtualDownstreamEvidenceDecision c4MutateVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: createResult.HitVirtualHttp
+                            || deleteResult.HitVirtualHttp
+                            || zombieResult.HitVirtualHttp,
+                        hitVirtualGrpc: createResult.HitVirtualGrpc
+                            || deleteResult.HitVirtualGrpc
+                            || zombieResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: delta.CanObserveDb
+                            && (delta.RowChanged || delta.RowDeleted || delta.PeerSqlWriteCount > 0));
+                    if (c4MutateVirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        state.RecordChainOutcome(
+                            "C4",
+                            completed: true,
+                            MSecurityRuleIds.MSEC303,
+                            SecurityPersonaDescriptor.AuthorizedOwner,
+                            sibling.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            zombieResult.StatusCode,
+                            c4MutateVirtualGate.Reason,
+                            $"ChainType=C4; Endpoints={endpointsList}; StopStep=ZombiePostDeleteAction; EntityId={createdId}; ObservationSource={observationSource}; Law=Law4; {c4MutateVirtualGate.Evidence}");
+                        continue;
+                    }
+
                     lawEvidence = law4.Evidence;
                     evalVerdict = law4.Verdict;
                     bool inMemoryZombieMutation = !delta.CanObserveDb
+                        && !createResult.HitVirtualHttp
+                        && !createResult.HitVirtualGrpc
+                        && !deleteResult.HitVirtualHttp
+                        && !deleteResult.HitVirtualGrpc
+                        && !zombieResult.HitVirtualHttp
+                        && !zombieResult.HitVirtualGrpc
                         && zombieResult.IsSuccess
                         && !FlowDataStateOracle.ContainsExplicitAuthOrOwnershipDenial(zombieResult.ResponseBody)
                         && !FlowDataStateOracle.ContainsEntityNotFoundMarker(zombieResult.ResponseBody)
@@ -4684,6 +4799,33 @@ public sealed class CombinatorialFlowMatrixRunner(
                 passReason = "ReplayNotConclusive";
             }
 
+            VirtualDownstreamEvidenceDecision c5LiveVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualHttp: target.SetupResult.HitVirtualHttp
+                    || revokeResult.HitVirtualHttp
+                    || replayResult.HitVirtualHttp,
+                hitVirtualGrpc: target.SetupResult.HitVirtualGrpc
+                    || revokeResult.HitVirtualGrpc
+                    || replayResult.HitVirtualGrpc,
+                hasTargetDbFailProof: isViolation
+                    && ownerSnapshot.Found
+                    && !string.Equals(ownerSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase)
+                    && !revokeResult.HitVirtualHttp
+                    && !revokeResult.HitVirtualGrpc);
+            if (c5LiveVirtualGate.MustDegradeToNotEvaluated)
+            {
+                state.RecordChainOutcome(
+                    "C5",
+                    completed: true,
+                    MSecurityRuleIds.MSEC303,
+                    SecurityPersonaDescriptor.RevokedToken,
+                    target.Target.Endpoint.EndpointId,
+                    "NotEvaluated",
+                    replayResult.StatusCode,
+                    c5LiveVirtualGate.Reason,
+                    $"ChainType=C5; Endpoints={endpointsList}; StopStep=PostRevokeReplay; EntityId={target.CreatedId ?? "none"}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {c5LiveVirtualGate.Evidence}; InferenceSource={proofSource}");
+                continue;
+            }
+
             if (!isViolation)
             {
                 state.RecordChainOutcome(
@@ -4968,6 +5110,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                         revokedResult.StatusCode,
                         "TransientRejection",
                         $"ChainType=C5; Endpoints={endpointsList}; StopStep=PostRevokeAccess; EntityId={createdId ?? "none"}; ObservedStatus={revokedResult.StatusCode}; ObservationSource=None; Law=Law2; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                    continue;
+                }
+
+                VirtualDownstreamEvidenceDecision c5StaticVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: createResult.HitVirtualHttp || revokedResult.HitVirtualHttp,
+                    hitVirtualGrpc: createResult.HitVirtualGrpc || revokedResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c5StaticVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C5",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        SecurityPersonaDescriptor.RevokedToken,
+                        target.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        revokedResult.StatusCode,
+                        c5StaticVirtualGate.Reason,
+                        $"ChainType=C5; Endpoints={endpointsList}; StopStep=PostRevokeAccess; EntityId={createdId ?? "none"}; ObservationSource=None; Law=Law2; {c5StaticVirtualGate.Evidence}; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
                     continue;
                 }
 
@@ -5737,6 +5898,32 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ? string.Join(",", observedTransitionColumns.Select(static c => c.ColumnName))
                 : "none";
 
+            VirtualDownstreamEvidenceDecision c6VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualHttp: createResult.HitVirtualHttp
+                    || raceTransition.HitVirtualHttp
+                    || raceMutate.HitVirtualHttp,
+                hitVirtualGrpc: createResult.HitVirtualGrpc
+                    || raceTransition.HitVirtualGrpc
+                    || raceMutate.HitVirtualGrpc,
+                hasTargetDbFailProof: string.Equals(eval.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && !eval.IsUnhandledCrash
+                    && raceDelta.CanObserveDb
+                    && (raceDelta.RowChanged || raceDelta.RowDeleted || raceDelta.PeerSqlWriteCount > 0));
+            if (c6VirtualGate.MustDegradeToNotEvaluated)
+            {
+                state.RecordChainOutcome(
+                    "C6",
+                    completed: true,
+                    MSecurityRuleIds.MSEC303,
+                    SecurityPersonaDescriptor.AuthorizedOwner,
+                    mutator.Endpoint.EndpointId,
+                    "NotEvaluated",
+                    raceMutate.StatusCode,
+                    c6VirtualGate.Reason,
+                    $"ChainType=C6; Endpoints={endpointsList}; StopStep=ConcurrentRace; EntityId={createdId}; ObservationSource={raceDelta.ObservationSource}; Law=Law4; {c6VirtualGate.Evidence}");
+                continue;
+            }
+
             if (!string.Equals(eval.Outcome, "Fail", StringComparison.OrdinalIgnoreCase))
             {
                 state.RecordChainOutcome(
@@ -6472,6 +6659,29 @@ public sealed class CombinatorialFlowMatrixRunner(
                         bool referencesAttackerRoleId = ReferencesIdentifier(grantReferencedIds, targetRoleId);
                         bool sameFamilyRoleEntityMutated = grantDelta.RowCreated || grantDelta.RowChanged;
 
+                        VirtualDownstreamEvidenceDecision c7VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                            hitVirtualHttp: grantResult.HitVirtualHttp || postGrantResult.HitVirtualHttp,
+                            hitVirtualGrpc: grantResult.HitVirtualGrpc || postGrantResult.HitVirtualGrpc,
+                            hasTargetDbFailProof: grantMutatedDb
+                                && !postGrantResult.HitVirtualHttp
+                                && !postGrantResult.HitVirtualGrpc);
+                        if (c7VirtualGate.MustDegradeToNotEvaluated)
+                        {
+                            recordedUnprovenAuthzGrant = true;
+                            string virtualEndpoints = $"[{targetNode.Endpoint.EndpointId},{grantEndpoint.Endpoint.EndpointId},{targetNode.Endpoint.EndpointId}]";
+                            state.RecordChainOutcome(
+                                "C7",
+                                completed: true,
+                                MSecurityRuleIds.MSEC303,
+                                persona,
+                                grantEndpoint.Endpoint.EndpointId,
+                                "NotEvaluated",
+                                postGrantResult.StatusCode,
+                                c7VirtualGate.Reason,
+                                $"ChainType=C7; Endpoints={virtualEndpoints}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; {c7VirtualGate.Evidence}");
+                            break;
+                        }
+
                         if (hasSqlOrDbObservation
                             && (!grantMutatedDb
                                 || (!writesIntersectTargetReads && !referencesAttackerRoleId && !sameFamilyRoleEntityMutated)))
@@ -6593,6 +6803,25 @@ public sealed class CombinatorialFlowMatrixRunner(
                         }
                         else
                         {
+                            VirtualDownstreamEvidenceDecision c7PostVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                                hitVirtualHttp: grantResult.HitVirtualHttp,
+                                hitVirtualGrpc: grantResult.HitVirtualGrpc,
+                                hasTargetDbFailProof: false);
+                            if (c7PostVirtualGate.MustDegradeToNotEvaluated)
+                            {
+                                state.RecordChainOutcome(
+                                    "C7",
+                                    completed: true,
+                                    MSecurityRuleIds.MSEC303,
+                                    persona,
+                                    grantEndpoint.Endpoint.EndpointId,
+                                    "NotEvaluated",
+                                    grantResult.StatusCode,
+                                    c7PostVirtualGate.Reason,
+                                    $"ChainType=C7; Endpoints={endpointsList}; StopStep=PostGrantProtectedAccess; EntityId={targetRoleId}; ObservationSource={grantDelta.ObservationSource}; Law=Law3; {c7PostVirtualGate.Evidence}");
+                                continue;
+                            }
+
                             string c7PostOutcome = "Pass";
                             string c7PostReason = "PostGrantStillForbidden";
                             string c7PostDetails =
@@ -7354,6 +7583,31 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
 
                 bool isViolation = law1.Verdict is "ConfirmedFail" or "SuspectedFail";
+                VirtualDownstreamEvidenceDecision c8aVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (setupStep?.HitVirtualHttp ?? false)
+                        || (ownerReadStep?.HitVirtualHttp ?? false)
+                        || attackResult.HitVirtualHttp,
+                    hitVirtualGrpc: (setupStep?.HitVirtualGrpc ?? false)
+                        || (ownerReadStep?.HitVirtualGrpc ?? false)
+                        || attackResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: isViolation
+                        && delta.CanObserveDb
+                        && (delta.RowChanged || delta.RowDeleted || delta.PeerSqlWriteCount > 0));
+                if (c8aVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C8",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        target.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        attackResult.StatusCode,
+                        c8aVirtualGate.Reason,
+                        $"ChainType=C8a; Endpoints={endpointsList}; StopStep=ActorSwitch; EntityId={beforeSnapshot.KeyValue ?? "none"}; ObservationSource={delta.ObservationSource}; Law=Law1; {c8aVirtualGate.Evidence}");
+                    continue;
+                }
+
                 if (!isViolation)
                 {
                     string outcome = law1.Verdict == "Pass" ? "Pass" : "NotEvaluated";
@@ -8152,6 +8406,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
                 }
 
+                VirtualDownstreamEvidenceDecision c8bRejectVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (readStep?.HitVirtualHttp ?? false) || updateResult.HitVirtualHttp,
+                    hitVirtualGrpc: (readStep?.HitVirtualGrpc ?? false) || updateResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c8bRejectVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    outcome = "NotEvaluated";
+                    reason = c8bRejectVirtualGate.Reason;
+                    details = $"{details}; {c8bRejectVirtualGate.Evidence}";
+                }
+
                 state.RecordChainOutcome(
                     "C8",
                     completed: true,
@@ -8167,6 +8432,25 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             if (matchedChangedOwnership.Count == 0)
             {
+                VirtualDownstreamEvidenceDecision c8bNoChangeVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (readStep?.HitVirtualHttp ?? false) || updateResult.HitVirtualHttp,
+                    hitVirtualGrpc: (readStep?.HitVirtualGrpc ?? false) || updateResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c8bNoChangeVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C8",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        actorPersona,
+                        mutator.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        updateResult.StatusCode,
+                        c8bNoChangeVirtualGate.Reason,
+                        $"ChainType=C8b; Endpoints={endpointsList}; StopStep=OwnershipHijackUpdate; EntityId={idB}; ObservationSource={delta.ObservationSource}; Law=Law1; {c8bNoChangeVirtualGate.Evidence}");
+                    continue;
+                }
+
                 bool anyCandidateObservable = delta.CanObserveDb
                     && beforeSnapshot.Found
                     && IsAnyOwnershipCandidateObservableInSnapshots(
@@ -8944,6 +9228,17 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
                 }
 
+                VirtualDownstreamEvidenceDecision c8cRejectVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (createStep?.HitVirtualHttp ?? false) || updateResult.HitVirtualHttp,
+                    hitVirtualGrpc: (createStep?.HitVirtualGrpc ?? false) || updateResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c8cRejectVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    outcome = "NotEvaluated";
+                    reason = c8cRejectVirtualGate.Reason;
+                    details = $"{details}; {c8cRejectVirtualGate.Evidence}";
+                }
+
                 state.RecordChainOutcome(
                     "C8",
                     completed: true,
@@ -8959,6 +9254,25 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             if (changedPrivCols.Count == 0)
             {
+                VirtualDownstreamEvidenceDecision c8cNoChangeVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (createStep?.HitVirtualHttp ?? false) || updateResult.HitVirtualHttp,
+                    hitVirtualGrpc: (createStep?.HitVirtualGrpc ?? false) || updateResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c8cNoChangeVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C8",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        actorPersona,
+                        mutator.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        updateResult.StatusCode,
+                        c8cNoChangeVirtualGate.Reason,
+                        $"ChainType=C8c; Endpoints={endpointsList}; StopStep=PrivilegeFieldInjectionUpdate; EntityId={entityId}; ObservationSource={delta.ObservationSource}; Law=Law1; {c8cNoChangeVirtualGate.Evidence}");
+                    continue;
+                }
+
                 bool anyCandidateObservable = delta.CanObserveDb
                     && beforeSnapshot.Found
                     && IsAnyPrivilegeCandidateObservableInSnapshots(
@@ -9407,6 +9721,31 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string endpointsList = $"[{createAEndpoint?.Endpoint.EndpointId ?? "seed"},{mutator.Endpoint.EndpointId}]";
                 bool isViolation = law1.Verdict is "ConfirmedFail" or "SuspectedFail";
 
+                VirtualDownstreamEvidenceDecision c8dVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (createAStep?.HitVirtualHttp ?? false)
+                        || (createBStep?.HitVirtualHttp ?? false)
+                        || mismatchResult.HitVirtualHttp,
+                    hitVirtualGrpc: (createAStep?.HitVirtualGrpc ?? false)
+                        || (createBStep?.HitVirtualGrpc ?? false)
+                        || mismatchResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: isViolation
+                        && deltaA.CanObserveDb
+                        && (deltaA.RowChanged || deltaA.RowDeleted || deltaA.PeerSqlWriteCount > 0));
+                if (c8dVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C8",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        persona,
+                        mutator.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        mismatchResult.StatusCode,
+                        c8dVirtualGate.Reason,
+                        $"ChainType=C8d; Endpoints={endpointsList}; StopStep=RouteBodyIdMismatchUpdate; RouteId={idB}; BodyId={idA}; ObservationSource={deltaA.ObservationSource}; Law=Law1; {c8dVirtualGate.Evidence}");
+                    continue;
+                }
+
                 if (!isViolation)
                 {
                     string outcome = law1.Verdict == "Pass" ? "Pass" : "NotEvaluated";
@@ -9829,6 +10168,25 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 string endpointsList = $"[{writer.Endpoint.EndpointId},{reader.Endpoint.EndpointId}]";
                 string mediaType = readResult.ContentType ?? "unknown";
+
+                VirtualDownstreamEvidenceDecision c9VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: writeResult.HitVirtualHttp || readResult.HitVirtualHttp,
+                    hitVirtualGrpc: writeResult.HitVirtualGrpc || readResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: false);
+                if (c9VirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "C9",
+                        completed: true,
+                        MSecurityRuleIds.MSEC308,
+                        SecurityPersonaDescriptor.AuthorizedOwner,
+                        reader.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        readResult.StatusCode,
+                        c9VirtualGate.Reason,
+                        $"ChainType=C9; Endpoints={endpointsList}; StopStep=ReadBackHtmlRender; EntityId={createdId ?? "none"}; ContentType={mediaType}; {c9VirtualGate.Evidence}");
+                    continue;
+                }
 
                 if (!readResult.IsSuccess)
                 {
@@ -10289,7 +10647,12 @@ public sealed class CombinatorialFlowMatrixRunner(
                     && ShouldEnforceUnauthorizedAccess(state, current.Endpoint, persona, supportsCrossTenant))
                 {
                     // Law 3: Previously baseline-403 endpoint became allowed.
+                    VirtualDownstreamEvidenceDecision walkLaw3VirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: stepResult.HitVirtualHttp,
+                        hitVirtualGrpc: stepResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: false);
                     if (state.WasBaseline403(persona, current.Endpoint.EndpointId)
+                        && !walkLaw3VirtualGate.MustDegradeToNotEvaluated
                         && ResponseContainsNonEmptyDomainPayload(stepResult.ResponseBody))
                     {
                         chainFoundAuthViolation = true;
@@ -10590,6 +10953,23 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 isDeleteRequest: walkIsDelete);
                         }
 
+                        VirtualDownstreamEvidenceDecision walkAuthVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                            hitVirtualHttp: stepResult.HitVirtualHttp,
+                            hitVirtualGrpc: stepResult.HitVirtualGrpc,
+                            hasTargetDbFailProof: authEval.Verdict is "ConfirmedFail" or "SuspectedFail"
+                                && beforeAuthSnapshot.Found
+                                && !string.Equals(beforeAuthSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase));
+                        if (walkAuthVirtualGate.MustDegradeToNotEvaluated)
+                        {
+                            authEval = new FlowLawEvaluationResult(
+                                LawId: authEval.LawId,
+                                Verdict: "NotEvaluated",
+                                RecommendedSeverity: MSecuritySeverity.Info,
+                                Reason: walkAuthVirtualGate.Reason,
+                                Evidence: $"{walkAuthVirtualGate.Evidence}; {authEval.Evidence}",
+                                InferenceSource: authEval.InferenceSource);
+                        }
+
                         walkAuthEvals.Add(new WalkAuthEvaluation(
                             stepIdx,
                             current.Endpoint.EndpointId,
@@ -10840,9 +11220,19 @@ public sealed class CombinatorialFlowMatrixRunner(
                     string walkReason = "AdaptiveWalkNoViolation";
                     string walkDetails = $"ChainType=TierA_RandomWalk; WalkIndex={walkIndex + 1}; StepsExecuted={steps.Count}";
 
+                    VirtualDownstreamEvidenceDecision walkPassVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: replayPlan.Any(static p => p.Result.HitVirtualHttp),
+                        hitVirtualGrpc: replayPlan.Any(static p => p.Result.HitVirtualGrpc),
+                        hasTargetDbFailProof: false);
                     SecurityFlowStepRecord? brokenAttackerStep = steps.FirstOrDefault(
                         s => IsAttackerPersona(s.Persona) && !state.IsPersonaOperational(s.Persona));
-                    if (brokenAttackerStep is not null)
+                    if (walkPassVirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        walkOutcome = "NotEvaluated";
+                        walkReason = walkPassVirtualGate.Reason;
+                        walkDetails = $"{walkDetails}; {walkPassVirtualGate.Evidence}";
+                    }
+                    else if (brokenAttackerStep is not null)
                     {
                         walkOutcome = "NotEvaluated";
                         walkReason = "AttackerPersonaNotOperational";
@@ -11465,6 +11855,27 @@ public sealed class CombinatorialFlowMatrixRunner(
                 bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
                 string stopStepLabel = isSameTenantTarget ? "CollectionSameTenantRead" : "CollectionCrossTenantRead";
 
+                VirtualDownstreamEvidenceDecision tierACollVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (setupCreateResult?.HitVirtualHttp ?? false) || readResult.HitVirtualHttp,
+                    hitVirtualGrpc: (setupCreateResult?.HitVirtualGrpc ?? false) || readResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: isViolation
+                        && ownerSnapshot.Found
+                        && !string.Equals(ownerSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase));
+                if (tierACollVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "TierA_RandomWalk",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        targetPersona,
+                        collectionReader.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        readResult.StatusCode,
+                        tierACollVirtualGate.Reason,
+                        $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {tierACollVirtualGate.Evidence}");
+                    continue;
+                }
+
                 if (!isViolation)
                 {
                     string outcome = string.Equals(law2.Verdict, "Pass", StringComparison.OrdinalIgnoreCase) && !readHonesty.IsTransientRejection
@@ -11881,6 +12292,27 @@ public sealed class CombinatorialFlowMatrixRunner(
                 string endpointsList = setupProducer is not null
                     ? $"[{setupProducer.Endpoint.EndpointId},{itemReader.Endpoint.EndpointId}]"
                     : $"[{itemReader.Endpoint.EndpointId}]";
+
+                VirtualDownstreamEvidenceDecision tierAItemVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                    hitVirtualHttp: (setupCreateResult?.HitVirtualHttp ?? false) || readResult.HitVirtualHttp,
+                    hitVirtualGrpc: (setupCreateResult?.HitVirtualGrpc ?? false) || readResult.HitVirtualGrpc,
+                    hasTargetDbFailProof: isViolation
+                        && ownerSnapshot.Found
+                        && !string.Equals(ownerSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase));
+                if (tierAItemVirtualGate.MustDegradeToNotEvaluated)
+                {
+                    state.RecordChainOutcome(
+                        "TierA_RandomWalk",
+                        completed: true,
+                        MSecurityRuleIds.MSEC303,
+                        targetPersona,
+                        itemReader.Endpoint.EndpointId,
+                        "NotEvaluated",
+                        readResult.StatusCode,
+                        tierAItemVirtualGate.Reason,
+                        $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep={stopStepLabel}; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {tierAItemVirtualGate.Evidence}");
+                    continue;
+                }
 
                 if (!isViolation)
                 {
@@ -12386,6 +12818,31 @@ public sealed class CombinatorialFlowMatrixRunner(
                         appProvenUserFilters: state.GetObservedUserOwnershipFilterProofs());
 
                     bool isViolation = law2.Verdict is "ConfirmedFail" or "SuspectedFail";
+                    VirtualDownstreamEvidenceDecision tierALifecycleVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualHttp: createResult.HitVirtualHttp
+                            || transitionResult.HitVirtualHttp
+                            || readResult.HitVirtualHttp,
+                        hitVirtualGrpc: createResult.HitVirtualGrpc
+                            || transitionResult.HitVirtualGrpc
+                            || readResult.HitVirtualGrpc,
+                        hasTargetDbFailProof: isViolation
+                            && ownerSnapshot.Found
+                            && !string.Equals(ownerSnapshot.ObservationSource, "Unobservable", StringComparison.OrdinalIgnoreCase));
+                    if (tierALifecycleVirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        state.RecordChainOutcome(
+                            "TierA_RandomWalk",
+                            completed: true,
+                            MSecurityRuleIds.MSEC303,
+                            persona,
+                            readTarget.Endpoint.EndpointId,
+                            "NotEvaluated",
+                            readResult.StatusCode,
+                            tierALifecycleVirtualGate.Reason,
+                            $"ChainType=TierA_RandomWalk; Endpoints={endpointsList}; StopStep=LifecycleUnauthorizedRead; EntityId={idA}; ObservationSource={ownerSnapshot.ObservationSource}; Law=Law2; {tierALifecycleVirtualGate.Evidence}");
+                        continue;
+                    }
+
                     if (!isViolation)
                     {
                         string outcome = law2.Verdict == "Pass" ? "Pass" : "NotEvaluated";

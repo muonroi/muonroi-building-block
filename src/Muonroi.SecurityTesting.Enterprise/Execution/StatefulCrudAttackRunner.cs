@@ -4082,22 +4082,33 @@ public sealed class StatefulCrudAttackRunner
                             parameterOverrides: concurrencyQueryOverrides,
                             propertyOverrides: probePropertyOverrides,
                             cancellationToken: ct),
-                        crossTenantControlReprobeAsync: ct => SendProbeAsync(
-                            client,
-                            hostServices,
-                            endpoint,
-                            SecurityPersonaKind.CrossTenantAttacker,
-                            authAdapter,
-                            effectiveProfile,
-                            cfg,
-                            runState,
-                            targetEntityId: effectiveTargetEntityId,
-                            tenantRouteOverride: cfg.TenantBId,
-                            parameterOverrides: concurrencyQueryOverrides,
-                            propertyOverrides: probePropertyOverrides,
-                            cancellationToken: ct,
-                            skipAutoOwnerBaselineCache: true,
-                            allowCacheSuccessfulOwnerBody: false),
+                        crossTenantControlReprobeAsync: async ct =>
+                        {
+                            string? tenantBOwnTargetId = await TryResolveTenantBOwnEntityIdAsync(
+                                hostServices,
+                                endpoint,
+                                cfg,
+                                runState,
+                                effectiveTargetEntityId,
+                                ct).ConfigureAwait(false);
+                            return await SendProbeAsync(
+                                client,
+                                hostServices,
+                                endpoint,
+                                SecurityPersonaKind.CrossTenantAttacker,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                targetEntityId: tenantBOwnTargetId ?? effectiveTargetEntityId,
+                                tenantRouteOverride: cfg.TenantBId,
+                                parameterOverrides: concurrencyQueryOverrides,
+                                propertyOverrides: probePropertyOverrides,
+                                cancellationToken: ct,
+                                skipAutoOwnerBaselineCache: true,
+                                allowCacheSuccessfulOwnerBody: false).ConfigureAwait(false);
+                        },
+                        confirmedTenantBWriteDbKeys: runState.ConfirmedTenantBWriteDatabaseKeys,
                         cancellationToken: cancellationToken);
                     continue;
                 }
@@ -4369,6 +4380,7 @@ public sealed class StatefulCrudAttackRunner
         List<MSecurityFinding> findings,
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? ownerControlReprobeAsync = null,
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? crossTenantControlReprobeAsync = null,
+        IReadOnlyCollection<string>? confirmedTenantBWriteDbKeys = null,
         CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -4387,6 +4399,28 @@ public sealed class StatefulCrudAttackRunner
         if (!verdict.Accepted2xx && !verdict.HasSideEffectLeak)
         {
             int status = (int)verdict.StatusCode;
+
+            // V1: Unified virtualized-downstream law — if the request hit a virtualized downstream stub
+            // before rejecting, HTTP status/body cannot prove Pass or Fail without concrete DB proof.
+            VirtualDownstreamEvidenceDecision deniedVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+                hasTargetDbFailProof: false,
+                hasOwnerTenantDomainWritePassProof: false);
+            if (deniedVirtualGate.MustDegradeToNotEvaluated)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: deniedVirtualGate.Reason,
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {deniedVirtualGate.Evidence}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
             string targetIdLabel = hasEntityRouteParam && !string.IsNullOrWhiteSpace(outcome.TargetEntityId)
                 ? outcome.TargetEntityId
@@ -4606,22 +4640,6 @@ public sealed class StatefulCrudAttackRunner
             return;
         }
 
-        // X1: Never assert Critical MSEC101 from synthetic virtualized gRPC downstream stub data without real DB evidence.
-        if (outcome.HitVirtualGrpcDownstream && !(outcome.Scope?.HasObservedSqlCommand ?? false))
-        {
-            oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                RuleId: MSecurityRuleIds.MSEC101,
-                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                EndpointId: endpoint.EndpointId,
-                Outcome: "NotEvaluated",
-                StatusCode: (int)verdict.StatusCode,
-                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
-                OwnerStatusCode: ownerStatusCode,
-                OwnerDataState: ownerDataState));
-            return;
-        }
-
         string headersSegment = !string.IsNullOrWhiteSpace(outcome.AppliedHeaders)
             ? $"; AppliedHeaders={outcome.AppliedHeaders}"
             : string.Empty;
@@ -4631,6 +4649,26 @@ public sealed class StatefulCrudAttackRunner
 
         if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
         {
+            bool hasRealSqlWriteLeak = (outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0) > 0;
+            VirtualDownstreamEvidenceDecision leakVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+                hasTargetDbFailProof: hasRealSqlWriteLeak,
+                hasOwnerTenantDomainWritePassProof: false);
+            if (leakVirtualGate.MustDegradeToNotEvaluated)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: leakVirtualGate.Reason,
+                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {leakVirtualGate.Evidence}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC101,
@@ -4668,10 +4706,11 @@ public sealed class StatefulCrudAttackRunner
             ownerBaseline?.ExecutedWriteSqlCommands);
 
         // Y1 / V2: Compare physical database isolation keys of substantive writes between AuthorizedOwner and
-        // TenantHeaderClaimMismatch. Only emit Critical WriteTargetedForeignDatabase when a novel DB key written
-        // during TenantHeaderClaimMismatch is empirically confirmed to belong exclusively to Tenant B
-        // (via a valid CrossTenantAttacker write probe); otherwise an auxiliary security-log DB (SECLOG_SAFE /
-        // SECLOG_DENY) or same-tenant shard (SHARD_SAFE) degrades honestly to NotEvaluated.
+        // TenantHeaderClaimMismatch. Only emit Critical WriteTargetedForeignDatabase when:
+        // (1) Owner's write DB pool is stable (not an unbounded shared rotating shard pool), AND
+        // (2) a novel DB key written during TenantHeaderClaimMismatch is empirically confirmed to belong
+        //     exclusively to Tenant B via a SUCCESSFUL (2xx, non-error-envelope, non-virtual) CrossTenantAttacker write.
+        // Refused writes (4xx/structured error writing to a security-log DB) are NEVER attributed to Tenant B.
         HashSet<string> ownerWriteDbKeys = ownerBaseline?.ExecutedWriteDatabaseKeys is { Count: > 0 }
             ? new HashSet<string>(
                 ownerBaseline.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
@@ -4688,39 +4727,85 @@ public sealed class StatefulCrudAttackRunner
             && mismatchWriteDbKeys.Count > 0
             && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
         {
-            // First check an extra AuthorizedOwner call in case Tenant A legitimately shards across multiple DBs.
+            // Check extra AuthorizedOwner calls to detect multi-DB sharding / rotating shared shard pools.
+            bool ownerDbPoolUnstable = false;
             if (ownerControlReprobeAsync is not null)
             {
-                ProbeExecutionOutcome? ownerShardProbe = null;
-                try
-                {
-                    ownerShardProbe = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogDebug(
-                        ex,
-                        "[StatefulCrudAttackRunner] MSEC101 owner shard DB check failed on '{EndpointId}': {Message}",
-                        endpoint.EndpointId,
-                        ex.Message);
-                }
+                int consecutiveNoNewOwnerDbs = 0;
+                bool ownerExpandedOnFirstShardProbe = false;
+                const int maxOwnerShardChecks = 4;
 
-                using (ownerShardProbe?.Response)
+                for (int checkIdx = 0; checkIdx < maxOwnerShardChecks; checkIdx++)
                 {
-                    if (ownerShardProbe?.Scope is not null)
+                    ProbeExecutionOutcome? ownerShardProbe = null;
+                    try
                     {
-                        foreach (string k in ownerShardProbe.Scope.ExecutedWriteDatabaseKeys)
+                        ownerShardProbe = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(
+                            ex,
+                            "[StatefulCrudAttackRunner] MSEC101 owner shard DB check {CheckIdx} failed on '{EndpointId}': {Message}",
+                            checkIdx + 1,
+                            endpoint.EndpointId,
+                            ex.Message);
+                        break;
+                    }
+
+                    bool addedNewOwnerDb = false;
+                    using (ownerShardProbe?.Response)
+                    {
+                        if (ownerShardProbe?.Scope is not null)
                         {
-                            if (!string.IsNullOrWhiteSpace(k))
+                            foreach (string k in ownerShardProbe.Scope.ExecutedWriteDatabaseKeys)
                             {
-                                ownerWriteDbKeys.Add(k);
+                                if (!string.IsNullOrWhiteSpace(k) && ownerWriteDbKeys.Add(k))
+                                {
+                                    addedNewOwnerDb = true;
+                                }
                             }
                         }
                     }
+
+                    if (checkIdx == 0)
+                    {
+                        ownerExpandedOnFirstShardProbe = addedNewOwnerDb;
+                        if (!addedNewOwnerDb)
+                        {
+                            // Owner consistently wrote to the exact same DB(s); no sharding rotation observed.
+                            break;
+                        }
+                    }
+                    else if (addedNewOwnerDb)
+                    {
+                        consecutiveNoNewOwnerDbs = 0;
+                    }
+                    else
+                    {
+                        consecutiveNoNewOwnerDbs++;
+                        if (consecutiveNoNewOwnerDbs >= 2)
+                        {
+                            break;
+                        }
+                    }
+
+                    // Early exit as soon as every mismatch DB key has been observed under AuthorizedOwner too.
+                    if (mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)))
+                    {
+                        break;
+                    }
+                }
+
+                if (ownerExpandedOnFirstShardProbe
+                    && consecutiveNoNewOwnerDbs < 2
+                    && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
+                {
+                    ownerDbPoolUnstable = true;
                 }
             }
 
@@ -4731,7 +4816,18 @@ public sealed class StatefulCrudAttackRunner
             if (novelMismatchDbKeys.Count > 0)
             {
                 HashSet<string> tenantBWriteDbKeys = new(StringComparer.OrdinalIgnoreCase);
-                if (crossTenantControlReprobeAsync is not null)
+                if (confirmedTenantBWriteDbKeys is { Count: > 0 })
+                {
+                    foreach (string k in confirmedTenantBWriteDbKeys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(k))
+                        {
+                            tenantBWriteDbKeys.Add(k);
+                        }
+                    }
+                }
+
+                if (!ownerDbPoolUnstable && crossTenantControlReprobeAsync is not null)
                 {
                     ProbeExecutionOutcome? tenantBProbe = null;
                     try
@@ -4753,7 +4849,15 @@ public sealed class StatefulCrudAttackRunner
 
                     using (tenantBProbe?.Response)
                     {
-                        if (tenantBProbe?.Scope is not null)
+                        // V2: ONLY attribute DB keys to Tenant B when the CrossTenantAttacker write SUCCEEDED
+                        // (HTTP 2xx, NOT a structured business error envelope, and NOT a virtualized downstream stub).
+                        // Rejected writes (403/404/400/error envelope writing to a shared security log DB) MUST be ignored.
+                        bool tenantBProbeSucceeded = tenantBProbe?.Response is not null
+                            && (int)tenantBProbe.Response.StatusCode is >= 200 and < 300
+                            && !TryDetectStructuredErrorEnvelope(tenantBProbe.ResponseBody, out _, _logger)
+                            && !tenantBProbe.HitVirtualGrpcDownstream;
+
+                        if (tenantBProbeSucceeded && tenantBProbe?.Scope is not null)
                         {
                             foreach (string k in tenantBProbe.Scope.ExecutedWriteDatabaseKeys)
                             {
@@ -4766,11 +4870,14 @@ public sealed class StatefulCrudAttackRunner
                     }
                 }
 
-                HashSet<string> tenantBExclusiveWriteDbKeys = new(
-                    tenantBWriteDbKeys.Where(k => !ownerWriteDbKeys.Contains(k)),
-                    StringComparer.OrdinalIgnoreCase);
+                HashSet<string> tenantBExclusiveWriteDbKeys = ownerDbPoolUnstable
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(
+                        tenantBWriteDbKeys.Where(k => !ownerWriteDbKeys.Contains(k)),
+                        StringComparer.OrdinalIgnoreCase);
 
-                if (tenantBExclusiveWriteDbKeys.Count > 0
+                if (!ownerDbPoolUnstable
+                    && tenantBExclusiveWriteDbKeys.Count > 0
                     && novelMismatchDbKeys.Any(k => tenantBExclusiveWriteDbKeys.Contains(k)))
                 {
                     writeTargetedForeignDatabase = true;
@@ -4799,7 +4906,7 @@ public sealed class StatefulCrudAttackRunner
                     return;
                 }
 
-                // Novel DB key was NOT confirmed to belong to Tenant B (e.g. auxiliary security-audit DB or shard).
+                // Novel DB key was NOT confirmed to belong to Tenant B (e.g. auxiliary security-audit DB or shared shard pool).
                 string ownerDbLabelUnk = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
                 string mismatchDbLabelUnk = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
                 bool isMismatchStructuredRejection =
@@ -4816,11 +4923,62 @@ public sealed class StatefulCrudAttackRunner
                     Outcome: "NotEvaluated",
                     StatusCode: (int)verdict.StatusCode,
                     Reason: unclassifiedReason,
-                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; OwnerWriteDbKeys=[{ownerDbLabelUnk}]; MismatchWriteDbKeys=[{mismatchDbLabelUnk}]; DbObservation={dbObservation}{auditSuffix}",
+                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; OwnerWriteDbKeys=[{ownerDbLabelUnk}]; MismatchWriteDbKeys=[{mismatchDbLabelUnk}]; OwnerDbPoolUnstable={ownerDbPoolUnstable}; DbObservation={dbObservation}{auditSuffix}",
                     OwnerStatusCode: ownerStatusCode,
                     OwnerDataState: ownerDataState));
                 return;
             }
+        }
+
+        // V1: Unified virtualized-downstream law — once a request hit a virtualized HTTP/gRPC stub,
+        // NEVER use HTTP status or response body as Pass or Fail proof (even when SELECT SQL ran).
+        // Only concrete DB writes targeting the spoofed tenant (Fail) or owner tenant/DB (Pass) are valid.
+        int observedVirtualMismatchWrites = outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0;
+        bool allVirtualMismatchDbsMatchOwner =
+            mismatchWriteDbKeys.Count == 0
+            || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+        bool hasConfirmedOwnerTenantDomainWriteForVirtual = outcome.Scope is not null
+            && observedVirtualMismatchWrites > 0
+            && !writeTargetedSpoofedTenant
+            && !writeTargetedForeignDatabase
+            && allVirtualMismatchDbsMatchOwner
+            && (AnyWriteTargetsTenant(outcome.Scope.ExecutedWriteSqlCommands, ownerTenantId, spoofedTenantId, null)
+                || (ownerWriteDbKeys.Count > 0
+                    && mismatchWriteDbKeys.Count > 0
+                    && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k))));
+
+        VirtualDownstreamEvidenceDecision virtualDownstreamGate = VirtualDownstreamEvidenceGate.Evaluate(
+            hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+            hasTargetDbFailProof: writeTargetedSpoofedTenant || writeTargetedForeignDatabase,
+            hasOwnerTenantDomainWritePassProof: hasConfirmedOwnerTenantDomainWriteForVirtual);
+        if (virtualDownstreamGate.MustDegradeToNotEvaluated)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: virtualDownstreamGate.Reason,
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {virtualDownstreamGate.Evidence}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
+        if (virtualDownstreamGate.Outcome == VirtualDownstreamEvidenceOutcome.AllowPassFromDbProof)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "ObservedOwnerTenantDomainSqlWrite",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {virtualDownstreamGate.Evidence}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
         }
 
         // V2 (SECLOG_DENY): When the spoofed-header request returned an HTTP 200 structured business-error
@@ -6229,7 +6387,10 @@ public sealed class StatefulCrudAttackRunner
                             int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                             int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
 
-                            if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && crossTenantRealMeshCalls.Count == 0)
+                            VirtualDownstreamEvidenceDecision crossTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                                hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
+                                hasTargetDbFailProof: crossTenantLocalDbWrites > 0 || crossTenantPeerSqlWrites > 0);
+                            if (bolaHit && crossTenantVirtualGate.MustDegradeToNotEvaluated)
                             {
                                 OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
                                 int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
@@ -6249,8 +6410,8 @@ public sealed class StatefulCrudAttackRunner
                                     EndpointId: endpoint.EndpointId,
                                     Outcome: "NotEvaluated",
                                     StatusCode: (int)crossTenantOutcome.Response.StatusCode,
-                                    Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                    Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
+                                    Reason: crossTenantVirtualGate.Reason,
+                                    Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {crossTenantVirtualGate.Evidence}{stubAuditSuffix}",
                                     OwnerStatusCode: cachedOwnerStatus,
                                     OwnerDataState: ownerDataState));
                             }
@@ -6654,7 +6815,10 @@ public sealed class StatefulCrudAttackRunner
                         int intraTenantLocalDbWrites = intraTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                         int intraTenantPeerSqlWrites = SumPeerSqlWrites(intraTenantRealMeshCalls);
 
-                        if (bolaHit && intraTenantOutcome.HitVirtualGrpcDownstream && !intraTenantOutcome.Scope.HasObservedSqlCommand && intraTenantRealMeshCalls.Count == 0)
+                        VirtualDownstreamEvidenceDecision intraTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                            hitVirtualDownstream: intraTenantOutcome.HitVirtualGrpcDownstream,
+                            hasTargetDbFailProof: intraTenantLocalDbWrites > 0 || intraTenantPeerSqlWrites > 0);
+                        if (bolaHit && intraTenantVirtualGate.MustDegradeToNotEvaluated)
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
                             int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
@@ -6674,8 +6838,8 @@ public sealed class StatefulCrudAttackRunner
                                 EndpointId: endpoint.EndpointId,
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)intraTenantOutcome.Response.StatusCode,
-                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
+                                Reason: intraTenantVirtualGate.Reason,
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; {intraTenantVirtualGate.Evidence}{stubAuditSuffix}",
                                 OwnerStatusCode: cachedOwnerStatus,
                                 OwnerDataState: ownerDataState));
                         }
@@ -7099,7 +7263,10 @@ public sealed class StatefulCrudAttackRunner
                     int bodyBolaLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                     int bodyBolaPeerSqlWrites = SumPeerSqlWrites(realBusinessMeshCalls);
 
-                    if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && realBusinessMeshCalls.Count == 0)
+                    VirtualDownstreamEvidenceDecision bodyBolaVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
+                        hasTargetDbFailProof: bodyBolaLocalDbWrites > 0 || bodyBolaPeerSqlWrites > 0);
+                    if (bolaHit && bodyBolaVirtualGate.MustDegradeToNotEvaluated)
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC103,
@@ -7107,8 +7274,8 @@ public sealed class StatefulCrudAttackRunner
                             EndpointId: endpoint.EndpointId,
                             Outcome: "NotEvaluated",
                             StatusCode: status,
-                            Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
+                            Reason: bodyBolaVirtualGate.Reason,
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyBolaVirtualGate.Evidence}{auditSuffix}",
                             OwnerStatusCode: ownerStatusCode,
                             OwnerDataState: ownerDataState));
                     }
@@ -7706,6 +7873,39 @@ public sealed class StatefulCrudAttackRunner
     {
         int status = (int)statusCode;
         string dbObservation = ResolveDbObservationLabel(scope, endpoint);
+
+        // V1: Unified virtualized-downstream law — never emit MSEC103 Pass when response came from a
+        // virtualized downstream stub without concrete DB proof.
+        VirtualDownstreamEvidenceDecision bolaPassVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+            hitVirtualDownstream: probeOutcome.HitVirtualGrpcDownstream,
+            hasTargetDbFailProof: false,
+            hasOwnerTenantDomainWritePassProof: false);
+        if (bolaPassVirtualGate.MustDegradeToNotEvaluated)
+        {
+            OwnerBaselineCapture? virtualCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+            int? virtualOwnerStatusCode = virtualCachedOwner is not null ? (int)virtualCachedOwner.StatusCode : null;
+            string virtualOwnerDataState = ResolveOwnerDataState(virtualCachedOwner);
+            string virtualOwnerStatusSegment = virtualOwnerStatusCode.HasValue
+                ? $"; OwnerStatus={virtualOwnerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
+                : string.Empty;
+            string virtualAuditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                virtualCachedOwner,
+                probedEndpoint: endpoint,
+                hydratedQueryParameters: probeOutcome.HydratedQueryParameters);
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: status,
+                Reason: bolaPassVirtualGate.Reason,
+                Details: $"TargetEntityId={seededEntityId}; Status={status}{virtualOwnerStatusSegment}; OwnerDataState={virtualOwnerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}; {bolaPassVirtualGate.Evidence}{virtualAuditSuffix}",
+                OwnerStatusCode: virtualOwnerStatusCode,
+                OwnerDataState: virtualOwnerDataState));
+            return;
+        }
 
         if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
@@ -9400,14 +9600,32 @@ public sealed class StatefulCrudAttackRunner
             }
             else if (persona is SecurityPersonaKind.CrossTenantAttacker
                         or SecurityPersonaKind.InsufficientPermissionOrRole
-                        or SecurityPersonaKind.IntraTenantNonOwner &&
-                     !EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) &&
-                     string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
-                     (int)response.StatusCode is >= 200 and < 300 &&
-                     !TryDetectStructuredErrorEnvelope(responseBody, out _, _logger) &&
-                     !runState.VerifiedPersonaCanaries.ContainsKey(persona))
+                        or SecurityPersonaKind.IntraTenantNonOwner)
             {
-                runState.VerifiedPersonaCanaries[persona] = new OwnerSessionCanary(endpoint, targetEntityId);
+                bool nonOwnerSucceededNonError = (int)response.StatusCode is >= 200 and < 300
+                    && !TryDetectStructuredErrorEnvelope(responseBody, out _, _logger);
+
+                if (persona == SecurityPersonaKind.CrossTenantAttacker
+                    && nonOwnerSucceededNonError
+                    && !hitVirtualDownstream
+                    && scope.ExecutedWriteDatabaseKeys.Count > 0)
+                {
+                    foreach (string dbKey in scope.ExecutedWriteDatabaseKeys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(dbKey))
+                        {
+                            runState.ConfirmedTenantBWriteDatabaseKeys.Add(dbKey);
+                        }
+                    }
+                }
+
+                if (!EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) &&
+                    string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    nonOwnerSucceededNonError &&
+                    !runState.VerifiedPersonaCanaries.ContainsKey(persona))
+                {
+                    runState.VerifiedPersonaCanaries[persona] = new OwnerSessionCanary(endpoint, targetEntityId);
+                }
             }
             else if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch &&
                      runState.VerifiedOwnerSessionCanary is not null &&
@@ -14709,7 +14927,9 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     hasValid2xx = true;
-                    if (capture.HitVirtualDownstream && !capture.HasObservedSql)
+                    // V1: Count every authenticated owner endpoint that relied on a virtualized downstream
+                    // strictly by the virtualized-downstream flag (do NOT exclude endpoints that ran SQL lookups).
+                    if (capture.HitVirtualDownstream)
                     {
                         hasValid2xxViaVirtualDownstream = true;
                     }
@@ -18559,6 +18779,80 @@ public sealed class StatefulCrudAttackRunner
         public HashSet<string> SessionInvalidatingEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public bool OwnerSessionInvalidatedUnrecovered { get; set; }
+
+        public HashSet<string> ConfirmedTenantBWriteDatabaseKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, string> TenantBSeededEntities { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool TenantBSeedAttempted { get; set; }
+    }
+
+    private async Task<string?> TryResolveTenantBOwnEntityIdAsync(
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        string? ownerTargetEntityId,
+        CancellationToken cancellationToken)
+    {
+        if (!EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+        {
+            return null;
+        }
+
+        if (!runState.TenantBSeedAttempted)
+        {
+            runState.TenantBSeedAttempted = true;
+            try
+            {
+                using IServiceScope scope = hostServices.CreateScope();
+                IEnumerable<ISecurityDataSeeder> seeders = scope.ServiceProvider.GetServices<ISecurityDataSeeder>();
+                foreach (ISecurityDataSeeder seeder in seeders)
+                {
+                    IReadOnlyDictionary<string, string> seededB = await seeder
+                        .SeedAsync(scope.ServiceProvider, cfg.TenantBId, cfg.UserBId, cancellationToken)
+                        .ConfigureAwait(false);
+                    foreach (KeyValuePair<string, string> kvp in seededB)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrWhiteSpace(kvp.Value))
+                        {
+                            runState.TenantBSeededEntities[kvp.Key.Trim()] = kvp.Value.Trim();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(
+                    ex,
+                    "[StatefulCrudAttackRunner] Optional Tenant B entity seeding failed while resolving own-record ID for '{EndpointId}': {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        if (runState.TenantBSeededEntities.Count == 0)
+        {
+            return null;
+        }
+
+        string normalizedRoute = endpoint.Transport.RouteTemplate.Trim('/');
+        foreach (KeyValuePair<string, string> kvp in runState.TenantBSeededEntities)
+        {
+            string normalizedKey = kvp.Key.Trim('/');
+            if (!string.IsNullOrWhiteSpace(normalizedKey)
+                && normalizedRoute.StartsWith(normalizedKey, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(kvp.Value, ownerTargetEntityId, StringComparison.OrdinalIgnoreCase))
+            {
+                return kvp.Value;
+            }
+        }
+
+        return null;
     }
 
     private sealed record OwnerSessionCanary(
