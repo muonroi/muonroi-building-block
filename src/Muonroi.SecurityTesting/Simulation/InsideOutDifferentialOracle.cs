@@ -75,7 +75,13 @@ public sealed class InsideOutDifferentialOracle(
         IReadOnlyList<string>? environmentHealthGaps = ExtractEnvironmentHealthGaps(context.HostContext.Properties);
 
         IReadOnlyList<Type> dbContextTypes = DiscoverDbContextTypes(context);
+        WriteSinkRunTracker writeSinkTracker = WriteSinkRunTracker.FromServices(
+            context.HostContext.Services,
+            effectiveOptions);
+        using ScopedEfSqlAuditListener sqlListener = ScopedEfSqlAuditListener.ForHost(
+            context.HostContext.Services);
         List<MSecurityFinding> findings = [];
+        List<PendingGetSideEffectObservation> pendingGetSideEffects = [];
         HashSet<string> reportedStackTraceEndpoints = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> reportedStrictRestEndpoints = new(StringComparer.OrdinalIgnoreCase);
         int probesExecuted = 0;
@@ -110,7 +116,7 @@ public sealed class InsideOutDifferentialOracle(
             {
                 string probeUrl = BuildProbeUrl(endpoint, useNonExistentId: false);
                 Dictionary<string, EntityTableSnapshot> beforeSnapshot = dbContextTypes.Count > 0
-                    ? CaptureDbSnapshot(context.HostContext.Services, dbContextTypes, effectiveLogger, effectiveOptions)
+                    ? CaptureDbSnapshot(context.HostContext.Services, dbContextTypes, effectiveLogger, writeSinkTracker)
                     : [];
 
                 try
@@ -124,18 +130,24 @@ public sealed class InsideOutDifferentialOracle(
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
-                        .SendAsync(
-                            context.Client,
-                            request,
-                            context.HostContext,
-                            endpoint.EndpointId,
-                            MSecurityRuleIds.MSEC304,
-                            "AuthorizedOwner",
-                            timeoutOverride: null,
-                            outerCancellationToken: cancellationToken,
-                            logger: effectiveLogger)
-                        .ConfigureAwait(false);
+                    HttpResponseMessage? maybeResponse;
+                    bool timedOut;
+                    List<ObservedSqlCommand> capturedSql;
+                    using (sqlListener.BeginCapture(out capturedSql, allowFallbackAcrossThreads: true))
+                    {
+                        (maybeResponse, timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                request,
+                                context.HostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC304,
+                                "AuthorizedOwner",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: effectiveLogger)
+                            .ConfigureAwait(false);
+                    }
 
                     if (timedOut || maybeResponse is null)
                     {
@@ -149,33 +161,34 @@ public sealed class InsideOutDifferentialOracle(
                         .ReadAsStringAsync(cancellationToken)
                         .ConfigureAwait(false);
 
+                    int statusCode = (int)response.StatusCode;
+                    bool refusedBeforeHandler = statusCode is 401 or 403
+                        || (statusCode == 404
+                            && !capturedSql.Any(static c => string.Equals(c.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)));
+                    _ = writeSinkTracker.RecordCommandsAndObserve(
+                        endpointKey: endpoint.EndpointId,
+                        callerKey: "AuthorizedOwner",
+                        succeeded: response.IsSuccessStatusCode,
+                        refusedBeforeHandler: refusedBeforeHandler,
+                        commands: capturedSql);
+
                     if (dbContextTypes.Count > 0)
                     {
                         Dictionary<string, EntityTableSnapshot> afterSnapshot = CaptureDbSnapshot(
                             context.HostContext.Services,
                             dbContextTypes,
                             effectiveLogger,
-                            effectiveOptions);
+                            writeSinkTracker);
 
-                        List<string> dbChanges = DiffSnapshots(beforeSnapshot, afterSnapshot);
+                        List<EntitySnapshotChange> dbChanges = DiffSnapshots(beforeSnapshot, afterSnapshot);
                         if (dbChanges.Count > 0)
                         {
-                            string changeSummary = string.Join("; ", dbChanges);
-                            findings.Add(new MSecurityFinding
-                            {
-                                RuleId = MSecurityRuleIds.MSEC304,
-                                Severity = MSecuritySeverity.High,
-                                OwaspApiCategory = "API8:2023",
-                                OwaspTop10Category = "A04:2025",
-                                CweId = "CWE-650",
-                                EndpointId = endpoint.EndpointId,
-                                LocationType = endpoint.Transport.ControllerTypeName ?? nameof(InsideOutDifferentialOracle),
-                                LocationMember = endpoint.Transport.ActionMethodName ?? "SafeMethodSideEffect",
-                                Message = $"Safe HTTP GET endpoint '{endpoint.EndpointId}' caused database side-effects ({changeSummary}). Safe HTTP methods must be read-only and free of state mutations.",
-                                Evidence = $"Method=GET; ProbeUrl={probeUrl}; Status=HTTP {(int)response.StatusCode}; DbChanges=[{changeSummary}]",
-                                IsRuntimeFinding = true,
-                                IsSuppressedByBaseline = false
-                            });
+                            pendingGetSideEffects.Add(new PendingGetSideEffectObservation(
+                                endpoint,
+                                probeUrl,
+                                statusCode,
+                                dbChanges,
+                                capturedSql));
                         }
                     }
 
@@ -429,6 +442,78 @@ public sealed class InsideOutDifferentialOracle(
                         authProbeUrl,
                         ex.Message);
                 }
+            }
+        }
+
+        // Reconcile GET snapshot diffs AFTER observing all GET endpoints so SELECT read-back and
+        // PerRequestPipelineWrite shapes across the sweep are complete (Gate item 5: zero table-name lists).
+        foreach (PendingGetSideEffectObservation observation in pendingGetSideEffects)
+        {
+            List<string> substantiveChanges = [];
+            List<WriteSinkPassiveReason> passiveReasons = [];
+
+            foreach (EntitySnapshotChange change in observation.Changes)
+            {
+                // Existing-row mutations (UPDATE / DELETE) ALWAYS count as substantive.
+                if (!change.IsPureInsert)
+                {
+                    substantiveChanges.Add(change.Description);
+                    continue;
+                }
+
+                // Check SQL-level PerRequestPipelineWrite for pure INSERTs on this table.
+                string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(change.TableName ?? change.ClrTypeName);
+                bool isPipelineInsert = observation.CapturedSql.Any(cmd =>
+                    string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(cmd.TableName),
+                        normTable,
+                        StringComparison.OrdinalIgnoreCase)
+                    && writeSinkTracker.ClassifyWrite("AuthorizedOwner", cmd) == WriteSinkPassiveReason.PerRequestPipelineWrite);
+                if (isPipelineInsert)
+                {
+                    passiveReasons.Add(WriteSinkPassiveReason.PerRequestPipelineWrite);
+                    continue;
+                }
+
+                WriteSinkPassiveReason entityPassiveReason = writeSinkTracker.ClassifyEntityAsPassiveSink(
+                    change.ClrTypeName,
+                    change.TableName,
+                    callerKey: "AuthorizedOwner");
+                if (entityPassiveReason != WriteSinkPassiveReason.None)
+                {
+                    passiveReasons.Add(entityPassiveReason);
+                    continue;
+                }
+
+                substantiveChanges.Add(change.Description);
+            }
+
+            if (substantiveChanges.Count > 0)
+            {
+                string changeSummary = string.Join("; ", substantiveChanges);
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC304,
+                    Severity = MSecuritySeverity.High,
+                    OwaspApiCategory = "API8:2023",
+                    OwaspTop10Category = "A04:2025",
+                    CweId = "CWE-650",
+                    EndpointId = observation.Endpoint.EndpointId,
+                    LocationType = observation.Endpoint.Transport.ControllerTypeName ?? nameof(InsideOutDifferentialOracle),
+                    LocationMember = observation.Endpoint.Transport.ActionMethodName ?? "SafeMethodSideEffect",
+                    Message = $"Safe HTTP GET endpoint '{observation.Endpoint.EndpointId}' caused database side-effects ({changeSummary}). Safe HTTP methods must be read-only and free of state mutations.",
+                    Evidence = $"Method=GET; ProbeUrl={observation.ProbeUrl}; Status=HTTP {observation.StatusCode}; DbChanges=[{changeSummary}]",
+                    IsRuntimeFinding = true,
+                    IsSuppressedByBaseline = false
+                });
+            }
+            else if (passiveReasons.Count > 0)
+            {
+                effectiveLogger.LogDebug(
+                    "[InsideOutDifferentialOracle] Suppressed passive write-only GET side-effect on {EndpointId} (PassiveReason={PassiveReason}).",
+                    observation.Endpoint.EndpointId,
+                    WriteSinkRunTracker.FormatPassiveReasons(passiveReasons));
             }
         }
 
@@ -690,7 +775,7 @@ public sealed class InsideOutDifferentialOracle(
         IServiceProvider rootServices,
         IReadOnlyList<Type> dbContextTypes,
         ILogger effectiveLogger,
-        MuonroiSecurityTestOptions effectiveOptions)
+        WriteSinkRunTracker sinkTracker)
     {
         Dictionary<string, EntityTableSnapshot> snapshot = new(StringComparer.Ordinal);
         if (DbContextSetGenericMethod is null)
@@ -728,9 +813,22 @@ public sealed class InsideOutDifferentialOracle(
                 if (clrType.IsAbstract
                     || clrType.IsValueType
                     || entityType.IsOwned()
-                    || typeof(IDictionary<string, object>).IsAssignableFrom(clrType)
-                    || IsPassiveObservabilityEntity(clrType.Name, entityType.GetTableName(), effectiveOptions))
+                    || typeof(IDictionary<string, object>).IsAssignableFrom(clrType))
                 {
+                    continue;
+                }
+
+                string? tableName = entityType.GetTableName();
+                WriteSinkPassiveReason configuredPassive = sinkTracker.IsConfiguredPassiveEntity(
+                    clrType.Name,
+                    tableName);
+                if (configuredPassive != WriteSinkPassiveReason.None)
+                {
+                    effectiveLogger.LogDebug(
+                        "[InsideOutDifferentialOracle] Skipping configured passive entity '{ClrType}' (Table={Table}, PassiveReason={PassiveReason}).",
+                        clrType.Name,
+                        tableName,
+                        configuredPassive);
                     continue;
                 }
 
@@ -777,7 +875,10 @@ public sealed class InsideOutDifferentialOracle(
                     rowFingerprints.Sort(StringComparer.Ordinal);
                     snapshot[tableKey] = new EntityTableSnapshot(
                         rowFingerprints.Count,
-                        string.Join("\n", rowFingerprints));
+                        string.Join("\n", rowFingerprints),
+                        clrType.Name,
+                        tableName ?? clrType.Name,
+                        rowFingerprints);
                 }
                 catch (Exception ex)
                 {
@@ -829,11 +930,11 @@ public sealed class InsideOutDifferentialOracle(
         };
     }
 
-    private static List<string> DiffSnapshots(
+    private static List<EntitySnapshotChange> DiffSnapshots(
         Dictionary<string, EntityTableSnapshot> before,
         Dictionary<string, EntityTableSnapshot> after)
     {
-        List<string> changes = [];
+        List<EntitySnapshotChange> changes = [];
 
         foreach ((string tableKey, EntityTableSnapshot beforeState) in before)
         {
@@ -846,15 +947,52 @@ public sealed class InsideOutDifferentialOracle(
             {
                 int delta = afterState.RowCount - beforeState.RowCount;
                 string direction = delta > 0 ? $"inserted +{delta}" : $"deleted {delta}";
-                changes.Add($"{tableKey}: {direction} row(s) ({beforeState.RowCount} -> {afterState.RowCount})");
+                bool isPureInsert = delta > 0 && AllBeforeRowsPreserved(beforeState.Rows, afterState.Rows);
+                changes.Add(new EntitySnapshotChange(
+                    tableKey,
+                    beforeState.ClrTypeName,
+                    beforeState.TableName,
+                    $"{tableKey}: {direction} row(s) ({beforeState.RowCount} -> {afterState.RowCount})",
+                    isPureInsert));
             }
             else if (!string.Equals(beforeState.Fingerprint, afterState.Fingerprint, StringComparison.Ordinal))
             {
-                changes.Add($"{tableKey}: mutated existing row data (count={afterState.RowCount})");
+                changes.Add(new EntitySnapshotChange(
+                    tableKey,
+                    beforeState.ClrTypeName,
+                    beforeState.TableName,
+                    $"{tableKey}: mutated existing row data (count={afterState.RowCount})",
+                    IsPureInsert: false));
             }
         }
 
         return changes;
+    }
+
+    private static bool AllBeforeRowsPreserved(IReadOnlyList<string> beforeRows, IReadOnlyList<string> afterRows)
+    {
+        if (beforeRows.Count == 0)
+        {
+            return true;
+        }
+
+        Dictionary<string, int> afterCounts = new(StringComparer.Ordinal);
+        foreach (string row in afterRows)
+        {
+            afterCounts[row] = afterCounts.TryGetValue(row, out int c) ? c + 1 : 1;
+        }
+
+        foreach (string row in beforeRows)
+        {
+            if (!afterCounts.TryGetValue(row, out int remaining) || remaining <= 0)
+            {
+                return false;
+            }
+
+            afterCounts[row] = remaining - 1;
+        }
+
+        return true;
     }
 
     private static async Task<HttpRequestMessage> CreateRequestAsync(
@@ -966,34 +1104,18 @@ public sealed class InsideOutDifferentialOracle(
             || normalized.EndsWith("/negotiate", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool IsPassiveObservabilityEntity(
+    /// <summary>
+    /// Classifies whether an EF Core entity is a passive write-only observability sink under the Gate item 5
+    /// structural model rule (zero built-in table-name lists; user overrides always honored).
+    /// </summary>
+    internal static WriteSinkPassiveReason ClassifyPassiveObservabilityEntity(
         string clrTypeName,
         string? tableName,
-        MuonroiSecurityTestOptions effectiveOptions)
+        MuonroiSecurityTestOptions effectiveOptions,
+        SecurityEntityOwnershipResolver? resolver = null)
     {
-        // Wave 15: a GET that only appends to a durable log/audit journal (SystemLogs,
-        // AuditLogs, Journal*, RequestLog*, ...) is not a safe-method side effect. Use the
-        // shared classifier on both the CLR entity name and the mapped table name instead of
-        // the previous exact-name observability list, which missed SystemLogs entirely.
-        // QA wave15 C3: a SubstantiveWriteTableNames override naming EITHER the CLR type or
-        // the mapped table wins over a passive-pattern match on the other name (CLR
-        // JournalEntry -> table JournalEntries, override ["JournalEntries"] = substantive).
-        if (PassiveWriteTableClassifier.IsForcedSubstantive(
-                clrTypeName, effectiveOptions.SubstantiveWriteTableNames)
-            || PassiveWriteTableClassifier.IsForcedSubstantive(
-                tableName, effectiveOptions.SubstantiveWriteTableNames))
-        {
-            return false;
-        }
-
-        return PassiveWriteTableClassifier.IsPassiveTable(
-                clrTypeName,
-                effectiveOptions.AdditionalPassiveWriteTablePatterns,
-                effectiveOptions.SubstantiveWriteTableNames)
-            || PassiveWriteTableClassifier.IsPassiveTable(
-                tableName,
-                effectiveOptions.AdditionalPassiveWriteTablePatterns,
-                effectiveOptions.SubstantiveWriteTableNames);
+        WriteSinkRunTracker tracker = new(resolver, effectiveOptions);
+        return tracker.ClassifyEntityAsPassiveSink(clrTypeName, tableName);
     }
 
     private static string Truncate(string value, int maxLength)
@@ -1006,5 +1128,24 @@ public sealed class InsideOutDifferentialOracle(
         return value[..maxLength] + "...";
     }
 
-    private sealed record EntityTableSnapshot(int RowCount, string Fingerprint);
+    private sealed record EntityTableSnapshot(
+        int RowCount,
+        string Fingerprint,
+        string ClrTypeName,
+        string TableName,
+        IReadOnlyList<string> Rows);
+
+    private sealed record EntitySnapshotChange(
+        string TableKey,
+        string ClrTypeName,
+        string TableName,
+        string Description,
+        bool IsPureInsert);
+
+    private sealed record PendingGetSideEffectObservation(
+        MApiSecurityEndpointNode Endpoint,
+        string ProbeUrl,
+        int StatusCode,
+        IReadOnlyList<EntitySnapshotChange> Changes,
+        IReadOnlyList<ObservedSqlCommand> CapturedSql);
 }

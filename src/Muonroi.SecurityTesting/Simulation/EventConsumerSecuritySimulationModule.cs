@@ -87,55 +87,6 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         DeleteSchemaTableRegex
     ];
 
-    private static readonly string[] InfrastructureBusSchemaPrefixes =
-    [
-        "tcis_bus",
-        "cap",
-        "hangfire",
-        "quartz",
-        "masstransit"
-    ];
-
-    private static readonly string[] InfrastructureBusTableTokens =
-    [
-        "outbox",
-        "inbox",
-        "cap_received",
-        "cap_published",
-        "qrtz_",
-        "hangfire_",
-        "receivedmessages",
-        "publishedmessages",
-        "scheduledjobs",
-        "distributedlocks",
-        "buslock",
-        "busowner",
-        "tbus_",
-        "tcis_bus"
-    ];
-
-    private static readonly string[] InfrastructureBusCompactedTokens =
-    [
-        "outbox",
-        "inbox",
-        "capreceived",
-        "cappublished",
-        "receivedmessages",
-        "publishedmessages",
-        "scheduledjobs",
-        "distributedlocks",
-        "buslock",
-        "busowner"
-    ];
-
-    private static readonly HashSet<string> BusSchemaExactTableNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "received",
-        "published",
-        "lock",
-        "owner"
-    };
-
     private static readonly Regex AsyncStateMachineFrameRegex = new(
         @"\.<([^>]+)>d__\d+\.MoveNext\b",
         RegexOptions.Compiled);
@@ -212,6 +163,10 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         IConfiguration? config = context.HostContext.Services.GetService<IConfiguration>();
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
+        WriteSinkRunTracker writeSinkTracker = WriteSinkRunTracker.FromServices(
+            context.HostContext.Services,
+            _options,
+            evaluateWriteOnlySink: false);
         (bool HasDurableBoundedRetry, string Summary) retryPosture = InspectEventBusRetryPosture(
             context.HostContext.Services,
             config,
@@ -220,6 +175,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 context,
                 config,
                 serviceDescriptors,
+                writeSinkTracker,
                 cancellationToken)
             .ConfigureAwait(false);
         using ScopedEfSqlAuditListener sqlListener = new();
@@ -250,7 +206,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
             (int Reads, int Writes) RecordRunTelemetry(ConsumerRunResult run, string phaseLabel)
             {
-                (int reads, int writes) = CountSqlOperations(run.SqlCommands);
+                bool succeeded = run.ReachedHandler && run.UnhandledException is null && run.DiResolutionException is null && !run.TimedOut;
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: endpointId,
+                    succeeded: succeeded,
+                    refusedBeforeHandler: !run.ReachedHandler,
+                    commands: run.SqlCommands);
+                (int reads, int writes) = CountSqlOperations(run.SqlCommands, writeSinkTracker, endpointId);
                 totalSqlReads += reads;
                 totalSqlWrites += writes;
 
@@ -397,7 +360,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ambientPhaseOutcome = "NotEvaluated";
             }
 
-            ambientPhaseDetails = AppendWriteTablesDetail(ambientPhaseDetails, ambientPoisonWrites, poisonResult.SqlCommands);
+            ambientPhaseDetails = AppendWriteTablesDetail(ambientPhaseDetails, ambientPoisonWrites, poisonResult.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "AmbientFreePoisonPill",
@@ -521,7 +484,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 bsPoisonOutcome = "NotEvaluated";
             }
 
-            bsPoisonDetails = AppendWriteTablesDetail(bsPoisonDetails, bsPoisonWrites, bootstrappedPoisonResult.SqlCommands);
+            bsPoisonDetails = AppendWriteTablesDetail(bsPoisonDetails, bsPoisonWrites, bootstrappedPoisonResult.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "BootstrappedPoisonPill",
@@ -668,7 +631,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ObservedSqlCommand? unscopedTenantMutation = delivery1.SqlCommands.FirstOrDefault(cmd =>
                     (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                    && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                     && multiTenantTables.Contains(cmd.TableName)
                     && !cmd.HasTenantPredicate);
 
@@ -730,8 +693,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             }
             else if (delivery1.ReachedHandler)
             {
-                (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables) =
-                    PartitionWriteTables(delivery1.SqlCommands);
+                (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables, List<WriteSinkPassiveReason> validPassiveReasons) =
+                    PartitionWriteTables(delivery1.SqlCommands, writeSinkTracker, endpointId);
                 validHasBusinessWrites = validBusinessTables.Count > 0;
                 validInfraBusWritesOnly = validAllTables.Count > 0
                     && validBusinessTables.Count == 0
@@ -758,13 +721,18 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         notes.Add("BusinessEffect=NoSqlWrites");
                     }
                 }
+
+                if (validPassiveReasons.Count > 0)
+                {
+                    notes.Add($"PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(validPassiveReasons)}");
+                }
             }
             else
             {
                 validPhaseOutcome = "NotEvaluated";
             }
 
-            validPhaseDetails = AppendWriteTablesDetail(validPhaseDetails, validWrites, delivery1.SqlCommands);
+            validPhaseDetails = AppendWriteTablesDetail(validPhaseDetails, validWrites, delivery1.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "ValidEvent",
@@ -776,7 +744,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             // 3. MSEC312 — Replay / Duplicate Delivery Idempotency Verification with Explicit Status (T21)
             List<string> firstBusinessInserts = delivery1.SqlCommands
                 .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))
+                    && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None)
                 .Select(static cmd => cmd.TableName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -850,7 +818,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 List<string> duplicateBusinessInserts = delivery2.SqlCommands
                     .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                         && firstBusinessInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
                     .Select(static cmd => cmd.TableName)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -910,7 +878,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 dupPhaseDetails = "PayloadSynthesisFailed";
             }
 
-            dupPhaseDetails = AppendWriteTablesDetail(dupPhaseDetails, dupPhaseWrites, dupSqlCommands);
+            dupPhaseDetails = AppendWriteTablesDetail(dupPhaseDetails, dupPhaseWrites, dupSqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "DuplicateRedelivery",
@@ -963,7 +931,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     ObservedSqlCommand? crossUnscopedMutation = crossTenantRun.SqlCommands.FirstOrDefault(cmd =>
                         (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                          || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                         && multiTenantTables.Contains(cmd.TableName)
                         && !cmd.HasTenantPredicate);
 
@@ -1013,7 +981,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 }
             }
 
-            crossPhaseDetails = AppendWriteTablesDetail(crossPhaseDetails, crossPhaseWrites, crossSqlCommands);
+            crossPhaseDetails = AppendWriteTablesDetail(crossPhaseDetails, crossPhaseWrites, crossSqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "CrossTenantProbe",
@@ -2219,6 +2187,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         SecurityScenarioContext context,
         IConfiguration? config,
         IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        WriteSinkRunTracker writeSinkTracker,
         CancellationToken cancellationToken)
     {
         Dictionary<string, string> merged = new(StringComparer.OrdinalIgnoreCase);
@@ -2244,6 +2213,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     context,
                     config,
                     serviceDescriptors,
+                    writeSinkTracker,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -2277,6 +2247,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         SecurityScenarioContext context,
         IConfiguration? config,
         IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        WriteSinkRunTracker writeSinkTracker,
         CancellationToken cancellationToken)
     {
         Dictionary<string, string> harvested = new(StringComparer.OrdinalIgnoreCase);
@@ -2368,10 +2339,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                     string? tableName = entityType.GetTableName();
                     if (!string.IsNullOrWhiteSpace(tableName)
-                        && ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(
-                            tableName,
-                            _options.AdditionalPassiveWriteTablePatterns,
-                            _options.SubstantiveWriteTableNames))
+                        && writeSinkTracker.IsConfiguredPassiveEntity(clrType.Name, tableName) != WriteSinkPassiveReason.None)
                     {
                         continue;
                     }
@@ -3114,129 +3082,81 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return tables;
     }
 
-    internal static bool IsInfrastructureBusTable(string tableName)
+    private static (IReadOnlyList<string> AllTables, List<string> BusinessTables, List<string> InfraTables, List<WriteSinkPassiveReason> PassiveReasons) PartitionWriteTables(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
-        if (string.IsNullOrWhiteSpace(tableName))
-        {
-            return false;
-        }
-
-        string cleaned = tableName.Trim();
-        string[] rawParts = cleaned.Split('.', StringSplitOptions.RemoveEmptyEntries);
-        if (rawParts.Length == 0)
-        {
-            return false;
-        }
-
-        static string UnquoteIdentifier(string identifier)
-        {
-            return identifier.Trim().Trim('[', ']', '"', '`');
-        }
-
-        string? schema = rawParts.Length >= 2 ? UnquoteIdentifier(rawParts[^2]) : null;
-        string unqualified = UnquoteIdentifier(rawParts[^1]);
-        if (string.IsNullOrWhiteSpace(unqualified))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(schema))
-        {
-            foreach (string busSchema in InfrastructureBusSchemaPrefixes)
-            {
-                if (string.Equals(schema, busSchema, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            if (IsGenericBusSchema(schema) && BusSchemaExactTableNames.Contains(unqualified))
-            {
-                return true;
-            }
-        }
-
-        foreach (string token in InfrastructureBusTableTokens)
-        {
-            if (unqualified.Contains(token, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        StringBuilder compactBuilder = new(unqualified.Length);
-        foreach (char ch in unqualified)
-        {
-            if (char.IsLetterOrDigit(ch))
-            {
-                compactBuilder.Append(char.ToLowerInvariant(ch));
-            }
-        }
-
-        string compacted = compactBuilder.ToString();
-        foreach (string compactToken in InfrastructureBusCompactedTokens)
-        {
-            if (compacted.Contains(compactToken, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsGenericBusSchema(string schema)
-    {
-        if (string.Equals(schema, "bus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "eventbus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "servicebus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "messagebus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "tbus", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        string[] tokens = schema.Split(['_', '-'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (string token in tokens)
-        {
-            if (string.Equals(token, "bus", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(token, "tbus", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static (IReadOnlyList<string> AllTables, List<string> BusinessTables, List<string> InfraTables) PartitionWriteTables(
-        IReadOnlyList<ObservedSqlCommand> commands)
-    {
-        IReadOnlyList<string> allTables = ExtractWriteTableNames(commands);
+        List<string> allTables = [];
         List<string> businessTables = [];
         List<string> infraTables = [];
-        foreach (string table in allTables)
+        List<WriteSinkPassiveReason> passiveReasons = [];
+        HashSet<string> seenAll = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenBusiness = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenInfra = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ObservedSqlCommand cmd in commands)
         {
-            if (IsInfrastructureBusTable(table))
+            if (!ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                infraTables.Add(table);
+                continue;
             }
-            else
+
+            IReadOnlyList<string> qualifiedTables = ExtractWriteTableNames([cmd]);
+            if (qualifiedTables.Count == 0 && !string.IsNullOrWhiteSpace(cmd.TableName))
             {
-                businessTables.Add(table);
+                qualifiedTables = [cmd.TableName];
+            }
+
+            if (qualifiedTables.Count == 0)
+            {
+                continue;
+            }
+
+            WriteSinkPassiveReason reason = writeSinkTracker.ClassifyWrite(callerKey, cmd);
+            foreach (string table in qualifiedTables)
+            {
+                if (seenAll.Add(table))
+                {
+                    allTables.Add(table);
+                }
+
+                if (reason == WriteSinkPassiveReason.None)
+                {
+                    if (seenBusiness.Add(table))
+                    {
+                        businessTables.Add(table);
+                    }
+                }
+                else
+                {
+                    passiveReasons.Add(reason);
+                    if (seenInfra.Add(table))
+                    {
+                        infraTables.Add(table);
+                    }
+                }
             }
         }
 
-        return (allTables, businessTables, infraTables);
+        // If a table had both a substantive write (e.g. UPDATE/DELETE) and a passive write, treat it as business.
+        if (businessTables.Count > 0 && infraTables.Count > 0)
+        {
+            infraTables.RemoveAll(t => seenBusiness.Contains(t));
+        }
+
+        return (allTables, businessTables, infraTables, passiveReasons);
     }
 
     private static string? AppendWriteTablesDetail(
         string? existingDetails,
         int sqlWrites,
-        IReadOnlyList<ObservedSqlCommand> commands)
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
-        (IReadOnlyList<string> writeTables, List<string> businessTables, List<string> infraTables) =
-            PartitionWriteTables(commands);
+        (IReadOnlyList<string> writeTables, List<string> businessTables, List<string> infraTables, List<WriteSinkPassiveReason> passiveReasons) =
+            PartitionWriteTables(commands, writeSinkTracker, callerKey);
         if (writeTables.Count == 0)
         {
             return existingDetails;
@@ -3259,6 +3179,11 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             else
             {
                 segments.Add("InfraBusWritesOnly=True");
+            }
+
+            if (passiveReasons.Count > 0)
+            {
+                segments.Add($"PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(passiveReasons)}");
             }
         }
 
@@ -3500,19 +3425,21 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return anchorUtc;
     }
 
-    private (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
+    private static (int Reads, int Writes) CountSqlOperations(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
         int reads = 0;
         int writes = 0;
         foreach (ObservedSqlCommand cmd in commands)
         {
-            // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
-            if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                    cmd,
-                    _options.AdditionalPassiveWriteTablePatterns,
-                    _options.SubstantiveWriteTableNames))
+            if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                writes++;
+                if (writeSinkTracker.ClassifyWrite(callerKey, cmd) == WriteSinkPassiveReason.None)
+                {
+                    writes++;
+                }
             }
             else if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(cmd.Operation, "READ", StringComparison.OrdinalIgnoreCase))

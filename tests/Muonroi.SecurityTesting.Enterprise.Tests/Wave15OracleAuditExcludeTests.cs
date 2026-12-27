@@ -117,54 +117,60 @@ public sealed class Wave15OracleAuditExcludeTests
     }
 
     [Theory]
-    [InlineData("SystemLogs")]
-    [InlineData("SystemLog")]
-    [InlineData("system_logs")]
-    [InlineData("AuditLogs")]
-    [InlineData("AuditLog")]
-    [InlineData("SystemAuditEntries")]
-    [InlineData("SecurityAuditTrail")]
-    [InlineData("TenantAuditLogs")]
-    [InlineData("RequestLogs")]
-    [InlineData("RequestLog")]
-    [InlineData("ApiLogs")]
-    [InlineData("AccessLogs")]
-    [InlineData("HttpLogs")]
-    [InlineData("GatewayLogs")]
-    [InlineData("LogEntries")]
-    [InlineData("JournalEntries")]
-    [InlineData("RequestJournal")]
-    [InlineData("TelemetryEvents")]
-    [InlineData("ObservabilityLogs")]
-    [InlineData("MPermissionAuditLogs")]
-    [InlineData("ApiRequestLog")]
-    [InlineData("Logs")]
-    [InlineData("__EFMigrationsHistory")]
-    [InlineData("EventOutbox")]
-    [InlineData("InboxMessages")]
-    public void T1_PassiveLogAuditTelemetryTables_AreClassifiedPassive_Everywhere(string tableName)
+    [InlineData("SystemLogs", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("AuditLogs", WriteSinkPassiveReason.WriteOnlySink)]
+    [InlineData("JournalEntries", WriteSinkPassiveReason.WriteOnlySink)]
+    public void T1_PassiveWriteOnlySinks_AreClassifiedByModelAndStatement_NotByNameList(
+        string tableName,
+        WriteSinkPassiveReason expectedReason)
     {
-        Assert.True(PassiveWriteTableClassifier.IsPassiveTable(tableName), tableName);
-        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName), tableName);
-        Assert.True(ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(tableName), tableName);
+        using ServiceProvider sp = BuildSinkModelProvider();
+        SecurityEntityOwnershipResolver resolver = SecurityEntityOwnershipResolver.GetOrBuild(sp);
+
+        WriteSinkPassiveReason insertReason = WriteSinkClassifier.ClassifyWriteOperationAsPassive(
+            operation: "INSERT",
+            rawTableName: tableName,
+            statementSql: $"INSERT INTO \"{tableName}\" (\"Col\") VALUES (@p0)",
+            resolver: resolver,
+            hasObservedSelectByProbingCaller: null,
+            isPerRequestPipelineWrite: null,
+            additionalPassiveWriteTablePatterns: null,
+            substantiveWriteTableNames: null);
+        Assert.Equal(expectedReason, insertReason);
+
+        // Existing-row mutations (UPDATE/DELETE) ALWAYS count as substantive regardless of table name.
+        WriteSinkPassiveReason deleteReason = WriteSinkClassifier.ClassifyWriteOperationAsPassive(
+            operation: "DELETE",
+            rawTableName: tableName,
+            statementSql: $"DELETE FROM \"{tableName}\" WHERE \"Id\" = @p0",
+            resolver: resolver,
+            hasObservedSelectByProbingCaller: null,
+            isPerRequestPipelineWrite: null,
+            additionalPassiveWriteTablePatterns: null,
+            substantiveWriteTableNames: null);
+        Assert.Equal(WriteSinkPassiveReason.None, deleteReason);
     }
 
     [Theory]
     [InlineData("Orders")]
     [InlineData("Catalog")]
-    [InlineData("CatalogItems")]
     [InlineData("OrderLogs")]
-    [InlineData("OrderLog")]
-    [InlineData("BlogPosts")]
-    [InlineData("MRolePermissions")]
     [InlineData("Users")]
-    [InlineData("LoginAttempts")]
-    [InlineData("Workspaces")]
-    public void T1_BusinessTables_StaySubstantive_EvenWhenNameContainsLog(string tableName)
+    public void T1_ReferencedOrUserLinkedTables_StaySubstantive_EvenWhenNameContainsLog(string tableName)
     {
-        Assert.False(PassiveWriteTableClassifier.IsPassiveTable(tableName), tableName);
-        Assert.False(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable(tableName), tableName);
-        Assert.False(ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(tableName), tableName);
+        using ServiceProvider sp = BuildSinkModelProvider();
+        SecurityEntityOwnershipResolver resolver = SecurityEntityOwnershipResolver.GetOrBuild(sp);
+
+        WriteSinkPassiveReason insertReason = WriteSinkClassifier.ClassifyWriteOperationAsPassive(
+            operation: "INSERT",
+            rawTableName: tableName,
+            statementSql: $"INSERT INTO \"{tableName}\" (\"Col\") VALUES (@p0)",
+            resolver: resolver,
+            hasObservedSelectByProbingCaller: null,
+            isPerRequestPipelineWrite: null,
+            additionalPassiveWriteTablePatterns: null,
+            substantiveWriteTableNames: null);
+        Assert.Equal(WriteSinkPassiveReason.None, insertReason);
     }
 
     [Theory]
@@ -311,25 +317,31 @@ public sealed class Wave15OracleAuditExcludeTests
     }
 
     [Fact]
-    public void T5_ScopedEfListenerClassification_ExcludesPassiveWritesFromSubstantiveCount()
+    public void T5_ScopedEfListenerClassification_UsesStatementAndModelRule()
     {
+        using ServiceProvider sp = BuildSinkModelProvider();
+        WriteSinkRunTracker tracker = WriteSinkRunTracker.FromServices(sp);
+
         Assert.True(ScopedEfSqlAuditListener.TryClassifySqlCommand(
             "INSERT INTO \"SystemLogs\" (\"Message\") VALUES (@p0)", out string logOp, out string logTable));
         Assert.Equal("INSERT", logOp);
         Assert.Equal("SystemLogs", logTable);
-        Assert.False(ScopedEfSqlAuditListener.IsSubstantiveWrite(
-            new ObservedSqlCommand(logOp, logTable, "sql", false, DateTimeOffset.UtcNow)));
+        Assert.Equal(
+            WriteSinkPassiveReason.NotInModel,
+            tracker.ClassifyWrite("caller", new ObservedSqlCommand(logOp, logTable, "INSERT INTO \"SystemLogs\" (\"Message\") VALUES (@p0)", false, DateTimeOffset.UtcNow)));
 
         Assert.True(ScopedEfSqlAuditListener.TryClassifySqlCommand(
             "REPLACE INTO \"Orders\" (\"Id\") VALUES (@p0)", out string replaceOp, out string replaceTable));
         Assert.Equal("REPLACE", replaceOp);
-        Assert.True(ScopedEfSqlAuditListener.IsSubstantiveWrite(
-            new ObservedSqlCommand(replaceOp, replaceTable, "sql", false, DateTimeOffset.UtcNow)));
+        Assert.Equal(
+            WriteSinkPassiveReason.None,
+            tracker.ClassifyWrite("caller", new ObservedSqlCommand(replaceOp, replaceTable, "REPLACE INTO \"Orders\" (\"Id\") VALUES (@p0)", false, DateTimeOffset.UtcNow)));
 
         Assert.True(ScopedEfSqlAuditListener.TryClassifySqlCommand(
             "UPDATE \"Catalog\" SET \"Name\" = @p0", out string catalogOp, out string catalogTable));
-        Assert.True(ScopedEfSqlAuditListener.IsSubstantiveWrite(
-            new ObservedSqlCommand(catalogOp, catalogTable, "sql", false, DateTimeOffset.UtcNow)));
+        Assert.Equal(
+            WriteSinkPassiveReason.None,
+            tracker.ClassifyWrite("caller", new ObservedSqlCommand(catalogOp, catalogTable, "UPDATE \"Catalog\" SET \"Name\" = @p0", false, DateTimeOffset.UtcNow)));
     }
 
     [Fact]
@@ -353,16 +365,17 @@ public sealed class Wave15OracleAuditExcludeTests
         scope.RecordSqlCommand("INSERT INTO JournalEntries (Account, Amount) VALUES (@p0, @p1)", isWriteCommand: true, rowsAffected: 1);
         Assert.Single(scope.ExecutedWriteSqlCommands);
         Assert.True(scope.HasSideEffects);
-        Assert.False(PassiveWriteTableClassifier.IsPassiveTable("JournalEntries", null, ["JournalEntries"]));
-        Assert.True(PassiveWriteTableClassifier.IsPassiveTable("JournalEntries"));
+        Assert.True(PassiveWriteTableClassifier.IsForcedSubstantive("JournalEntries", ["JournalEntries"]));
     }
 
     [Fact]
     public void T8_BatchedPassivePlusSubstantiveWrite_ListenerCountsSubstantive()
     {
+        using ServiceProvider sp = BuildSinkModelProvider();
+        WriteSinkRunTracker tracker = WriteSinkRunTracker.FromServices(sp);
+
         // QA wave15 C2: batch INSERT INTO SystemLogs...; UPDATE Orders...
-        // used to classify as only the passive INSERT (regex order), so
-        // gRPC/background/event simulation counted 0 substantive writes.
+        // must surface the UPDATE on Orders as substantive and classify INSERT into unmapped SystemLogs as NotInModel.
         const string batch =
             "INSERT INTO \"SystemLogs\" (\"Message\") VALUES (@p0); " +
             "UPDATE \"Orders\" SET \"Total\" = @p1 WHERE \"Id\" = @p2";
@@ -372,10 +385,11 @@ public sealed class Wave15OracleAuditExcludeTests
         Assert.Equal(2, classified.Count);
         Assert.Equal(("INSERT", "SystemLogs"), classified[0]);
         Assert.Equal(("UPDATE", "Orders"), classified[1]);
-        Assert.Single(classified, c => ScopedEfSqlAuditListener.IsSubstantiveWrite(
-            new ObservedSqlCommand(c.Operation, c.TableName, batch, false, DateTimeOffset.UtcNow)));
+        Assert.Single(classified, c => tracker.ClassifyWrite(
+            "caller",
+            new ObservedSqlCommand(c.Operation, c.TableName, batch, false, DateTimeOffset.UtcNow)) == WriteSinkPassiveReason.None);
 
-        // Singular classification must surface the substantive table, not hide it.
+        // Singular classification prefers existing-row mutation (UPDATE Orders) over append-only INSERT.
         Assert.True(ScopedEfSqlAuditListener.TryClassifySqlCommand(
             batch, out string op, out string table));
         Assert.Equal("UPDATE", op);
@@ -391,8 +405,9 @@ public sealed class Wave15OracleAuditExcludeTests
             "INSERT INTO \"AuditLogs\" (\"Action\") VALUES (@p1)";
         Assert.All(
             ScopedEfSqlAuditListener.ClassifySqlCommands(passiveOnly),
-            c => Assert.False(ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                new ObservedSqlCommand(c.Operation, c.TableName, passiveOnly, false, DateTimeOffset.UtcNow))));
+            c => Assert.NotEqual(
+                WriteSinkPassiveReason.None,
+                tracker.ClassifyWrite("caller", new ObservedSqlCommand(c.Operation, c.TableName, $"INSERT INTO \"{c.TableName}\" (\"Col\") VALUES (@p0)", false, DateTimeOffset.UtcNow))));
 
         // Upsert tail "ON CONFLICT DO UPDATE SET" is not a second mutated table.
         const string upsert =
@@ -402,30 +417,35 @@ public sealed class Wave15OracleAuditExcludeTests
     }
 
     [Fact]
-    public void T9_InsideOutSubstantiveOverride_WinsOverClrOrTablePassiveMatch()
+    public void T9_InsideOutSubstantiveOverride_WinsOverStructuralWriteOnlySink()
     {
-        // QA wave15 C3: CLR JournalEntry mapped to table JournalEntries with
-        // override ["JournalEntries"] stayed passive via the CLR name match.
+        using ServiceProvider sp = BuildSinkModelProvider();
+        SecurityEntityOwnershipResolver resolver = SecurityEntityOwnershipResolver.GetOrBuild(sp);
+
+        // QA wave15 C3 + Gate item 5: CLR JournalEntry mapped to isolated table JournalEntries with
+        // override ["JournalEntries"] or ["JournalEntry"] stays substantive.
         MuonroiSecurityTestOptions byTable = new();
         byTable.SubstantiveWriteTableNames.Add("JournalEntries");
-        Assert.False(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
-            "JournalEntry", "JournalEntries", byTable));
+        Assert.Equal(
+            WriteSinkPassiveReason.None,
+            InsideOutDifferentialOracle.ClassifyPassiveObservabilityEntity("JournalEntry", "JournalEntries", byTable, resolver));
 
         MuonroiSecurityTestOptions byClr = new();
         byClr.SubstantiveWriteTableNames.Add("JournalEntry");
-        Assert.False(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
-            "JournalEntry", "JournalEntries", byClr));
+        Assert.Equal(
+            WriteSinkPassiveReason.None,
+            InsideOutDifferentialOracle.ClassifyPassiveObservabilityEntity("JournalEntry", "JournalEntries", byClr, resolver));
 
-        // Without the override the journal entity is still passive, and an
-        // override for an unrelated name changes nothing.
-        Assert.True(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
-            "JournalEntry", "JournalEntries", new MuonroiSecurityTestOptions()));
+        // Without the override the isolated journal entity is classified WriteOnlySink structurally (no name list).
+        Assert.Equal(
+            WriteSinkPassiveReason.WriteOnlySink,
+            InsideOutDifferentialOracle.ClassifyPassiveObservabilityEntity("JournalEntry", "JournalEntries", new MuonroiSecurityTestOptions(), resolver));
         MuonroiSecurityTestOptions unrelated = new();
         unrelated.SubstantiveWriteTableNames.Add("Orders");
-        Assert.True(InsideOutDifferentialOracle.IsPassiveObservabilityEntity(
-            "JournalEntry", "JournalEntries", unrelated));
-        Assert.True(PassiveWriteTableClassifier.IsForcedSubstantive(
-            "JournalEntries", ["journal_entries"]));
+        Assert.Equal(
+            WriteSinkPassiveReason.WriteOnlySink,
+            InsideOutDifferentialOracle.ClassifyPassiveObservabilityEntity("JournalEntry", "JournalEntries", unrelated, resolver));
+        Assert.True(PassiveWriteTableClassifier.IsForcedSubstantive("JournalEntries", ["journal_entries"]));
     }
 
     [Fact]
@@ -439,8 +459,8 @@ public sealed class Wave15OracleAuditExcludeTests
 
         Assert.Equal(2, scope.ExecutedWriteSqlCommands.Count);
         Assert.Empty(scope.ExecutedPassiveWriteSqlCommands);
-        Assert.False(PassiveWriteTableClassifier.IsPassiveTable(null));
-        Assert.False(PassiveWriteTableClassifier.IsPassiveTable(string.Empty));
-        Assert.False(PassiveWriteTableClassifier.IsPassiveWriteSql("EXEC dbo.DoSomething @p0"));
+        Assert.Equal(
+            WriteSinkPassiveReason.None,
+            WriteSinkClassifier.ClassifyWriteOperationAsPassive("EXEC", null, "EXEC dbo.DoSomething @p0", null, null, null, null, null));
     }
 }

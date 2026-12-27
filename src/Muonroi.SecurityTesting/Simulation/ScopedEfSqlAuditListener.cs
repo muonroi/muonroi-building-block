@@ -1148,7 +1148,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         Func<string?, bool> passiveCheck = isPassiveTable
-            ?? (static t => IsTelemetryOrInfrastructureTable(t ?? string.Empty));
+            ?? (static _ => false);
 
         int readCount = 0;
         int writeCount = 0;
@@ -1514,10 +1514,15 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             return false;
         }
 
+        // Gate item 5: prefer existing-row mutations (UPDATE/DELETE/MERGE/REPLACE) over append-only INSERT
+        // when collapsing a multi-statement batch to a single primary (Operation, TableName) pair (zero table-name lists).
         (operation, tableName) = classified.FirstOrDefault(
-            static c => IsWriteOperation(c.Operation)
-                && !PassiveWriteTableClassifier.IsPassiveTable(c.TableName),
-            classified[0]);
+            static c => IsUpdateOperation(c.Operation)
+                || IsDeleteOrMergeOperation(c.Operation)
+                || string.Equals(c.Operation, "REPLACE", StringComparison.OrdinalIgnoreCase),
+            classified.FirstOrDefault(
+                static c => IsWriteOperation(c.Operation),
+                classified[0]));
         return true;
     }
 
@@ -1558,36 +1563,6 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         {
             sub.Dispose();
         }
-    }
-
-    /// <summary>
-    /// Wave 15: delegates to <see cref="PassiveWriteTableClassifier"/> so EF/ADO.NET simulation
-    /// oracles exclude exactly the same log/audit/telemetry tables (including durable request
-    /// journals such as <c>SystemLogs</c>) as the Enterprise probe-capture oracle. An empty
-    /// table name keeps the historical simulation behaviour of "not a business table" (it only
-    /// occurs for reads without a parseable <c>FROM</c>); write classification always carries a
-    /// table name, and unparseable writes still count as substantive via the classifier.
-    /// </summary>
-    internal static bool IsTelemetryOrInfrastructureTable(
-        string tableName,
-        IEnumerable<string>? additionalPassivePatterns = null,
-        IEnumerable<string>? substantiveTableNames = null)
-    {
-        return string.IsNullOrWhiteSpace(tableName)
-            || PassiveWriteTableClassifier.IsPassiveTable(tableName, additionalPassivePatterns, substantiveTableNames);
-    }
-
-    /// <summary>Wave 15: true when an observed command mutates substantive (non-log/audit/telemetry) state.</summary>
-    internal static bool IsSubstantiveWrite(
-        ObservedSqlCommand command,
-        IEnumerable<string>? additionalPassivePatterns = null,
-        IEnumerable<string>? substantiveTableNames = null)
-    {
-        return PassiveWriteTableClassifier.IsSubstantiveWriteOperation(
-            command.Operation,
-            command.TableName,
-            additionalPassivePatterns,
-            substantiveTableNames);
     }
 
     /// <summary>

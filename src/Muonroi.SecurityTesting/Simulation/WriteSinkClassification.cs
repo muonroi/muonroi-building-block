@@ -1,5 +1,7 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.RegularExpressions;
+using Muonroi.SecurityTesting.Options;
 
 namespace Muonroi.SecurityTesting.Simulation;
 
@@ -68,7 +70,8 @@ internal static class WriteSinkClassifier
         Func<string, bool>? hasObservedSelectByProbingCaller,
         Func<string, bool>? isPerRequestPipelineWrite,
         IEnumerable<string>? additionalPassiveWriteTablePatterns,
-        IEnumerable<string>? substantiveWriteTableNames)
+        IEnumerable<string>? substantiveWriteTableNames,
+        bool evaluateWriteOnlySink = true)
     {
         if (string.IsNullOrWhiteSpace(rawTableName))
         {
@@ -123,6 +126,11 @@ internal static class WriteSinkClassifier
             || sinkMeta is null)
         {
             return WriteSinkPassiveReason.NotInModel;
+        }
+
+        if (!evaluateWriteOnlySink)
+        {
+            return WriteSinkPassiveReason.None;
         }
 
         bool isReadByProbingCaller = hasObservedSelectByProbingCaller is not null
@@ -280,5 +288,272 @@ internal static class WriteSinkClassifier
         }
 
         return sb.ToString();
+    }
+}
+
+/// <summary>
+/// Stateful per-run tracker that applies the corrected Gate item 5 statement-and-model sink rule
+/// across simulation modules (<c>GrpcServer</c>, <c>EventConsumer</c>, <c>BackgroundJob</c>,
+/// <c>CombinatorialFlowMatrixRunner</c>, <c>InsideOutDifferentialOracle</c>) with zero built-in table-name lists.
+/// </summary>
+internal sealed class WriteSinkRunTracker
+{
+    private sealed class PipelineInsertShapeTracker
+    {
+        public readonly ConcurrentDictionary<string, byte> DistinctEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        private int _refusedBeforeHandlerFlag;
+
+        public void MarkRefusedBeforeHandler() => Interlocked.Exchange(ref _refusedBeforeHandlerFlag, 1);
+
+        public bool IsPerRequestPipelineWrite =>
+            DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
+    }
+
+    private readonly SecurityEntityOwnershipResolver? _resolver;
+    private readonly MuonroiSecurityTestOptions? _options;
+    private readonly bool _evaluateWriteOnlySink;
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _observedSelectTablesByCaller =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineInsertShapes =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public WriteSinkRunTracker(
+        SecurityEntityOwnershipResolver? resolver,
+        MuonroiSecurityTestOptions? options,
+        bool evaluateWriteOnlySink = true)
+    {
+        _resolver = resolver;
+        _options = options;
+        _evaluateWriteOnlySink = evaluateWriteOnlySink;
+    }
+
+    public static WriteSinkRunTracker FromServices(
+        IServiceProvider? services,
+        MuonroiSecurityTestOptions? options = null,
+        bool evaluateWriteOnlySink = true)
+    {
+        SecurityEntityOwnershipResolver? resolver = services is not null
+            ? SecurityEntityOwnershipResolver.GetOrBuild(services)
+            : null;
+        MuonroiSecurityTestOptions? effectiveOptions = options
+            ?? services?.GetService<MuonroiSecurityTestOptions>();
+        return new WriteSinkRunTracker(resolver, effectiveOptions, evaluateWriteOnlySink);
+    }
+
+    public bool RecordCommandsAndObserve(
+        string endpointKey,
+        string callerKey,
+        bool succeeded,
+        bool refusedBeforeHandler,
+        IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        if (commands.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> selectedTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (!string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            AddNormalizedTable(selectedTables, cmd.TableName);
+            if (cmd.Statement is not null)
+            {
+                foreach (string referenced in cmd.Statement.TablesReferenced)
+                {
+                    AddNormalizedTable(selectedTables, referenced);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(cmd.CommandText))
+            {
+                foreach (string extraReadTable in ScopedEfSqlAuditListener.ExtractSelectReadTables(cmd.CommandText))
+                {
+                    AddNormalizedTable(selectedTables, extraReadTable);
+                }
+            }
+        }
+
+        if (succeeded && selectedTables.Count > 0)
+        {
+            ConcurrentDictionary<string, byte> callerReads = _observedSelectTablesByCaller.GetOrAdd(
+                callerKey,
+                static _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
+            foreach (string table in selectedTables)
+            {
+                callerReads.TryAdd(table, 0);
+            }
+        }
+
+        bool newlyPromoted = false;
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (!string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                || WriteSinkClassifier.IsExistingRowUpsertSql(cmd.CommandText))
+            {
+                continue;
+            }
+
+            if (!WriteSinkClassifier.TryExtractInsertStatementShape(cmd.CommandText, cmd.TableName, out string shapeKey))
+            {
+                continue;
+            }
+
+            PipelineInsertShapeTracker tracker = _pipelineInsertShapes.GetOrAdd(
+                shapeKey,
+                static _ => new PipelineInsertShapeTracker());
+            bool wasPipeline = tracker.IsPerRequestPipelineWrite;
+            if (!string.IsNullOrWhiteSpace(endpointKey))
+            {
+                tracker.DistinctEndpoints.TryAdd(endpointKey.Trim(), 0);
+            }
+
+            if (refusedBeforeHandler)
+            {
+                tracker.MarkRefusedBeforeHandler();
+            }
+
+            if (!wasPipeline && tracker.IsPerRequestPipelineWrite)
+            {
+                newlyPromoted = true;
+            }
+        }
+
+        return newlyPromoted;
+    }
+
+    public bool HasObservedSelect(string callerKey, string normalizedTable) =>
+        !string.IsNullOrWhiteSpace(normalizedTable)
+        && _observedSelectTablesByCaller.TryGetValue(callerKey, out ConcurrentDictionary<string, byte>? reads)
+        && reads.ContainsKey(normalizedTable);
+
+    public bool IsPerRequestPipelineWrite(string shapeKey) =>
+        !string.IsNullOrWhiteSpace(shapeKey)
+        && _pipelineInsertShapes.TryGetValue(shapeKey, out PipelineInsertShapeTracker? tracker)
+        && tracker.IsPerRequestPipelineWrite;
+
+    public WriteSinkPassiveReason ClassifyWrite(string callerKey, ObservedSqlCommand command) =>
+        WriteSinkClassifier.ClassifyWriteOperationAsPassive(
+            operation: command.Operation,
+            rawTableName: command.TableName,
+            statementSql: command.CommandText,
+            resolver: _resolver,
+            hasObservedSelectByProbingCaller: normTable => HasObservedSelect(callerKey, normTable),
+            isPerRequestPipelineWrite: IsPerRequestPipelineWrite,
+            additionalPassiveWriteTablePatterns: _options?.AdditionalPassiveWriteTablePatterns,
+            substantiveWriteTableNames: _options?.SubstantiveWriteTableNames,
+            evaluateWriteOnlySink: _evaluateWriteOnlySink);
+
+    /// <summary>
+    /// Checks only user-configured <c>AdditionalPassiveWriteTablePatterns</c> (with <c>SubstantiveWriteTableNames</c>
+    /// winning), without discarding standalone EF Core entities before runtime reads are observed.
+    /// </summary>
+    public WriteSinkPassiveReason IsConfiguredPassiveEntity(string? clrTypeName, string? tableName)
+    {
+        if (WriteSinkClassifier.IsForcedSubstantive(clrTypeName, _options?.SubstantiveWriteTableNames)
+            || WriteSinkClassifier.IsForcedSubstantive(tableName, _options?.SubstantiveWriteTableNames))
+        {
+            return WriteSinkPassiveReason.None;
+        }
+
+        if (WriteSinkClassifier.MatchesConfiguredPassivePattern(clrTypeName, _options?.AdditionalPassiveWriteTablePatterns)
+            || WriteSinkClassifier.MatchesConfiguredPassivePattern(tableName, _options?.AdditionalPassiveWriteTablePatterns))
+        {
+            return WriteSinkPassiveReason.ConfiguredPassivePattern;
+        }
+
+        return WriteSinkPassiveReason.None;
+    }
+
+    public ScopedSqlCommandSummary Summarize(
+        string endpointKey,
+        string callerKey,
+        bool succeeded,
+        bool refusedBeforeHandler,
+        IReadOnlyList<ObservedSqlCommand> commands,
+        int maxReferencedIds = 64)
+    {
+        _ = RecordCommandsAndObserve(endpointKey, callerKey, succeeded, refusedBeforeHandler, commands);
+        return ScopedEfSqlAuditListener.SummarizeCommands(
+            commands,
+            cmd => ClassifyWrite(callerKey, cmd),
+            maxReferencedIds);
+    }
+
+    /// <summary>
+    /// Classifies an EF Core entity structurally as a passive write-only sink (zero built-in table-name lists).
+    /// Used by <see cref="InsideOutDifferentialOracle"/> and entity-catalog discovery.
+    /// </summary>
+    public WriteSinkPassiveReason ClassifyEntityAsPassiveSink(
+        string? clrTypeName,
+        string? tableName,
+        string? callerKey = null)
+    {
+        if (WriteSinkClassifier.IsForcedSubstantive(clrTypeName, _options?.SubstantiveWriteTableNames)
+            || WriteSinkClassifier.IsForcedSubstantive(tableName, _options?.SubstantiveWriteTableNames))
+        {
+            return WriteSinkPassiveReason.None;
+        }
+
+        if (WriteSinkClassifier.MatchesConfiguredPassivePattern(clrTypeName, _options?.AdditionalPassiveWriteTablePatterns)
+            || WriteSinkClassifier.MatchesConfiguredPassivePattern(tableName, _options?.AdditionalPassiveWriteTablePatterns))
+        {
+            return WriteSinkPassiveReason.ConfiguredPassivePattern;
+        }
+
+        if (_resolver is not { HasModelMetadata: true } || string.IsNullOrWhiteSpace(tableName))
+        {
+            return WriteSinkPassiveReason.None;
+        }
+
+        string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(tableName);
+        if (string.IsNullOrWhiteSpace(normTable))
+        {
+            return WriteSinkPassiveReason.None;
+        }
+
+        if (!_resolver.TryGetTableWriteSinkMetadata(normTable, out TableWriteSinkMetadata? sinkMeta)
+            || sinkMeta is null)
+        {
+            return WriteSinkPassiveReason.NotInModel;
+        }
+
+        bool readByCaller = !string.IsNullOrWhiteSpace(callerKey) && HasObservedSelect(callerKey, normTable);
+        if (!sinkMeta.IsUserOrRbacOrTenantTable
+            && !sinkMeta.HasIncomingNavigationOrFk
+            && !sinkMeta.HasFkToUserOrTenantTable
+            && !readByCaller)
+        {
+            return WriteSinkPassiveReason.WriteOnlySink;
+        }
+
+        return WriteSinkPassiveReason.None;
+    }
+
+    public static string FormatPassiveReasons(IEnumerable<WriteSinkPassiveReason> reasons) =>
+        string.Join(
+            "|",
+            reasons
+                .Where(static r => r != WriteSinkPassiveReason.None)
+                .Select(static r => r.ToString())
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(static s => s, StringComparer.Ordinal));
+
+    private static void AddNormalizedTable(HashSet<string> destination, string? rawTable)
+    {
+        if (string.IsNullOrWhiteSpace(rawTable))
+        {
+            return;
+        }
+
+        string normalized = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
+        if (!string.IsNullOrWhiteSpace(normalized))
+        {
+            destination.Add(normalized);
+        }
     }
 }

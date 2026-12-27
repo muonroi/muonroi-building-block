@@ -924,13 +924,11 @@ public sealed class EnterpriseScannerGapTests
         Assert.DoesNotContain("DbWriteConfirmed", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
         Assert.Contains("AuditOnlyTables=[MPermissionAuditLogs(", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
 
-        // 9. Verify generic SQL table extractor & passive audit table classifier
+        // 9. Verify generic SQL table extractor & structural write-only sink classification (Gate item 5: zero table-name list)
         Assert.Equal("MRolePermissions", DbCommandTaintInterceptor.ExtractMutatedTableName("INSERT INTO \"public\".\"MRolePermissions\" (\"RoleId\") VALUES (@p0)"));
         Assert.Equal("MUsers", DbCommandTaintInterceptor.ExtractMutatedTableName("UPDATE [dbo].[MUsers] SET [Email] = @p0"));
         Assert.Equal("MRoles", DbCommandTaintInterceptor.ExtractMutatedTableName("DELETE FROM MRoles WHERE Id = @p0"));
-        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MPermissionAuditLogs"));
-        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("ApiRequestLog"));
-        Assert.False(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MRolePermissions"));
+        Assert.Contains("PassiveReason=WriteOnlySink", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
     }
 
     [Fact]

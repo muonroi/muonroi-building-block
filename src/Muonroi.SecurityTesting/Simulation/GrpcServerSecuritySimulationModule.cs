@@ -115,6 +115,8 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         StripAuthAndTenantHeaders(anonymousClient, tenantRoutingHeader?.HeaderName);
 
         using ScopedEfSqlAuditListener sqlListener = ScopedEfSqlAuditListener.ForHost(context.HostContext.Services);
+        WriteSinkRunTracker writeSinkTracker = WriteSinkRunTracker.FromServices(context.HostContext.Services, _options);
+        List<(MSecurityFinding Finding, string CallerKey, List<ObservedSqlCommand> SqlCommands)> tenantSpoofFindings = [];
 
         foreach (DiscoveredGrpcMethod method in methods)
         {
@@ -152,7 +154,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
             int anonPhaseReads = 0;
             int anonPhaseWrites = 0;
-            CountSqlCommands(bareAnonSql, ref anonPhaseReads, ref anonPhaseWrites);
+            _ = writeSinkTracker.RecordCommandsAndObserve(
+                endpointId,
+                callerKey: "Anonymous",
+                succeeded: bareAnonOutcome.ReachedHandler && bareAnonOutcome.GrpcStatus == 0,
+                refusedBeforeHandler: !bareAnonOutcome.ReachedHandler
+                    || bareAnonOutcome.GrpcStatus is 7 or 16 or 12
+                    || bareAnonOutcome.HttpStatusCode is 401 or 403 or 404,
+                commands: bareAnonSql);
+            CountSqlCommands(bareAnonSql, writeSinkTracker, "Anonymous", ref anonPhaseReads, ref anonPhaseWrites, out _);
             methodSqlReads += anonPhaseReads;
             methodSqlWrites += anonPhaseWrites;
             GrpcProbeOutcome effectiveAnonOutcome = bareAnonOutcome;
@@ -187,7 +197,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 int tenantAnonReads = 0;
                 int tenantAnonWrites = 0;
-                CountSqlCommands(tenantAnonSql, ref tenantAnonReads, ref tenantAnonWrites);
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: "Anonymous",
+                    succeeded: tenantHeaderAnonOutcome.ReachedHandler && tenantHeaderAnonOutcome.GrpcStatus == 0,
+                    refusedBeforeHandler: !tenantHeaderAnonOutcome.ReachedHandler
+                        || tenantHeaderAnonOutcome.GrpcStatus is 7 or 16 or 12
+                        || tenantHeaderAnonOutcome.HttpStatusCode is 401 or 403 or 404,
+                    commands: tenantAnonSql);
+                CountSqlCommands(tenantAnonSql, writeSinkTracker, "Anonymous", ref tenantAnonReads, ref tenantAnonWrites, out _);
                 anonPhaseReads += tenantAnonReads;
                 anonPhaseWrites += tenantAnonWrites;
                 methodSqlReads += tenantAnonReads;
@@ -265,7 +283,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         .ConfigureAwait(false);
                 }
 
-                CountSqlCommands(forgedSql, ref methodSqlReads, ref methodSqlWrites);
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: "ForgedJwt",
+                    succeeded: forgedOutcome.ReachedHandler && forgedOutcome.GrpcStatus == 0,
+                    refusedBeforeHandler: !forgedOutcome.ReachedHandler
+                        || forgedOutcome.GrpcStatus is 7 or 16 or 12
+                        || forgedOutcome.HttpStatusCode is 401 or 403 or 404,
+                    commands: forgedSql);
+                CountSqlCommands(forgedSql, writeSinkTracker, "ForgedJwt", ref methodSqlReads, ref methodSqlWrites, out _);
 
                 if (forgedOutcome.ReachedHandler && !reachedWithoutAuth)
                 {
@@ -313,7 +339,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 int authCtxReads = 0;
                 int authCtxWrites = 0;
-                CountSqlCommands(authCtxSql, ref authCtxReads, ref authCtxWrites);
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: "AuthorizedOwner",
+                    succeeded: authContextOutcome.ReachedHandler && authContextOutcome.GrpcStatus == 0,
+                    refusedBeforeHandler: !authContextOutcome.ReachedHandler
+                        || authContextOutcome.GrpcStatus is 7 or 16 or 12
+                        || authContextOutcome.HttpStatusCode is 401 or 403,
+                    commands: authCtxSql);
+                CountSqlCommands(authCtxSql, writeSinkTracker, "AuthorizedOwner", ref authCtxReads, ref authCtxWrites, out _);
                 methodSqlReads += authCtxReads;
                 methodSqlWrites += authCtxWrites;
 
@@ -373,17 +407,26 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         .ConfigureAwait(false);
                 }
 
-                CountSqlCommands(spoofSql, ref methodSqlReads, ref methodSqlWrites);
+                bool spoofSucceeded = spoofOutcome.ReachedHandler && spoofOutcome.GrpcStatus == 0;
+                bool spoofRefused = !spoofOutcome.ReachedHandler
+                    || spoofOutcome.GrpcStatus is 7 or 16 or 12;
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: "TenantSpoof",
+                    succeeded: spoofSucceeded,
+                    refusedBeforeHandler: spoofRefused,
+                    commands: spoofSql);
+                CountSqlCommands(spoofSql, writeSinkTracker, "TenantSpoof", ref methodSqlReads, ref methodSqlWrites, out List<WriteSinkPassiveReason> spoofPassiveReasons);
 
-                // Wave 15: passive log/audit/telemetry journaling (SystemLogs, ...) is not a mutation.
-                bool wroteBusinessData = spoofSql.Any(s =>
-                    ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                        s,
-                        _options.AdditionalPassiveWriteTablePatterns,
-                        _options.SubstantiveWriteTableNames));
-                if (spoofOutcome.ReachedHandler && wroteBusinessData)
+                int substantiveSpoofWrites = spoofSql.Count(s =>
+                    ScopedEfSqlAuditListener.IsWriteOperation(s.Operation)
+                    && writeSinkTracker.ClassifyWrite("TenantSpoof", s) == WriteSinkPassiveReason.None);
+                if (spoofOutcome.ReachedHandler && substantiveSpoofWrites > 0)
                 {
-                    findings.Add(new MSecurityFinding
+                    string passiveSegment = spoofPassiveReasons.Count > 0
+                        ? $"; PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(spoofPassiveReasons)}"
+                        : string.Empty;
+                    MSecurityFinding spoofFinding = new()
                     {
                         RuleId = MSecurityRuleIds.MSEC309,
                         Severity = MSecuritySeverity.Critical,
@@ -395,8 +438,10 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
                         LocationMember = method.MethodName,
                         IsRuntimeFinding = true,
                         Message = $"Inbound gRPC method '{method.FullName}' accepted a mismatched cross-tenant metadata header ({spoofHeaderName}={context.TenantBId} with TenantA credentials) and mutated database state.",
-                        Evidence = $"Persona=TenantSpoof; GrpcPath={method.FullName}; SpoofHeader={spoofHeaderName}; SpoofedTenant={context.TenantBId}; GrpcStatus={spoofOutcome.GrpcStatus}; DbWrites={spoofSql.Count(s => ScopedEfSqlAuditListener.IsSubstantiveWrite(s, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))}; PayloadJson={{}}"
-                    });
+                        Evidence = $"Persona=TenantSpoof; GrpcPath={method.FullName}; SpoofHeader={spoofHeaderName}; SpoofedTenant={context.TenantBId}; GrpcStatus={spoofOutcome.GrpcStatus}; DbWrites={substantiveSpoofWrites}{passiveSegment}; PayloadJson={{}}"
+                    };
+                    findings.Add(spoofFinding);
+                    tenantSpoofFindings.Add((spoofFinding, "TenantSpoof", spoofSql));
                 }
             }
 
@@ -449,7 +494,15 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
 
                 int fuzzPhaseReads = 0;
                 int fuzzPhaseWrites = 0;
-                CountSqlCommands(fuzzSql, ref fuzzPhaseReads, ref fuzzPhaseWrites);
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: "Fuzz",
+                    succeeded: fuzzOutcome.ReachedHandler && fuzzOutcome.GrpcStatus == 0,
+                    refusedBeforeHandler: !fuzzOutcome.ReachedHandler
+                        || fuzzOutcome.GrpcStatus is 7 or 16 or 12
+                        || fuzzOutcome.HttpStatusCode is 401 or 403,
+                    commands: fuzzSql);
+                CountSqlCommands(fuzzSql, writeSinkTracker, "Fuzz", ref fuzzPhaseReads, ref fuzzPhaseWrites, out _);
                 methodSqlReads += fuzzPhaseReads;
                 methodSqlWrites += fuzzPhaseWrites;
 
@@ -767,6 +820,19 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
             hasInternalPortPosture,
             postureSource,
             exposureAssumption);
+
+        // Gate item 5: reconcile early-method TenantSpoof MSEC309 findings if a middleware INSERT shape
+        // crossed the >= 3 distinct endpoints + pre-handler refusal threshold later in the gRPC sweep.
+        foreach ((MSecurityFinding finding, string callerKey, List<ObservedSqlCommand> spoofSql) in tenantSpoofFindings)
+        {
+            bool stillHasSubstantiveWrite = spoofSql.Any(s =>
+                ScopedEfSqlAuditListener.IsWriteOperation(s.Operation)
+                && writeSinkTracker.ClassifyWrite(callerKey, s) == WriteSinkPassiveReason.None);
+            if (!stillHasSubstantiveWrite)
+            {
+                findings.Remove(finding);
+            }
+        }
 
         // S7: Group repetitive MSEC310 findings by (CrashCategory, RootExceptionType, Severity)
         GroupRepetitiveMsec310Findings(findings);
@@ -1623,21 +1689,32 @@ public sealed class GrpcServerSecuritySimulationModule : ISecurityDeepSimulation
         }
     }
 
-    private void CountSqlCommands(List<ObservedSqlCommand> commands, ref int reads, ref int writes)
+    private static void CountSqlCommands(
+        List<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey,
+        ref int reads,
+        ref int writes,
+        out List<WriteSinkPassiveReason> passiveReasons)
     {
+        passiveReasons = [];
         foreach (ObservedSqlCommand cmd in commands)
         {
             if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
             {
                 reads++;
             }
-            else if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                         cmd,
-                         _options.AdditionalPassiveWriteTablePatterns,
-                         _options.SubstantiveWriteTableNames))
+            else if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
-                writes++;
+                WriteSinkPassiveReason reason = writeSinkTracker.ClassifyWrite(callerKey, cmd);
+                if (reason == WriteSinkPassiveReason.None)
+                {
+                    writes++;
+                }
+                else
+                {
+                    passiveReasons.Add(reason);
+                }
             }
         }
     }

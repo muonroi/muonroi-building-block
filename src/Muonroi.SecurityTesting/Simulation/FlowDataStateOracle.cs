@@ -4033,8 +4033,7 @@ public static class FlowDataStateOracle
         {
             foreach (string rawTable in observedSqlTables)
             {
-                if (string.IsNullOrWhiteSpace(rawTable)
-                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable))
+                if (string.IsNullOrWhiteSpace(rawTable))
                 {
                     continue;
                 }

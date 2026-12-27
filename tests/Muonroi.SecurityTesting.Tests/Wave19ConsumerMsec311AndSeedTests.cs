@@ -178,10 +178,12 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         IReadOnlyList<SecurityAsyncPhaseOutcome> phases = surface.PhaseOutcomes!;
 
         SecurityAsyncPhaseOutcome bsPoison = phases.Should().ContainSingle(p => p.Phase == "BootstrappedPoisonPill").Subject;
-        bsPoison.SqlWrites.Should().BeGreaterThan(0);
+        bsPoison.SqlWrites.Should().Be(0);
         bsPoison.Details.Should().NotBeNullOrWhiteSpace();
         bsPoison.Details.Should().Contain("WriteTables=[");
         bsPoison.Details.Should().Contain("bus_infra.Published");
+        bsPoison.Details.Should().Contain("InfraBusWritesOnly=True");
+        bsPoison.Details.Should().Contain("PassiveReason=NotInModel");
 
         SecurityAsyncPhaseOutcome validPhase = phases.Should().ContainSingle(p => p.Phase == "ValidEvent").Subject;
         validPhase.SqlWrites.Should().BeGreaterThan(0);
@@ -189,6 +191,9 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         validPhase.Details.Should().Contain("WriteTables=[");
         validPhase.Details.Should().Contain("bus_infra.Published");
         validPhase.Details.Should().Contain("WorkItems");
+        validPhase.Details.Should().Contain("BusinessWriteTables=[WorkItems]");
+        validPhase.Details.Should().Contain("InfraWriteTables=[bus_infra.Published]");
+        validPhase.Details.Should().Contain("PassiveReason=NotInModel");
     }
 
     // =========================================================================

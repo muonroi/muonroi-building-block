@@ -546,17 +546,18 @@ public sealed class Wave21ClassifierAndPaginationTests
         businessDup.Details.Should().Contain("IdempotencyScope=BusinessWrites");
         businessDup.Details.Should().NotContain("IdempotencyScope=InfraBusOnly");
 
-        // Consumer 2: Infra bus writes ONLY (tcis_bus.Inbox + tcis_bus.Published) + idempotency check -> IdempotencyScope=InfraBusOnly
+        // Consumer 2: Infra bus writes ONLY (tcis_bus.Inbox + tcis_bus.Published, both NotInModel under Gate item 5)
+        // -> NotEvaluated tagged IdempotencyScope=InfraBusOnly + PassiveReason=NotInModel (never misclassified as BusinessWrites)
         SecurityAsyncSurfaceRecord busOnlySurface = result.SurfaceRecords.Should().ContainSingle(r =>
             r.ServiceName == nameof(Wave21InfraBusPublishedIdempotentConsumer)).Subject;
         busOnlySurface.Notes.Should().Contain("BusinessEffect=InfraBusWritesOnly");
-        busOnlySurface.Notes.Should().Contain("Idempotency=Verified");
+        busOnlySurface.Notes.Should().Contain("PassiveReason=NotInModel");
         busOnlySurface.Notes.Should().Contain("IdempotencyScope=InfraBusOnly");
         busOnlySurface.Notes.Should().NotContain("IdempotencyScope=BusinessWrites");
 
         SecurityAsyncPhaseOutcome busOnlyDup = busOnlySurface.PhaseOutcomes!
             .Should().ContainSingle(p => p.Phase == "DuplicateRedelivery").Subject;
-        busOnlyDup.Outcome.Should().Be("IdempotencyVerified");
+        busOnlyDup.Outcome.Should().Be("NotEvaluated");
         busOnlyDup.Details.Should().NotBeNullOrWhiteSpace();
         busOnlyDup.Details.Should().Contain("IdempotencyScope=InfraBusOnly");
         busOnlyDup.Details.Should().NotContain("IdempotencyScope=BusinessWrites");

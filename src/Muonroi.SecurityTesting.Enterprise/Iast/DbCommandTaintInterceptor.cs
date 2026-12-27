@@ -121,27 +121,6 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     }
 
     /// <summary>
-    /// Determines whether the specified table name represents a passive audit, observability, or telemetry log table
-    /// rather than a substantive domain state table.
-    /// </summary>
-    /// <param name="tableName">The extracted SQL table name.</param>
-    /// <param name="additionalPassivePatterns">Optional extra passive substring patterns from security test options.</param>
-    /// <param name="substantiveTableNames">Optional exact table names forced substantive; these always win.</param>
-    /// <returns><see langword="true"/> if the table name matches passive audit/telemetry patterns; otherwise <see langword="false"/>.</returns>
-    internal static bool IsPassiveAuditOrTelemetryTable(
-        string? tableName,
-        IEnumerable<string>? additionalPassivePatterns = null,
-        IEnumerable<string>? substantiveTableNames = null)
-    {
-        // Wave 15: shared classifier (SystemLogs/AuditLogs/Journal*/RequestLog*/... included);
-        // previously this fragment list missed durable request journals such as SystemLogs.
-        return PassiveWriteTableClassifier.IsPassiveTable(
-            tableName,
-            additionalPassivePatterns,
-            substantiveTableNames);
-    }
-
-    /// <summary>
     /// Clears all recorded observations and findings.
     /// </summary>
     public void Reset()

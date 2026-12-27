@@ -6697,8 +6697,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                             && grantDelta.PeerSqlWriteCount == 0)
                         {
                             int localNonPassiveWrites = grantResult.LocalSqlWriteEvents.Count(static e =>
-                                !string.IsNullOrWhiteSpace(e.TableName)
-                                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(e.TableName));
+                                !string.IsNullOrWhiteSpace(e.TableName));
                             int effectiveWriteCount = Math.Max(localNonPassiveWrites, grantWriteTables.Count);
                             effectiveGrantDelta = grantDelta with
                             {
@@ -13432,7 +13431,22 @@ public sealed class CombinatorialFlowMatrixRunner(
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
                     RecordObservedUserOwnershipFilterProofsFromSql(state, localSqlCommands);
-                    ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
+                    string stepEndpointKey = !string.IsNullOrWhiteSpace(endpoint.EndpointId)
+                        ? endpoint.EndpointId
+                        : $"{method.Method.ToUpperInvariant()} {relativeUri}";
+                    bool stepRefusedBeforeHandler = statusCode is 401 or 403
+                        || (statusCode == 404
+                            && (persona is SecurityPersonaDescriptor.Anonymous
+                                or SecurityPersonaDescriptor.ExpiredToken
+                                or SecurityPersonaDescriptor.RevokedToken
+                                or SecurityPersonaDescriptor.TamperedAlgorithm
+                                || !localSqlCommands.Any(static c => string.Equals(c.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))));
+                    ScopedSqlCommandSummary localSqlSummary = state.WriteSinkTracker.Summarize(
+                        endpointKey: stepEndpointKey,
+                        callerKey: persona.ToString(),
+                        succeeded: statusCode is >= 200 and < 300,
+                        refusedBeforeHandler: stepRefusedBeforeHandler,
+                        commands: localSqlCommands);
                     IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
                     IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
                     IReadOnlyList<string> localSqlWriteTables = localSqlSummary.WriteTables ?? [];
@@ -13599,7 +13613,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                     IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                     RecordObservedParentTenantFilterProofsFromSql(state, localSqlCommands);
                     RecordObservedUserOwnershipFilterProofsFromSql(state, localSqlCommands);
-                    ScopedSqlCommandSummary localSqlSummary = ScopedEfSqlAuditListener.SummarizeCommands(localSqlCommands);
+                    string crashEndpointKey = !string.IsNullOrWhiteSpace(endpoint.EndpointId)
+                        ? endpoint.EndpointId
+                        : $"{method.Method.ToUpperInvariant()} {relativeUri}";
+                    ScopedSqlCommandSummary localSqlSummary = state.WriteSinkTracker.Summarize(
+                        endpointKey: crashEndpointKey,
+                        callerKey: persona.ToString(),
+                        succeeded: false,
+                        refusedBeforeHandler: false,
+                        commands: localSqlCommands);
                     IReadOnlyList<PeerSqlWriteEventRecord> localSqlWriteEvents = localSqlSummary.WriteEvents ?? [];
                     IReadOnlyList<string> localSqlReadTables = localSqlSummary.ReadTables ?? [];
 
@@ -15582,8 +15604,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         string? targetTable = targetSnapshot?.TableName;
         foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
         {
-            if (string.IsNullOrWhiteSpace(ev.TableName)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+            if (string.IsNullOrWhiteSpace(ev.TableName))
             {
                 continue;
             }
@@ -18496,8 +18517,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         void AddTable(string? rawTable)
         {
-            if (string.IsNullOrWhiteSpace(rawTable)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable))
+            if (string.IsNullOrWhiteSpace(rawTable))
             {
                 return;
             }
@@ -18527,8 +18547,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
         {
-            if (string.IsNullOrWhiteSpace(ev.TableName)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+            if (string.IsNullOrWhiteSpace(ev.TableName))
             {
                 continue;
             }
@@ -18557,8 +18576,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 foreach (PeerSqlWriteEventRecord ev in call.PeerSqlWriteEvents)
                 {
-                    if (string.IsNullOrWhiteSpace(ev.TableName)
-                        || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+                    if (string.IsNullOrWhiteSpace(ev.TableName))
                     {
                         continue;
                     }
@@ -19369,7 +19387,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 HashSet<string> cleanTables = new(StringComparer.OrdinalIgnoreCase);
                 foreach (string table in tables)
                 {
-                    if (!string.IsNullOrWhiteSpace(table) && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(table))
+                    if (!string.IsNullOrWhiteSpace(table))
                     {
                         cleanTables.Add(table.Trim());
                     }
@@ -21019,8 +21037,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         foreach (string table in step.LocalSqlReadTables)
         {
             string normalized = NormalizeSqlTableToken(table);
-            if (!string.IsNullOrWhiteSpace(normalized)
-                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(normalized))
+            if (!string.IsNullOrWhiteSpace(normalized))
             {
                 target.Add(normalized);
             }
@@ -21036,8 +21053,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             foreach (string table in peerCall.PeerSqlReadTables)
             {
                 string normalized = NormalizeSqlTableToken(table);
-                if (!string.IsNullOrWhiteSpace(normalized)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(normalized))
+                if (!string.IsNullOrWhiteSpace(normalized))
                 {
                     target.Add(normalized);
                 }
@@ -21816,7 +21832,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             foreach (PeerSqlWriteEventRecord ev in call.PeerSqlWriteEvents)
             {
                 if (ScopedEfSqlAuditListener.IsInsertOperation(ev.Operation)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+                    && !string.IsNullOrWhiteSpace(ev.TableName))
                 {
                     inserts.Add(ev);
                 }
@@ -21826,7 +21842,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         foreach (PeerSqlWriteEventRecord ev in localWriteEvents)
         {
             if (ScopedEfSqlAuditListener.IsInsertOperation(ev.Operation)
-                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+                && !string.IsNullOrWhiteSpace(ev.TableName))
             {
                 inserts.Add(ev);
             }
@@ -21866,14 +21882,12 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        // 2. Shared non-passive SQL table in TouchedTables.
+        // 2. Shared SQL table in TouchedTables.
         if (writer.Endpoint.ValidationAndStorage.TouchedTables.Count > 0
             && consumer.Endpoint.ValidationAndStorage.TouchedTables.Count > 0)
         {
             HashSet<string> writerTables = new(
-                writer.Endpoint.ValidationAndStorage.TouchedTables.Where(static t =>
-                    !string.IsNullOrWhiteSpace(t)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(t)),
+                writer.Endpoint.ValidationAndStorage.TouchedTables.Where(static t => !string.IsNullOrWhiteSpace(t)),
                 StringComparer.OrdinalIgnoreCase);
 
             foreach (string consumerTable in consumer.Endpoint.ValidationAndStorage.TouchedTables)
@@ -22703,8 +22717,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         {
             foreach (string rawTable in observedTables)
             {
-                if (!string.IsNullOrWhiteSpace(rawTable)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable))
+                if (!string.IsNullOrWhiteSpace(rawTable))
                 {
                     normalizedObservedTables.Add(NormalizeResourceKey(rawTable));
                 }
@@ -24286,8 +24299,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             string fromTable = fromMatch.Groups["table"].Value.Trim();
             if (string.IsNullOrWhiteSpace(fromTable)
-                || SqlClauseKeywords.Contains(fromTable)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(fromTable))
+                || SqlClauseKeywords.Contains(fromTable))
             {
                 continue;
             }
@@ -24307,8 +24319,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 string joinTable = joinMatch.Groups["table"].Value.Trim();
                 if (string.IsNullOrWhiteSpace(joinTable)
-                    || SqlClauseKeywords.Contains(joinTable)
-                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(joinTable))
+                    || SqlClauseKeywords.Contains(joinTable))
                 {
                     continue;
                 }
@@ -24447,8 +24458,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             string primaryTable = primaryMatch.Groups["table"].Value.Trim();
             if (string.IsNullOrWhiteSpace(primaryTable)
-                || SqlClauseKeywords.Contains(primaryTable)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(primaryTable))
+                || SqlClauseKeywords.Contains(primaryTable))
             {
                 continue;
             }
@@ -24467,8 +24477,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 string joinTable = joinMatch.Groups["table"].Value.Trim();
                 if (string.IsNullOrWhiteSpace(joinTable)
-                    || SqlClauseKeywords.Contains(joinTable)
-                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(joinTable))
+                    || SqlClauseKeywords.Contains(joinTable))
                 {
                     continue;
                 }
@@ -25332,6 +25341,14 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public ResourceFlowGraph FlowGraph { get; set; }
 
+        private WriteSinkRunTracker? _writeSinkTracker;
+
+        public WriteSinkRunTracker WriteSinkTracker =>
+            _writeSinkTracker ??= WriteSinkRunTracker.FromServices(
+                Context.HostContext.Services,
+                Options,
+                evaluateWriteOnlySink: false);
+
         private readonly Dictionary<string, HashSet<string>> _observedSqlTablesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _resolvedCallerUserIdByAuthHeader = new(StringComparer.Ordinal);
         private readonly Dictionary<SecurityPersonaDescriptor, string> _callerIdentityDbLookupErrorsByPersona = [];
@@ -25423,7 +25440,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     foreach (string table in tables)
                     {
-                        if (!string.IsNullOrWhiteSpace(table) && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(table))
+                        if (!string.IsNullOrWhiteSpace(table))
                         {
                             existing.Add(table.Trim());
                         }
@@ -25458,8 +25475,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 }
 
                 string clean = table.Trim().Trim('[', ']', '"', '`');
-                if (string.IsNullOrWhiteSpace(clean)
-                    || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(clean))
+                if (string.IsNullOrWhiteSpace(clean))
                 {
                     return;
                 }
@@ -26303,8 +26319,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public void RecordObservedInsertTable(string? producerEndpointId, ResourceFamilyGroup family, string tableName)
         {
-            if (string.IsNullOrWhiteSpace(tableName)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(tableName))
+            if (string.IsNullOrWhiteSpace(tableName))
             {
                 return;
             }
@@ -26399,8 +26414,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 foreach (PeerSqlWriteEventRecord ev in s.LocalSqlWriteEvents)
                 {
-                    if (!string.IsNullOrWhiteSpace(ev.TableName)
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
+                    if (!string.IsNullOrWhiteSpace(ev.TableName))
                     {
                         tables.Add(ev.TableName.Trim());
                     }

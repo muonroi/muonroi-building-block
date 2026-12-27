@@ -3832,7 +3832,7 @@ public sealed class SecurityAuditOrchestrator
                 string[] tables = tableList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 if (tables.Length > 0)
                 {
-                    return tables.Any(static t => !EventConsumerSecuritySimulationModule.IsInfrastructureBusTable(t));
+                    return true;
                 }
             }
         }
