@@ -61,6 +61,7 @@ public sealed partial class StatefulCrudAttackRunner
         // membership-scoped and direct user-owned tables so child entities (e.g. ReadingListItem, AppUserBookmark)
         // link cleanly to live rows in both exclusive and shared membership hierarchies.
         Dictionary<string, object> victimPkByTable = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, object> victimMembershipPkByTable = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> attackerPkByTable = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> sharedPkByTable = new(StringComparer.OrdinalIgnoreCase);
 
@@ -95,6 +96,7 @@ public sealed partial class StatefulCrudAttackRunner
         foreach (MembershipTargetRowSample mRow in existingVictimMembershipRows)
         {
             victimPkByTable.TryAdd(mRow.MembershipTable.TableInfo.NormalizedTableName, mRow.PrimaryKeyValue);
+            victimMembershipPkByTable.TryAdd(mRow.MembershipTable.TableInfo.NormalizedTableName, mRow.PrimaryKeyValue);
         }
 
         IReadOnlyList<MembershipTargetRowSample> existingAttackerMembershipRows = await ownershipResolver.ReadVictimOnlyMembershipRowsAsync(
@@ -162,6 +164,7 @@ public sealed partial class StatefulCrudAttackRunner
                                 if (linked)
                                 {
                                     victimPkByTable[join.NormalizedResourceTableName] = seededRootPk;
+                                    victimMembershipPkByTable[join.NormalizedResourceTableName] = seededRootPk;
                                     _logger?.Info(
                                         "[StatefulCrudAttackRunner] Step 4 SeedWithDifference created victim-only membership root '{Table}' (Pk={Pk}) linked in '{JoinTable}' to Victim={Victim}.",
                                         join.ResourceTableName,
@@ -244,6 +247,7 @@ public sealed partial class StatefulCrudAttackRunner
                         if (seededChildPk is not null)
                         {
                             victimPkByTable[desc.TableInfo.NormalizedTableName] = seededChildPk;
+                            victimMembershipPkByTable[desc.TableInfo.NormalizedTableName] = seededChildPk;
                         }
                     }
 
@@ -467,6 +471,60 @@ public sealed partial class StatefulCrudAttackRunner
                                     table.TableName,
                                     seededPk,
                                     primaryVictimUserId);
+                            }
+                        }
+                    }
+
+                    // Step 5b (Ensure Victim A has a hop-1 direct user-owned row anchored in Victim A's LIVE
+                    // victim-only membership hierarchy): if an earlier phase already created a row in a hop-1 table
+                    // (e.g. AppUserAnnotation, AppUserBookmark) pointing to an older/unlinked container row, Victim A's
+                    // newly selected victim-only membership target (e.g. Series #3 / Chapter #2) would have 0 rows
+                    // and return OwnerBaselineEmptyOrNull. Ensure at least one private Victim A row references Victim A's
+                    // live victim-only membership chain!
+                    if (victimMembershipPkByTable.Count > 0
+                        && table.UserOwnershipHopCount == 1
+                        && table.DirectUserFkColumns.Count > 0
+                        && TryFindDeepestMembershipFkForEntity(entityType, table.DirectUserFkColumns[0], victimMembershipPkByTable, ownershipResolver, out string? memberFkCol, out object? memberFkPk)
+                        && !string.IsNullOrWhiteSpace(memberFkCol)
+                        && memberFkPk is not null)
+                    {
+                        bool alreadyAnchoredInVictimMembership = await DoesParentHaveChildWithFkValueAsync(
+                            db,
+                            entityType,
+                            table.DirectUserFkColumns[0],
+                            primaryVictimUserId,
+                            memberFkCol,
+                            memberFkPk,
+                            cancellationToken);
+                        if (!alreadyAnchoredInVictimMembership)
+                        {
+                            Dictionary<string, object> anchoredVictimPks = new(victimPkByTable, StringComparer.OrdinalIgnoreCase);
+                            foreach (KeyValuePair<string, object> kv in victimMembershipPkByTable)
+                            {
+                                anchoredVictimPks[kv.Key] = kv.Value;
+                            }
+
+                            Dictionary<string, object> anchoredFks = new(StringComparer.OrdinalIgnoreCase)
+                            {
+                                [table.DirectUserFkColumns[0]] = primaryVictimUserId
+                            };
+                            object? seededAnchoredPk = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                entityType,
+                                tenantAId,
+                                ownerUserPk: primaryVictimUserId,
+                                explicitFkColumnValues: anchoredFks,
+                                knownVictimPksByTable: anchoredVictimPks,
+                                cancellationToken: cancellationToken);
+                            if (seededAnchoredPk is not null)
+                            {
+                                victimPkByTable[table.NormalizedTableName] = seededAnchoredPk;
+                                _logger?.Info(
+                                    "[StatefulCrudAttackRunner] Step 5b anchored private victim row in '{Table}' (Pk={Pk}, {MemberFk}={MemberPk}) in Victim A's live membership hierarchy.",
+                                    table.TableName,
+                                    seededAnchoredPk,
+                                    memberFkCol,
+                                    memberFkPk);
                             }
                         }
                     }
@@ -1064,6 +1122,62 @@ public sealed partial class StatefulCrudAttackRunner
                 ex.Message);
             return null;
         }
+    }
+
+    private static bool TryFindDeepestMembershipFkForEntity(
+        IEntityType entityType,
+        string ownerUserFkColumnName,
+        Dictionary<string, object> victimMembershipPkByTable,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        out string? membershipFkColumnName,
+        out object? membershipFkValue)
+    {
+        membershipFkColumnName = null;
+        membershipFkValue = null;
+        int bestDepth = -1;
+
+        string? tableName = entityType.GetTableName();
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return false;
+        }
+
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.Properties.Count != 1 || fk.PrincipalEntityType == entityType)
+            {
+                continue;
+            }
+
+            string fkCol = fk.Properties[0].GetColumnName(storeId) ?? fk.Properties[0].Name;
+            if (string.Equals(fkCol, ownerUserFkColumnName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? principalTable = fk.PrincipalEntityType.GetTableName();
+            if (string.IsNullOrWhiteSpace(principalTable))
+            {
+                continue;
+            }
+
+            string normPrincipal = SecurityEntityOwnershipResolver.NormalizeIdentifier(principalTable);
+            if (!victimMembershipPkByTable.TryGetValue(normPrincipal, out object? pkVal))
+            {
+                continue;
+            }
+
+            int depth = ownershipResolver.GetMembershipTableInfo(principalTable)?.DepthFromMembershipRoot ?? 0;
+            if (depth > bestDepth)
+            {
+                bestDepth = depth;
+                membershipFkColumnName = fkCol;
+                membershipFkValue = pkVal;
+            }
+        }
+
+        return membershipFkColumnName is not null && membershipFkValue is not null;
     }
 
     private static bool TryFindFirstSharedMembershipFkForEntity(

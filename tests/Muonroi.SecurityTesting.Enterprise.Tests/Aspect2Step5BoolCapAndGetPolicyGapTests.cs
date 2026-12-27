@@ -82,13 +82,21 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
             db.AppUsers.AddRange(victim, attacker);
             db.Libraries.Add(privLib);
             db.Series.Add(privSeries);
-            db.ReadingSessions.Add(new Step5ReadingSession
-            {
-                Id = 1,
-                AppUserId = 1,
-                PagesRead = 14,
-                CreatedUtc = new DateTime(2026, 1, 15, 0, 0, 0, DateTimeKind.Utc)
-            });
+            db.ReadingSessions.AddRange(
+                new Step5ReadingSession
+                {
+                    Id = 1,
+                    AppUserId = 1,
+                    PagesRead = 14,
+                    CreatedUtc = new DateTime(2026, 1, 15, 0, 0, 0, DateTimeKind.Utc)
+                },
+                new Step5ReadingSession
+                {
+                    Id = 2,
+                    AppUserId = 2,
+                    PagesRead = 5,
+                    CreatedUtc = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc)
+                });
             await db.SaveChangesAsync();
         }
 
@@ -96,7 +104,7 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
         {
             string path = req.RequestUri?.AbsolutePath ?? string.Empty;
             Dictionary<string, string> query = ParseQuery(req.RequestUri?.Query);
-            if (!TryGetCallerId(req, out _))
+            if (!TryGetCallerId(req, out int callerId))
             {
                 return new HttpResponseMessage(HttpStatusCode.Unauthorized);
             }
@@ -140,6 +148,34 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
                     : OkJson(first.Value);
             }
 
+            // 4. Caller-own progress check using libraryId only for metadata type (GET /api/Users/has-reading-progress) -> 0 findings (Pass)!
+            if (req.Method == HttpMethod.Get && path.Equals("/api/Users/has-reading-progress", StringComparison.OrdinalIgnoreCase))
+            {
+                int libraryId = query.TryGetValue("libraryId", out string? rawLid) && int.TryParse(rawLid, out int lid) ? lid : 0;
+                Step5Library? lib = await db.Libraries.FirstOrDefaultAsync(l => l.Id == libraryId, ct);
+                if (lib is null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                }
+
+                bool callerHasProgress = await db.ReadingSessions
+                    .AnyAsync(r => r.AppUserId == callerId && r.PagesRead > 0, ct);
+                return OkJson(callerHasProgress);
+            }
+
+            // 5. Enum/lookup option list (GET /api/Metadata/age-ratings) -> Medium (NOT High)!
+            if (req.Method == HttpMethod.Get && path.Equals("/api/Metadata/age-ratings", StringComparison.OrdinalIgnoreCase))
+            {
+                int libraryId = query.TryGetValue("libraryIds", out string? rawLid) && int.TryParse(rawLid, out int lid) ? lid : 0;
+                bool exists = await db.Libraries.AnyAsync(l => l.Id == libraryId, ct);
+                if (!exists)
+                {
+                    return OkJson(Array.Empty<object>());
+                }
+
+                return OkJson(new[] { new { value = 0, title = "Unknown" } });
+            }
+
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         };
 
@@ -150,7 +186,9 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
             [
                 MakeQueryEndpoint("GET", "/api/Scrobbling/library-allows-scrobbling", "ScrobblingController", "LibraryAllowsScrobbling", "seriesId"),
                 MakeQueryEndpoint("GET", "/api/Stats/day-breakdown", "StatsController", "GetDayBreakdown", "userId"),
-                MakeQueryEndpoint("GET", "/api/Reader/first-progress-date", "ReaderController", "GetFirstProgressDate", "userId")
+                MakeQueryEndpoint("GET", "/api/Reader/first-progress-date", "ReaderController", "GetFirstProgressDate", "userId"),
+                MakeQueryEndpoint("GET", "/api/Users/has-reading-progress", "UsersController", "HasReadingProgress", "libraryId"),
+                MakeQueryEndpoint("GET", "/api/Metadata/age-ratings", "MetadataController", "GetAllAgeRatings", "libraryIds")
             ]
         };
 
@@ -167,6 +205,25 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
             MSecuritySeverity.Medium,
             "a single-boolean setting response discloses no victim row value or PII and must be capped at Medium");
         boolFinding.Evidence.Should().Contain("SingleBooleanResponseCap=Medium");
+
+        // Enum/lookup option list -> Medium (NOT High)!
+        MSecurityFinding enumListFinding = summary.Findings.Single(f =>
+            f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/Metadata/age-ratings");
+        enumListFinding.Severity.Should().Be(
+            MSecuritySeverity.Medium,
+            "library enum/lookup metadata lists disclose no user data and must be capped at Medium");
+        enumListFinding.Evidence.Should().Contain("EnumLookupListResponseCap=Medium");
+
+        // Caller-own progress lookup using libraryId only for library.Type -> 0 findings (Pass: CallerOwnDataOnly)!
+        summary.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/Users/has-reading-progress",
+            "GET returning caller's own AppUserProgresses filtered by callerId must not emit MSEC103");
+        summary.OracleVerifications.Should().Contain(
+            v => v.RuleId == MSecurityRuleIds.MSEC103
+                 && v.EndpointId == "GET /api/Users/has-reading-progress"
+                 && v.Outcome == "Pass"
+                 && v.Reason == "CallerOwnDataOnly",
+            "caller-filtered progress check must record Pass (CallerOwnDataOnly)");
 
         // User count breakdown -> High!
         MSecurityFinding countFinding = summary.Findings.Single(f =>
@@ -192,13 +249,20 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
             ApplicationName = "Step5GuardRemovalApp",
             Endpoints =
             [
-                // Controller A (ConversationsController): sibling GET has [Permission], target GET had [Permission] removed -> GAP!
+                // Controller A (ConversationsController — Chatbot outlier shape): all other non-anon actions have
+                // [Permission], target GET had [Permission] removed -> GAP!
                 MakeAuthEndpoint("GET", "/api/v1/conversations", "ConversationsController", "List", hasAuthorize: true, permissions: ["Conversations.Read"]),
+                MakeAuthEndpoint("POST", "/api/v1/conversations", "ConversationsController", "Create", hasAuthorize: true, permissions: ["Conversations.Create"]),
                 MakeAuthEndpoint("GET", "/api/v1/conversations/{id}", "ConversationsController", "GetById", hasAuthorize: true),
                 MakeAuthEndpoint("GET", "/api/v1/conversations/public-status", "ConversationsController", "GetPublicStatus", hasAuthorize: false, allowAnonymous: true),
-                MakeAuthEndpoint("GET", "/api/v1/conversations/runtime-403", "ConversationsController", "GetRuntimeForbidden", hasAuthorize: true),
 
-                // Controller B (AgentsController): 1 GET had [Permission] removed, POST/DELETE siblings have [Permission] -> GAP (sole unprotected GET)!
+                // Controller A2 (Runtime403Controller — outlier GET that enforces 403 at runtime): static candidate,
+                // suppressed at runtime -> 0 findings!
+                MakeAuthEndpoint("GET", "/api/v1/audit-entries", "Runtime403Controller", "List", hasAuthorize: true, permissions: ["Audit.Read"]),
+                MakeAuthEndpoint("POST", "/api/v1/audit-entries/export", "Runtime403Controller", "Export", hasAuthorize: true, permissions: ["Audit.Export"]),
+                MakeAuthEndpoint("GET", "/api/v1/conversations/runtime-403", "Runtime403Controller", "GetRuntimeForbidden", hasAuthorize: true),
+
+                // Controller B (AgentsController): 1 GET had [Permission] removed, POST/DELETE siblings have [Permission] -> GAP (sole unprotected action)!
                 MakeAuthEndpoint("GET", "/api/v1/agents", "AgentsController", "List", hasAuthorize: true),
                 MakeAuthEndpoint("POST", "/api/v1/agents", "AgentsController", "Create", hasAuthorize: true, permissions: ["Agents.Create"]),
                 MakeAuthEndpoint("DELETE", "/api/v1/agents/{id}", "AgentsController", "Delete", hasAuthorize: true, permissions: ["Agents.Delete"]),
@@ -211,7 +275,19 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
                 // multiple unprotected user-facing GETs, 0 protected GETs, only admin POST protected -> SILENT on GETs!
                 MakeAuthEndpoint("GET", "/api/v1/themes", "MixedCrudController", "List", hasAuthorize: true),
                 MakeAuthEndpoint("GET", "/api/v1/themes/browse", "MixedCrudController", "Browse", hasAuthorize: true),
-                MakeAuthEndpoint("POST", "/api/v1/themes/update-default", "MixedCrudController", "UpdateDefault", hasAuthorize: true, policies: ["AdminPolicy"])
+                MakeAuthEndpoint("POST", "/api/v1/themes/update-default", "MixedCrudController", "UpdateDefault", hasAuthorize: true, policies: ["AdminPolicy"]),
+
+                // Controller E (KavitaUsersLikeController — Kavita Account/Settings/Users/Opds shape):
+                // bare class-level [Authorize], a few admin GET/DELETE actions, many normal user GET reads -> SILENT on all user GETs!
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/admin-list", "KavitaUsersLikeController", "AdminList", hasAuthorize: true, policies: ["AdminPolicy"]),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/admin-tokens", "KavitaUsersLikeController", "AdminTokens", hasAuthorize: true, policies: ["AdminPolicy"]),
+                MakeAuthEndpoint("DELETE", "/api/v1/kavita-users/{id}", "KavitaUsersLikeController", "DeleteUser", hasAuthorize: true, policies: ["AdminPolicy"]),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/base-url", "KavitaUsersLikeController", "GetBaseUrl", hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/has-license", "KavitaUsersLikeController", "HasLicense", hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/opds-info", "KavitaUsersLikeController", "GetOpdsInfo", hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/account-summary", "KavitaUsersLikeController", "GetAccountSummary", hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/preferences", "KavitaUsersLikeController", "GetPreferences", hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/reading-state", "KavitaUsersLikeController", "GetReadingState", hasAuthorize: true)
             ]
         };
 
@@ -229,6 +305,12 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
         gaps.Should().NotContainKey("GET /api/v1/catalog/items/{id}", "controllers with no protected sibling must stay silent");
         gaps.Should().NotContainKey("GET /api/v1/themes", "mixed CRUD controllers with multiple unprotected reads and 0 protected reads must stay silent");
         gaps.Should().NotContainKey("GET /api/v1/themes/browse", "mixed CRUD controllers with multiple unprotected reads and 0 protected reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/base-url", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/has-license", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/opds-info", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/account-summary", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/preferences", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/kavita-users/reading-state", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
 
         // 2. Runtime execution of PrivilegeEscalationAndImpersonationPack:
         //    - GET /api/v1/conversations/{id} returns 200 -> MSEC202 Medium (NEVER High/Critical!)

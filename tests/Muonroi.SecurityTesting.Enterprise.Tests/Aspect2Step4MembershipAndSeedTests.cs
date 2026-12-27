@@ -881,6 +881,18 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                      && f.EndpointId == "GET /api/ReadingList/safe-lists-for-series",
                 "endpoint enforcing membership in SQL must stay 0 findings even under opt-in sharing counterfactual");
 
+            // 5b. Safe container-scoped write POST returning plain confirmation string ("Updated") with 0 writes -> 0 findings!
+            vulnReport.Findings.Should().NotContain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "POST /api/ReadingList/update-position",
+                "POST write action scoped by caller-owned ReadingListId returning plain confirmation string must never become a POST-read finding");
+            vulnReport.OracleVerifications.Should().Contain(
+                v => v.RuleId == MSecurityRuleIds.MSEC103
+                     && v.EndpointId == "POST /api/ReadingList/update-position"
+                     && v.Outcome == "Pass"
+                     && v.Reason == "IntraTenantOwnerPostReadContainerScoped",
+                "container-scoped POST /api/ReadingList/update-position must record Pass");
+
             // 6. Verify counterfactual restored AppUserPreferences JSON and ReadingList.Promoted to exact original false values!
             List<Step4bPreferences> prefsAfter = await vulnVerifyDb.Preferences.AsNoTracking().ToListAsync();
             prefsAfter.Should().NotBeEmpty();
@@ -972,6 +984,15 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 new Step4bPreferences { Id = 1, AppUserId = 1, SocialPreferences = new Step4bSocialPrefs { ShareAnnotations = false, ViewOtherAnnotations = false } },
                 new Step4bPreferences { Id = 2, AppUserId = 2, SocialPreferences = new Step4bSocialPrefs { ShareAnnotations = false, ViewOtherAnnotations = false } });
             db.Tags.Add(new Step4bUnownedTag { Id = 1, Title = "Shonen" });
+            // Pre-seed a stale unlinked Library/Series/Volume/Chapter + existing Victim A Annotation & Bookmark
+            // pointing to that stale unlinked chapter (reproducing 2f0e4b6b regression where earlier phases created
+            // row #1 on an unlinked container). Step 5b must still anchor fresh rows in Victim A's live AppUserLibrary!
+            db.Libraries.Add(new Step4bLibrary { Id = 99, Name = "StaleUnlinkedLibrary" });
+            db.Series.Add(new Step4bSeries { Id = 99, Name = "StaleUnlinkedSeries", LibraryId = 99 });
+            db.Volumes.Add(new Step4bVolume { Id = 99, Name = "StaleVol", SeriesId = 99 });
+            db.Chapters.Add(new Step4bChapter { Id = 99, TitleName = "StaleChap", VolumeId = 99 });
+            db.Annotations.Add(new Step4bAnnotation { Id = 1, AppUserId = 1, SeriesId = 99, ChapterId = 99, Comment = "Stale annotation" });
+            db.Bookmarks.Add(new Step4bBookmark { Id = 1, AppUserId = 1, SeriesId = 99, ChapterId = 99, FileName = "stale.png" });
             await db.SaveChangesAsync();
         }
 
@@ -1189,6 +1210,39 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 return OkJson(lists.Select(r => new { r.Id, r.Title, r.Promoted }).ToList());
             }
 
+            // 6b. Control: Container-scoped write POST (POST /api/ReadingList/update-position) — checks
+            // UserHasReadingListAccess(dto.ReadingListId), queries ReadingListItems by ReadingListId only, returns "Updated" with 0 writes.
+            if (req.Method == HttpMethod.Post && path.Equals("/api/ReadingList/update-position", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+                Step4bUpdateReadingListPositionDto? dto = JsonSerializer.Deserialize<Step4bUpdateReadingListPositionDto>(
+                    rawBody,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (dto is null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                }
+
+                bool hasListAccess = await db.ReadingLists
+                    .AnyAsync(r => r.Id == dto.ReadingListId && r.AppUserId == callerId, ct);
+                if (!hasListAccess)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent("\"reading-list-permission\"", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                List<Step4bReadingListItem> listItems = await db.ReadingListItems
+                    .Where(i => i.ReadingListId == dto.ReadingListId)
+                    .ToListAsync(ct);
+                _ = listItems.FirstOrDefault(i => i.Id == dto.ReadingListItemId);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("\"Updated\"", Encoding.UTF8, "application/json")
+                };
+            }
+
             return NotFoundJson();
         };
 
@@ -1203,7 +1257,8 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 MakeEndpoint("GET", "/api/Annotation/all", "AnnotationController", "GetAnnotations", parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Query", TypeName = typeof(int).FullName! }]),
                 MakeEndpoint("GET", "/api/ReadingList/items", "ReadingListController", "GetListForUser", parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Query", TypeName = typeof(int).FullName! }]),
                 MakeEndpoint("GET", "/api/ReadingList/lists-for-series", "ReadingListController", "GetListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }]),
-                MakeEndpoint("GET", "/api/ReadingList/safe-lists-for-series", "ReadingListController", "GetSafeListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }])
+                MakeEndpoint("GET", "/api/ReadingList/safe-lists-for-series", "ReadingListController", "GetSafeListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                MakeEndpoint("POST", "/api/ReadingList/update-position", "ReadingListController", "UpdateListItemPosition", requestBodyType: typeof(Step4bUpdateReadingListPositionDto))
             ]
         };
 
@@ -1282,6 +1337,17 @@ public sealed class Aspect2Step4MembershipAndSeedTests
     public sealed class Step4bBulkChapterIdsDto
     {
         public List<int> ChapterIds { get; set; } = [];
+    }
+
+    public sealed class Step4bUpdateReadingListPositionDto
+    {
+        public int ReadingListId { get; set; }
+
+        public int ReadingListItemId { get; set; }
+
+        public int FromPosition { get; set; }
+
+        public int ToPosition { get; set; }
     }
 
     private sealed class Step4bSocialPrefs
@@ -1396,6 +1462,10 @@ public sealed class Aspect2Step4MembershipAndSeedTests
         public int AppUserId { get; set; }
 
         public Step4bUser? AppUser { get; set; }
+
+        public Step4bSeries? Series { get; set; }
+
+        public Step4bChapter? Chapter { get; set; }
     }
 
     private sealed class Step4bPreferences
@@ -1422,6 +1492,10 @@ public sealed class Aspect2Step4MembershipAndSeedTests
         public int AppUserId { get; set; }
 
         public Step4bUser? AppUser { get; set; }
+
+        public Step4bSeries? Series { get; set; }
+
+        public Step4bChapter? Chapter { get; set; }
     }
 
     private sealed class Step4bReadingList
@@ -1506,6 +1580,10 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 .HasOne(c => c.AppUser).WithMany().HasForeignKey(c => c.AppUserId);
             modelBuilder.Entity<Step4bBookmark>().ToTable("AppUserBookmark")
                 .HasOne(b => b.AppUser).WithMany().HasForeignKey(b => b.AppUserId);
+            modelBuilder.Entity<Step4bBookmark>()
+                .HasOne(b => b.Series).WithMany().HasForeignKey(b => b.SeriesId);
+            modelBuilder.Entity<Step4bBookmark>()
+                .HasOne(b => b.Chapter).WithMany().HasForeignKey(b => b.ChapterId);
             modelBuilder.Entity<Step4bPreferences>().ToTable("AppUserPreferences")
                 .HasOne(p => p.AppUser).WithMany().HasForeignKey(p => p.AppUserId);
             modelBuilder.Entity<Step4bPreferences>()
@@ -1515,6 +1593,10 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                     v => JsonSerializer.Deserialize<Step4bSocialPrefs>(v, (JsonSerializerOptions?)null) ?? new Step4bSocialPrefs());
             modelBuilder.Entity<Step4bAnnotation>().ToTable("AppUserAnnotation")
                 .HasOne(a => a.AppUser).WithMany().HasForeignKey(a => a.AppUserId);
+            modelBuilder.Entity<Step4bAnnotation>()
+                .HasOne(a => a.Series).WithMany().HasForeignKey(a => a.SeriesId);
+            modelBuilder.Entity<Step4bAnnotation>()
+                .HasOne(a => a.Chapter).WithMany().HasForeignKey(a => a.ChapterId);
             modelBuilder.Entity<Step4bReadingList>().ToTable("ReadingList")
                 .HasOne(r => r.AppUser).WithMany().HasForeignKey(r => r.AppUserId);
             modelBuilder.Entity<Step4bReadingListItem>().ToTable("ReadingListItem")

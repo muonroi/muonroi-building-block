@@ -5561,6 +5561,20 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 siblingProtectedSummaries.Add($"+{totalProtectedSiblings - siblingProtectedSummaries.Count} more");
             }
 
+            int totalNonAnonControllerActions = evaluations.Count(static item =>
+                !item.Endpoint.EndpointAuth.HasAllowAnonymous
+                && !item.Endpoint.EndpointAuth.HasPublicEndpointAttribute
+                && !item.Eval.HasAllowAnonymousReflected
+                && (item.Eval.HasFineGrainedAuth
+                    || item.Eval.HasAuthorize
+                    || string.Equals(item.Endpoint.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
+                && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
+            int totalProtectedNonAnonActions = evaluations.Count(static item =>
+                !item.Endpoint.EndpointAuth.HasAllowAnonymous
+                && !item.Endpoint.EndpointAuth.HasPublicEndpointAttribute
+                && !item.Eval.HasAllowAnonymousReflected
+                && item.Eval.HasFineGrainedAuth
+                && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
             int protectedGetSiblings = evaluations.Count(static item =>
                 string.Equals(item.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                 && item.Eval.HasFineGrainedAuth);
@@ -5573,6 +5587,23 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     || string.Equals(item.Endpoint.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
                 && !item.Eval.HasFineGrainedAuth
                 && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
+
+            // Outlier rule for GET read actions:
+            // Only flag an unprotected GET when (almost) every other non-anonymous action on the same controller
+            // enforces a fine-grained gate:
+            // (a) it is the SOLE unprotected action on a controller where all other actions have a fine-grained gate
+            //     (e.g. a single removed [Permission]/[Authorize(Policy=...)] guard), OR
+            // (b) on larger controllers (>= 5 non-anon actions), >= 80% of all non-anon actions have a fine-grained gate,
+            //     >= 2 sibling GETs are fine-grained protected, and at most 2 GETs are unprotected.
+            // This stays silent on controllers with bare class-level [Authorize], a few admin actions, and many normal user reads.
+            bool isOutlierGetController =
+                (unprotectedNonAnonGets == 1
+                    && totalNonAnonControllerActions >= 2
+                    && totalProtectedNonAnonActions >= totalNonAnonControllerActions - 1)
+                || (totalNonAnonControllerActions >= 5
+                    && totalProtectedNonAnonActions * 5 >= totalNonAnonControllerActions * 4
+                    && protectedGetSiblings >= 2
+                    && unprotectedNonAnonGets is >= 1 and <= 2);
 
             foreach ((MApiSecurityEndpointNode ep, ActionAuthEvaluation eval) in evaluations)
             {
@@ -5602,12 +5633,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     continue;
                 }
 
-                // For GET read actions, require either:
-                // (a) >= 1 sibling GET on the same controller enforces fine-grained authorization, OR
-                // (b) this GET is the sole unprotected non-anonymous GET on a controller whose other action(s)
-                //     enforce fine-grained authorization (avoiding false noise on mixed CRUD controllers where
-                //     multiple user-facing GETs are intentionally open while only admin writes are role-gated).
-                if (isReadGet && protectedGetSiblings == 0 && unprotectedNonAnonGets > 1)
+                if (isReadGet && !isOutlierGetController)
                 {
                     continue;
                 }

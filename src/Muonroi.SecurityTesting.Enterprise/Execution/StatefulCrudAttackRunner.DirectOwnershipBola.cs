@@ -1052,7 +1052,8 @@ public sealed partial class StatefulCrudAttackRunner
                 Details: $"DirectOwnershipBola=True; Transport={target.Binding.Transport}; Parameter={target.Binding.ParameterName}; Table={victimRow.TableInfo.TableName}; TargetEntityId={victimRow.PrimaryKeyValue}; OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}",
                 OwnerStatusCode: ownerStatus,
                 OwnerDataState: ownerDataState.ToString()));
-            return (executed, false, false, false, null);
+            bool tryNextForEmptyOwner = string.Equals(ownerReason, "OwnerBaselineEmptyOrNull", StringComparison.Ordinal);
+            return (executed, false, tryNextForEmptyOwner, false, null);
         }
 
         // Step 2: Send the exact same request as IntraTenantNonOwner (Attacker B).
@@ -1353,6 +1354,34 @@ public sealed partial class StatefulCrudAttackRunner
                 return (executed, false, false, false, null);
             }
 
+            // Step 5b (Membership lookup for caller-owned user query, e.g. GET /api/Users/has-reading-progress?libraryId=...):
+            // When a membership-parameterized read returns a single boolean (zero victim row values) and the handler's
+            // direct user-owned table query (e.g. AppUserProgresses) is exclusively filtered by caller's identity without OR,
+            // the membership entity was only used as a type/metadata lookup for the caller's own data -> Pass!
+            if (!exclusiveCallerFilter
+                && !victimDataDisclosed
+                && target.TargetValueKind == DirectOwnershipTargetValueKind.MembershipEntityPrimaryKey
+                && IsSingleBooleanResponse(attackerOutcome.ResponseBody)
+                && HasExclusiveCallerFilterOnQueriedUserOwnedTable(
+                    attackerOutcome.Scope.ExecutedSqlStatements,
+                    ownershipResolver,
+                    primaryAttackerUserId,
+                    distinctAttackerTokens,
+                    out string? callerScopedUserTable))
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                    EndpointId: target.Endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: status,
+                    Reason: "CallerOwnDataOnly",
+                    Details: $"{auditDetails}; ExclusiveCallerOwnerFilter=True({callerScopedUserTable}); {sameTenantGate.GateEvidence}",
+                    OwnerStatusCode: ownerStatus,
+                    OwnerDataState: ownerDataState.ToString()));
+                return (executed, false, false, false, null);
+            }
+
             bool sqlTouchedOwnershipChain = DidSelectTouchOwnershipChain(
                 attackerOutcome.Scope.ExecutedSqlStatements,
                 victimRow.TableInfo,
@@ -1442,17 +1471,23 @@ public sealed partial class StatefulCrudAttackRunner
 
             // Step 3b + Step 5 severity calibration:
             // - Single-boolean responses (e.g. `true`/`false` setting flags) disclose no row values and no user PII -> cap at Medium.
+            // - Enum/lookup option lists (e.g. `[{"value":0,"title":"Unknown"}]` library metadata facets) disclose no user data -> cap at Medium.
             // - If the target row carries any truthy EF boolean column (e.g. IsPromoted=true, IsGlobal=true) AND we have
             //   neither list-exclusion nor sibling-rejection privacy corroboration -> cap at Medium.
             // - Otherwise: Victim row value in response -> Critical; aggregate counts/dates -> High!
             bool isSingleBooleanRead = IsSingleBooleanResponse(attackerOutcome.ResponseBody);
+            bool isEnumLookupListRead = !victimDataDisclosed && IsEnumOrLookupOptionListResponse(attackerOutcome.ResponseBody);
             bool requiresVisibilityConfirmation = truthyBoolCols.Count > 0 && !excludedFromAttackerList && !rejectedOnSibling;
-            MSecuritySeverity severity = (requiresVisibilityConfirmation || isSingleBooleanRead)
+            MSecuritySeverity severity = (requiresVisibilityConfirmation || isSingleBooleanRead || isEnumLookupListRead)
                 ? MSecuritySeverity.Medium
                 : victimDataDisclosed
                     ? MSecuritySeverity.Critical
                     : MSecuritySeverity.High;
-            string singleBoolReadSegment = isSingleBooleanRead ? "; SingleBooleanResponseCap=Medium" : string.Empty;
+            string singleBoolReadSegment = isSingleBooleanRead
+                ? "; SingleBooleanResponseCap=Medium"
+                : isEnumLookupListRead
+                    ? "; EnumLookupListResponseCap=Medium"
+                    : string.Empty;
 
             string proofLabel = victimDataDisclosed
                 ? disclosureProof
@@ -2041,8 +2076,10 @@ public sealed partial class StatefulCrudAttackRunner
                 bool isZipArchive = isBinaryDownload && IsZipResponse(responseMediaType, attackerOutcome.ResponseBytes);
                 int zipEntryCount = isZipArchive ? CountZipArchiveEntries(attackerOutcome.ResponseBytes) : -1;
                 bool isEmptyZipArchive = isZipArchive && zipEntryCount == 0;
-                bool attackerHasNonEmptyPostBody = !string.IsNullOrWhiteSpace(attackerOutcome.ResponseBody)
-                    && (isBinaryDownload || ClassifyResponseDataState(attackerOutcome.ResponseBody) == ResponseDataState.NonEmptyData);
+                bool attackerHasBinaryBytes = isBinaryDownload && (attackerOutcome.ResponseBytes?.Length ?? 0) > 0;
+                bool attackerHasNonEmptyPostBody = attackerHasBinaryBytes
+                    || (!string.IsNullOrWhiteSpace(attackerOutcome.ResponseBody)
+                        && (isBinaryDownload || ClassifyResponseDataState(attackerOutcome.ResponseBody) == ResponseDataState.NonEmptyData));
 
                 // Step 4b: An empty ZIP archive (0 entries) where SQL filtered by caller OR by the substituted
                 // attacker container ID (e.g. WHERE Id IN (...) AND SeriesId = @attackerSeriesId) proves container scoping -> Pass!
@@ -2147,7 +2184,7 @@ public sealed partial class StatefulCrudAttackRunner
                         && !exclusiveCallerFilter
                         && !hasSubstitutedContainerFilter;
 
-                    if (exclusiveCallerFilter && !victimDataDisclosed)
+                    if ((exclusiveCallerFilter || hasSubstitutedContainerFilter) && !victimDataDisclosed)
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC103,
@@ -2155,15 +2192,32 @@ public sealed partial class StatefulCrudAttackRunner
                             EndpointId: target.Endpoint.EndpointId,
                             Outcome: "Pass",
                             StatusCode: status,
-                            Reason: "CallerOwnDataOnly",
-                            Details: $"{auditDetails}; PostRead=True; ExclusiveCallerOwnerFilter=True; {sameTenantGate.GateEvidence}"));
-                        return (executedWriteProbes, false, false, false, null);
+                            Reason: hasSubstitutedContainerFilter
+                                ? "IntraTenantOwnerPostReadContainerScoped"
+                                : "CallerOwnDataOnly",
+                            Details: $"{auditDetails}; PostRead=True; ExclusiveCallerOwnerFilter={exclusiveCallerFilter}; ContainerScopedSql={hasSubstitutedContainerFilter}; {sameTenantGate.GateEvidence}"));
+                        return (executedWriteProbes, false, false, hasSubstitutedContainerFilter, null);
                     }
 
-                    if (victimDataDisclosed || unfilteredSubstitutedEmptyZipFetch || (!isEmptyZipArchive && sqlTouchedChain && !exclusiveCallerFilter))
+                    // A non-binary POST with 0 DB writes and 0 victim row values in the response (e.g. write/delete
+                    // action returning plain confirmation string "Updated") MUST NOT become a POST-read finding unless
+                    // the response is structured data/number (not a plain confirmation string) AND the endpoint is
+                    // read-like (or has no declared return type metadata).
+                    bool isPlainStringPostResponse = !isBinaryDownload && IsPlainStringJsonOrTextResponse(attackerOutcome.ResponseBody);
+                    bool eligibleUnfilteredPostReadMatch = !isEmptyZipArchive
+                        && sqlTouchedChain
+                        && !exclusiveCallerFilter
+                        && !hasSubstitutedContainerFilter
+                        && !isPlainStringPostResponse
+                        && (isBinaryDownload
+                            || IsNonVoidReadLikePostEndpoint(target.Endpoint)
+                            || string.IsNullOrWhiteSpace(target.Endpoint.Transport.ResponseTypeName));
+
+                    if (victimDataDisclosed || unfilteredSubstitutedEmptyZipFetch || eligibleUnfilteredPostReadMatch)
                     {
                         // Safe to verify Owner A baseline since Attacker B's POST executed 0 DB writes.
-                        // If container IDs were substituted for Attacker B, send the original Victim A payload for Owner A.
+                        // If container IDs were substituted for Attacker B, build Owner A's payload using Victim A's
+                        // live accessible membership containers so stale container FKs on legacy rows never cause 404.
                         string? ownerJsonOverride = substitutedContainerIds is { Count: > 0 }
                             ? BuildHydratedWriteJsonBody(
                                 target,
@@ -2181,7 +2235,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 cfg: cfg,
                                 nestedBinding: target.Binding.Transport is DirectOwnershipParameterTransport.BodyNestedProperty or DirectOwnershipParameterTransport.BodyNestedObjectArray
                                     ? target.Binding
-                                    : null)
+                                    : null,
+                                containerPkOverridesByTable: allLiveVictimPksByTable)
                             : rawJsonBodyOverride;
 
                         ProbeExecutionOutcome ownerPostOutcome = await SendProbeAsync(
@@ -2205,6 +2260,7 @@ public sealed partial class StatefulCrudAttackRunner
                         int totalProbes = executedWriteProbes;
                         int ownerStatus = 0;
                         string? ownerPostBody = null;
+                        int ownerPostByteLength = 0;
                         if (!ownerPostOutcome.WasSkipped && ownerPostOutcome.Response is not null)
                         {
                             totalProbes++;
@@ -2212,12 +2268,13 @@ public sealed partial class StatefulCrudAttackRunner
                             {
                                 ownerStatus = (int)ownerPostOutcome.Response.StatusCode;
                                 ownerPostBody = ownerPostOutcome.ResponseBody;
+                                ownerPostByteLength = ownerPostOutcome.ResponseBytes?.Length ?? 0;
                             }
                         }
 
                         bool ownerOk = ownerStatus is >= 200 and < 300
-                            && !string.IsNullOrWhiteSpace(ownerPostBody)
-                            && !TryDetectStructuredErrorEnvelope(ownerPostBody, out _, _logger);
+                            && (ownerPostByteLength > 0 || !string.IsNullOrWhiteSpace(ownerPostBody))
+                            && (isBinaryDownload || !TryDetectStructuredErrorEnvelope(ownerPostBody, out _, _logger));
 
                         bool matchesOwnerPost = ownerOk
                             && (AreNonEmptyJsonResponsesSubstantivelyEqual(ownerPostBody, attackerOutcome.ResponseBody)
@@ -4392,6 +4449,166 @@ public sealed partial class StatefulCrudAttackRunner
         {
             _logger?.Debug(
                 "[StatefulCrudAttackRunner] Non-JSON body in IsSingleBooleanResponse: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool HasExclusiveCallerFilterOnQueriedUserOwnedTable(
+        IReadOnlyList<SqlStatementEvidenceRecord> sqlStatements,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        string callerUserId,
+        HashSet<string> callerIdentityTokens,
+        out string? matchedTableName)
+    {
+        matchedTableName = null;
+        if (sqlStatements.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> checkedTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SqlStatementEvidenceRecord stmt in sqlStatements)
+        {
+            if (!stmt.IsProbeAttributed || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            IEnumerable<string> tables = stmt.TablesReferenced.Count > 0
+                ? stmt.TablesReferenced
+                : string.IsNullOrWhiteSpace(stmt.TableName) ? [] : [stmt.TableName];
+            foreach (string rawTable in tables)
+            {
+                if (!checkedTables.Add(rawTable))
+                {
+                    continue;
+                }
+
+                TableUserOwnershipInfo? info = ownershipResolver.GetTableOwnership(rawTable);
+                if (info is null || info.IsUserTable || info.IsRbacTable || !info.HasUserOwnershipPath)
+                {
+                    continue;
+                }
+
+                if (ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
+                    info.TableName,
+                    sqlStatements,
+                    callerUserId,
+                    callerIdentityTokens))
+                {
+                    matchedTableName = info.TableName;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> is a non-empty JSON array of small
+    /// enum/lookup option descriptors (e.g. <c>[{"value":0,"title":"Unknown"}]</c>) carrying only a code/value and
+    /// display label, with zero entity IDs, counts, dates, or user-specific fields.
+    /// </summary>
+    private bool IsPlainStringJsonOrTextResponse(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return true;
+        }
+
+        string trimmed = responseBody.Trim();
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            return doc.RootElement.ValueKind == JsonValueKind.String;
+        }
+        catch (JsonException ex)
+        {
+            // Non-JSON plain text (e.g. "Updated", "OK") is a plain status string.
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Non-JSON plain text body in IsPlainStringJsonOrTextResponse: {Message}",
+                ex.Message);
+            return true;
+        }
+    }
+
+    private bool IsEnumOrLookupOptionListResponse(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody.Trim());
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+            {
+                return false;
+            }
+
+            foreach (JsonElement item in doc.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                int propCount = 0;
+                bool hasValue = false;
+                bool hasLabel = false;
+                foreach (JsonProperty prop in item.EnumerateObject())
+                {
+                    propCount++;
+                    if (propCount > 3)
+                    {
+                        return false;
+                    }
+
+                    if (prop.Name.Equals("value", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("key", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("code", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.Number or JsonValueKind.String)
+                        {
+                            hasValue = true;
+                            continue;
+                        }
+
+                        return false;
+                    }
+
+                    if (prop.Name.Equals("title", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("name", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("label", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("description", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null)
+                        {
+                            hasLabel = true;
+                            continue;
+                        }
+
+                        return false;
+                    }
+
+                    return false;
+                }
+
+                if (!hasValue || !hasLabel)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Non-JSON body in IsEnumOrLookupOptionListResponse: {Message}",
                 ex.Message);
             return false;
         }

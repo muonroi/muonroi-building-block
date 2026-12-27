@@ -2434,6 +2434,7 @@ public sealed class SecurityEntityOwnershipResolver
 
     private static string? ExtractTopLevelWhereClause(string sql)
     {
+        sql = UnwrapSelectExistsSubquery(sql);
         int len = sql.Length;
         int depth = 0;
         int whereEndIndex = -1;
@@ -2529,6 +2530,45 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         return sql[whereEndIndex..clauseEnd].Trim();
+    }
+
+    private static string UnwrapSelectExistsSubquery(string sql)
+    {
+        // EF Core translates .AnyAsync(...) to `SELECT EXISTS (SELECT 1 FROM ... WHERE ...)` (SQLite/PostgreSQL)
+        // or `SELECT CASE WHEN EXISTS (SELECT 1 FROM ... WHERE ...) THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END` (SQL Server).
+        Match m = Regex.Match(sql, @"^\s*SELECT\s+(?:CASE\s+WHEN\s+)?EXISTS\s*\(", RegexOptions.IgnoreCase);
+        if (!m.Success)
+        {
+            return sql;
+        }
+
+        int openParen = m.Index + m.Length - 1;
+        int depth = 1;
+        int i = openParen + 1;
+        while (i < sql.Length && depth > 0)
+        {
+            if (TrySkipSqlLiteralOrComment(sql, ref i))
+            {
+                continue;
+            }
+
+            if (sql[i] == '(')
+            {
+                depth++;
+            }
+            else if (sql[i] == ')')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return sql[(openParen + 1)..i];
+                }
+            }
+
+            i++;
+        }
+
+        return sql;
     }
 
     private static string StripOuterParentheses(string expr)
