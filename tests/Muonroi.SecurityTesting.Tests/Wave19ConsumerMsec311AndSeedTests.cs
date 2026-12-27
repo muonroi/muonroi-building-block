@@ -458,9 +458,14 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         public Wave19SnapshotPayload? Snapshot { get; set; }
     }
 
+    public interface IIntegrationEventHandler<in TEvent>
+    {
+        Task Handle(TEvent notification, CancellationToken cancellationToken);
+    }
+
     public sealed class Wave19NullableSnapshotConsumer(
         Wave19TenantAccessor tenantAccessor,
-        Wave19ConsumerDbContext db) : INotificationHandler<Wave19SnapshotEvent>
+        Wave19ConsumerDbContext db) : IIntegrationEventHandler<Wave19SnapshotEvent>
     {
         public async Task Handle(Wave19SnapshotEvent notification, CancellationToken cancellationToken)
         {
@@ -498,7 +503,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
             services.AddDbContext<Wave19ConsumerDbContext>(o => o.UseSqlite("DataSource=:memory:"));
             services.AddScoped<Wave19TenantContext>();
             services.AddScoped<Wave19TenantAccessor>();
-            services.AddScoped<INotificationHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
+            services.AddScoped<IIntegrationEventHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
         }
 
         public void Configure(IApplicationBuilder app)
@@ -517,7 +522,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
             services.AddDbContext<Wave19ConsumerDbContext>(o => o.UseSqlite("DataSource=:memory:"));
             services.AddScoped<Wave19TenantContext>();
             services.AddScoped<Wave19TenantAccessor>();
-            services.AddScoped<INotificationHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
+            services.AddScoped<IIntegrationEventHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
         }
 
         public void Configure(IApplicationBuilder app)

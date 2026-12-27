@@ -569,6 +569,14 @@ public sealed class MuonroiSecurityTestOptions
     /// remain valid. Defaults to <c>2</c> (allowing one cold-start retry).
     /// </summary>
     public int MaxTimeoutsPerEndpoint { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets an optional absolute path to the target repository or project source tree root.
+    /// When specified, <c>MSEC004</c> checked-in config secret scanning only inspects files inside this tree.
+    /// When omitted, <c>ApiAnatomyScanner</c> restricts scanning to files inside a verified source tree
+    /// (excluding <c>bin</c>/<c>obj</c>, temp/harness directories without a project/git anchor, and git-untracked files).
+    /// </summary>
+    public string? TargetSourceRootPath { get; set; }
 }
 
 /// <summary>

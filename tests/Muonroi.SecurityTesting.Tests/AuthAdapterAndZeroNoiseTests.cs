@@ -70,7 +70,7 @@ public sealed class AuthAdapterAndZeroNoiseTests
         MSecurityFinding openFinding = report.Findings.Single(static f =>
             f.RuleId == MSecurityRuleIds.MSEC001
             && f.EndpointId == "GET /api/open/leak");
-        openFinding.Severity.Should().Be(MSecuritySeverity.Critical);
+        openFinding.Severity.Should().Be(MSecuritySeverity.Medium);
         openFinding.IsBehavioralVerified.Should().BeFalse();
 
         MSecurityFinding protectedGetFinding = report.Findings.Single(static f =>
@@ -809,11 +809,11 @@ public sealed class AuthAdapterAndZeroNoiseTests
             [
                 new MApiSecurityEndpointNode
                 {
-                    EndpointId = "POST /api/v1/auth/login",
+                    EndpointId = "GET /api/v1/catalog/public-feed",
                     Transport = new MApiTransportMetadata
                     {
-                        HttpMethod = "POST",
-                        RouteTemplate = "/api/v1/auth/login"
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/catalog/public-feed"
                     },
                     EndpointAuth = new MEndpointAuthMetadata
                     {
@@ -858,7 +858,7 @@ public sealed class AuthAdapterAndZeroNoiseTests
             graph,
             new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.MuonroiEnterprise });
         enterpriseFindings.Where(f => f.RuleId == MSecurityRuleIds.MSEC001).Select(f => f.EndpointId)
-            .Should().Equal("POST /api/v1/auth/login", "GET /api/v1/unprotected");
+            .Should().Equal("GET /api/v1/catalog/public-feed", "GET /api/v1/unprotected");
     }
 
     [Fact]

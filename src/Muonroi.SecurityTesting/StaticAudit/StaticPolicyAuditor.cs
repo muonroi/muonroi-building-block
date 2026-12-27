@@ -411,7 +411,7 @@ public sealed class StaticPolicyAuditor
         List<MSecurityFinding> findings)
     {
         MEndpointAuthMetadata auth = endpoint.EndpointAuth;
-        if (auth.HasPublicEndpointAttribute || IsStandardInfrastructurePublicRoute(endpoint.Transport.RouteTemplate))
+        if (auth.HasPublicEndpointAttribute || PublicEndpointRouteClassifier.IsPublicByDesignForMissingAuth(endpoint))
         {
             return;
         }
@@ -436,12 +436,12 @@ public sealed class StaticPolicyAuditor
         {
             string reasonDetail = auth.HasAllowAnonymous
                 ? "Endpoint applies [AllowAnonymous] without a justifying [MPublicEndpoint(\"reason\")] declaration."
-                : "Endpoint lacks [Authorize], Muonroi permission attributes, and Mediator [MAuthorize] without [MPublicEndpoint(\"reason\")].";
+                : "Endpoint lacks [Authorize], Muonroi permission attributes, and Mediator [MAuthorize] without [MPublicEndpoint(\"reason\")] (static candidate capped at Medium without runtime proof of sensitive action or data).";
 
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC001,
-                Severity = MSecuritySeverity.Critical,
+                Severity = MSecuritySeverity.Medium,
                 OwaspApiCategory = "API5:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-306",
@@ -2240,29 +2240,6 @@ public sealed class StaticPolicyAuditor
         0x1D or 0x1E => 0,
         _ => -1
     };
-
-    private static bool IsStandardInfrastructurePublicRoute(string? routeTemplate)
-    {
-        if (string.IsNullOrWhiteSpace(routeTemplate))
-        {
-            return false;
-        }
-
-        string normalized = routeTemplate.Trim();
-        if (!normalized.StartsWith('/'))
-        {
-            normalized = "/" + normalized;
-        }
-
-        return string.Equals(normalized, "/", StringComparison.Ordinal)
-            || (normalized.Contains("{*", StringComparison.Ordinal)
-                && normalized.Contains(":nonfile", StringComparison.OrdinalIgnoreCase))
-            || normalized.StartsWith("/.well-known/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/grpc/live", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/grpc/ready", StringComparison.OrdinalIgnoreCase);
-    }
 
     private static string ExtractLeafPropertyName(string fieldPath)
     {

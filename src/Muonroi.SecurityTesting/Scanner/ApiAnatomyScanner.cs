@@ -232,7 +232,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             : Assembly.GetEntryAssembly()?.GetName().Name ?? "MuonroiApplication";
 
         List<RouteEndpoint> routeEndpoints = CollectRouteEndpoints(scopedProvider);
-        MApiRuntimePostureMetadata posture = ExtractPosture(scopedProvider, hostEnv, routeEndpoints, logger);
+        MApiRuntimePostureMetadata posture = ExtractPosture(scopedProvider, hostEnv, routeEndpoints, effectiveOptions, logger);
 
         List<EfEntityModelEntry> efEntities = CollectEfCoreEntityModels(scopedProvider, routeEndpoints, logger);
         IReadOnlyList<RuleWorkflowDescriptor> workflows = CollectRuleWorkflows(scopedProvider, logger);
@@ -313,6 +313,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         IServiceProvider scopedProvider,
         IHostEnvironment? hostEnv,
         List<RouteEndpoint> routeEndpoints,
+        MuonroiSecurityTestOptions? options,
         ILogger<ApiAnatomyScanner> logger)
     {
         string environmentName = !string.IsNullOrWhiteSpace(hostEnv?.EnvironmentName)
@@ -334,7 +335,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         bool requireTenantClaim = DetectRequireTenantClaim(scopedProvider, configuration, logger);
         bool hasMuonroiDiagnostics = DetectHasMuonroiDiagnostics(scopedProvider, logger);
         (IReadOnlyList<string> exposedConfigSecrets, IReadOnlyList<string> defaultSigningKeys) =
-            DetectExposedConfigSecrets(hostEnv?.ContentRootPath, logger);
+            DetectExposedConfigSecrets(hostEnv?.ContentRootPath, options?.TargetSourceRootPath, logger);
 
         return new MApiRuntimePostureMetadata
         {
@@ -350,10 +351,73 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
     private static (IReadOnlyList<string> HardcodedSecrets, IReadOnlyList<string> DefaultSigningKeys) DetectExposedConfigSecrets(
         string? contentRootPath,
+        string? explicitSourceRootPath,
         ILogger<ApiAnatomyScanner> logger)
     {
         if (string.IsNullOrWhiteSpace(contentRootPath) || !Directory.Exists(contentRootPath))
         {
+            return ([], []);
+        }
+
+        string fullContentRoot;
+        try
+        {
+            fullContentRoot = Path.GetFullPath(contentRootPath);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Invalid content root path '{ContentRoot}': {Message}",
+                contentRootPath,
+                ex.Message);
+            return ([], []);
+        }
+
+        // Precision Class 4: Files outside the target source tree (build outputs, temp/harness staging dirs,
+        // or git-untracked runtime setup configs) are not checked-in config and must not emit MSEC004 Critical.
+        if (ContainsBuildOutputSegment(fullContentRoot))
+        {
+            logger.LogDebug(
+                "[ApiAnatomyScanner] Skipping MSEC004 config scan for build output directory '{ContentRoot}'.",
+                fullContentRoot);
+            return ([], []);
+        }
+
+        string? fullExplicitSourceRoot = null;
+        if (!string.IsNullOrWhiteSpace(explicitSourceRootPath))
+        {
+            try
+            {
+                fullExplicitSourceRoot = Path.GetFullPath(explicitSourceRootPath);
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Invalid TargetSourceRootPath '{SourceRoot}': {Message}",
+                    explicitSourceRootPath,
+                    ex.Message);
+                return ([], []);
+            }
+
+            if (!IsPathUnderDirectory(fullContentRoot, fullExplicitSourceRoot))
+            {
+                logger.LogDebug(
+                    "[ApiAnatomyScanner] Skipping MSEC004 config scan for out-of-tree content root '{ContentRoot}' (TargetSourceRootPath='{SourceRoot}').",
+                    fullContentRoot,
+                    fullExplicitSourceRoot);
+                return ([], []);
+            }
+        }
+
+        string? gitRoot = FindAncestorGitRoot(fullContentRoot);
+        bool hasProjectAnchor = HasProjectFileInDirectory(fullContentRoot);
+        if (gitRoot is null && !hasProjectAnchor && fullExplicitSourceRoot is null)
+        {
+            logger.LogDebug(
+                "[ApiAnatomyScanner] Skipping MSEC004 config scan for non-source-tree directory '{ContentRoot}' (no .git ancestor, no project file, no TargetSourceRootPath).",
+                fullContentRoot);
             return ([], []);
         }
 
@@ -362,11 +426,16 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         try
         {
-            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.json", SearchOption.TopDirectoryOnly))
+            foreach (string filePath in Directory.EnumerateFiles(fullContentRoot, "*.json", SearchOption.TopDirectoryOnly))
             {
                 string fileName = Path.GetFileName(filePath);
                 if (!fileName.Contains("setting", StringComparison.OrdinalIgnoreCase)
                     || ContainsAnyToken(fileName, IgnoredConfigFileNameTokens))
+                {
+                    continue;
+                }
+
+                if (!IsCheckedInSourceFile(filePath, gitRoot, hasProjectAnchor, logger))
                 {
                     continue;
                 }
@@ -389,7 +458,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
         try
         {
-            foreach (string filePath in Directory.EnumerateFiles(contentRootPath, "*.*", SearchOption.TopDirectoryOnly))
+            foreach (string filePath in Directory.EnumerateFiles(fullContentRoot, "*.*", SearchOption.TopDirectoryOnly))
             {
                 string extension = Path.GetExtension(filePath);
                 if (!string.Equals(extension, ".pem", StringComparison.OrdinalIgnoreCase)
@@ -400,6 +469,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
 
                 string fileName = Path.GetFileName(filePath);
                 if (ContainsAnyToken(fileName, IgnoredKeyFileNameTokens))
+                {
+                    continue;
+                }
+
+                if (!IsCheckedInSourceFile(filePath, gitRoot, hasProjectAnchor, logger))
                 {
                     continue;
                 }
@@ -428,6 +502,161 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 .ToList();
 
         return (orderedHardcoded, orderedDefaultSigningKeys);
+    }
+
+    private static bool ContainsBuildOutputSegment(string fullPath)
+    {
+        string[] segments = fullPath.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            if (string.Equals(seg, "bin", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(seg, "obj", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPathUnderDirectory(string candidatePath, string rootDirectory)
+    {
+        string normalizedCandidate = candidatePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string normalizedRoot = rootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        StringComparison comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        if (string.Equals(normalizedCandidate, normalizedRoot, comparison))
+        {
+            return true;
+        }
+
+        return normalizedCandidate.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, comparison)
+            || normalizedCandidate.StartsWith(normalizedRoot + Path.AltDirectorySeparatorChar, comparison);
+    }
+
+    private static string? FindAncestorGitRoot(string directoryPath)
+    {
+        try
+        {
+            DirectoryInfo? current = new(directoryPath);
+            while (current is not null)
+            {
+                string gitMarker = Path.Combine(current.FullName, ".git");
+                if (Directory.Exists(gitMarker) || File.Exists(gitMarker))
+                {
+                    return current.FullName;
+                }
+
+                current = current.Parent;
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed probing ancestor .git directory from '{Path}': {Message}",
+                directoryPath,
+                ex.Message);
+        }
+
+        return null;
+    }
+
+    private static bool HasProjectFileInDirectory(string directoryPath)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(directoryPath, "*.csproj", SearchOption.TopDirectoryOnly).Any()
+                || Directory.EnumerateFiles(directoryPath, "*.fsproj", SearchOption.TopDirectoryOnly).Any()
+                || Directory.EnumerateFiles(directoryPath, "*.vbproj", SearchOption.TopDirectoryOnly).Any();
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Failed checking project files in '{Path}': {Message}",
+                directoryPath,
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool IsCheckedInSourceFile(
+        string filePath,
+        string? gitRoot,
+        bool hasProjectAnchor,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        if (gitRoot is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            string relativePath = Path.GetRelativePath(gitRoot, filePath).Replace('\\', '/');
+            using System.Diagnostics.Process process = new();
+            process.StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "git",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = gitRoot
+            };
+            process.StartInfo.ArgumentList.Add("ls-files");
+            process.StartInfo.ArgumentList.Add("--error-unmatch");
+            process.StartInfo.ArgumentList.Add("--");
+            process.StartInfo.ArgumentList.Add(relativePath);
+
+            if (!process.Start())
+            {
+                return hasProjectAnchor;
+            }
+
+            bool exited = process.WaitForExit(3000);
+            if (!exited)
+            {
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch (Exception killEx)
+                {
+                    logger.LogDebug(
+                        killEx,
+                        "[ApiAnatomyScanner] Failed terminating timed-out git ls-files process: {Message}",
+                        killEx.Message);
+                }
+
+                return hasProjectAnchor;
+            }
+
+            if (process.ExitCode == 0)
+            {
+                return true;
+            }
+
+            logger.LogDebug(
+                "[ApiAnatomyScanner] Skipping untracked config file '{RelativePath}' under git root '{GitRoot}' (not checked-in config).",
+                relativePath,
+                gitRoot);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Unable to query git tracking status for '{FilePath}'; falling back to project-anchor check: {Message}",
+                filePath,
+                ex.Message);
+            return hasProjectAnchor;
+        }
     }
 
     private static void ScanJsonConfigFileForSecrets(

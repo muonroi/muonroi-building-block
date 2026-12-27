@@ -704,9 +704,19 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 MSecuritySeverity crashSeverity;
                 string crashMessage;
-                if (validEventCrashed)
+                string transportScopeEvidence;
+                if (consumer.IsInProcessNotificationHandler && (!retryPosture.HasDurableBoundedRetry || validEventCrashed))
+                {
+                    // Precision Class 3: In-process notification / domain-event handlers (not broker/queue consumers)
+                    // throwing on synthetic payloads are not attacker-reachable over the wire -> cap at Low.
+                    crashSeverity = MSecuritySeverity.Low;
+                    transportScopeEvidence = "TransportScope=InProcessNotificationHandler; NotAttackerReachableOverWire=True; ";
+                    crashMessage = $"In-process notification handler '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on synthetic event payload at {topFrame} (in-process handler is not directly reachable over the wire; capped at Low quality/resilience note).";
+                }
+                else if (validEventCrashed)
                 {
                     crashSeverity = MSecuritySeverity.High;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = fromPoisonProbe
                         ? $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on both poison-pill and valid event payloads at {topFrame} ({retryPosture.Summary})."
                         : $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on valid event payload at {topFrame} ({retryPosture.Summary}).";
@@ -714,11 +724,13 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 else if (retryPosture.HasDurableBoundedRetry)
                 {
                     crashSeverity = MSecuritySeverity.Low;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; configured {retryPosture.Summary} indicates durable bounded-retry handling rather than unbounded broker partition stall).";
                 }
                 else
                 {
                     crashSeverity = MSecuritySeverity.Medium;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; {retryPosture.Summary} — unbounded broker retry/DLQ risk if no retry cap is configured).";
                 }
 
@@ -734,7 +746,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     LocationMember = consumer.InvokeMethod.Name,
                     IsRuntimeFinding = true,
                     Message = crashMessage,
-                    Evidence = $"Probe={probeName}; EventType={consumer.EventType.FullName}; TopAppFrame={topFrame}; NullContractFields={nullFieldsText}; BusRetryPolicy={retryPosture.Summary}; Headers=[{headersText}]; PayloadJson={payloadJson}; Exception={displayEx.GetType().FullName}: {Truncate(displayEx.Message, 220)}"
+                    Evidence = $"{transportScopeEvidence}Probe={probeName}; EventType={consumer.EventType.FullName}; TopAppFrame={topFrame}; NullContractFields={nullFieldsText}; BusRetryPolicy={retryPosture.Summary}; Headers=[{headersText}]; PayloadJson={payloadJson}; Exception={displayEx.GetType().FullName}: {Truncate(displayEx.Message, 220)}"
                 });
             }
 
@@ -1579,12 +1591,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     string key = $"{implType.FullName}|{eventType.FullName}";
                     if (seenKeys.Add(key))
                     {
+                        bool isInProcess = IsInProcessNotificationInterface(desc.ServiceType, implType, method);
                         discovered.Add(new DiscoveredEventConsumer(
                             ServiceType: desc.ServiceType,
                             ImplementationType: implType,
                             EventType: eventType,
                             InvokeMethod: method,
-                            UsesMassTransitConsumeContext: isConsumeContext));
+                            UsesMassTransitConsumeContext: isConsumeContext,
+                            IsInProcessNotificationHandler: isInProcess));
                     }
                 }
 
@@ -1607,12 +1621,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     string key = $"{implType.FullName}|{eventType.FullName}|{method.Name}";
                     if (seenKeys.Add(key))
                     {
+                        bool isInProcess = IsInProcessNotificationInterface(iface, implType, method);
                         discovered.Add(new DiscoveredEventConsumer(
                             ServiceType: desc.ServiceType,
                             ImplementationType: implType,
                             EventType: eventType,
                             InvokeMethod: method,
-                            UsesMassTransitConsumeContext: isConsumeContext));
+                            UsesMassTransitConsumeContext: isConsumeContext,
+                            IsInProcessNotificationHandler: isInProcess));
                     }
                 }
             }
@@ -1665,12 +1681,37 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         ImplementationType: implType,
                         EventType: eventType,
                         InvokeMethod: method,
-                        UsesMassTransitConsumeContext: false));
+                        UsesMassTransitConsumeContext: false,
+                        IsInProcessNotificationHandler: false));
                 }
             }
         }
 
         return discovered;
+    }
+
+    private static bool IsInProcessNotificationInterface(Type genericConsumerInterface, Type implType, MethodInfo invokeMethod)
+    {
+        string genericName = genericConsumerInterface.GetGenericTypeDefinition().Name;
+        bool isNotificationOrDomainEvent = string.Equals(genericName, "INotificationHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "INotificationAsyncHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "IDomainEventHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "IEventHandler`1", StringComparison.Ordinal);
+        if (!isNotificationOrDomainEvent)
+        {
+            return false;
+        }
+
+        // If the handler class or method carries an explicit broker/topic subscribe attribute, it is wire-reachable.
+        bool hasSubscribeAttr = implType.GetCustomAttributes(inherit: true)
+            .Concat(invokeMethod.GetCustomAttributes(inherit: true))
+            .Any(static attr =>
+            {
+                string attrName = attr.GetType().Name;
+                return attrName.Contains("Subscribe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(attrName, "TopicAttribute", StringComparison.OrdinalIgnoreCase);
+            });
+        return !hasSubscribeAttr;
     }
 
     private static MethodInfo? FindConsumerInvokeMethod(
@@ -6000,7 +6041,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         Type ImplementationType,
         Type EventType,
         MethodInfo InvokeMethod,
-        bool UsesMassTransitConsumeContext);
+        bool UsesMassTransitConsumeContext,
+        bool IsInProcessNotificationHandler = false);
 
     private sealed record PendingPoisonCrash(
         string ProbeName,

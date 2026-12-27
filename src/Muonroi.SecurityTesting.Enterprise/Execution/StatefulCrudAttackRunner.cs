@@ -3996,6 +3996,9 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken)
             : null;
 
+        bool anonymousAccepted2xx = false;
+        int? anonymousAcceptedStatusCode = null;
+
         foreach (SecurityPersonaKind persona in authPersonas)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -4152,6 +4155,12 @@ public sealed partial class StatefulCrudAttackRunner
                     continue;
                 }
 
+                if (persona == SecurityPersonaKind.Anonymous && verdict.Accepted2xx)
+                {
+                    anonymousAccepted2xx = true;
+                    anonymousAcceptedStatusCode = (int)verdict.StatusCode;
+                }
+
                 // Aspect 2 Step 2b: Public static HTML SPA shell (matching real anonymous GET / or nonexistent
                 // fallback path verbatim, zero HTML marker heuristics) with zero DB/event side effects is not MSEC101.
                 if (verdict.Accepted2xx
@@ -4177,6 +4186,24 @@ public sealed partial class StatefulCrudAttackRunner
                         StatusCode: (int)verdict.StatusCode,
                         Reason: "PublicHtmlFallbackShell",
                         Details: $"Status={(int)verdict.StatusCode}; ContentType=text/html; DbReads=0; DbWrites=0; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                    continue;
+                }
+
+                // Precision Class 2: Accepting an expired/revoked/tampered token with 2xx on an endpoint that
+                // ALSO accepts Anonymous (no credentials) with 2xx is NOT broken authentication — the endpoint
+                // does not enforce authentication at all (public endpoint). Record NotEvaluated instead of MSEC101 Critical.
+                if (IsTokenLifecyclePersona(persona)
+                    && anonymousAccepted2xx
+                    && verdict.Accepted2xx)
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PublicEndpointAcceptsAnonymous",
+                        Details: $"AnonymousStatus={anonymousAcceptedStatusCode}; TokenPersonaStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
                     continue;
                 }
 

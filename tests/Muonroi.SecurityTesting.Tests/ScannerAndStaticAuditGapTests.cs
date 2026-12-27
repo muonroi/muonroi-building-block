@@ -337,6 +337,8 @@ public sealed class ScannerAndStaticAuditGapTests
                 privateKeyPath,
                 "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\n");
 
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "TestApp.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />");
+
             string publicCertPath = Path.Combine(tempDir, "public-cert.pem");
             await File.WriteAllTextAsync(
                 publicCertPath,
@@ -422,6 +424,8 @@ public sealed class ScannerAndStaticAuditGapTests
 
         try
         {
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "TestApp.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />");
+
             string settingsPath = Path.Combine(tempDir, "appsettings.json");
             await File.WriteAllTextAsync(
                 settingsPath,
@@ -677,6 +681,8 @@ public sealed class ScannerAndStaticAuditGapTests
 
         try
         {
+            await File.WriteAllTextAsync(Path.Combine(tempDir, "TestApp.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk.Web\" />");
+
             string settingsPath = Path.Combine(tempDir, "appsettings.json");
             await File.WriteAllTextAsync(
                 settingsPath,
