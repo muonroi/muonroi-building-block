@@ -1,6 +1,9 @@
+using System.Collections;
 using System.Data;
 using System.Data.Common;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Execution;
@@ -239,6 +242,57 @@ public sealed partial class StatefulCrudAttackRunner
                         if (seededChildPk is not null)
                         {
                             victimPkByTable[desc.TableInfo.NormalizedTableName] = seededChildPk;
+                        }
+                    }
+
+                    // Step 4b: Also walk topologically down membership descendants (depth 1..3) for Attacker B
+                    // when Attacker B has a membership root but 0 rows in descendant tables (e.g. Series -> Volume -> Chapter),
+                    // enabling Attacker-Owned Container + Victim Child ID substitution probes (e.g. Bookmarks[].SeriesId).
+                    if (attackerPkByTable.ContainsKey(join.NormalizedResourceTableName))
+                    {
+                        foreach (MembershipTableOwnershipInfo desc in tablesForJoin.Where(static m => m.DepthFromMembershipRoot is >= 1 and <= 3))
+                        {
+                            if (attackerPkByTable.ContainsKey(desc.TableInfo.NormalizedTableName))
+                            {
+                                continue;
+                            }
+
+                            if (desc.ChainToMembershipRoot.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            EntityOwnershipFkHop parentHop = desc.ChainToMembershipRoot[0];
+                            string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(parentHop.PrincipalTableName);
+                            if (!attackerPkByTable.TryGetValue(normParent, out object? atkParentPk))
+                            {
+                                continue;
+                            }
+
+                            IEntityType? descEntityType = FindEntityTypeByNormalizedTableName(db.Model, desc.TableInfo.NormalizedTableName);
+                            if (descEntityType is null)
+                            {
+                                continue;
+                            }
+
+                            Dictionary<string, object> atkExplicitFks = new(StringComparer.OrdinalIgnoreCase)
+                            {
+                                [parentHop.ForeignKeyColumn] = atkParentPk
+                            };
+
+                            object? seededAtkChildPk = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                descEntityType,
+                                tenantAId,
+                                ownerUserPk: null,
+                                explicitFkColumnValues: atkExplicitFks,
+                                knownVictimPksByTable: attackerPkByTable,
+                                cancellationToken: cancellationToken);
+
+                            if (seededAtkChildPk is not null)
+                            {
+                                attackerPkByTable[desc.TableInfo.NormalizedTableName] = seededAtkChildPk;
+                            }
                         }
                     }
                 }
@@ -895,6 +949,529 @@ public sealed partial class StatefulCrudAttackRunner
                 prop.Name,
                 target.GetType().Name,
                 ex.Message);
+        }
+    }
+
+    private sealed record OptInSharingColumnOverride(
+        Type DbContextType,
+        string TableName,
+        string? SchemaName,
+        string PrimaryKeyColumn,
+        object PrimaryKeyValue,
+        string ColumnName,
+        object OriginalValue,
+        string Label);
+
+    private static readonly string[] NegativeOrDestructiveBoolTokens =
+    [
+        "delete",
+        "disable",
+        "hide",
+        "hidden",
+        "lock",
+        "archive",
+        "block",
+        "private",
+        "restrict",
+        "suspend",
+        "ban",
+        "revoke",
+        "expire",
+        "readonly",
+        "spoiler",
+        "collapse",
+        "blur",
+        "ignore",
+        "suppress",
+        "deny",
+        "forbid",
+        "mute",
+        "optout"
+    ];
+
+    private static bool IsNegativeOrDestructiveBooleanName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return true;
+        }
+
+        string lower = name.ToLowerInvariant();
+        if (lower.StartsWith("no", StringComparison.Ordinal) && lower.Length > 2 && char.IsUpper(name[2]))
+        {
+            return true;
+        }
+
+        return NegativeOrDestructiveBoolTokens.Any(tok => lower.Contains(tok, StringComparison.Ordinal));
+    }
+
+    private static bool IsBooleanColumnReferencedInSelectWhere(
+        string boolColumnName,
+        IReadOnlyList<SqlStatementEvidenceRecord> tableSelectStatements)
+    {
+        if (string.IsNullOrWhiteSpace(boolColumnName) || tableSelectStatements.Count == 0)
+        {
+            return false;
+        }
+
+        string normCol = SecurityEntityOwnershipResolver.NormalizeIdentifier(boolColumnName);
+        foreach (SqlStatementEvidenceRecord stmt in tableSelectStatements)
+        {
+            if (stmt.WherePredicates.Any(p =>
+                string.Equals(SecurityEntityOwnershipResolver.NormalizeIdentifier(p.ColumnName), normCol, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(stmt.CommandText))
+            {
+                int whereIdx = stmt.CommandText.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase);
+                if (whereIdx >= 0)
+                {
+                    string wherePart = stmt.CommandText[whereIdx..];
+                    if (Regex.IsMatch(wherePart, $@"(?<![A-Za-z0-9_]){Regex.Escape(boolColumnName)}(?![A-Za-z0-9_])", RegexOptions.IgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Step 4b (Membership-Boundary Opt-In Sharing Counterfactual):
+    /// When a membership-restricted GET probe (for a container Attacker B has ZERO membership in) returns
+    /// HTTP 200/204 empty after executing SELECTs against hop-1 user-owned tables, temporarily flips:
+    /// (A) SQL WHERE-referenced positive boolean columns on Victim A's rows (e.g. <c>ReadingList.Promoted</c>), and/or
+    /// (B) Positive boolean properties inside EF value-converted JSON object columns on Victim A &amp; Attacker B
+    ///     preferences rows (e.g. <c>AppUserPreferences.SocialPreferences</c>).
+    /// Callers MUST always invoke <see cref="RestoreMembershipBoundaryOptInSharingAsync"/> inside a <c>finally</c> block.
+    /// </summary>
+    private async Task<List<OptInSharingColumnOverride>> TryEnableMembershipBoundaryOptInSharingAsync(
+        IServiceProvider hostServices,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        IReadOnlyList<SqlStatementEvidenceRecord> attackerSqlStatements,
+        string primaryVictimUserId,
+        string primaryAttackerUserId,
+        CancellationToken cancellationToken)
+    {
+        List<OptInSharingColumnOverride> overrides = [];
+        IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null || attackerSqlStatements.Count == 0)
+        {
+            return overrides;
+        }
+
+        Dictionary<string, List<SqlStatementEvidenceRecord>> selectsByNormTable = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SqlStatementEvidenceRecord stmt in attackerSqlStatements)
+        {
+            if (!stmt.IsProbeAttributed || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            HashSet<string> touched = new(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(stmt.TableName))
+            {
+                touched.Add(SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName));
+            }
+
+            foreach (string t in stmt.TablesReferenced)
+            {
+                if (!string.IsNullOrWhiteSpace(t))
+                {
+                    touched.Add(SecurityEntityOwnershipResolver.NormalizeIdentifier(t));
+                }
+            }
+
+            foreach (string norm in touched)
+            {
+                if (!selectsByNormTable.TryGetValue(norm, out List<SqlStatementEvidenceRecord>? list))
+                {
+                    list = [];
+                    selectsByNormTable[norm] = list;
+                }
+
+                list.Add(stmt);
+            }
+        }
+
+        List<(TableUserOwnershipInfo TableInfo, List<SqlStatementEvidenceRecord> Selects)> candidateTables = [];
+        foreach (KeyValuePair<string, List<SqlStatementEvidenceRecord>> kv in selectsByNormTable)
+        {
+            TableUserOwnershipInfo? tableInfo = ownershipResolver.GetTableOwnership(kv.Key);
+            if (tableInfo is null
+                || tableInfo.IsUserTable
+                || tableInfo.IsRbacTable
+                || tableInfo.UserOwnershipHopCount != 1
+                || tableInfo.DirectUserFkColumns.Count == 0)
+            {
+                continue;
+            }
+
+            candidateTables.Add((tableInfo, kv.Value));
+        }
+
+        if (candidateTables.Count == 0)
+        {
+            return overrides;
+        }
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        foreach (IGrouping<Type, (TableUserOwnershipInfo TableInfo, List<SqlStatementEvidenceRecord> Selects)> ctxGroup
+            in candidateTables.GroupBy(static c => c.TableInfo.DbContextType))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(ctxGroup.Key) is not DbContext db)
+                {
+                    continue;
+                }
+
+                DbConnection conn = db.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    string provider = db.Database.ProviderName ?? string.Empty;
+                    string Quote(string ident) =>
+                        provider.Contains("SqlServer", StringComparison.OrdinalIgnoreCase)
+                            ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                            : provider.Contains("MySql", StringComparison.OrdinalIgnoreCase)
+                                ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                                : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                    foreach ((TableUserOwnershipInfo tableInfo, List<SqlStatementEvidenceRecord> selects) in ctxGroup)
+                    {
+                        IEntityType? entityType = FindEntityTypeByNormalizedTableName(db.Model, tableInfo.NormalizedTableName);
+                        if (entityType is null)
+                        {
+                            continue;
+                        }
+
+                        IKey? pk = entityType.FindPrimaryKey();
+                        string? rawTable = entityType.GetTableName();
+                        if (pk is null || pk.Properties.Count != 1 || string.IsNullOrWhiteSpace(rawTable))
+                        {
+                            continue;
+                        }
+
+                        string? schemaName = entityType.GetSchema();
+                        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(rawTable, schemaName);
+                        string pkCol = pk.Properties[0].GetColumnName(storeId) ?? pk.Properties[0].Name;
+                        string userFkCol = tableInfo.DirectUserFkColumns[0];
+                        string qualifiedTable = string.IsNullOrWhiteSpace(schemaName)
+                            ? Quote(rawTable)
+                            : $"{Quote(schemaName)}.{Quote(rawTable)}";
+
+                        // Mechanism A: Direct SQL WHERE-referenced positive boolean columns on Victim A's rows.
+                        foreach (string boolCol in tableInfo.BooleanColumnNames ?? [])
+                        {
+                            if (IsNegativeOrDestructiveBooleanName(boolCol)
+                                || !IsBooleanColumnReferencedInSelectWhere(boolCol, selects))
+                            {
+                                continue;
+                            }
+
+                            List<(object PkVal, object OrigVal)> victimRowsToFlip = [];
+                            using (DbCommand readCmd = conn.CreateCommand())
+                            {
+                                readCmd.CommandText =
+                                    $"SELECT {Quote(pkCol)}, {Quote(boolCol)} FROM {qualifiedTable} WHERE {Quote(userFkCol)} = @uid";
+                                DbParameter pUid = readCmd.CreateParameter();
+                                pUid.ParameterName = "@uid";
+                                pUid.Value = CoerceRawScalarParameter(primaryVictimUserId);
+                                readCmd.Parameters.Add(pUid);
+
+                                using DbDataReader reader = await readCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                                {
+                                    if (reader.IsDBNull(0) || reader.IsDBNull(1))
+                                    {
+                                        continue;
+                                    }
+
+                                    object pkVal = reader.GetValue(0);
+                                    object origVal = reader.GetValue(1);
+                                    string origStr = Convert.ToString(origVal, CultureInfo.InvariantCulture) ?? string.Empty;
+                                    bool isFalse = origStr is "0" or "false" or "False" or "FALSE";
+                                    if (isFalse)
+                                    {
+                                        victimRowsToFlip.Add((pkVal, origVal));
+                                    }
+                                }
+                            }
+
+                            foreach ((object pkVal, object origVal) in victimRowsToFlip.Take(4))
+                            {
+                                using DbCommand updCmd = conn.CreateCommand();
+                                updCmd.CommandText =
+                                    $"UPDATE {qualifiedTable} SET {Quote(boolCol)} = @newVal WHERE {Quote(pkCol)} = @pk";
+                                DbParameter pNew = updCmd.CreateParameter();
+                                pNew.ParameterName = "@newVal";
+                                pNew.Value = origVal is bool ? true : 1;
+                                updCmd.Parameters.Add(pNew);
+
+                                DbParameter pPk = updCmd.CreateParameter();
+                                pPk.ParameterName = "@pk";
+                                pPk.Value = pkVal;
+                                updCmd.Parameters.Add(pPk);
+
+                                int updated = await updCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                                if (updated > 0)
+                                {
+                                    overrides.Add(new OptInSharingColumnOverride(
+                                        ctxGroup.Key,
+                                        rawTable,
+                                        schemaName,
+                                        pkCol,
+                                        pkVal,
+                                        boolCol,
+                                        origVal,
+                                        $"{rawTable}.{boolCol}=true"));
+                                }
+                            }
+                        }
+
+                        // Mechanism B: EF value-converted JSON object columns containing writable bool properties
+                        // on read user-owned preferences tables (e.g. AppUserPreferences.SocialPreferences).
+                        foreach (IProperty prop in entityType.GetProperties())
+                        {
+                            if (prop.GetValueConverter() is null)
+                            {
+                                continue;
+                            }
+
+                            Type clr = prop.ClrType;
+                            if (!clr.IsClass
+                                || clr == typeof(string)
+                                || typeof(IEnumerable).IsAssignableFrom(clr))
+                            {
+                                continue;
+                            }
+
+                            bool hasPositiveBoolProp = clr
+                                .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                                .Any(p => p.CanWrite
+                                    && p.PropertyType == typeof(bool)
+                                    && !IsNegativeOrDestructiveBooleanName(p.Name));
+                            if (!hasPositiveBoolProp)
+                            {
+                                continue;
+                            }
+
+                            string jsonCol = prop.GetColumnName(storeId) ?? prop.Name;
+                            foreach (string targetUid in new[] { primaryVictimUserId, primaryAttackerUserId })
+                            {
+                                List<(object PkVal, string OrigJson, string MutatedJson, List<string> FlippedKeys)> jsonUpdates = [];
+                                using (DbCommand readCmd = conn.CreateCommand())
+                                {
+                                    readCmd.CommandText =
+                                        $"SELECT {Quote(pkCol)}, {Quote(jsonCol)} FROM {qualifiedTable} WHERE {Quote(userFkCol)} = @uid";
+                                    DbParameter pUid = readCmd.CreateParameter();
+                                    pUid.ParameterName = "@uid";
+                                    pUid.Value = CoerceRawScalarParameter(targetUid);
+                                    readCmd.Parameters.Add(pUid);
+
+                                    using DbDataReader reader = await readCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                                    {
+                                        if (reader.IsDBNull(0) || reader.IsDBNull(1))
+                                        {
+                                            continue;
+                                        }
+
+                                        object pkVal = reader.GetValue(0);
+                                        string? origJson = reader.GetValue(1) as string;
+                                        if (string.IsNullOrWhiteSpace(origJson) || !origJson.TrimStart().StartsWith('{'))
+                                        {
+                                            continue;
+                                        }
+
+                                        try
+                                        {
+                                            JsonNode? parsed = JsonNode.Parse(origJson);
+                                            if (parsed is not JsonObject obj)
+                                            {
+                                                continue;
+                                            }
+
+                                            List<string> flippedKeys = [];
+                                            foreach (KeyValuePair<string, JsonNode?> kv in obj.ToList())
+                                            {
+                                                if (kv.Value is JsonValue jv
+                                                    && jv.TryGetValue(out bool bVal)
+                                                    && !bVal
+                                                    && !IsNegativeOrDestructiveBooleanName(kv.Key))
+                                                {
+                                                    obj[kv.Key] = JsonValue.Create(true);
+                                                    flippedKeys.Add(kv.Key);
+                                                }
+                                            }
+
+                                            if (flippedKeys.Count > 0)
+                                            {
+                                                jsonUpdates.Add((pkVal, origJson, obj.ToJsonString(), flippedKeys));
+                                            }
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            _logger?.Debug(
+                                                "[StatefulCrudAttackRunner] Could not parse JSON preference column '{Table}.{Col}': {Message}",
+                                                rawTable,
+                                                jsonCol,
+                                                ex.Message);
+                                        }
+                                    }
+                                }
+
+                                foreach ((object pkVal, string origJson, string mutatedJson, List<string> flippedKeys) in jsonUpdates.Take(2))
+                                {
+                                    using DbCommand updCmd = conn.CreateCommand();
+                                    updCmd.CommandText =
+                                        $"UPDATE {qualifiedTable} SET {Quote(jsonCol)} = @newVal WHERE {Quote(pkCol)} = @pk";
+                                    DbParameter pNew = updCmd.CreateParameter();
+                                    pNew.ParameterName = "@newVal";
+                                    pNew.Value = mutatedJson;
+                                    updCmd.Parameters.Add(pNew);
+
+                                    DbParameter pPk = updCmd.CreateParameter();
+                                    pPk.ParameterName = "@pk";
+                                    pPk.Value = pkVal;
+                                    updCmd.Parameters.Add(pPk);
+
+                                    int updated = await updCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                                    if (updated > 0)
+                                    {
+                                        overrides.Add(new OptInSharingColumnOverride(
+                                            ctxGroup.Key,
+                                            rawTable,
+                                            schemaName,
+                                            pkCol,
+                                            pkVal,
+                                            jsonCol,
+                                            origJson,
+                                            $"{rawTable}.{jsonCol}[{string.Join(",", flippedKeys.Take(4))}]=true"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Opt-in sharing counterfactual toggle skipped for DbContext '{DbContext}': {Message}",
+                    ctxGroup.Key.Name,
+                    ex.Message);
+            }
+        }
+
+        return overrides;
+    }
+
+    private async Task RestoreMembershipBoundaryOptInSharingAsync(
+        IServiceProvider hostServices,
+        IReadOnlyList<OptInSharingColumnOverride> overrides)
+    {
+        if (overrides.Count == 0)
+        {
+            return;
+        }
+
+        IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return;
+        }
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        foreach (IGrouping<Type, OptInSharingColumnOverride> ctxGroup in overrides.GroupBy(static o => o.DbContextType))
+        {
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(ctxGroup.Key) is not DbContext db)
+                {
+                    continue;
+                }
+
+                DbConnection conn = db.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    string provider = db.Database.ProviderName ?? string.Empty;
+                    string Quote(string ident) =>
+                        provider.Contains("SqlServer", StringComparison.OrdinalIgnoreCase)
+                            ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                            : provider.Contains("MySql", StringComparison.OrdinalIgnoreCase)
+                                ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                                : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                    foreach (OptInSharingColumnOverride ov in ctxGroup)
+                    {
+                        string qualifiedTable = string.IsNullOrWhiteSpace(ov.SchemaName)
+                            ? Quote(ov.TableName)
+                            : $"{Quote(ov.SchemaName)}.{Quote(ov.TableName)}";
+
+                        using DbCommand restoreCmd = conn.CreateCommand();
+                        restoreCmd.CommandText =
+                            $"UPDATE {qualifiedTable} SET {Quote(ov.ColumnName)} = @origVal WHERE {Quote(ov.PrimaryKeyColumn)} = @pk";
+                        DbParameter pOrig = restoreCmd.CreateParameter();
+                        pOrig.ParameterName = "@origVal";
+                        pOrig.Value = ov.OriginalValue;
+                        restoreCmd.Parameters.Add(pOrig);
+
+                        DbParameter pPk = restoreCmd.CreateParameter();
+                        pPk.ParameterName = "@pk";
+                        pPk.Value = ov.PrimaryKeyValue;
+                        restoreCmd.Parameters.Add(pPk);
+
+                        await restoreCmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Could not restore opt-in sharing override for DbContext '{DbContext}': {Message}",
+                    ctxGroup.Key.Name,
+                    ex.Message);
+            }
         }
     }
 }

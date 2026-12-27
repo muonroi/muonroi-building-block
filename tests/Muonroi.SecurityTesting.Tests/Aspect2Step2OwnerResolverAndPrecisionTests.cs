@@ -1043,15 +1043,19 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
 
                 endpoints.MapGet("/api/v1/auth/user-permissions/{userId:guid}", (Guid userId) =>
                 {
-                    if (userId == RealUser1 || userId == RealUser2)
+                    // Simulate Muonroi.Auth GetUserPermissionsAsync returning HTTP 400 BadRequest (UserHasNoPermissions)
+                    // for candidate #0 (RealUser1) and HTTP 200 string-array permissions for candidate #1 (RealUser2).
+                    if (userId == RealUser1)
+                    {
+                        return Results.BadRequest(new { isOk = false, errorMessages = new[] { "UserHasNoPermissions" } });
+                    }
+
+                    if (userId == RealUser2)
                     {
                         return Results.Ok(new
                         {
                             isOk = true,
-                            result = new object[]
-                            {
-                                new { entityId = PopulatedRole3, name = "Users.Manage", userId }
-                            }
+                            result = new[] { "Users.Manage", "Roles.Write" }
                         });
                     }
 

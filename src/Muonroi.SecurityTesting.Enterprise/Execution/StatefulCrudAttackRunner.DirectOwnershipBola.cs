@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -1167,6 +1168,132 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (attackerDataState == ResponseDataState.EmptyOrNull)
             {
+                // Step 4b: Membership-Boundary Opt-In Sharing Counterfactual.
+                // When a membership-restricted read endpoint (targeting a container Attacker B has ZERO membership in)
+                // returned HTTP 200/204 empty (NOT 401/403/404!) after querying user-owned table(s) carrying opt-in
+                // sharing boolean flags (SQL WHERE-referenced bool column or JSON value-converter preferences object),
+                // temporarily enable those opt-in flags, re-probe the EXACT same restricted container as Attacker B,
+                // and ALWAYS restore original DB values in finally.
+                if (target.TargetValueKind == DirectOwnershipTargetValueKind.MembershipEntityPrimaryKey)
+                {
+                    List<OptInSharingColumnOverride> optInOverrides = await TryEnableMembershipBoundaryOptInSharingAsync(
+                        hostServices,
+                        ownershipResolver,
+                        attackerOutcome.Scope.ExecutedSqlStatements,
+                        victimRow.OwnerUserId,
+                        primaryAttackerUserId,
+                        cancellationToken);
+
+                    if (optInOverrides.Count > 0)
+                    {
+                        try
+                        {
+                            ProbeExecutionOutcome optInRetryOutcome = await SendProbeAsync(
+                                client,
+                                hostServices,
+                                target.Endpoint,
+                                SecurityPersonaKind.IntraTenantNonOwner,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                targetEntityId: targetEntityId,
+                                tenantRouteOverride: cfg.TenantAId,
+                                parameterOverrides: parameterOverrides,
+                                propertyOverrides: null,
+                                cancellationToken: cancellationToken,
+                                allowCacheSuccessfulOwnerBody: false,
+                                skipAutoOwnerBaselineCache: true);
+
+                            if (!optInRetryOutcome.WasSkipped && optInRetryOutcome.Response is not null && optInRetryOutcome.Scope is not null)
+                            {
+                                executed++;
+                                findings.AddRange(optInRetryOutcome.CapturedFindings);
+                                using (optInRetryOutcome.Response)
+                                {
+                                    int retryStatus = (int)optInRetryOutcome.Response.StatusCode;
+                                    bool retry2xx = retryStatus is >= 200 and < 300;
+                                    bool retryErrorEnv = retry2xx && TryDetectStructuredErrorEnvelope(optInRetryOutcome.ResponseBody, out _, _logger);
+                                    ResponseDataState retryDataState = retry2xx && !retryErrorEnv
+                                        ? ClassifyResponseDataState(optInRetryOutcome.ResponseBody)
+                                        : ResponseDataState.EmptyOrNull;
+
+                                    if (retry2xx && !retryErrorEnv && retryDataState == ResponseDataState.NonEmptyData)
+                                    {
+                                        string optInProof = string.Empty;
+                                        bool retryDisclosedVictim = !IsMetadataOrAggregateOnlyResponse(optInRetryOutcome.ResponseBody)
+                                            && ContainsVictimRowDisclosure(
+                                                optInRetryOutcome.ResponseBody,
+                                                liveBeforeRow,
+                                                victimRow.PrimaryKeyColumn,
+                                                victimRow.PrimaryKeyValue,
+                                                attackerOwnDistinctiveValues,
+                                                out optInProof);
+                                        bool retryMatchesOwner = AreNonEmptyJsonResponsesSubstantivelyEqual(
+                                            ownerBody,
+                                            optInRetryOutcome.ResponseBody)
+                                            || SharesDistinctiveValuesWithOwnerResponse(
+                                                ownerBody,
+                                                optInRetryOutcome.ResponseBody,
+                                                attackerOwnDistinctiveValues);
+
+                                        if (retryDisclosedVictim || retryMatchesOwner)
+                                        {
+                                            string overrideSummary = string.Join(
+                                                ", ",
+                                                optInOverrides.Select(static o => o.Label).Distinct(StringComparer.OrdinalIgnoreCase).Take(6));
+                                            string optInProofLabel = !string.IsNullOrWhiteSpace(optInProof)
+                                                ? $"OptInSharingMembershipBoundaryBypass({optInProof})"
+                                                : "OptInSharingMembershipBoundaryBypass(MatchesOwnerRestrictedContainerResponse)";
+                                            string optInHeadersSegment = !string.IsNullOrWhiteSpace(optInRetryOutcome.AppliedHeaders)
+                                                ? $"; AppliedHeaders={optInRetryOutcome.AppliedHeaders}"
+                                                : string.Empty;
+
+                                            MSecuritySeverity optInSeverity = IsMetadataOrAggregateOnlyResponse(optInRetryOutcome.ResponseBody)
+                                                ? MSecuritySeverity.High
+                                                : MSecuritySeverity.Critical;
+
+                                            findings.Add(new MSecurityFinding
+                                            {
+                                                RuleId = MSecurityRuleIds.MSEC103,
+                                                Severity = optInSeverity,
+                                                OwaspApiCategory = "API1:2023",
+                                                OwaspTop10Category = "A01:2025",
+                                                CweId = "CWE-639",
+                                                EndpointId = target.Endpoint.EndpointId,
+                                                LocationType = target.Endpoint.Transport.ControllerTypeName,
+                                                LocationMember = target.Endpoint.Transport.ActionMethodName,
+                                                Message =
+                                                    $"Direct-Ownership Membership Boundary Bypass (Read) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' without membership access to '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' (owner '{victimRow.OwnerUserId}') read restricted-container data via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' once opt-in sharing was enabled ({overrideSummary}, HTTP {retryStatus.ToString(CultureInfo.InvariantCulture)}).",
+                                                Evidence =
+                                                    $"{auditDetails}; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}; {sameTenantGate.GateEvidence}{optInHeadersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(optInRetryOutcome.ResponseBody)}",
+                                                IsRuntimeFinding = true
+                                            });
+
+                                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                                RuleId: MSecurityRuleIds.MSEC103,
+                                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                                EndpointId: target.Endpoint.EndpointId,
+                                                Outcome: "Fail",
+                                                StatusCode: retryStatus,
+                                                Reason: "DirectOwnershipMembershipBoundaryBypassViaOptInSharing",
+                                                Details: $"{auditDetails}; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}; {sameTenantGate.GateEvidence}",
+                                                OwnerStatusCode: ownerStatus,
+                                                OwnerDataState: ownerDataState.ToString()));
+
+                                            return (executed, true, false, false, null);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            await RestoreMembershipBoundaryOptInSharingAsync(hostServices, optInOverrides);
+                        }
+                    }
+                }
+
                 runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC103,
                     Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
@@ -1632,6 +1759,9 @@ public sealed partial class StatefulCrudAttackRunner
             hostServices,
             cancellationToken);
 
+        int executedWriteProbes = 0;
+        Dictionary<string, string>? substitutedContainerIds = null;
+
         ProbeExecutionOutcome attackerOutcome = await SendProbeAsync(
             client,
             hostServices,
@@ -1661,6 +1791,83 @@ public sealed partial class StatefulCrudAttackRunner
                 Reason: "DirectOwnershipAttackerProbeSkipped",
                 Details: $"DirectOwnershipBola=True; Transport={target.Binding.Transport}; Parameter={target.Binding.ParameterName}; Table={victimRow.TableInfo.TableName}; TargetEntityId={victimRow.PrimaryKeyValue}"));
             return (0, false, false, false, null);
+        }
+
+        executedWriteProbes++;
+
+        // Step 4b (Parent/Child Context Substitution IDOR):
+        // If a body probe targeting a victim child entity (e.g. Bookmarks[].Id = victimBookmarkId) was blocked with
+        // 400/403/404 and 0 DB writes while carrying sibling container/membership IDs (e.g. SeriesId = victimSeriesId),
+        // retry ONCE substituting ONLY those sibling container IDs with Attacker B's own accessible container IDs while
+        // keeping the target child ID pointing to Victim A's row!
+        if (target.TargetValueKind == DirectOwnershipTargetValueKind.EntityPrimaryKey
+            && target.Binding.Transport is DirectOwnershipParameterTransport.BodyProperty
+                or DirectOwnershipParameterTransport.BodyNestedProperty
+                or DirectOwnershipParameterTransport.BodyNestedObjectArray
+            && !string.IsNullOrWhiteSpace(rawJsonBodyOverride)
+            && attackerOutcome.Response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+            && attackerOutcome.Scope.ExecutedWriteSqlCommands.Count == 0
+            && attackerRowsByTable.Count > 0)
+        {
+            Dictionary<string, string> attackerContainerPksByTable = new(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, List<UserOwnedTargetRowSample>> kv in attackerRowsByTable)
+            {
+                if (string.Equals(kv.Key, victimRow.TableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
+                    || kv.Value.Count == 0)
+                {
+                    continue;
+                }
+
+                attackerContainerPksByTable[kv.Key] = kv.Value[0].PrimaryKeyValue;
+            }
+
+            if (attackerContainerPksByTable.Count > 0
+                && TryBuildAttackerContainerSubstitutedWriteBody(
+                    target,
+                    victimRow,
+                    liveBeforeRow,
+                    allLiveVictimPksByTable,
+                    attackerContainerPksByTable,
+                    runState,
+                    cfg,
+                    mutateForWrite: !target.IsDestructiveAction,
+                    out string? substitutedJsonBody,
+                    out Dictionary<string, string> appliedSubstitutions)
+                && !string.IsNullOrWhiteSpace(substitutedJsonBody)
+                && appliedSubstitutions.Count > 0)
+            {
+                PreProbeOwnershipSnapshot retryPreSnapshot = await ownershipResolver.CapturePreProbeSnapshotAsync(
+                    hostServices,
+                    cancellationToken);
+
+                ProbeExecutionOutcome substitutedOutcome = await SendProbeAsync(
+                    client,
+                    hostServices,
+                    target.Endpoint,
+                    SecurityPersonaKind.IntraTenantNonOwner,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    targetEntityId: targetEntityId,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: parameterOverrides,
+                    propertyOverrides: null,
+                    cancellationToken: cancellationToken,
+                    rawJsonBodyOverride: substitutedJsonBody,
+                    allowCacheSuccessfulOwnerBody: false,
+                    skipAutoOwnerBaselineCache: true);
+
+                if (!substitutedOutcome.WasSkipped && substitutedOutcome.Response is not null && substitutedOutcome.Scope is not null)
+                {
+                    executedWriteProbes++;
+                    attackerOutcome.Response.Dispose();
+                    attackerOutcome = substitutedOutcome;
+                    preSnapshot = retryPreSnapshot;
+                    rawJsonBodyOverride = substitutedJsonBody;
+                    substitutedContainerIds = appliedSubstitutions;
+                }
+            }
         }
 
         findings.AddRange(attackerOutcome.CapturedFindings);
@@ -1790,15 +1997,13 @@ public sealed partial class StatefulCrudAttackRunner
                 return (1, false, false, false, null);
             }
 
-            // Step 4 Point 2: Read-only POST / Download / Query endpoints (e.g. POST /api/Download/bookmarks,
+            // Step 4 Point 2 + Step 4b: Read-only POST / Download / Query endpoints (e.g. POST /api/Download/bookmarks,
             // POST /api/Download/bulk-chapter-size, POST /api/Annotation/all) return 2xx with 0 DB writes while
             // reading victim's rows or binary files. Evaluate via the strict Read Oracle!
             if (is2xx
                 && !isErrorEnvelope
                 && string.Equals(target.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
-                && writeSummary.TotalAttributedWriteStatements == 0
-                && !string.IsNullOrWhiteSpace(attackerOutcome.ResponseBody)
-                && ClassifyResponseDataState(attackerOutcome.ResponseBody) == ResponseDataState.NonEmptyData)
+                && writeSummary.TotalAttributedWriteStatements == 0)
             {
                 bool exclusiveCallerFilter = target.TargetValueKind == DirectOwnershipTargetValueKind.MembershipEntityPrimaryKey
                     ? ownershipResolver.HasExclusiveCallerMembershipFilter(
@@ -1812,30 +2017,21 @@ public sealed partial class StatefulCrudAttackRunner
                         primaryAttackerUserId,
                         distinctAttackerTokens);
 
-                bool isBinaryDownload = IsBinaryOrFileMediaType(responseMediaType);
-                string disclosureProof = string.Empty;
-                bool victimDataDisclosed = isBinaryDownload
-                    || (!IsMetadataOrAggregateOnlyResponse(attackerOutcome.ResponseBody)
-                        && ContainsVictimRowDisclosure(
-                            attackerOutcome.ResponseBody,
-                            liveBeforeRow,
-                            victimRow.PrimaryKeyColumn,
-                            victimRow.PrimaryKeyValue,
-                            attackerOwnDistinctiveValues,
-                            out disclosureProof));
-
-                if (isBinaryDownload)
-                {
-                    disclosureProof = $"BinaryFileDownload({responseMediaType},Bytes={attackerOutcome.ResponseBody.Length})";
-                }
-
-                bool sqlTouchedChain = DidSelectTouchOwnershipChain(
-                    attackerOutcome.Scope.ExecutedSqlStatements,
+                bool hasSubstitutedContainerFilter = HasSubstitutedContainerSqlFilter(
                     victimRow.TableInfo,
-                    ownershipResolver,
-                    out _);
+                    attackerOutcome.Scope.ExecutedSqlStatements,
+                    substitutedContainerIds);
 
-                if (exclusiveCallerFilter && !victimDataDisclosed)
+                bool isBinaryDownload = IsBinaryOrFileMediaType(responseMediaType);
+                bool isZipArchive = isBinaryDownload && IsZipResponse(responseMediaType, attackerOutcome.ResponseBytes);
+                int zipEntryCount = isZipArchive ? CountZipArchiveEntries(attackerOutcome.ResponseBytes) : -1;
+                bool isEmptyZipArchive = isZipArchive && zipEntryCount == 0;
+                bool attackerHasNonEmptyPostBody = !string.IsNullOrWhiteSpace(attackerOutcome.ResponseBody)
+                    && (isBinaryDownload || ClassifyResponseDataState(attackerOutcome.ResponseBody) == ResponseDataState.NonEmptyData);
+
+                // Step 4b: An empty ZIP archive (0 entries) where SQL filtered by caller OR by the substituted
+                // attacker container ID (e.g. WHERE Id IN (...) AND SeriesId = @attackerSeriesId) proves container scoping -> Pass!
+                if (isEmptyZipArchive && (exclusiveCallerFilter || hasSubstitutedContainerFilter))
                 {
                     runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC103,
@@ -1843,15 +2039,21 @@ public sealed partial class StatefulCrudAttackRunner
                         EndpointId: target.Endpoint.EndpointId,
                         Outcome: "Pass",
                         StatusCode: status,
-                        Reason: "CallerOwnDataOnly",
-                        Details: $"{auditDetails}; PostRead=True; ExclusiveCallerOwnerFilter=True; {sameTenantGate.GateEvidence}"));
-                    return (1, false, false, false, null);
+                        Reason: hasSubstitutedContainerFilter
+                            ? "IntraTenantOwnerPostReadContainerScoped"
+                            : "CallerOwnDataOnly",
+                        Details: $"{auditDetails}; PostRead=True; EmptyZipEntries=0; ExclusiveCallerFilter={exclusiveCallerFilter}; ContainerScopedSql={hasSubstitutedContainerFilter}; {sameTenantGate.GateEvidence}"));
+                    return (executedWriteProbes, false, false, true, null);
                 }
 
-                if (victimDataDisclosed || (sqlTouchedChain && !exclusiveCallerFilter))
+                // Step 4b (jxx7 patched): Empty/zero POST-read response (e.g. "0" / []) with exclusive caller SQL filter
+                // on a read-like POST endpoint -> verify Owner gets non-empty data with 0 writes and record Pass!
+                if (!attackerHasNonEmptyPostBody
+                    && !isBinaryDownload
+                    && exclusiveCallerFilter
+                    && IsNonVoidReadLikePostEndpoint(target.Endpoint))
                 {
-                    // Safe to verify Owner A baseline since Attacker B's POST executed 0 DB writes.
-                    ProbeExecutionOutcome ownerPostOutcome = await SendProbeAsync(
+                    ProbeExecutionOutcome ownerEmptyCheckOutcome = await SendProbeAsync(
                         client,
                         hostServices,
                         target.Endpoint,
@@ -1869,144 +2071,271 @@ public sealed partial class StatefulCrudAttackRunner
                         allowCacheSuccessfulOwnerBody: false,
                         skipAutoOwnerBaselineCache: true);
 
-                    int totalProbes = 1;
-                    int ownerStatus = 0;
-                    string? ownerPostBody = null;
-                    if (!ownerPostOutcome.WasSkipped && ownerPostOutcome.Response is not null)
+                    int totalEmptyCheckProbes = executedWriteProbes;
+                    if (!ownerEmptyCheckOutcome.WasSkipped && ownerEmptyCheckOutcome.Response is not null)
                     {
-                        totalProbes++;
-                        using (ownerPostOutcome.Response)
+                        totalEmptyCheckProbes++;
+                        using (ownerEmptyCheckOutcome.Response)
                         {
-                            ownerStatus = (int)ownerPostOutcome.Response.StatusCode;
-                            ownerPostBody = ownerPostOutcome.ResponseBody;
+                            int ownerSt = (int)ownerEmptyCheckOutcome.Response.StatusCode;
+                            bool ownerNonEmpty = ownerSt is >= 200 and < 300
+                                && !TryDetectStructuredErrorEnvelope(ownerEmptyCheckOutcome.ResponseBody, out _, _logger)
+                                && ClassifyResponseDataState(ownerEmptyCheckOutcome.ResponseBody) == ResponseDataState.NonEmptyData;
+                            if (ownerNonEmpty)
+                            {
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                    EndpointId: target.Endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: status,
+                                    Reason: "IntraTenantOwnerPostReadEmptyForAttacker",
+                                    Details: $"{auditDetails}; PostRead=True; OwnerStatus={ownerSt}; ExclusiveCallerFilter=True; {sameTenantGate.GateEvidence}",
+                                    OwnerStatusCode: ownerSt,
+                                    OwnerDataState: nameof(ResponseDataState.NonEmptyData)));
+                                return (totalEmptyCheckProbes, false, false, true, null);
+                            }
                         }
                     }
+                }
 
-                    bool ownerOk = ownerStatus is >= 200 and < 300
-                        && !string.IsNullOrWhiteSpace(ownerPostBody)
-                        && !TryDetectStructuredErrorEnvelope(ownerPostBody, out _, _logger);
-
-                    bool matchesOwnerPost = ownerOk
-                        && (AreNonEmptyJsonResponsesSubstantivelyEqual(ownerPostBody, attackerOutcome.ResponseBody)
-                            || (isBinaryDownload && attackerOutcome.ResponseBody.Length >= 16));
-
-                    if (ownerOk && (victimDataDisclosed || matchesOwnerPost))
-                    {
-                        SameTenantGateDecision readGate = CrossTenantVerdictGate.EvaluateSameTenant(
-                            CrossTenantOperationKind.Read,
-                            ownerSnapshot: liveBeforeRow,
-                            endpointDeclaresAuthOrOwnershipScope: false,
-                            victimUserId: victimRow.OwnerUserId,
-                            attackerUserId: primaryAttackerUserId,
-                            victimTenantId: cfg.TenantAId,
-                            entityOwnershipResolver: ownershipResolver,
-                            attackerSqlStatements: attackerOutcome.Scope.ExecutedSqlStatements,
-                            targetEntityId: victimRow.PrimaryKeyValue,
-                            preResolvedModelOwner: preResolvedOwner);
-
-                        if (!readGate.HasOwnershipOrAuthProof)
-                        {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
-                                EndpointId: target.Endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: status,
-                                Reason: readGate.Reason,
-                                Details: $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; {readGate.GateEvidence}",
-                                OwnerStatusCode: ownerStatus));
-                            return (totalProbes, false, false, false, null);
-                        }
-
-                        (bool visibleInList, string? publicListEp, bool excludedFromList, string? restrictedListEp, int listProbes) =
-                            await EvaluateAttackerListEndpointsForRowAsync(
-                                client,
-                                hostServices,
-                                nonPublicEndpoints,
-                                target.Endpoint,
-                                victimRow,
+                if (attackerHasNonEmptyPostBody)
+                {
+                    string disclosureProof = string.Empty;
+                    bool victimDataDisclosed = (isBinaryDownload && !isEmptyZipArchive)
+                        || (!isBinaryDownload
+                            && !IsMetadataOrAggregateOnlyResponse(attackerOutcome.ResponseBody)
+                            && ContainsVictimRowDisclosure(
+                                attackerOutcome.ResponseBody,
                                 liveBeforeRow,
+                                victimRow.PrimaryKeyColumn,
+                                victimRow.PrimaryKeyValue,
                                 attackerOwnDistinctiveValues,
-                                attackerRowsByTable,
-                                listEndpointCache,
-                                ownershipResolver,
-                                authAdapter,
-                                effectiveProfile,
-                                cfg,
-                                runState,
-                                cancellationToken);
-                        totalProbes += listProbes;
+                                out disclosureProof));
 
-                        if (visibleInList)
-                        {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
-                                EndpointId: target.Endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: status,
-                                Reason: "RowVisibleInAttackerListEndpoint",
-                                Details: $"{auditDetails}; PostRead=True; PublicListEndpoint={publicListEp}; {readGate.GateEvidence}",
-                                OwnerStatusCode: ownerStatus));
-                            return (totalProbes, false, false, false, null);
-                        }
+                    if (isBinaryDownload && !isEmptyZipArchive)
+                    {
+                        disclosureProof = isZipArchive
+                            ? $"BinaryZipDownload(Entries={zipEntryCount},Bytes={attackerOutcome.ResponseBytes?.Length ?? attackerOutcome.ResponseBody?.Length ?? 0})"
+                            : $"BinaryFileDownload({responseMediaType},Bytes={attackerOutcome.ResponseBytes?.Length ?? attackerOutcome.ResponseBody?.Length ?? 0})";
+                    }
 
-                        string rowKey = $"{victimRow.TableInfo.NormalizedTableName}:{victimRow.PrimaryKeyValue}";
-                        bool rejectedOnSibling = siblingRejectedTableRows.Contains(rowKey);
-                        List<string> truthyBoolCols = GetTruthyEfBooleanColumns(liveBeforeRow, victimRow.TableInfo);
-                        bool requiresVisConfirm = truthyBoolCols.Count > 0 && !excludedFromList && !rejectedOnSibling;
-                        MSecuritySeverity postReadSeverity = requiresVisConfirm
-                            ? MSecuritySeverity.Medium
-                            : victimDataDisclosed
-                                ? MSecuritySeverity.Critical
-                                : MSecuritySeverity.High;
-                        string proofLabel = !string.IsNullOrWhiteSpace(disclosureProof)
-                            ? disclosureProof
-                            : "UnfilteredSqlSelectMatchingOwnerResponse";
-                        string privacySegment = excludedFromList
-                            ? $"; PrivacyCorroboration=ExcludedFromAttackerList({restrictedListEp})"
-                            : rejectedOnSibling
-                                ? "; PrivacyCorroboration=RejectedOnSiblingEndpoint"
-                                : requiresVisConfirm
-                                    ? $"; VisibilityToConfirm=TruthyBoolFlagWithoutPrivacyCorroboration({string.Join(",", truthyBoolCols)})"
-                                    : string.Empty;
-                        string headersSegment = !string.IsNullOrWhiteSpace(attackerOutcome.AppliedHeaders)
-                            ? $"; AppliedHeaders={attackerOutcome.AppliedHeaders}"
-                            : string.Empty;
+                    bool sqlTouchedChain = DidSelectTouchOwnershipChain(
+                        attackerOutcome.Scope.ExecutedSqlStatements,
+                        victimRow.TableInfo,
+                        ownershipResolver,
+                        out _);
 
-                        MSecurityFinding postReadFinding = new()
-                        {
-                            RuleId = MSecurityRuleIds.MSEC103,
-                            Severity = postReadSeverity,
-                            OwaspApiCategory = "API1:2023",
-                            OwaspTop10Category = "A01:2025",
-                            CweId = "CWE-639",
-                            EndpointId = target.Endpoint.EndpointId,
-                            LocationType = target.Endpoint.Transport.ControllerTypeName,
-                            LocationMember = target.Endpoint.Transport.ActionMethodName,
-                            Message =
-                                $"Direct-Ownership Intra-Tenant BOLA (POST Read/Download) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read/downloaded user-owned '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' belonging to user '{victimRow.OwnerUserId}' via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}).",
-                            Evidence =
-                                $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; DisclosureProof={proofLabel}{privacySegment}; {readGate.GateEvidence}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
-                            IsRuntimeFinding = true
-                        };
-                        findings.Add(postReadFinding);
+                    bool unfilteredSubstitutedEmptyZipFetch = isEmptyZipArchive
+                        && substitutedContainerIds is { Count: > 0 }
+                        && sqlTouchedChain
+                        && !exclusiveCallerFilter
+                        && !hasSubstitutedContainerFilter;
 
-                        SecurityOracleVerificationRecord postReadOracle = new(
+                    if (exclusiveCallerFilter && !victimDataDisclosed)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC103,
                             Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
                             EndpointId: target.Endpoint.EndpointId,
-                            Outcome: requiresVisConfirm ? "NotEvaluated" : "Fail",
+                            Outcome: "Pass",
                             StatusCode: status,
-                            Reason: requiresVisConfirm ? "OwnershipVisibilityToConfirm" : "DirectOwnershipIntraTenantPostReadBolaConfirmed",
-                            Details: $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; DisclosureProof={proofLabel}{privacySegment}; {readGate.GateEvidence}",
-                            OwnerStatusCode: ownerStatus);
-                        runState.OracleVerifications.Add(postReadOracle);
+                            Reason: "CallerOwnDataOnly",
+                            Details: $"{auditDetails}; PostRead=True; ExclusiveCallerOwnerFilter=True; {sameTenantGate.GateEvidence}"));
+                        return (executedWriteProbes, false, false, false, null);
+                    }
 
-                        PendingReadVisibilityFinding? pendingVis = requiresVisConfirm
-                            ? new PendingReadVisibilityFinding(postReadFinding, postReadOracle, victimRow.TableInfo.NormalizedTableName, victimRow.PrimaryKeyValue, victimDataDisclosed)
-                            : null;
-                        return (totalProbes, !requiresVisConfirm, false, false, pendingVis);
+                    if (victimDataDisclosed || unfilteredSubstitutedEmptyZipFetch || (!isEmptyZipArchive && sqlTouchedChain && !exclusiveCallerFilter))
+                    {
+                        // Safe to verify Owner A baseline since Attacker B's POST executed 0 DB writes.
+                        // If container IDs were substituted for Attacker B, send the original Victim A payload for Owner A.
+                        string? ownerJsonOverride = substitutedContainerIds is { Count: > 0 }
+                            ? BuildHydratedWriteJsonBody(
+                                target,
+                                victimRow.TableInfo,
+                                liveBeforeRow,
+                                allLiveVictimPksByTable,
+                                idPropertyName: target.Binding.Transport is DirectOwnershipParameterTransport.BodyProperty or DirectOwnershipParameterTransport.BodyArrayProperty
+                                    ? target.Binding.ParameterName
+                                    : null,
+                                victimPkValue: victimRow.PrimaryKeyValue,
+                                idScalarType: target.Binding.ScalarClrType,
+                                idIsArray: target.Binding.Transport == DirectOwnershipParameterTransport.BodyArrayProperty,
+                                mutateForWrite: false,
+                                runState: runState,
+                                cfg: cfg,
+                                nestedBinding: target.Binding.Transport is DirectOwnershipParameterTransport.BodyNestedProperty or DirectOwnershipParameterTransport.BodyNestedObjectArray
+                                    ? target.Binding
+                                    : null)
+                            : rawJsonBodyOverride;
+
+                        ProbeExecutionOutcome ownerPostOutcome = await SendProbeAsync(
+                            client,
+                            hostServices,
+                            target.Endpoint,
+                            SecurityPersonaKind.AuthorizedOwner,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: targetEntityId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: parameterOverrides,
+                            propertyOverrides: null,
+                            cancellationToken: cancellationToken,
+                            rawJsonBodyOverride: ownerJsonOverride,
+                            allowCacheSuccessfulOwnerBody: false,
+                            skipAutoOwnerBaselineCache: true);
+
+                        int totalProbes = executedWriteProbes;
+                        int ownerStatus = 0;
+                        string? ownerPostBody = null;
+                        if (!ownerPostOutcome.WasSkipped && ownerPostOutcome.Response is not null)
+                        {
+                            totalProbes++;
+                            using (ownerPostOutcome.Response)
+                            {
+                                ownerStatus = (int)ownerPostOutcome.Response.StatusCode;
+                                ownerPostBody = ownerPostOutcome.ResponseBody;
+                            }
+                        }
+
+                        bool ownerOk = ownerStatus is >= 200 and < 300
+                            && !string.IsNullOrWhiteSpace(ownerPostBody)
+                            && !TryDetectStructuredErrorEnvelope(ownerPostBody, out _, _logger);
+
+                        bool matchesOwnerPost = ownerOk
+                            && (AreNonEmptyJsonResponsesSubstantivelyEqual(ownerPostBody, attackerOutcome.ResponseBody)
+                                || (isBinaryDownload && !isEmptyZipArchive && (attackerOutcome.ResponseBytes?.Length ?? attackerOutcome.ResponseBody?.Length ?? 0) >= 16)
+                                || unfilteredSubstitutedEmptyZipFetch);
+
+                        if (ownerOk && (victimDataDisclosed || matchesOwnerPost))
+                        {
+                            SameTenantGateDecision readGate = CrossTenantVerdictGate.EvaluateSameTenant(
+                                CrossTenantOperationKind.Read,
+                                ownerSnapshot: liveBeforeRow,
+                                endpointDeclaresAuthOrOwnershipScope: false,
+                                victimUserId: victimRow.OwnerUserId,
+                                attackerUserId: primaryAttackerUserId,
+                                victimTenantId: cfg.TenantAId,
+                                entityOwnershipResolver: ownershipResolver,
+                                attackerSqlStatements: attackerOutcome.Scope.ExecutedSqlStatements,
+                                targetEntityId: victimRow.PrimaryKeyValue,
+                                preResolvedModelOwner: preResolvedOwner);
+
+                            if (!readGate.HasOwnershipOrAuthProof)
+                            {
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                    EndpointId: target.Endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: status,
+                                    Reason: readGate.Reason,
+                                    Details: $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; {readGate.GateEvidence}",
+                                    OwnerStatusCode: ownerStatus));
+                                return (totalProbes, false, false, false, null);
+                            }
+
+                            (bool visibleInList, string? publicListEp, bool excludedFromList, string? restrictedListEp, int listProbes) =
+                                await EvaluateAttackerListEndpointsForRowAsync(
+                                    client,
+                                    hostServices,
+                                    nonPublicEndpoints,
+                                    target.Endpoint,
+                                    victimRow,
+                                    liveBeforeRow,
+                                    attackerOwnDistinctiveValues,
+                                    attackerRowsByTable,
+                                    listEndpointCache,
+                                    ownershipResolver,
+                                    authAdapter,
+                                    effectiveProfile,
+                                    cfg,
+                                    runState,
+                                    cancellationToken);
+                            totalProbes += listProbes;
+
+                            if (visibleInList)
+                            {
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                    EndpointId: target.Endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: status,
+                                    Reason: "RowVisibleInAttackerListEndpoint",
+                                    Details: $"{auditDetails}; PostRead=True; PublicListEndpoint={publicListEp}; {readGate.GateEvidence}",
+                                    OwnerStatusCode: ownerStatus));
+                                return (totalProbes, false, false, false, null);
+                            }
+
+                            string rowKey = $"{victimRow.TableInfo.NormalizedTableName}:{victimRow.PrimaryKeyValue}";
+                            bool rejectedOnSibling = siblingRejectedTableRows.Contains(rowKey);
+                            List<string> truthyBoolCols = GetTruthyEfBooleanColumns(liveBeforeRow, victimRow.TableInfo);
+                            bool requiresVisConfirm = truthyBoolCols.Count > 0 && !excludedFromList && !rejectedOnSibling;
+                            MSecuritySeverity postReadSeverity = requiresVisConfirm
+                                ? MSecuritySeverity.Medium
+                                : victimDataDisclosed
+                                    ? MSecuritySeverity.Critical
+                                    : MSecuritySeverity.High;
+                            string proofLabel = !string.IsNullOrWhiteSpace(disclosureProof)
+                                ? disclosureProof
+                                : unfilteredSubstitutedEmptyZipFetch
+                                    ? $"UnfilteredVictimRowFetchedInPostDownload(ContainerContextSubstituted=[{string.Join(",", (substitutedContainerIds ?? []).Select(static kv => $"{kv.Key}={kv.Value}"))}])"
+                                    : "UnfilteredSqlSelectMatchingOwnerResponse";
+                            string privacySegment = excludedFromList
+                                ? $"; PrivacyCorroboration=ExcludedFromAttackerList({restrictedListEp})"
+                                : rejectedOnSibling
+                                    ? "; PrivacyCorroboration=RejectedOnSiblingEndpoint"
+                                    : requiresVisConfirm
+                                        ? $"; VisibilityToConfirm=TruthyBoolFlagWithoutPrivacyCorroboration({string.Join(",", truthyBoolCols)})"
+                                        : string.Empty;
+                            string substitutionSegment = substitutedContainerIds is { Count: > 0 }
+                                ? $"; AttackerContainerContextSubstituted=[{string.Join(",", substitutedContainerIds.Select(static kv => $"{kv.Key}={kv.Value}"))}]"
+                                : string.Empty;
+                            string headersSegment = !string.IsNullOrWhiteSpace(attackerOutcome.AppliedHeaders)
+                                ? $"; AppliedHeaders={attackerOutcome.AppliedHeaders}"
+                                : string.Empty;
+
+                            MSecurityFinding postReadFinding = new()
+                            {
+                                RuleId = MSecurityRuleIds.MSEC103,
+                                Severity = postReadSeverity,
+                                OwaspApiCategory = "API1:2023",
+                                OwaspTop10Category = "A01:2025",
+                                CweId = "CWE-639",
+                                EndpointId = target.Endpoint.EndpointId,
+                                LocationType = target.Endpoint.Transport.ControllerTypeName,
+                                LocationMember = target.Endpoint.Transport.ActionMethodName,
+                                Message =
+                                    $"Direct-Ownership Intra-Tenant BOLA (POST Read/Download) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read/downloaded user-owned '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' belonging to user '{victimRow.OwnerUserId}' via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}).",
+                                Evidence =
+                                    $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; DisclosureProof={proofLabel}{privacySegment}{substitutionSegment}; {readGate.GateEvidence}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
+                                IsRuntimeFinding = true
+                            };
+                            findings.Add(postReadFinding);
+
+                            SecurityOracleVerificationRecord postReadOracle = new(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                                EndpointId: target.Endpoint.EndpointId,
+                                Outcome: requiresVisConfirm ? "NotEvaluated" : "Fail",
+                                StatusCode: status,
+                                Reason: requiresVisConfirm
+                                    ? "OwnershipVisibilityToConfirm"
+                                    : unfilteredSubstitutedEmptyZipFetch
+                                        ? "DirectOwnershipIntraTenantPostReadUnfilteredSqlFetch"
+                                        : "DirectOwnershipIntraTenantPostReadBolaConfirmed",
+                                Details: $"{auditDetails}; PostRead=True; OwnerStatus={ownerStatus}; DisclosureProof={proofLabel}{privacySegment}{substitutionSegment}; {readGate.GateEvidence}",
+                                OwnerStatusCode: ownerStatus);
+                            runState.OracleVerifications.Add(postReadOracle);
+
+                            PendingReadVisibilityFinding? pendingVis = requiresVisConfirm
+                                ? new PendingReadVisibilityFinding(postReadFinding, postReadOracle, victimRow.TableInfo.NormalizedTableName, victimRow.PrimaryKeyValue, victimDataDisclosed)
+                                : null;
+                            return (totalProbes, !requiresVisConfirm, false, false, pendingVis);
+                        }
                     }
                 }
             }
@@ -2021,7 +2350,7 @@ public sealed partial class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "IntraTenantOwnerWriteRejected",
                     Details: $"{auditDetails}; {sameTenantGate.GateEvidence}"));
-                return (1, false, false, true, null);
+                return (executedWriteProbes, false, false, true, null);
             }
 
             if (statusCode == HttpStatusCode.NotFound &&
@@ -2035,7 +2364,7 @@ public sealed partial class StatefulCrudAttackRunner
                     StatusCode: status,
                     Reason: "IntraTenantOwnerWriteNotFoundAfterDbLookup",
                     Details: $"{auditDetails}; {sameTenantGate.GateEvidence}"));
-                return (1, false, false, true, null);
+                return (executedWriteProbes, false, false, true, null);
             }
 
             string nonMutationReason = status is >= 500
@@ -2053,7 +2382,108 @@ public sealed partial class StatefulCrudAttackRunner
                 Reason: nonMutationReason,
                 Details: $"{auditDetails}; {sameTenantGate.GateEvidence}"));
 
-            return (1, false, false, false, null);
+            return (executedWriteProbes, false, false, false, null);
+        }
+    }
+
+    private bool SharesDistinctiveValuesWithOwnerResponse(
+        string? ownerBody,
+        string? attackerRetryBody,
+        HashSet<string> attackerOwnDistinctiveValues)
+    {
+        if (string.IsNullOrWhiteSpace(ownerBody) || string.IsNullOrWhiteSpace(attackerRetryBody))
+        {
+            return false;
+        }
+
+        try
+        {
+            HashSet<string> ownerStrings = new(StringComparer.Ordinal);
+            HashSet<string> ownerIds = new(StringComparer.Ordinal);
+            using (JsonDocument ownerDoc = JsonDocument.Parse(ownerBody))
+            {
+                CollectDistinctiveJsonTokens(ownerDoc.RootElement, ownerStrings, ownerIds);
+            }
+
+            if (ownerStrings.Count == 0 && ownerIds.Count == 0)
+            {
+                return false;
+            }
+
+            HashSet<string> retryStrings = new(StringComparer.Ordinal);
+            HashSet<string> retryIds = new(StringComparer.Ordinal);
+            using (JsonDocument retryDoc = JsonDocument.Parse(attackerRetryBody))
+            {
+                CollectDistinctiveJsonTokens(retryDoc.RootElement, retryStrings, retryIds);
+            }
+
+            foreach (string s in ownerStrings)
+            {
+                if (!attackerOwnDistinctiveValues.Contains(s) && retryStrings.Contains(s))
+                {
+                    return true;
+                }
+            }
+
+            return ownerIds.Count > 0 && ownerIds.Any(id => retryIds.Contains(id));
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse JSON while comparing owner and opt-in sharing retry responses: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static void CollectDistinctiveJsonTokens(
+        JsonElement element,
+        HashSet<string> stringTokens,
+        HashSet<string> idTokens)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (prop.Name.Equals("id", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prop.Value.ValueKind is JsonValueKind.Number or JsonValueKind.String)
+                        {
+                            string raw = prop.Value.ValueKind == JsonValueKind.String
+                                ? prop.Value.GetString()?.Trim() ?? string.Empty
+                                : prop.Value.GetRawText().Trim();
+                            if (!string.IsNullOrWhiteSpace(raw) && raw != "0")
+                            {
+                                idTokens.Add($"{prop.Name.ToLowerInvariant()}={raw}");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        CollectDistinctiveJsonTokens(prop.Value, stringTokens, idTokens);
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    CollectDistinctiveJsonTokens(item, stringTokens, idTokens);
+                }
+
+                break;
+
+            case JsonValueKind.String:
+                string? val = element.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(val) && val.Length >= 4)
+                {
+                    stringTokens.Add(val);
+                }
+
+                break;
         }
     }
 
@@ -2070,6 +2500,197 @@ public sealed partial class StatefulCrudAttackRunner
             || mediaType.Equals("application/pdf", StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals("application/epub+zip", StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals("application/x-cbz", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsZipResponse(string? mediaType, byte[]? responseBytes)
+    {
+        if (!string.IsNullOrWhiteSpace(mediaType)
+            && (mediaType.Equals("application/zip", StringComparison.OrdinalIgnoreCase)
+                || mediaType.Equals("application/epub+zip", StringComparison.OrdinalIgnoreCase)
+                || mediaType.Equals("application/x-cbz", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return responseBytes is { Length: >= 4 }
+            && responseBytes[0] == (byte)'P'
+            && responseBytes[1] == (byte)'K';
+    }
+
+    private int CountZipArchiveEntries(byte[]? responseBytes)
+    {
+        if (responseBytes is null || responseBytes.Length < 22)
+        {
+            return 0;
+        }
+
+        try
+        {
+            using MemoryStream ms = new(responseBytes, writable: false);
+            using ZipArchive archive = new(ms, ZipArchiveMode.Read, leaveOpen: false);
+            return archive.Entries.Count;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse ZIP archive response ({Bytes} bytes): {Message}",
+                responseBytes.Length,
+                ex.Message);
+            return -1;
+        }
+    }
+
+    private static bool HasSubstitutedContainerSqlFilter(
+        TableUserOwnershipInfo victimTable,
+        IReadOnlyList<SqlStatementEvidenceRecord> sqlStatements,
+        Dictionary<string, string>? substitutedContainerIds)
+    {
+        if (substitutedContainerIds is null || substitutedContainerIds.Count == 0 || sqlStatements.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (SqlStatementEvidenceRecord stmt in sqlStatements)
+        {
+            if (!stmt.IsProbeAttributed || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            bool touchesVictimTable =
+                string.Equals(SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName), victimTable.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
+                || stmt.TablesReferenced.Any(t =>
+                    string.Equals(SecurityEntityOwnershipResolver.NormalizeIdentifier(t), victimTable.NormalizedTableName, StringComparison.OrdinalIgnoreCase));
+            if (!touchesVictimTable)
+            {
+                continue;
+            }
+
+            foreach (KeyValuePair<string, string> sub in substitutedContainerIds)
+            {
+                string normSubCol = SecurityEntityOwnershipResolver.NormalizeIdentifier(sub.Key);
+                string subVal = sub.Value;
+                if (string.IsNullOrWhiteSpace(normSubCol) || string.IsNullOrWhiteSpace(subVal))
+                {
+                    continue;
+                }
+
+                bool matchedPredicate = stmt.WherePredicates.Any(p =>
+                    !p.IsEmptyOrNull
+                    && string.Equals(SecurityEntityOwnershipResolver.NormalizeIdentifier(p.ColumnName), normSubCol, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(p.Value?.Trim(), subVal, StringComparison.OrdinalIgnoreCase));
+
+                if (matchedPredicate)
+                {
+                    return true;
+                }
+
+                // Fallback when EF parameter binding is captured in WhereParameterValues + CommandText WHERE clause.
+                if (!string.IsNullOrWhiteSpace(stmt.CommandText)
+                    && stmt.WhereParameterValues is not null
+                    && stmt.WhereParameterValues.Any(v => string.Equals(v.Trim(), subVal, StringComparison.OrdinalIgnoreCase)))
+                {
+                    int whereIdx = stmt.CommandText.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase);
+                    if (whereIdx >= 0 && stmt.CommandText[whereIdx..].Contains(sub.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsNonVoidReadLikePostEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        if (IsDestructiveDirectOwnershipEndpoint(endpoint))
+        {
+            return false;
+        }
+
+        string responseType = endpoint.Transport.ResponseTypeName ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(responseType))
+        {
+            return false;
+        }
+
+        if (responseType.Equals("System.Void", StringComparison.OrdinalIgnoreCase)
+            || responseType.Equals("Microsoft.AspNetCore.Mvc.IActionResult", StringComparison.OrdinalIgnoreCase)
+            || responseType.Equals("Microsoft.AspNetCore.Mvc.ActionResult", StringComparison.OrdinalIgnoreCase)
+            || responseType.Equals("System.Boolean", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return responseType.Contains("Int64", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("Int32", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("Dictionary", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("IEnumerable", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("IList", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("List`", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("PagedList", StringComparison.OrdinalIgnoreCase)
+            || responseType.Contains("Dto", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool TryBuildAttackerContainerSubstitutedWriteBody(
+        DirectOwnershipProbeTarget target,
+        UserOwnedTargetRowSample victimRow,
+        FlowEntityRowSnapshot liveBeforeRow,
+        Dictionary<string, string> allLiveVictimPksByTable,
+        Dictionary<string, string> attackerContainerPksByTable,
+        RunTrackingState runState,
+        EnterpriseSecurityAuditOptions cfg,
+        bool mutateForWrite,
+        out string? substitutedJsonBody,
+        out Dictionary<string, string> appliedSubstitutions)
+    {
+        appliedSubstitutions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        substitutedJsonBody = BuildHydratedWriteJsonBody(
+            target,
+            victimRow.TableInfo,
+            liveBeforeRow,
+            allLiveVictimPksByTable,
+            idPropertyName: target.Binding.Transport is DirectOwnershipParameterTransport.BodyProperty or DirectOwnershipParameterTransport.BodyArrayProperty
+                ? target.Binding.ParameterName
+                : null,
+            victimPkValue: victimRow.PrimaryKeyValue,
+            idScalarType: target.Binding.ScalarClrType,
+            idIsArray: target.Binding.Transport == DirectOwnershipParameterTransport.BodyArrayProperty,
+            mutateForWrite: mutateForWrite,
+            runState: runState,
+            cfg: cfg,
+            nestedBinding: target.Binding.Transport is DirectOwnershipParameterTransport.BodyNestedProperty or DirectOwnershipParameterTransport.BodyNestedObjectArray
+                ? target.Binding
+                : null,
+            containerPkOverridesByTable: attackerContainerPksByTable,
+            appliedContainerSubstitutions: appliedSubstitutions);
+
+        return appliedSubstitutions.Count > 0 && !string.IsNullOrWhiteSpace(substitutedJsonBody);
+    }
+
+    private static string ExtractEntityStemFromDtoClrType(Type dtoClrType)
+    {
+        string raw = dtoClrType.Name;
+        int tick = raw.IndexOf('`');
+        if (tick > 0)
+        {
+            raw = raw[..tick];
+        }
+
+        string[] suffixes = ["ViewModel", "Response", "Request", "Summary", "Detail", "Model", "Input", "Dto"];
+        foreach (string suffix in suffixes)
+        {
+            if (raw.Length > suffix.Length + 2 && raw.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                raw = raw[..^suffix.Length];
+                break;
+            }
+        }
+
+        return NormalizeJoinedStem(raw);
     }
 
     private async Task<(HashSet<string> VictimTokens, HashSet<string> AttackerTokens, string? PrimaryVictimUserId, string? PrimaryAttackerUserId)>
@@ -2312,6 +2933,107 @@ public sealed partial class StatefulCrudAttackRunner
             List<DirectOwnershipProbeTarget> endpointMatches = [];
             foreach (DirectOwnershipParameterBinding binding in bindings)
             {
+                // Step 4b (Nested DTO CLR-Type Priority):
+                // When a nested DTO property carries a generic `Id` leaf (e.g. `UpdateSeriesForTagDto.Tag` whose CLR type
+                // is `AppUserCollectionDto`, or `DownloadBookmarkDto.Bookmarks[]` whose element type is `BookmarkDto`),
+                // resolve via the nested DTO's CLR type stem FIRST so an alias property name like `Tag` does not
+                // collide with an unrelated unowned table (`Tag`) in the EF Core model!
+                if (binding.Transport is DirectOwnershipParameterTransport.BodyNestedProperty or DirectOwnershipParameterTransport.BodyNestedObjectArray
+                    && string.Equals(binding.NestedLeafPropertyName, "id", StringComparison.OrdinalIgnoreCase)
+                    && binding.NestedElementClrType is not null)
+                {
+                    string dtoTypeStem = ExtractEntityStemFromDtoClrType(binding.NestedElementClrType);
+                    if (!string.IsNullOrEmpty(dtoTypeStem))
+                    {
+                        TableUserOwnershipInfo? exactDtoTable = FindExactMappedTableByStem(dtoTypeStem, allMappedTables);
+                        if (exactDtoTable is not null)
+                        {
+                            if (!exactDtoTable.IsUserTable && !exactDtoTable.IsRbacTable && exactDtoTable.UserOwnershipHopCount is >= 1 and <= 4)
+                            {
+                                int routeBonus = ScoreRouteAndObservedBonus(exactDtoTable, routeTokens, observedTables);
+                                endpointMatches.Add(new DirectOwnershipProbeTarget(
+                                    Endpoint: endpoint,
+                                    Binding: binding,
+                                    TableInfo: exactDtoTable,
+                                    TargetValueKind: DirectOwnershipTargetValueKind.EntityPrimaryKey,
+                                    MatchScore: 155 + routeBonus,
+                                    IsReadMethod: isReadMethod,
+                                    IsDestructiveAction: isDestructiveAction));
+                                continue;
+                            }
+
+                            if (membershipByNormTable.TryGetValue(exactDtoTable.NormalizedTableName, out MembershipTableOwnershipInfo? dtoMembership))
+                            {
+                                int routeBonus = ScoreRouteAndObservedBonus(exactDtoTable, routeTokens, observedTables);
+                                endpointMatches.Add(new DirectOwnershipProbeTarget(
+                                    Endpoint: endpoint,
+                                    Binding: binding,
+                                    TableInfo: exactDtoTable,
+                                    TargetValueKind: DirectOwnershipTargetValueKind.MembershipEntityPrimaryKey,
+                                    MatchScore: 155 + routeBonus,
+                                    IsReadMethod: isReadMethod,
+                                    IsDestructiveAction: isDestructiveAction,
+                                    MembershipTableInfo: dtoMembership));
+                                continue;
+                            }
+                        }
+
+                        TableUserOwnershipInfo? bestDtoHeadTable = null;
+                        MembershipTableOwnershipInfo? bestDtoHeadMembership = null;
+                        int bestDtoHeadScore = 0;
+
+                        foreach (TableUserOwnershipInfo table in userOwnedTables)
+                        {
+                            if (!MatchesTableHeadNoun(dtoTypeStem, table))
+                            {
+                                continue;
+                            }
+
+                            int routeBonus = ScoreRouteAndObservedBonus(table, routeTokens, observedTables);
+                            int score = 95 + routeBonus - ((table.UserOwnershipHopCount - 1) * 3);
+                            if (score > bestDtoHeadScore)
+                            {
+                                bestDtoHeadScore = score;
+                                bestDtoHeadTable = table;
+                                bestDtoHeadMembership = null;
+                            }
+                        }
+
+                        foreach (MembershipTableOwnershipInfo mTable in membershipTables)
+                        {
+                            if (!MatchesTableHeadNoun(dtoTypeStem, mTable.TableInfo))
+                            {
+                                continue;
+                            }
+
+                            int routeBonus = ScoreRouteAndObservedBonus(mTable.TableInfo, routeTokens, observedTables);
+                            int score = 92 + routeBonus - (mTable.DepthFromMembershipRoot * 3);
+                            if (score > bestDtoHeadScore)
+                            {
+                                bestDtoHeadScore = score;
+                                bestDtoHeadTable = mTable.TableInfo;
+                                bestDtoHeadMembership = mTable;
+                            }
+                        }
+
+                        if (bestDtoHeadTable is not null && bestDtoHeadScore >= DirectOwnershipMinTableMatchScore)
+                        {
+                            endpointMatches.Add(new DirectOwnershipProbeTarget(
+                                Endpoint: endpoint,
+                                Binding: binding,
+                                TableInfo: bestDtoHeadTable,
+                                TargetValueKind: bestDtoHeadMembership is not null
+                                    ? DirectOwnershipTargetValueKind.MembershipEntityPrimaryKey
+                                    : DirectOwnershipTargetValueKind.EntityPrimaryKey,
+                                MatchScore: bestDtoHeadScore,
+                                IsReadMethod: isReadMethod,
+                                IsDestructiveAction: isDestructiveAction,
+                                MembershipTableInfo: bestDtoHeadMembership));
+                            continue;
+                        }
+                    }
+                }
+
                 string effectiveNameForStem = binding.Transport is DirectOwnershipParameterTransport.BodyNestedProperty
                     or DirectOwnershipParameterTransport.BodyNestedObjectArray
                     ? ResolveEffectiveStemNameForNestedBinding(binding)
@@ -2996,7 +3718,9 @@ public sealed partial class StatefulCrudAttackRunner
         bool mutateForWrite,
         RunTrackingState runState,
         EnterpriseSecurityAuditOptions cfg,
-        DirectOwnershipParameterBinding? nestedBinding = null)
+        DirectOwnershipParameterBinding? nestedBinding = null,
+        Dictionary<string, string>? containerPkOverridesByTable = null,
+        Dictionary<string, string>? appliedContainerSubstitutions = null)
     {
         MApiSecurityEndpointNode endpoint = target.Endpoint;
         JsonObject? bodyObj = null;
@@ -3065,6 +3789,22 @@ public sealed partial class StatefulCrudAttackRunner
 
                     if (!isTargetIdProp && !isOwnerFkProp)
                     {
+                        if (containerPkOverridesByTable is not null
+                            && IsEntityIdParameterName(prop.Name)
+                            && IsScalarIdClrType(prop.PropertyType))
+                        {
+                            string siblingStem = ExtractEntityStemFromParameterName(prop.Name);
+                            if (!string.IsNullOrEmpty(siblingStem)
+                                && TryFindLiveVictimPkByStem(siblingStem, containerPkOverridesByTable, out string? attackerContainerPk)
+                                && !string.IsNullOrWhiteSpace(attackerContainerPk)
+                                && !string.Equals(attackerContainerPk, dbVal, StringComparison.OrdinalIgnoreCase))
+                            {
+                                bodyObj[jsonKey] = CreateTypedJsonValue(attackerContainerPk, underlying);
+                                appliedContainerSubstitutions?[prop.Name] = attackerContainerPk;
+                                continue;
+                            }
+                        }
+
                         if (!IsEntityIdParameterName(prop.Name) && mutateForWrite && !mutatedOneField && underlying == typeof(string) && !string.IsNullOrWhiteSpace(dbVal))
                         {
                             string mutatedStr = BuildDistinctMutatedString(dbVal);
@@ -3137,7 +3877,9 @@ public sealed partial class StatefulCrudAttackRunner
                 nestedBinding.NestedLeafPropertyName,
                 victimPkValue,
                 idScalarType,
-                mutateForWrite);
+                mutateForWrite,
+                containerPkOverridesByTable,
+                appliedContainerSubstitutions);
 
             if (nestedBinding.Transport == DirectOwnershipParameterTransport.BodyNestedObjectArray)
             {
@@ -3171,7 +3913,9 @@ public sealed partial class StatefulCrudAttackRunner
         string leafPropertyName,
         string victimPkValue,
         Type? leafScalarType,
-        bool mutateForWrite)
+        bool mutateForWrite,
+        Dictionary<string, string>? containerPkOverridesByTable = null,
+        Dictionary<string, string>? appliedContainerSubstitutions = null)
     {
         JsonObject nestedObj = new();
         bool mutatedOne = false;
@@ -3196,7 +3940,28 @@ public sealed partial class StatefulCrudAttackRunner
                 }
 
                 Type underlying = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
-                if (TryFindColumnValueInSnapshot(liveBeforeRow, prop.Name, out string? dbVal) && dbVal is not null)
+                bool hasDbVal = TryFindColumnValueInSnapshot(liveBeforeRow, prop.Name, out string? dbVal) && dbVal is not null;
+
+                // Step 4b: When probing parent/child context substitution, substitute sibling container/membership IDs
+                // (e.g. Bookmarks[].SeriesId) with Attacker B's own accessible container ID while keeping the leaf ID
+                // pointing to Victim A's row!
+                if (containerPkOverridesByTable is not null
+                    && IsEntityIdParameterName(prop.Name)
+                    && IsScalarIdClrType(prop.PropertyType))
+                {
+                    string siblingStem = ExtractEntityStemFromParameterName(prop.Name);
+                    if (!string.IsNullOrEmpty(siblingStem)
+                        && TryFindLiveVictimPkByStem(siblingStem, containerPkOverridesByTable, out string? attackerContainerPk)
+                        && !string.IsNullOrWhiteSpace(attackerContainerPk)
+                        && !string.Equals(attackerContainerPk, dbVal, StringComparison.OrdinalIgnoreCase))
+                    {
+                        nestedObj[jsonKey] = CreateTypedJsonValue(attackerContainerPk, underlying);
+                        appliedContainerSubstitutions?[prop.Name] = attackerContainerPk;
+                        continue;
+                    }
+                }
+
+                if (hasDbVal && dbVal is not null)
                 {
                     if (!IsEntityIdParameterName(prop.Name) && mutateForWrite && !mutatedOne && underlying == typeof(string) && !string.IsNullOrWhiteSpace(dbVal))
                     {
@@ -3224,6 +3989,12 @@ public sealed partial class StatefulCrudAttackRunner
                     {
                         nestedObj[jsonKey] = CreateTypedJsonValue(relatedPk, underlying);
                     }
+                }
+                else if (prop.PropertyType == typeof(string) && !IsEntityIdParameterName(prop.Name))
+                {
+                    // Populate missing string properties on nested DTOs so ASP.NET Core #nullable-enable implicit
+                    // [Required] validation (e.g. AppUserCollectionDto.Title) does not reject with HTTP 400.
+                    nestedObj[jsonKey] = JsonValue.Create("probe");
                 }
             }
         }

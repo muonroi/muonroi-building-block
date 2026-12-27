@@ -9757,9 +9757,23 @@ public sealed partial class StatefulCrudAttackRunner
                 ossHttpSpy,
                 outboundHttpBefore,
                 probeTraceId);
-            string? responseBody = response.Content is not null
-                ? await response.Content.ReadAsStringAsync(cancellationToken)
-                : null;
+            byte[]? responseBytes = null;
+            string? responseBody = null;
+            if (response.Content is not null)
+            {
+                string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (IsBinaryOrFileMediaType(mediaType))
+                {
+                    responseBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+                    responseBody = responseBytes.Length > 0
+                        ? Encoding.UTF8.GetString(responseBytes)
+                        : string.Empty;
+                }
+                else
+                {
+                    responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                }
+            }
 
             if (persona == SecurityPersonaKind.AuthorizedOwner)
             {
@@ -9960,7 +9974,8 @@ public sealed partial class StatefulCrudAttackRunner
                 ResolvedRoute: resolvedRoute,
                 HydratedQueryParameters: hydratedConcurrencyQueryParams,
                 SentRequestBody: sentRequestBody,
-                DownstreamCalls: probeDownstreamCalls);
+                DownstreamCalls: probeDownstreamCalls,
+                ResponseBytes: responseBytes);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -19234,7 +19249,8 @@ public sealed partial class StatefulCrudAttackRunner
         string? ResolvedRoute = null,
         IReadOnlyList<string>? HydratedQueryParameters = null,
         string? SentRequestBody = null,
-        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null)
+        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
+        byte[]? ResponseBytes = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);

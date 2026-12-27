@@ -2379,11 +2379,11 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
-            List<(string ProbeUrl, bool TargetedForeignUserId)> candidateProbes = BuildPrivilegeReadProbeUrls(
+            List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> candidateProbes = BuildPrivilegeReadProbeUrls(
                 endpoint,
                 foreignUserIds,
                 rbacEntityIds,
-                maxCandidates: 12);
+                maxCandidates: 20);
 
             bool resolvedFinding = false;
             int lastStatusCode = 0;
@@ -2393,7 +2393,7 @@ public sealed class SecurityAuditOrchestrator
             bool lastAppendNotVerified = true;
             int attemptsMade = 0;
 
-            foreach ((string probeUrl, bool targetedForeignUserId) in candidateProbes)
+            foreach ((string probeUrl, bool targetedForeignUserId, bool targetedVerifiedForeignId) in candidateProbes)
             {
                 attemptsMade++;
                 lastProbeUrl = probeUrl;
@@ -2458,7 +2458,8 @@ public sealed class SecurityAuditOrchestrator
                         {
                             lastReason = $"ProbeHttp{statusCode}";
                             lastAppendNotVerified = true;
-                            if (statusCode == 404 && attemptsMade < candidateProbes.Count)
+                            // Retry next candidate ID on 400 (e.g. UserHasNoPermissions / deleted candidate) or 404.
+                            if (statusCode is 400 or 404 && attemptsMade < candidateProbes.Count)
                             {
                                 continue;
                             }
@@ -2546,7 +2547,11 @@ public sealed class SecurityAuditOrchestrator
                             && (distinctUserRecords >= 2 || foreignUserRecordsInResponse >= 1);
                         bool provenRbacDirectory = (rbacTablesRead.Count > 0 || !string.IsNullOrWhiteSpace(matchedRbacGuid)) && itemCount > 0;
                         bool provenForeignUserScopedRead = targetedForeignUserId
-                            && (userTablesRead.Count > 0 || rbacTablesRead.Count > 0 || distinctUserRecords >= 1 || foreignUserRecordsInResponse >= 1)
+                            && (userTablesRead.Count > 0
+                                || rbacTablesRead.Count > 0
+                                || distinctUserRecords >= 1
+                                || foreignUserRecordsInResponse >= 1
+                                || (targetedVerifiedForeignId && observedSql.Count == 0))
                             && itemCount > 0;
 
                         if (provenForeignAccount || provenMultiUserDirectory || provenRbacDirectory || provenForeignUserScopedRead)
@@ -2941,7 +2946,7 @@ public sealed class SecurityAuditOrchestrator
         return current;
     }
 
-    private static List<(string ProbeUrl, bool TargetedForeignUserId)> BuildPrivilegeReadProbeUrls(
+    private static List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> BuildPrivilegeReadProbeUrls(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyList<string> foreignUserIds,
         IReadOnlyList<string> rbacEntityIds,
@@ -2955,26 +2960,26 @@ public sealed class SecurityAuditOrchestrator
 
         if (!HasNonVersionRoutePlaceholder(route))
         {
-            (string singleUrl, bool targeted) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: 0);
-            return [(singleUrl, targeted)];
+            (string singleUrl, bool targeted, bool verified) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: 0);
+            return [(singleUrl, targeted, verified)];
         }
 
-        List<(string ProbeUrl, bool TargetedForeignUserId)> urls = [];
+        List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> urls = [];
         HashSet<string> seenUrls = new(StringComparer.OrdinalIgnoreCase);
 
         for (int idx = 0; idx < maxCandidates; idx++)
         {
-            (string url, bool targeted) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: idx);
+            (string url, bool targeted, bool verified) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: idx);
             if (seenUrls.Add(url))
             {
-                urls.Add((url, targeted));
+                urls.Add((url, targeted, verified));
             }
         }
 
         return urls;
     }
 
-    private static (string ProbeUrl, bool TargetedForeignUserId) BuildPrivilegeReadProbeUrl(
+    private static (string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId) BuildPrivilegeReadProbeUrl(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyList<string> foreignUserIds,
         IReadOnlyList<string> rbacEntityIds,
@@ -2987,6 +2992,7 @@ public sealed class SecurityAuditOrchestrator
         }
 
         bool targetedForeignUserId = false;
+        bool targetedVerifiedForeignId = false;
         string resolved = Regex.Replace(
             route,
             @"\{([^}]+)\}",
@@ -3018,6 +3024,7 @@ public sealed class SecurityAuditOrchestrator
                     if (!string.IsNullOrWhiteSpace(pickedUser))
                     {
                         targetedForeignUserId = true;
+                        targetedVerifiedForeignId = !IsSyntheticFallbackCandidateId(pickedUser);
                         return Uri.EscapeDataString(pickedUser);
                     }
                 }
@@ -3056,7 +3063,21 @@ public sealed class SecurityAuditOrchestrator
                 return !string.IsNullOrWhiteSpace(fallback) ? Uri.EscapeDataString(fallback) : "1";
             });
 
-        return (resolved, targetedForeignUserId);
+        return (resolved, targetedForeignUserId, targetedVerifiedForeignId);
+    }
+
+    private static bool IsSyntheticFallbackCandidateId(string candidateId)
+    {
+        if (string.IsNullOrWhiteSpace(candidateId))
+        {
+            return true;
+        }
+
+        string trimmed = candidateId.Trim();
+        return trimmed.Equals("11111111-1111-1111-1111-111111111111", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("22222222-2222-2222-2222-222222222222", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("00000000-0000-0000-0000-000000000000", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("00000000-0000-0000-0000-000000000001", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? PickCompatibleCandidateId(

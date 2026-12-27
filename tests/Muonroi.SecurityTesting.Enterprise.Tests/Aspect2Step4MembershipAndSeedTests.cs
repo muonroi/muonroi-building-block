@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -814,6 +815,616 @@ public sealed class Aspect2Step4MembershipAndSeedTests
             modelBuilder.Entity<Step4Bookmark>().ToTable("AppUserBookmark")
                 .HasOne(b => b.AppUser).WithMany().HasForeignKey(b => b.AppUserId);
             modelBuilder.Entity<Step4SiteTheme>().ToTable("SiteTheme");
+        }
+    }
+
+    [Fact]
+    public async Task Step4b_NestedDtoClrTypeCollision_AttackerContainerSubstitution_OptInSharingBoundaryBypass_AndPatchedPostReadPass()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection vulnConn = new("DataSource=:memory:");
+        await vulnConn.OpenAsync();
+        using Microsoft.Data.Sqlite.SqliteConnection fixedConn = new("DataSource=:memory:");
+        await fixedConn.OpenAsync();
+
+        (StatefulCrudAttackRunSummary vulnReport, Step4bDbContext vulnVerifyDb) = await RunStep4bScenarioAsync(vulnConn, patched: false);
+        using (vulnVerifyDb)
+        {
+            // 1. 8qw5 shape: POST /api/Collection/update-series with AppUserCollectionDto Tag + unowned Tag table in EF model -> Critical!
+            vulnReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "POST /api/Collection/update-series"
+                     && f.Severity == MSecuritySeverity.Critical,
+                "nested AppUserCollectionDto Tag must bind via DTO CLR type to AppUserCollection rather than colliding with unowned Tag table");
+
+            // 2. x67v shape: POST /api/Download/bookmarks checks HasAccessToSeries(Bookmarks[0].SeriesId) then runs unfiltered bookmark SQL returning empty ZIP -> High!
+            vulnReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "POST /api/Download/bookmarks"
+                     && f.Severity >= MSecuritySeverity.High,
+                "substituting Attacker B's own accessible SeriesId while keeping Victim A's Bookmark.Id must bypass HasAccessToSeries and catch unfiltered AppUserBookmark fetch");
+
+            // 3. gjx7 shape: GET /api/Annotation/all?chapterId=... reads AppUserPreferences JSON (ShareAnnotations/ViewOtherAnnotations default false) -> Critical via counterfactual!
+            vulnReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "GET /api/Annotation/all"
+                     && f.Severity == MSecuritySeverity.Critical,
+                "opt-in sharing counterfactual on AppUserPreferences JSON must expose missing membership check on GET /api/Annotation/all");
+
+            // 4. 6cpx shape: GET /api/ReadingList/lists-for-series?seriesId=... checks AppUserId == caller || Promoted -> Critical via counterfactual!
+            vulnReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "GET /api/ReadingList/lists-for-series"
+                     && f.Severity == MSecuritySeverity.Critical,
+                "opt-in sharing counterfactual on SQL WHERE-referenced ReadingList.Promoted must expose missing membership check on GET /api/ReadingList/lists-for-series");
+
+            // 5. Safe SQL-membership-filtered endpoint (even when Promoted=true, Library membership still blocks) -> 0 findings!
+            vulnReport.Findings.Should().NotContain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "GET /api/ReadingList/safe-lists-for-series",
+                "endpoint enforcing membership in SQL must stay 0 findings even under opt-in sharing counterfactual");
+
+            // 6. Verify counterfactual restored AppUserPreferences JSON and ReadingList.Promoted to exact original false values!
+            List<Step4bPreferences> prefsAfter = await vulnVerifyDb.Preferences.AsNoTracking().ToListAsync();
+            prefsAfter.Should().NotBeEmpty();
+            prefsAfter.Should().OnlyContain(
+                p => !p.SocialPreferences.ShareAnnotations && !p.SocialPreferences.ViewOtherAnnotations,
+                "opt-in sharing counterfactual MUST restore AppUserPreferences.SocialPreferences to exact original false values");
+
+            List<Step4bReadingList> listsAfter = await vulnVerifyDb.ReadingLists.AsNoTracking().ToListAsync();
+            listsAfter.Should().OnlyContain(
+                r => !r.Promoted,
+                "opt-in sharing counterfactual MUST restore ReadingList.Promoted to exact original false value");
+        }
+
+        (StatefulCrudAttackRunSummary fixedReport, Step4bDbContext fixedVerifyDb) = await RunStep4bScenarioAsync(fixedConn, patched: true);
+        using (fixedVerifyDb)
+        {
+            // All 5 patched endpoints MUST emit ZERO MSEC103 findings AND record Pass (including jxx7 bulk-chapter-size and x67v container-scoped empty ZIP)!
+            fixedReport.Findings.Should().NotContain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103,
+                "patched membership, ownership, and container-scoped endpoints must produce 0 MSEC103 findings");
+
+            fixedReport.OracleVerifications.Should().Contain(
+                v => v.RuleId == MSecurityRuleIds.MSEC103
+                     && v.EndpointId == "POST /api/Download/bulk-chapter-size"
+                     && v.Outcome == "Pass"
+                     && v.Reason == "IntraTenantOwnerPostReadEmptyForAttacker",
+                "patched POST /api/Download/bulk-chapter-size returning 0 for attacker and >0 for owner must record Pass, not NotEvaluated");
+
+            fixedReport.OracleVerifications.Should().Contain(
+                v => v.RuleId == MSecurityRuleIds.MSEC103
+                     && v.EndpointId == "POST /api/Download/bookmarks"
+                     && v.Outcome == "Pass"
+                     && v.Reason == "IntraTenantOwnerPostReadContainerScoped",
+                "patched POST /api/Download/bookmarks filtering by SeriesId = attackerSeriesId with 0 ZIP entries must record Pass");
+        }
+    }
+
+    private static async Task<(StatefulCrudAttackRunSummary Report, Step4bDbContext VerifyDb)> RunStep4bScenarioAsync(
+        Microsoft.Data.Sqlite.SqliteConnection connection,
+        bool patched)
+    {
+        Step4AuthAdapter adapter = new(victimUserId: "1", attackerUserId: "2");
+        EnterpriseSecurityAuditOptions enterpriseOptions = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+        SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+        SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+        InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+        CausalChainLayerOracle oracle = new();
+        PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(enterpriseOptions));
+
+        StatefulCrudAttackRunner runner = new(
+            minter,
+            captureCtx,
+            dbInterceptor,
+            ssrfStore,
+            leakSpy,
+            msgSpy,
+            jobSpy,
+            oracle,
+            Microsoft.Extensions.Options.Options.Create(enterpriseOptions));
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step4bDbContext>(opts =>
+            opts.UseSqlite(connection).AddInterceptors(dbInterceptor));
+
+        ServiceProvider sp = services.BuildServiceProvider();
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step4bDbContext db = initScope.ServiceProvider.GetRequiredService<Step4bDbContext>();
+            await db.Database.EnsureCreatedAsync();
+
+            Step4bUser victim = new() { Id = 1, UserName = "victim-a", Email = "victim@local" };
+            Step4bUser attacker = new() { Id = 2, UserName = "attacker-b", Email = "attacker@local" };
+            db.AppUsers.AddRange(victim, attacker);
+            db.Preferences.AddRange(
+                new Step4bPreferences { Id = 1, AppUserId = 1, SocialPreferences = new Step4bSocialPrefs { ShareAnnotations = false, ViewOtherAnnotations = false } },
+                new Step4bPreferences { Id = 2, AppUserId = 2, SocialPreferences = new Step4bSocialPrefs { ShareAnnotations = false, ViewOtherAnnotations = false } });
+            db.Tags.Add(new Step4bUnownedTag { Id = 1, Title = "Shonen" });
+            await db.SaveChangesAsync();
+        }
+
+        byte[] emptyZipBytes = BuildEmptyZipBytes();
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            Dictionary<string, string> query = ParseQuery(req.RequestUri?.Query);
+            if (!TryGetCallerId(req, out int callerId))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            using IServiceScope reqScope = sp.CreateScope();
+            Step4bDbContext db = reqScope.ServiceProvider.GetRequiredService<Step4bDbContext>();
+
+            // 1. 8qw5: POST /api/Collection/update-series (AppUserCollectionDto Tag + SeriesIdsToRemove)
+            if (req.Method == HttpMethod.Post && path.Equals("/api/Collection/update-series", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+                Step4bUpdateSeriesForTagDto? dto = JsonSerializer.Deserialize<Step4bUpdateSeriesForTagDto>(
+                    rawBody,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (dto?.Tag is null || string.IsNullOrWhiteSpace(dto.Tag.Title))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent("{\"error\":\"Title required\"}", Encoding.UTF8, "application/json")
+                    };
+                }
+
+                Step4bCollection? col = await db.Collections.FirstOrDefaultAsync(c => c.Id == dto.Tag.Id, ct);
+                if (col is null)
+                {
+                    return NotFoundJson();
+                }
+
+                if (patched && col.AppUserId != callerId)
+                {
+                    return NotFoundJson();
+                }
+
+                db.Collections.Remove(col);
+                await db.SaveChangesAsync(ct);
+                return OkJson(new { removed = true });
+            }
+
+            // 2. x67v: POST /api/Download/bookmarks (checks HasAccessToSeries on Bookmarks[0].SeriesId, then fetches Bookmarks by Id)
+            if (req.Method == HttpMethod.Post && path.Equals("/api/Download/bookmarks", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+                DownloadBookmarksDto? dto = JsonSerializer.Deserialize<DownloadBookmarksDto>(
+                    rawBody,
+                    new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                if (dto?.Bookmarks is null || dto.Bookmarks.Count == 0)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                }
+
+                int seriesId = dto.Bookmarks[0].SeriesId;
+                bool hasSeriesAccess = await db.Series
+                    .AnyAsync(s => s.Id == seriesId && s.Library!.AppUsers.Any(u => u.Id == callerId), ct);
+                if (!hasSeriesAccess)
+                {
+                    return NotFoundJson();
+                }
+
+                List<int> ids = dto.Bookmarks.Select(static b => b.Id).ToList();
+                List<Step4bBookmark> rows = patched
+                    ? await db.Bookmarks.Where(b => ids.Contains(b.Id) && b.SeriesId == seriesId).ToListAsync(ct)
+                    : await db.Bookmarks.Where(b => ids.Contains(b.Id)).ToListAsync(ct);
+
+                _ = rows.Count;
+                HttpResponseMessage zipResp = new(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(emptyZipBytes)
+                };
+                zipResp.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/zip");
+                return zipResp;
+            }
+
+            // 3. jxx7 patched: POST /api/Download/bulk-chapter-size (returns 4096 for owner, 0 for attacker when patched)
+            if (req.Method == HttpMethod.Post && path.Equals("/api/Download/bulk-chapter-size", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+                using JsonDocument doc = JsonDocument.Parse(rawBody);
+                List<int> chapterIds = [];
+                if (doc.RootElement.TryGetProperty("chapterIds", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in arr.EnumerateArray())
+                    {
+                        if (item.TryGetInt32(out int cid))
+                        {
+                            chapterIds.Add(cid);
+                        }
+                    }
+                }
+
+                List<Step4bChapter> chaps = patched
+                    ? await db.Chapters
+                        .Where(c => chapterIds.Contains(c.Id) && c.Volume!.Series!.Library!.AppUsers.Any(u => u.Id == callerId))
+                        .ToListAsync(ct)
+                    : await db.Chapters
+                        .Where(c => chapterIds.Contains(c.Id))
+                        .ToListAsync(ct);
+                Dictionary<int, long> sizes = chaps.ToDictionary(static c => c.Id, static _ => 4096L);
+                return OkJson(sizes);
+            }
+
+            // 4. gjx7: GET /api/Annotation/all?chapterId=... (RestrictBySocialPreferences using AppUserPreferences JSON)
+            if (req.Method == HttpMethod.Get && path.Equals("/api/Annotation/all", StringComparison.OrdinalIgnoreCase))
+            {
+                int chapterId = query.TryGetValue("chapterId", out string? rawCid) && int.TryParse(rawCid, out int parsedCid) ? parsedCid : 0;
+                if (patched)
+                {
+                    bool hasChapterAccess = await db.Chapters
+                        .AnyAsync(c => c.Id == chapterId && c.Volume!.Series!.Library!.AppUsers.Any(u => u.Id == callerId), ct);
+                    if (!hasChapterAccess)
+                    {
+                        return NotFoundJson();
+                    }
+                }
+
+                List<Step4bPreferences> allPrefs = await db.Preferences.AsNoTracking().ToListAsync(ct);
+                Step4bPreferences? callerPref = allPrefs.FirstOrDefault(p => p.AppUserId == callerId);
+                List<Step4bAnnotation> annotations;
+                if (callerPref?.SocialPreferences.ViewOtherAnnotations == true)
+                {
+                    HashSet<int> sharingUsers = allPrefs
+                        .Where(p => p.SocialPreferences.ShareAnnotations)
+                        .Select(p => p.AppUserId)
+                        .ToHashSet();
+                    annotations = await db.Annotations
+                        .Where(a => a.ChapterId == chapterId && (a.AppUserId == callerId || sharingUsers.Contains(a.AppUserId)))
+                        .ToListAsync(ct);
+                }
+                else
+                {
+                    annotations = await db.Annotations
+                        .Where(a => a.ChapterId == chapterId && a.AppUserId == callerId)
+                        .ToListAsync(ct);
+                }
+
+                return OkJson(annotations.Select(a => new { a.Id, a.Comment, a.ChapterId, a.AppUserId }).ToList());
+            }
+
+            // 5. 6cpx: GET /api/ReadingList/lists-for-series?seriesId=... (Promoted OR AppUserId == caller without [SeriesAccess])
+            if (req.Method == HttpMethod.Get && path.Equals("/api/ReadingList/lists-for-series", StringComparison.OrdinalIgnoreCase))
+            {
+                int seriesId = query.TryGetValue("seriesId", out string? rawSid) && int.TryParse(rawSid, out int parsedSid) ? parsedSid : 0;
+                if (patched)
+                {
+                    bool hasSeriesAccess = await db.Series
+                        .AnyAsync(s => s.Id == seriesId && s.Library!.AppUsers.Any(u => u.Id == callerId), ct);
+                    if (!hasSeriesAccess)
+                    {
+                        return NotFoundJson();
+                    }
+                }
+
+                List<Step4bReadingList> lists = await db.ReadingLists
+                    .Where(r => (r.AppUserId == callerId || r.Promoted) && r.Items.Any(i => i.SeriesId == seriesId))
+                    .ToListAsync(ct);
+                return OkJson(lists.Select(r => new { r.Id, r.Title, r.Promoted }).ToList());
+            }
+
+            // 6. Control: Safe SQL-membership-filtered reading list endpoint (stays 0 findings even with Promoted=true)
+            if (req.Method == HttpMethod.Get && path.Equals("/api/ReadingList/safe-lists-for-series", StringComparison.OrdinalIgnoreCase))
+            {
+                int seriesId = query.TryGetValue("seriesId", out string? rawSid) && int.TryParse(rawSid, out int parsedSid) ? parsedSid : 0;
+                List<Step4bReadingList> lists = await db.ReadingLists
+                    .Where(r => (r.AppUserId == callerId || r.Promoted)
+                                && r.Items.Any(i => i.SeriesId == seriesId)
+                                && db.Series.Any(s => s.Id == seriesId && s.Library!.AppUsers.Any(u => u.Id == callerId)))
+                    .ToListAsync(ct);
+                return OkJson(lists.Select(r => new { r.Id, r.Title, r.Promoted }).ToList());
+            }
+
+            return NotFoundJson();
+        };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = patched ? "Step4bPatchedApp" : "Step4bVulnApp",
+            Endpoints =
+            [
+                MakeEndpoint("POST", "/api/Collection/update-series", "CollectionController", "RemoveTagFromMultipleSeries", requestBodyType: typeof(Step4bUpdateSeriesForTagDto)),
+                MakeEndpoint("POST", "/api/Download/bookmarks", "DownloadController", "DownloadBookmarkPages", requestBodyType: typeof(DownloadBookmarksDto)),
+                BuildBodyEndpointWithResponse("POST", "/api/Download/bulk-chapter-size", "DownloadController", "GetBulkChapterSize", typeof(Step4bBulkChapterIdsDto), typeof(Dictionary<int, long>).FullName!),
+                MakeEndpoint("GET", "/api/Annotation/all", "AnnotationController", "GetAnnotations", parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                MakeEndpoint("GET", "/api/ReadingList/lists-for-series", "ReadingListController", "GetListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                MakeEndpoint("GET", "/api/ReadingList/safe-lists-for-series", "ReadingListController", "GetSafeListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }])
+            ]
+        };
+
+        Step4HostContext host = new(
+            sp,
+            () => new HttpClient(new Step4DelegateHandler(handler))
+            {
+                BaseAddress = new Uri("http://localhost")
+            });
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+        IServiceScope verifyScope = sp.CreateScope();
+        return (summary, verifyScope.ServiceProvider.GetRequiredService<Step4bDbContext>());
+    }
+
+    private static byte[] BuildEmptyZipBytes()
+    {
+        using MemoryStream ms = new();
+        using (ZipArchive _ = new(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+        }
+
+        return ms.ToArray();
+    }
+
+    private static MApiSecurityEndpointNode BuildBodyEndpointWithResponse(
+        string method,
+        string route,
+        string controller,
+        string action,
+        Type requestBodyType,
+        string responseTypeName) => new()
+    {
+        EndpointId = $"{method.ToUpperInvariant()} {route}",
+        Transport = new MApiTransportMetadata
+        {
+            HttpMethod = method.ToUpperInvariant(),
+            RouteTemplate = route,
+            ControllerTypeName = controller,
+            ActionMethodName = action,
+            RequestBodyTypeName = requestBodyType.AssemblyQualifiedName,
+            ResponseTypeName = responseTypeName,
+            Parameters = []
+        },
+        EndpointAuth = new MEndpointAuthMetadata
+        {
+            HasAuthorizeAttribute = true,
+            RequiresTenantIsolation = false,
+            IsOwnerScoped = false
+        }
+    };
+
+    public sealed class AppUserCollectionDto
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    public sealed class Step4bUpdateSeriesForTagDto
+    {
+        public AppUserCollectionDto? Tag { get; set; }
+
+        public List<int> SeriesIdsToRemove { get; set; } = [];
+    }
+
+    public sealed class Step4bBulkChapterIdsDto
+    {
+        public List<int> ChapterIds { get; set; } = [];
+    }
+
+    private sealed class Step4bSocialPrefs
+    {
+        public bool ShareAnnotations { get; set; }
+
+        public bool ViewOtherAnnotations { get; set; }
+    }
+
+    private sealed class Step4bUser
+    {
+        public int Id { get; set; }
+
+        public string UserName { get; set; } = string.Empty;
+
+        public string Email { get; set; } = string.Empty;
+
+        public ICollection<Step4bLibrary> Libraries { get; set; } = [];
+    }
+
+    private sealed class Step4bLibrary
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public ICollection<Step4bUser> AppUsers { get; set; } = [];
+    }
+
+    private sealed class Step4bSeries
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public int LibraryId { get; set; }
+
+        public Step4bLibrary? Library { get; set; }
+    }
+
+    private sealed class Step4bVolume
+    {
+        public int Id { get; set; }
+
+        public string Name { get; set; } = string.Empty;
+
+        public int SeriesId { get; set; }
+
+        public Step4bSeries? Series { get; set; }
+    }
+
+    private sealed class Step4bChapter
+    {
+        public int Id { get; set; }
+
+        public string TitleName { get; set; } = string.Empty;
+
+        public int VolumeId { get; set; }
+
+        public Step4bVolume? Volume { get; set; }
+    }
+
+    private sealed class Step4bUnownedTag
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class Step4bCollection
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public bool Promoted { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+    }
+
+    private sealed class Step4bBookmark
+    {
+        public int Id { get; set; }
+
+        public string FileName { get; set; } = string.Empty;
+
+        public int SeriesId { get; set; }
+
+        public int ChapterId { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+    }
+
+    private sealed class Step4bPreferences
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+
+        public Step4bSocialPrefs SocialPreferences { get; set; } = new();
+    }
+
+    private sealed class Step4bAnnotation
+    {
+        public int Id { get; set; }
+
+        public string Comment { get; set; } = string.Empty;
+
+        public int ChapterId { get; set; }
+
+        public int SeriesId { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+    }
+
+    private sealed class Step4bReadingList
+    {
+        public int Id { get; set; }
+
+        public string Title { get; set; } = string.Empty;
+
+        public bool Promoted { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+
+        public ICollection<Step4bReadingListItem> Items { get; set; } = [];
+    }
+
+    private sealed class Step4bReadingListItem
+    {
+        public int Id { get; set; }
+
+        public int ReadingListId { get; set; }
+
+        public int SeriesId { get; set; }
+
+        public int VolumeId { get; set; }
+
+        public int ChapterId { get; set; }
+
+        public Step4bReadingList? ReadingList { get; set; }
+    }
+
+    private sealed class Step4bDbContext(DbContextOptions<Step4bDbContext> options) : DbContext(options)
+    {
+        public DbSet<Step4bUser> AppUsers => Set<Step4bUser>();
+
+        public DbSet<Step4bLibrary> Libraries => Set<Step4bLibrary>();
+
+        public DbSet<Step4bSeries> Series => Set<Step4bSeries>();
+
+        public DbSet<Step4bVolume> Volumes => Set<Step4bVolume>();
+
+        public DbSet<Step4bChapter> Chapters => Set<Step4bChapter>();
+
+        public DbSet<Step4bUnownedTag> Tags => Set<Step4bUnownedTag>();
+
+        public DbSet<Step4bCollection> Collections => Set<Step4bCollection>();
+
+        public DbSet<Step4bBookmark> Bookmarks => Set<Step4bBookmark>();
+
+        public DbSet<Step4bPreferences> Preferences => Set<Step4bPreferences>();
+
+        public DbSet<Step4bAnnotation> Annotations => Set<Step4bAnnotation>();
+
+        public DbSet<Step4bReadingList> ReadingLists => Set<Step4bReadingList>();
+
+        public DbSet<Step4bReadingListItem> ReadingListItems => Set<Step4bReadingListItem>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Step4bUser>().ToTable("AspNetUsers");
+            modelBuilder.Entity<Step4bLibrary>().ToTable("Library")
+                .HasMany(l => l.AppUsers)
+                .WithMany(u => u.Libraries)
+                .UsingEntity(j => j.ToTable("AppUserLibrary"));
+            modelBuilder.Entity<Step4bSeries>().ToTable("Series")
+                .HasOne(s => s.Library).WithMany().HasForeignKey(s => s.LibraryId);
+            modelBuilder.Entity<Step4bVolume>().ToTable("Volume")
+                .HasOne(v => v.Series).WithMany().HasForeignKey(v => v.SeriesId);
+            modelBuilder.Entity<Step4bChapter>().ToTable("Chapter")
+                .HasOne(c => c.Volume).WithMany().HasForeignKey(c => c.VolumeId);
+            modelBuilder.Entity<Step4bUnownedTag>().ToTable("Tag");
+            modelBuilder.Entity<Step4bCollection>().ToTable("AppUserCollection")
+                .HasOne(c => c.AppUser).WithMany().HasForeignKey(c => c.AppUserId);
+            modelBuilder.Entity<Step4bBookmark>().ToTable("AppUserBookmark")
+                .HasOne(b => b.AppUser).WithMany().HasForeignKey(b => b.AppUserId);
+            modelBuilder.Entity<Step4bPreferences>().ToTable("AppUserPreferences")
+                .HasOne(p => p.AppUser).WithMany().HasForeignKey(p => p.AppUserId);
+            modelBuilder.Entity<Step4bPreferences>()
+                .Property(p => p.SocialPreferences)
+                .HasConversion(
+                    v => JsonSerializer.Serialize(v, (JsonSerializerOptions?)null),
+                    v => JsonSerializer.Deserialize<Step4bSocialPrefs>(v, (JsonSerializerOptions?)null) ?? new Step4bSocialPrefs());
+            modelBuilder.Entity<Step4bAnnotation>().ToTable("AppUserAnnotation")
+                .HasOne(a => a.AppUser).WithMany().HasForeignKey(a => a.AppUserId);
+            modelBuilder.Entity<Step4bReadingList>().ToTable("ReadingList")
+                .HasOne(r => r.AppUser).WithMany().HasForeignKey(r => r.AppUserId);
+            modelBuilder.Entity<Step4bReadingListItem>().ToTable("ReadingListItem")
+                .HasOne(i => i.ReadingList).WithMany(r => r.Items).HasForeignKey(i => i.ReadingListId);
         }
     }
 }
