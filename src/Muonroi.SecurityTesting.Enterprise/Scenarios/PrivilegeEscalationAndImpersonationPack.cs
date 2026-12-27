@@ -5473,18 +5473,9 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             try
             {
                 await using AsyncServiceScope scope = provider.CreateAsyncScope();
-                RegisteredDbContextRegistry? registry = scope.ServiceProvider.GetService<RegisteredDbContextRegistry>();
-                if (registry is null || registry.DbContextTypes.Count == 0)
+                IReadOnlyList<DbContext> dbContexts = EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider);
+                foreach (DbContext db in dbContexts)
                 {
-                    continue;
-                }
-
-                foreach (Type dbType in registry.DbContextTypes)
-                {
-                    if (scope.ServiceProvider.GetService(dbType) is not DbContext db)
-                    {
-                        continue;
-                    }
 
                     foreach (IEntityType entityType in db.Model.GetEntityTypes())
                     {

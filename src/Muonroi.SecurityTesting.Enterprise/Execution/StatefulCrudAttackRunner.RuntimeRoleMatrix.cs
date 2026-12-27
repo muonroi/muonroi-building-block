@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authorization.Infrastructure;
+using Microsoft.Extensions.Caching.Memory;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
@@ -52,7 +53,11 @@ public sealed partial class StatefulCrudAttackRunner
         bool HitVirtualGrpcDownstream,
         string DiagnosticEvidence,
         PreProbeOwnershipSnapshot? PreProbeSnapshot,
-        string? ResponseContentType = null);
+        string? ResponseContentType = null,
+        IReadOnlyList<string>? ObservedFileWrites = null,
+        bool CacheFlushed = false,
+        bool OwnerReadChangedAfterMutation = false,
+        string? OwnerReadChangedEndpointId = null);
 
     /// <summary>
     /// Returns <see langword="true"/> when Phase 2A/2B should run a direct <c>ExecuteBflaProbeAsync</c> check:
@@ -295,6 +300,18 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
+        // Step 0: Harvest concrete entity IDs / names from AuthorizedOwner GET collection responses
+        // so parameterized matrix cells (e.g. /{id}, /{name}) resolve real targets instead of 404/400,
+        // and owner baselines are available for post-mutation owner-read-changed side-effect detection.
+        Dictionary<string, Dictionary<string, List<string>>> harvestedMatrixParamsByResource =
+            await HarvestOwnerListIdsForRoleMatrixAsync(
+                    client,
+                    hostServices,
+                    graph,
+                    state,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
         // Order: (1) GET / non-destructive mutations, (2) destructive mutations LAST on disposable targets only,
         // (3) unified Read-vs-Read and Write-vs-Write sibling evaluation with cross-rule corroboration.
         int probes = 0;
@@ -304,6 +321,7 @@ public sealed partial class StatefulCrudAttackRunner
                 graph,
                 state.NonDestructiveEndpoints,
                 state.SeededIds,
+                harvestedMatrixParamsByResource,
                 state.AuthAdapter,
                 state.EffectiveProfile,
                 state.Config,
@@ -320,6 +338,7 @@ public sealed partial class StatefulCrudAttackRunner
                 graph,
                 state.DestructiveEndpoints,
                 state.SeededIds,
+                harvestedMatrixParamsByResource,
                 state.AuthAdapter,
                 state.EffectiveProfile,
                 state.Config,
@@ -454,6 +473,7 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityGraph graph,
         IReadOnlyList<MApiSecurityEndpointNode> candidateEndpoints,
         Dictionary<string, string> seededIds,
+        IReadOnlyDictionary<string, Dictionary<string, List<string>>> harvestedMatrixParamsByResource,
         ISecurityAuthAdapter authAdapter,
         SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
@@ -585,23 +605,25 @@ public sealed partial class StatefulCrudAttackRunner
                     continue;
                 }
 
-                string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
-                    ? await ResolveSafeMatrixTargetIdAsync(
-                            client,
-                            hostServices,
-                            graph,
-                            endpoint,
-                            seededIds,
-                            authAdapter,
-                            effectiveProfile,
-                            cfg,
-                            runState,
-                            findings,
-                            isMutating,
-                            destructivePhase,
-                            cancellationToken)
-                        .ConfigureAwait(false)
-                    : null;
+                (string? targetId, Dictionary<string, string>? harvestedRouteOverrides) =
+                    EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
+                        ? await ResolveSafeMatrixTargetIdAsync(
+                                client,
+                                hostServices,
+                                graph,
+                                endpoint,
+                                seededIds,
+                                harvestedMatrixParamsByResource,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                findings,
+                                isMutating,
+                                destructivePhase,
+                                cancellationToken)
+                            .ConfigureAwait(false)
+                        : (null, null);
 
                 if (isMutating && EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
                 {
@@ -669,6 +691,10 @@ public sealed partial class StatefulCrudAttackRunner
                         .ConfigureAwait(false)
                     : null;
 
+                IReadOnlyDictionary<string, string>? mergedParameterOverrides = MergeParameterOverrides(
+                    harvestedRouteOverrides,
+                    concurrencyQueryOverrides);
+
                 PreProbeOwnershipSnapshot? preProbeSnapshot = null;
                 if (isMutating && ownershipResolver.HasDiscoveredUserTables)
                 {
@@ -677,24 +703,61 @@ public sealed partial class StatefulCrudAttackRunner
                         .ConfigureAwait(false);
                 }
 
-                ProbeExecutionOutcome outcome = await SendProbeAsync(
-                        client,
-                        hostServices,
-                        endpoint,
-                        persona,
-                        authAdapter,
-                        effectiveProfile,
-                        cfg,
-                        runState,
-                        targetEntityId: targetId,
-                        tenantRouteOverride: cfg.TenantAId,
-                        parameterOverrides: concurrencyQueryOverrides,
-                        propertyOverrides: null,
-                        cancellationToken: cancellationToken,
-                        allowCacheSuccessfulOwnerBody: false,
-                        bypassPayloadOverride: bypassOwnerPayloadOverride,
-                        skipAutoOwnerBaselineCache: true)
-                    .ConfigureAwait(false);
+                // Side-effect monitors (scoped strictly to mutating matrix probes):
+                // 1) Content-root file writes (FileSystemWatcher), 2) IMemoryCache flush canary.
+                using ContentRootFileWriteMonitor? fileMonitor = isMutating
+                    ? ContentRootFileWriteMonitor.TryStart(hostServices, _logger)
+                    : null;
+                IMemoryCache? memoryCache = isMutating ? hostServices.GetService<IMemoryCache>() : null;
+                string? cacheCanaryKey = null;
+                if (memoryCache is not null)
+                {
+                    cacheCanaryKey = $"__msec_rm_cache_canary_{Guid.NewGuid():N}";
+                    memoryCache.Set(
+                        cacheCanaryKey,
+                        "alive",
+                        new MemoryCacheEntryOptions
+                        {
+                            Priority = CacheItemPriority.Normal,
+                            AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(1)
+                        });
+                }
+
+                ProbeExecutionOutcome outcome;
+                bool cacheFlushed = false;
+                try
+                {
+                    outcome = await SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            persona,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: targetId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: mergedParameterOverrides,
+                            propertyOverrides: null,
+                            cancellationToken: cancellationToken,
+                            allowCacheSuccessfulOwnerBody: false,
+                            bypassPayloadOverride: bypassOwnerPayloadOverride,
+                            skipAutoOwnerBaselineCache: true)
+                        .ConfigureAwait(false);
+
+                    if (memoryCache is not null && cacheCanaryKey is not null)
+                    {
+                        cacheFlushed = !memoryCache.TryGetValue(cacheCanaryKey, out _);
+                    }
+                }
+                finally
+                {
+                    if (memoryCache is not null && cacheCanaryKey is not null)
+                    {
+                        memoryCache.Remove(cacheCanaryKey);
+                    }
+                }
 
                 if (outcome.WasSkipped)
                 {
@@ -723,6 +786,44 @@ public sealed partial class StatefulCrudAttackRunner
                         }
                     }
 
+                    IReadOnlyList<string>? observedFileWrites = null;
+                    bool ownerReadChanged = false;
+                    string? ownerReadChangedEndpointId = null;
+
+                    if (isMutating
+                        && verdict.Accepted2xx
+                        && outcome.Scope.ExecutedWriteSqlCommands.Count == 0)
+                    {
+                        if (fileMonitor is not null)
+                        {
+                            // Brief drain so OS ReadDirectoryChangesW callbacks settle before reading.
+                            await Task.Delay(20, cancellationToken).ConfigureAwait(false);
+                            observedFileWrites = fileMonitor.StopAndCollectRelativePaths();
+                        }
+
+                        bool alreadyHasSideEffect = (observedFileWrites is { Count: > 0 })
+                            || cacheFlushed
+                            || outcome.Scope.PublishedMessages.Count > 0
+                            || outcome.Scope.ScheduledJobs.Count > 0;
+
+                        if (!alreadyHasSideEffect)
+                        {
+                            (ownerReadChanged, ownerReadChangedEndpointId) = await CheckOwnerReadChangedAfterMutationAsync(
+                                    client,
+                                    hostServices,
+                                    graph,
+                                    endpoint,
+                                    targetId,
+                                    harvestedRouteOverrides,
+                                    authAdapter,
+                                    effectiveProfile,
+                                    cfg,
+                                    runState,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                    }
+
                     runState.CachedRoleMatrixCells[(endpoint.EndpointId, persona)] = new CachedRoleMatrixCell(
                         Endpoint: endpoint,
                         Persona: persona,
@@ -739,7 +840,11 @@ public sealed partial class StatefulCrudAttackRunner
                         HitVirtualGrpcDownstream: outcome.HitVirtualGrpcDownstream,
                         DiagnosticEvidence: verdict.DiagnosticEvidence,
                         PreProbeSnapshot: preProbeSnapshot,
-                        ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType);
+                        ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType,
+                        ObservedFileWrites: observedFileWrites,
+                        CacheFlushed: cacheFlushed,
+                        OwnerReadChangedAfterMutation: ownerReadChanged,
+                        OwnerReadChangedEndpointId: ownerReadChangedEndpointId);
                 }
 
                 // Restore owner session after EVERY mutating matrix cell so one write cell cannot degrade later cells.
@@ -762,12 +867,13 @@ public sealed partial class StatefulCrudAttackRunner
         return executed;
     }
 
-    private async Task<string?> ResolveSafeMatrixTargetIdAsync(
+    private async Task<(string? TargetId, Dictionary<string, string>? HarvestedRouteOverrides)> ResolveSafeMatrixTargetIdAsync(
         HttpClient client,
         IServiceProvider hostServices,
         MApiSecurityGraph graph,
         MApiSecurityEndpointNode endpoint,
         Dictionary<string, string> seededIds,
+        IReadOnlyDictionary<string, Dictionary<string, List<string>>> harvestedMatrixParamsByResource,
         ISecurityAuthAdapter authAdapter,
         SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
@@ -785,6 +891,27 @@ public sealed partial class StatefulCrudAttackRunner
                 cfg,
                 cancellationToken)
             .ConfigureAwait(false);
+
+        Dictionary<string, string>? harvestedOverrides = null;
+        string resourceKey = ResolveCanonicalRouteResourceGroupKey(endpoint);
+        if (harvestedMatrixParamsByResource.TryGetValue(resourceKey, out Dictionary<string, List<string>>? harvestedByProp)
+            && harvestedByProp.Count > 0)
+        {
+            List<string> routeParams = ExtractEntityRouteParameterNames(endpoint.Transport.RouteTemplate);
+            foreach (string paramName in routeParams)
+            {
+                string? harvestedVal = TrySelectHarvestedParamValue(harvestedByProp, paramName, cfg, runState);
+                if (!string.IsNullOrWhiteSpace(harvestedVal))
+                {
+                    harvestedOverrides ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    harvestedOverrides[paramName] = harvestedVal;
+                    if (string.IsNullOrWhiteSpace(targetId) || SyntheticPlaceholderEntityIds.Contains(targetId))
+                    {
+                        targetId = harvestedVal;
+                    }
+                }
+            }
+        }
 
         if (isMutating && !string.IsNullOrWhiteSpace(targetId) && IsProtectedPersonaIdentifier(targetId, cfg, runState))
         {
@@ -820,7 +947,7 @@ public sealed partial class StatefulCrudAttackRunner
                 .ConfigureAwait(false);
         }
 
-        return targetId;
+        return (targetId, harvestedOverrides);
     }
 
     private static bool IsProtectedPersonaIdentifier(
@@ -1376,9 +1503,34 @@ public sealed partial class StatefulCrudAttackRunner
                                 continue;
                             }
 
-                            // 2xx with NO observable DB write is strictly capped at Medium (never High/Critical without write proof).
-                            severity = MSecuritySeverity.Medium;
-                            writeProofSegment = "LocalDbWrites=0; PeerSqlWrites=0; WriteClassification=NoObservableDbWrite";
+                            // Non-DB observable side effects (file written under content root, cache flush/event,
+                            // or verified deterministic change on the owner's next read) raise severity to High.
+                            if (cell.ObservedFileWrites is { Count: > 0 })
+                            {
+                                severity = MSecuritySeverity.High;
+                                string files = string.Join(",", cell.ObservedFileWrites.Take(5));
+                                writeProofSegment = $"LocalDbWrites=0; PeerSqlWrites=0; ObservedFileWrites=[{files}]; WriteClassification=FileSystemWrite";
+                            }
+                            else if (cell.CacheFlushed
+                                || cell.Scope.PublishedMessages.Count > 0
+                                || cell.Scope.ScheduledJobs.Count > 0)
+                            {
+                                severity = MSecuritySeverity.High;
+                                writeProofSegment =
+                                    $"LocalDbWrites=0; PeerSqlWrites=0; CacheFlushed={cell.CacheFlushed}; PublishedMessages={cell.Scope.PublishedMessages.Count}; ScheduledJobs={cell.Scope.ScheduledJobs.Count}; WriteClassification=CacheOrEventSideEffect";
+                            }
+                            else if (cell.OwnerReadChangedAfterMutation)
+                            {
+                                severity = MSecuritySeverity.High;
+                                writeProofSegment =
+                                    $"LocalDbWrites=0; PeerSqlWrites=0; OwnerReadChangedAfterMutation=True; CompanionReadEndpoint={cell.OwnerReadChangedEndpointId ?? "unknown"}; WriteClassification=OwnerReadStateChanged";
+                            }
+                            else
+                            {
+                                // 2xx with NO observable DB write and NO observable side effect stays capped at Medium.
+                                severity = MSecuritySeverity.Medium;
+                                writeProofSegment = "LocalDbWrites=0; PeerSqlWrites=0; WriteClassification=NoObservableDbWrite";
+                            }
                         }
 
                         // Cross-rule duplicate suppression: if a stronger/equal rule (e.g. MSEC103 BOLA or MSEC202)
@@ -1516,7 +1668,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         // Step 2: For any route: group still < 3 evaluated cells whose controllers live in a dedicated feature
         // sub-namespace (e.g. *.Controllers.Template.* or *.Features.Indexer.*), merge by that feature sub-namespace.
-        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> finalRaw = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> mergedByNs = new(StringComparer.OrdinalIgnoreCase);
         foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in mergedByRoute)
         {
             if (key.StartsWith("route:", StringComparison.OrdinalIgnoreCase) && items.Count < 3)
@@ -1526,10 +1678,10 @@ public sealed partial class StatefulCrudAttackRunner
                     string targetKey = TryExtractFeatureSubNamespace(item.Cell.Endpoint.Transport.ControllerTypeName, out string featureNs)
                         ? $"ns:{featureNs}"
                         : key;
-                    if (!finalRaw.TryGetValue(targetKey, out List<(CachedRoleMatrixCell, bool)>? targetList))
+                    if (!mergedByNs.TryGetValue(targetKey, out List<(CachedRoleMatrixCell, bool)>? targetList))
                     {
                         targetList = [];
-                        finalRaw[targetKey] = targetList;
+                        mergedByNs[targetKey] = targetList;
                     }
 
                     targetList.Add(item);
@@ -1537,20 +1689,64 @@ public sealed partial class StatefulCrudAttackRunner
             }
             else
             {
-                if (!finalRaw.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
+                if (!mergedByNs.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
                 {
                     existing = [];
-                    finalRaw[key] = existing;
+                    mergedByNs[key] = existing;
                 }
 
                 existing.AddRange(items);
             }
         }
 
+        // Step 3: Whole-API base fallback ONLY for tiny standalone resource groups (< 3 evaluated cells)
+        // when the shared API base (e.g. api-base:umbraco/management/api) has an overwhelming refusal consensus
+        // (>= 5 refusing AND >= 4/5 = 80% refusing across the whole API base). Resources with >= 3 cells
+        // (such as editor-accessible /document or /media) NEVER merge into the coarse whole-API group.
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> byApiBase = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in classifiedCells)
+        {
+            string? apiBase = ResolveCanonicalApiBaseGroupKey(item.Cell.Endpoint);
+            if (string.IsNullOrWhiteSpace(apiBase))
+            {
+                continue;
+            }
+
+            if (!byApiBase.TryGetValue(apiBase, out List<(CachedRoleMatrixCell, bool)>? list))
+            {
+                list = [];
+                byApiBase[apiBase] = list;
+            }
+
+            list.Add(item);
+        }
+
         Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)> result =
             new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in finalRaw)
+        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in mergedByNs)
         {
+            if (items.Count < 3)
+            {
+                string? apiBase = ResolveCanonicalApiBaseGroupKey(items[0].Cell.Endpoint);
+                if (!string.IsNullOrWhiteSpace(apiBase)
+                    && byApiBase.TryGetValue(apiBase, out List<(CachedRoleMatrixCell Cell, bool IsRefusal)>? baseItems))
+                {
+                    int baseRefusing = baseItems.Count(static i => i.IsRefusal);
+                    if (baseRefusing >= 5 && baseRefusing * 5 >= baseItems.Count * 4)
+                    {
+                        List<CachedRoleMatrixCell> apiRefusing = [.. baseItems.Where(static i => i.IsRefusal).Select(static i => i.Cell)];
+                        List<CachedRoleMatrixCell> localAccepting = [.. items.Where(static i => !i.IsRefusal).Select(static i => i.Cell)];
+                        if (localAccepting.Count > 0)
+                        {
+                            // Represent this tiny resource under its own key backed by the whole-API refusing peers,
+                            // without pulling unrelated >= 3-cell resources into the coarse group.
+                            result[$"{apiBase}|{key}"] = (apiRefusing, localAccepting);
+                            continue;
+                        }
+                    }
+                }
+            }
+
             List<CachedRoleMatrixCell> refusing = [];
             List<CachedRoleMatrixCell> accepting = [];
             foreach ((CachedRoleMatrixCell cell, bool isRefusal) in items)
@@ -1822,7 +2018,8 @@ public sealed partial class StatefulCrudAttackRunner
         List<string> staticSegments = [];
         foreach (string rawSeg in template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
-            if (rawSeg.StartsWith('{') && rawSeg.EndsWith('}'))
+            // Skip any parameterized or versioned segment (e.g. {id}, v{version:apiVersion}, v1, v2.0).
+            if (rawSeg.Contains('{', StringComparison.Ordinal) || rawSeg.Contains('}', StringComparison.Ordinal))
             {
                 continue;
             }
@@ -1856,6 +2053,723 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return $"route:{staticSegments[0]}";
+    }
+
+    internal static string? ResolveCanonicalApiBaseGroupKey(MApiSecurityEndpointNode endpoint)
+    {
+        string template = endpoint.Transport.RouteTemplate ?? string.Empty;
+        List<string> staticSegments = [];
+        foreach (string rawSeg in template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawSeg.Contains('{', StringComparison.Ordinal) || rawSeg.Contains('}', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (RouteVersionSegmentRegex.IsMatch(rawSeg))
+            {
+                continue;
+            }
+
+            staticSegments.Add(rawSeg.ToLowerInvariant());
+        }
+
+        int lastApiIdx = -1;
+        for (int i = 0; i < staticSegments.Count; i++)
+        {
+            if (string.Equals(staticSegments[i], "api", StringComparison.OrdinalIgnoreCase))
+            {
+                lastApiIdx = i;
+            }
+        }
+
+        return lastApiIdx >= 0
+            ? $"api-base:{string.Join("/", staticSegments.Take(lastApiIdx + 1))}"
+            : null;
+    }
+
+    /// <summary>
+    /// Harvests real entity identifiers and names (e.g. <c>id</c>, <c>key</c>, <c>name</c>, <c>alias</c>)
+    /// from <see cref="SecurityPersonaKind.AuthorizedOwner"/> collection <c>GET</c> responses so parameterized
+    /// Runtime Role Matrix cells resolve real targets instead of returning 404/400.
+    /// </summary>
+    private async Task<Dictionary<string, Dictionary<string, List<string>>>> HarvestOwnerListIdsForRoleMatrixAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        DeferredRoleMatrixState state,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, Dictionary<string, List<string>>> harvested = new(StringComparer.OrdinalIgnoreCase);
+
+        HashSet<string> parameterizedResources = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        {
+            if (!EndpointPayloadSynthesizer.IsPublicEndpoint(ep)
+                && EndpointPayloadSynthesizer.HasEntityRouteParameter(ep))
+            {
+                parameterizedResources.Add(ResolveCanonicalRouteResourceGroupKey(ep));
+            }
+        }
+
+        if (parameterizedResources.Count == 0)
+        {
+            return harvested;
+        }
+
+        // 1. Harvest immediately from ALREADY-CACHED 2xx OwnerBaselineCaptures (zero extra HTTP calls).
+        foreach (OwnerBaselineCapture capture in state.RunState.OwnerBaselines.Values)
+        {
+            if ((int)capture.StatusCode is not (>= 200 and < 300)
+                || string.IsNullOrWhiteSpace(capture.ResponseBody)
+                || string.IsNullOrWhiteSpace(capture.EndpointId))
+            {
+                continue;
+            }
+
+            MApiSecurityEndpointNode? ep = graph.Endpoints.FirstOrDefault(e =>
+                string.Equals(e.EndpointId, capture.EndpointId, StringComparison.OrdinalIgnoreCase));
+            if (ep is null || !IsReadOnlyHttpMethod(ep.Transport.HttpMethod))
+            {
+                continue;
+            }
+
+            string resKey = ResolveCanonicalRouteResourceGroupKey(ep);
+            if (!parameterizedResources.Contains(resKey))
+            {
+                continue;
+            }
+
+            ExtractHarvestedListParamsFromJson(capture.ResponseBody, resKey, harvested, state.Config, state.RunState, _logger);
+        }
+
+        // 2. For parameterized resources that still have uncached non-parameterized GET list endpoints,
+        // issue a bounded number (max 60) of read-only AuthorizedOwner GET requests.
+        int fetchedCount = 0;
+        const int maxListFetches = 60;
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (fetchedCount >= maxListFetches)
+            {
+                break;
+            }
+
+            if (!IsReadOnlyHttpMethod(ep.Transport.HttpMethod)
+                || EndpointPayloadSynthesizer.IsPublicEndpoint(ep)
+                || EndpointPayloadSynthesizer.HasEntityRouteParameter(ep)
+                || SecurityEndpointTimeoutGuard.IsTimedOut(state.RunState.HostContext, ep.EndpointId))
+            {
+                continue;
+            }
+
+            string resKey = ResolveCanonicalRouteResourceGroupKey(ep);
+            if (!parameterizedResources.Contains(resKey))
+            {
+                continue;
+            }
+
+            if (TryHasConfirmed2xxOwnerBaseline(ep.EndpointId, state.RunState))
+            {
+                continue;
+            }
+
+            fetchedCount++;
+            OwnerBaselineCapture? baseline = await EnsureOwnerBaselineAsync(
+                    client,
+                    hostServices,
+                    ep,
+                    targetEntityId: null,
+                    state.AuthAdapter,
+                    state.EffectiveProfile,
+                    state.Config,
+                    state.RunState,
+                    allowDestructiveDelete: false,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (baseline is not null
+                && (int)baseline.StatusCode is >= 200 and < 300
+                && !string.IsNullOrWhiteSpace(baseline.ResponseBody))
+            {
+                ExtractHarvestedListParamsFromJson(baseline.ResponseBody, resKey, harvested, state.Config, state.RunState, _logger);
+            }
+        }
+
+        return harvested;
+    }
+
+    private static void ExtractHarvestedListParamsFromJson(
+        string json,
+        string resourceKey,
+        Dictionary<string, Dictionary<string, List<string>>> harvested,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        IMLog? logger)
+    {
+        string trimmed = json.Trim();
+        if (!trimmed.StartsWith('[') && !trimmed.StartsWith('{'))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement root = doc.RootElement;
+            JsonElement itemsArray = default;
+            bool foundArray = false;
+
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                itemsArray = root;
+                foundArray = true;
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string wrapper in EnvelopeCollectionKeys)
+                {
+                    if (root.TryGetProperty(wrapper, out JsonElement candidate) && candidate.ValueKind == JsonValueKind.Array)
+                    {
+                        itemsArray = candidate;
+                        foundArray = true;
+                        break;
+                    }
+                }
+
+                if (!foundArray && root.TryGetProperty("data", out JsonElement dataObj) && dataObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (string wrapper in EnvelopeCollectionKeys)
+                    {
+                        if (dataObj.TryGetProperty(wrapper, out JsonElement nested) && nested.ValueKind == JsonValueKind.Array)
+                        {
+                            itemsArray = nested;
+                            foundArray = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!foundArray)
+            {
+                return;
+            }
+
+            if (!harvested.TryGetValue(resourceKey, out Dictionary<string, List<string>>? byProp))
+            {
+                byProp = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                harvested[resourceKey] = byProp;
+            }
+
+            int itemCount = 0;
+            foreach (JsonElement item in itemsArray.EnumerateArray())
+            {
+                if (itemCount >= 5)
+                {
+                    break;
+                }
+
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                itemCount++;
+                foreach (JsonProperty prop in item.EnumerateObject())
+                {
+                    string? scalar = prop.Value.ValueKind switch
+                    {
+                        JsonValueKind.String => prop.Value.GetString()?.Trim(),
+                        JsonValueKind.Number => prop.Value.GetRawText().Trim(),
+                        _ => null
+                    };
+
+                    if (string.IsNullOrWhiteSpace(scalar)
+                        || scalar.Length > 128
+                        || IsProtectedPersonaIdentifier(scalar, cfg, runState))
+                    {
+                        continue;
+                    }
+
+                    if (!byProp.TryGetValue(prop.Name, out List<string>? values))
+                    {
+                        values = [];
+                        byProp[prop.Name] = values;
+                    }
+
+                    if (values.Count < 5 && !values.Contains(scalar, StringComparer.OrdinalIgnoreCase))
+                    {
+                        values.Add(scalar);
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Could not parse owner list JSON for '{ResourceKey}': {Message}",
+                resourceKey,
+                ex.Message);
+        }
+    }
+
+    private static List<string> ExtractEntityRouteParameterNames(string? routeTemplate)
+    {
+        List<string> result = [];
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return result;
+        }
+
+        foreach (string rawSeg in routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!rawSeg.StartsWith('{') || !rawSeg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string inner = rawSeg[1..^1];
+            int colon = inner.IndexOf(':');
+            string paramName = (colon >= 0 ? inner[..colon] : inner).TrimEnd('?');
+            if (string.IsNullOrWhiteSpace(paramName)
+                || string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            result.Add(paramName);
+        }
+
+        return result;
+    }
+
+    private static string? TrySelectHarvestedParamValue(
+        IReadOnlyDictionary<string, List<string>> harvestedByProp,
+        string paramName,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState)
+    {
+        // 1. Exact property name match (e.g. {name} -> "name", {id} -> "id", {alias} -> "alias", {key} -> "key").
+        if (harvestedByProp.TryGetValue(paramName, out List<string>? exactList))
+        {
+            string? safe = exactList.FirstOrDefault(v => !IsProtectedPersonaIdentifier(v, cfg, runState));
+            if (!string.IsNullOrWhiteSpace(safe))
+            {
+                return safe;
+            }
+        }
+
+        // 2. For *Id / id / key / unique route params, fall back across standard identifier property names.
+        if (string.Equals(paramName, "id", StringComparison.OrdinalIgnoreCase)
+            || paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(paramName, "key", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(paramName, "unique", StringComparison.OrdinalIgnoreCase))
+        {
+            string[] idCandidates = ["id", "key", "unique", "guid"];
+            foreach (string candidate in idCandidates)
+            {
+                if (harvestedByProp.TryGetValue(candidate, out List<string>? list))
+                {
+                    string? safe = list.FirstOrDefault(v => !IsProtectedPersonaIdentifier(v, cfg, runState));
+                    if (!string.IsNullOrWhiteSpace(safe))
+                    {
+                        return safe;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyDictionary<string, string>? MergeParameterOverrides(
+        Dictionary<string, string>? primary,
+        IReadOnlyDictionary<string, string>? secondary)
+    {
+        if (primary is null || primary.Count == 0)
+        {
+            return secondary;
+        }
+
+        if (secondary is null || secondary.Count == 0)
+        {
+            return primary;
+        }
+
+        Dictionary<string, string> merged = new(primary, StringComparer.OrdinalIgnoreCase);
+        foreach ((string k, string v) in secondary)
+        {
+            merged[k] = v;
+        }
+
+        return merged;
+    }
+
+    private async Task<(bool Changed, string? CompanionEndpointId)> CheckOwnerReadChangedAfterMutationAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        MApiSecurityEndpointNode mutatingEndpoint,
+        string? targetId,
+        Dictionary<string, string>? harvestedRouteOverrides,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        string mutatingRoute = mutatingEndpoint.Transport.RouteTemplate ?? string.Empty;
+        string mutatingResKey = ResolveCanonicalRouteResourceGroupKey(mutatingEndpoint);
+
+        // Prefer exact same route GET first, then same resource-prefix non-parameterized GET.
+        List<(MApiSecurityEndpointNode ReadEp, OwnerBaselineCapture Baseline)> candidates = [];
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        {
+            if (!IsReadOnlyHttpMethod(ep.Transport.HttpMethod)
+                || EndpointPayloadSynthesizer.IsPublicEndpoint(ep))
+            {
+                continue;
+            }
+
+            bool exactRoute = string.Equals(ep.Transport.RouteTemplate, mutatingRoute, StringComparison.OrdinalIgnoreCase);
+            bool sameResourceList = !exactRoute
+                && !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep)
+                && string.Equals(ResolveCanonicalRouteResourceGroupKey(ep), mutatingResKey, StringComparison.OrdinalIgnoreCase);
+            if (!exactRoute && !sameResourceList)
+            {
+                continue;
+            }
+
+            OwnerBaselineCapture? baseline = TryFind2xxOwnerBaselineForEndpoint(ep.EndpointId, runState);
+            if (baseline is null || string.IsNullOrWhiteSpace(baseline.ResponseBody))
+            {
+                continue;
+            }
+
+            if (exactRoute)
+            {
+                candidates.Insert(0, (ep, baseline));
+            }
+            else
+            {
+                candidates.Add((ep, baseline));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return (false, null);
+        }
+
+        (MApiSecurityEndpointNode readEp, OwnerBaselineCapture beforeBaseline) = candidates[0];
+        string? beforeNormalized = NormalizeResponseForSideEffectDiff(beforeBaseline.ResponseBody, _logger);
+        if (string.IsNullOrWhiteSpace(beforeNormalized))
+        {
+            return (false, null);
+        }
+
+        string? readTargetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(readEp) ? targetId : null;
+        IReadOnlyDictionary<string, string>? readOverrides = EndpointPayloadSynthesizer.HasEntityRouteParameter(readEp)
+            ? harvestedRouteOverrides
+            : null;
+
+        ProbeExecutionOutcome after1 = await SendProbeAsync(
+                client,
+                hostServices,
+                readEp,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: readTargetId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: readOverrides,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false,
+                skipAutoOwnerBaselineCache: true)
+            .ConfigureAwait(false);
+
+        if (after1.WasSkipped || after1.Response is null)
+        {
+            return (false, null);
+        }
+
+        string? after1Normalized;
+        using (after1.Response)
+        {
+            if ((int)after1.Response.StatusCode is not (>= 200 and < 300))
+            {
+                return (false, null);
+            }
+
+            after1Normalized = NormalizeResponseForSideEffectDiff(after1.ResponseBody, _logger);
+        }
+
+        if (string.IsNullOrWhiteSpace(after1Normalized)
+            || string.Equals(beforeNormalized, after1Normalized, StringComparison.Ordinal))
+        {
+            return (false, null);
+        }
+
+        // Stability check: a second immediate read must match after1 (eliminates non-deterministic clock/nonce noise).
+        ProbeExecutionOutcome after2 = await SendProbeAsync(
+                client,
+                hostServices,
+                readEp,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: readTargetId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: readOverrides,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false,
+                skipAutoOwnerBaselineCache: true)
+            .ConfigureAwait(false);
+
+        if (after2.WasSkipped || after2.Response is null)
+        {
+            return (false, null);
+        }
+
+        using (after2.Response)
+        {
+            if ((int)after2.Response.StatusCode is not (>= 200 and < 300))
+            {
+                return (false, null);
+            }
+
+            string? after2Normalized = NormalizeResponseForSideEffectDiff(after2.ResponseBody, _logger);
+            if (string.Equals(after1Normalized, after2Normalized, StringComparison.Ordinal))
+            {
+                return (true, readEp.EndpointId);
+            }
+        }
+
+        return (false, null);
+    }
+
+    private static OwnerBaselineCapture? TryFind2xxOwnerBaselineForEndpoint(string endpointId, RunTrackingState runState)
+    {
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.Equals(capture.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)
+                && (int)capture.StatusCode is >= 200 and < 300
+                && string.IsNullOrWhiteSpace(capture.StructuredErrorEnvelopeSummary))
+            {
+                return capture;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? NormalizeResponseForSideEffectDiff(string? body, IMLog? logger)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return null;
+        }
+
+        string trimmed = body.Trim();
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            return trimmed;
+        }
+
+        try
+        {
+            JsonNode? node = JsonNode.Parse(trimmed);
+            if (node is null)
+            {
+                return null;
+            }
+
+            StripVolatileJsonNodes(node, depth: 0);
+            return node.ToJsonString();
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Could not normalize JSON body for owner read diff: {Message}",
+                ex.Message);
+            return trimmed;
+        }
+    }
+
+    private static void StripVolatileJsonNodes(JsonNode? node, int depth)
+    {
+        if (node is null || depth > 8)
+        {
+            return;
+        }
+
+        if (node is JsonObject obj)
+        {
+            List<string> toRemove = [];
+            foreach (KeyValuePair<string, JsonNode?> prop in obj)
+            {
+                if (VolatileResponseKeys.Contains(prop.Key))
+                {
+                    toRemove.Add(prop.Key);
+                }
+                else
+                {
+                    StripVolatileJsonNodes(prop.Value, depth + 1);
+                }
+            }
+
+            foreach (string key in toRemove)
+            {
+                obj.Remove(key);
+            }
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                StripVolatileJsonNodes(item, depth + 1);
+            }
+        }
+    }
+
+    private sealed class ContentRootFileWriteMonitor : IDisposable
+    {
+        private readonly FileSystemWatcher _watcher;
+        private readonly string _rootPath;
+        private readonly IMLog? _logger;
+        private readonly ConcurrentDictionary<string, byte> _touchedPaths = new(StringComparer.OrdinalIgnoreCase);
+
+        private ContentRootFileWriteMonitor(string rootPath, IMLog? logger)
+        {
+            _rootPath = rootPath;
+            _logger = logger;
+            _watcher = new FileSystemWatcher(rootPath)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName
+                    | NotifyFilters.LastWrite
+                    | NotifyFilters.Size
+                    | NotifyFilters.CreationTime
+            };
+            _watcher.Created += OnFileEvent;
+            _watcher.Changed += OnFileEvent;
+            _watcher.Deleted += OnFileEvent;
+            _watcher.Renamed += OnRenamedEvent;
+            _watcher.EnableRaisingEvents = true;
+        }
+
+        public static ContentRootFileWriteMonitor? TryStart(IServiceProvider hostServices, IMLog? logger)
+        {
+            string? contentRoot = hostServices.GetService<IHostEnvironment>()?.ContentRootPath;
+            if (string.IsNullOrWhiteSpace(contentRoot) || !Directory.Exists(contentRoot))
+            {
+                return null;
+            }
+
+            try
+            {
+                return new ContentRootFileWriteMonitor(contentRoot, logger);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogDebug(
+                    "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Could not start ContentRoot FileSystemWatcher for '{Root}': {Message}",
+                    contentRoot,
+                    ex.Message);
+                return null;
+            }
+        }
+
+        public IReadOnlyList<string> StopAndCollectRelativePaths()
+        {
+            _watcher.EnableRaisingEvents = false;
+            return [.. _touchedPaths.Keys.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)];
+        }
+
+        public void Dispose()
+        {
+            _watcher.EnableRaisingEvents = false;
+            _watcher.Created -= OnFileEvent;
+            _watcher.Changed -= OnFileEvent;
+            _watcher.Deleted -= OnFileEvent;
+            _watcher.Renamed -= OnRenamedEvent;
+            _watcher.Dispose();
+        }
+
+        private void OnFileEvent(object sender, FileSystemEventArgs e)
+            => RecordIfSubstantiveFile(e.FullPath);
+
+        private void OnRenamedEvent(object sender, RenamedEventArgs e)
+        {
+            RecordIfSubstantiveFile(e.FullPath);
+            RecordIfSubstantiveFile(e.OldFullPath);
+        }
+
+        private void RecordIfSubstantiveFile(string fullPath)
+        {
+            if (string.IsNullOrWhiteSpace(fullPath))
+            {
+                return;
+            }
+
+            string rel;
+            try
+            {
+                rel = Path.GetRelativePath(_rootPath, fullPath).Replace('\\', '/');
+            }
+            catch (ArgumentException ex)
+            {
+                _logger?.LogDebug(
+                    "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Ignored unresolvable path '{Path}' in FileSystemWatcher: {Message}",
+                    fullPath,
+                    ex.Message);
+                return;
+            }
+
+            if (IsIgnoredInfrastructureFilePath(rel))
+            {
+                return;
+            }
+
+            _touchedPaths.TryAdd(rel, 0);
+        }
+
+        private static bool IsIgnoredInfrastructureFilePath(string relPath)
+        {
+            string lower = relPath.ToLowerInvariant();
+            if (lower.StartsWith("bin/", StringComparison.Ordinal)
+                || lower.StartsWith("obj/", StringComparison.Ordinal)
+                || lower.StartsWith(".git/", StringComparison.Ordinal)
+                || lower.StartsWith("logs/", StringComparison.Ordinal)
+                || lower.Contains("/bin/", StringComparison.Ordinal)
+                || lower.Contains("/obj/", StringComparison.Ordinal)
+                || lower.Contains("/.git/", StringComparison.Ordinal)
+                || lower.Contains("/logs/", StringComparison.Ordinal)
+                || lower.Contains("/node_modules/", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return lower.EndsWith(".db", StringComparison.Ordinal)
+                || lower.EndsWith(".db-wal", StringComparison.Ordinal)
+                || lower.EndsWith(".db-shm", StringComparison.Ordinal)
+                || lower.EndsWith(".db-journal", StringComparison.Ordinal)
+                || lower.EndsWith(".sqlite", StringComparison.Ordinal)
+                || lower.EndsWith(".sqlite-wal", StringComparison.Ordinal)
+                || lower.EndsWith(".sqlite-shm", StringComparison.Ordinal)
+                || lower.EndsWith(".log", StringComparison.Ordinal)
+                || lower.EndsWith(".tmp", StringComparison.Ordinal);
+        }
     }
 
     private static string FormatRefusingSiblingsList(IReadOnlyList<CachedRoleMatrixCell> refusingCells)

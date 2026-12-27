@@ -2241,6 +2241,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             try
             {
                 using IServiceScope scope = scopeFactory.CreateScope();
+                using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
                 if (scope.ServiceProvider.GetService(dbContextType) is not DbContext db)
                 {
                     continue;

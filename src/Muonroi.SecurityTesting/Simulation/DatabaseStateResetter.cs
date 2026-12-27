@@ -307,7 +307,22 @@ internal sealed class DatabaseStateResetter(
         List<(string? Schema, string TableName)> tables = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+        IReadOnlyList<IEntityType> entityTypes;
+        try
+        {
+            entityTypes = [.. dbContext.Model.GetEntityTypes()];
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "[DatabaseStateResetter] DbContextUnavailable: {DbContextType}: {Message}",
+                dbContext.GetType().Name,
+                ex.Message);
+            return 0;
+        }
+
+        foreach (IEntityType entityType in entityTypes)
         {
             if (entityType.IsOwned() || !string.IsNullOrWhiteSpace(entityType.GetViewName()))
             {

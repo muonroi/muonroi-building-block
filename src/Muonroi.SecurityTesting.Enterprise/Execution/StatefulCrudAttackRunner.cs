@@ -1192,11 +1192,37 @@ public sealed partial class StatefulCrudAttackRunner
             foreach (ISecurityDataSeeder seeder in seeders)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                IReadOnlyDictionary<string, string> customSeeded = await seeder.SeedAsync(
-                    scope.ServiceProvider,
-                    cfg.TenantAId,
-                    cfg.UserAId,
-                    cancellationToken);
+                IReadOnlyDictionary<string, string> customSeeded;
+                try
+                {
+                    customSeeded = await seeder.SeedAsync(
+                        scope.ServiceProvider,
+                        cfg.TenantAId,
+                        cfg.UserAId,
+                        cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    string seederGap = $"SeederUnavailable: {seeder.GetType().Name}: {ex.Message}";
+                    _logger?.Warn(
+                        "[StatefulCrudAttackRunner] ISecurityDataSeeder '{SeederType}' failed during Phase 1 seeding and was isolated: {Message}",
+                        seeder.GetType().Name,
+                        ex.Message);
+                    AppendEnvironmentHealthGap(hostContext, seederGap);
+                    continue;
+                }
+
+                if (seeder is AutoEntityDatabaseSeeder autoDbSeeder)
+                {
+                    foreach (string unavailable in autoDbSeeder.LastUnavailableDbContexts)
+                    {
+                        RecordUnavailableDbContext(hostContext, runState, unavailable);
+                    }
+                }
 
                 string seederSource = seeder.GetType().Name;
                 foreach (KeyValuePair<string, string> kvp in customSeeded)
@@ -1216,6 +1242,13 @@ public sealed partial class StatefulCrudAttackRunner
                     }
                 }
             }
+        }
+
+        SecurityEntityOwnershipResolver ownershipResolverForHealth =
+            SecurityEntityOwnershipResolver.GetOrBuild(hostContext.Services);
+        foreach (string unavailable in ownershipResolverForHealth.UnavailableDbContexts)
+        {
+            RecordUnavailableDbContext(hostContext, runState, unavailable);
         }
 
         // Pass 0a: Generic Host + Peer EF Core DbContext entity-ID & scalar-field catalog discovery BEFORE any POST producer
@@ -2381,13 +2414,15 @@ public sealed partial class StatefulCrudAttackRunner
                 {
                     IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
                         scope.ServiceProvider,
-                        $"HarvestDbCatalog:{providerLabel}");
+                        $"HarvestDbCatalog:{providerLabel}",
+                        runState);
                     if (dbContexts.Count == 0)
                     {
                         continue;
                     }
 
                     IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(ResolveEffectiveTenantAId(runState, cfg), tenantCandidate);
+                    HashSet<string> failedSyntheticSeedTables = new(StringComparer.OrdinalIgnoreCase);
 
                     foreach (DbContext db in dbContexts)
                     {
@@ -2444,7 +2479,8 @@ public sealed partial class StatefulCrudAttackRunner
                                         ResolveEffectiveTenantAId(runState, cfg),
                                         cfg.UserAId,
                                         routeParamHints,
-                                        cancellationToken);
+                                        cancellationToken,
+                                        failedSyntheticSeedTables);
 
                                     if (seededRow is not null)
                                     {
@@ -17420,13 +17456,53 @@ public sealed partial class StatefulCrudAttackRunner
         return [];
     }
 
+    private void RecordUnavailableDbContext(
+        ISecurityTestHostContext? hostContext,
+        RunTrackingState? runState,
+        string entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry))
+        {
+            return;
+        }
+
+        if (runState is not null && !runState.RecordedUnavailableDbContexts.Add(entry))
+        {
+            return;
+        }
+
+        if (hostContext is not null)
+        {
+            AppendEnvironmentHealthGap(hostContext, entry);
+        }
+
+        runState?.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC103,
+            Persona: "Setup",
+            EndpointId: "DbContext:Initialization",
+            Outcome: "NotEvaluated",
+            StatusCode: 0,
+            Reason: "DbContextUnavailable",
+            Details: entry));
+    }
+
     private IReadOnlyList<DbContext> ResolveScopedDbContextsResilient(
         IServiceProvider scopedServices,
-        string operationContext)
+        string operationContext,
+        RunTrackingState? runState = null)
     {
+        Action<string> onUnavailable = entry =>
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] {Entry} during {Context}",
+                entry,
+                operationContext);
+            RecordUnavailableDbContext(runState?.HostContext, runState, entry);
+        };
+
         try
         {
-            return EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices);
+            return EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices, onUnavailable);
         }
         catch (Exception ex)
         {
@@ -17439,6 +17515,8 @@ public sealed partial class StatefulCrudAttackRunner
         List<DbContext> contexts = [];
         HashSet<DbContext> unique = new(ReferenceEqualityComparer.Instance);
         HashSet<Type> candidateTypes = [];
+
+        using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scopedServices);
 
         try
         {
@@ -17471,16 +17549,18 @@ public sealed partial class StatefulCrudAttackRunner
             {
                 if (scopedServices.GetService(dbType) is DbContext db && unique.Add(db))
                 {
+                    _ = db.Model.GetEntityTypes();
+                    if (db.Database.IsRelational())
+                    {
+                        _ = db.Database.GetDbConnection();
+                    }
+
                     contexts.Add(db);
                 }
             }
             catch (Exception ex)
             {
-                _logger?.Warn(
-                    "[StatefulCrudAttackRunner] Failed resolving DbContext '{DbContextType}' during {Context}: {Message}",
-                    dbType.FullName ?? dbType.Name,
-                    operationContext,
-                    ex.Message);
+                onUnavailable($"DbContextUnavailable: {dbType.Name}: {ex.Message}");
             }
         }
 
@@ -19222,6 +19302,8 @@ public sealed partial class StatefulCrudAttackRunner
         public HashSet<string> AutoSyntheticSeededEntityTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public HashSet<string> AutoSyntheticSeededTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> RecordedUnavailableDbContexts { get; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
 

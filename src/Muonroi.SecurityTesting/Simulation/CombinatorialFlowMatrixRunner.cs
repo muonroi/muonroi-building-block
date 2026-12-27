@@ -19611,6 +19611,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         errorMessage = null;
         try
         {
+            using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(serviceProvider);
             DbContext? candidate = serviceProvider.GetService(dbCtxType) as DbContext;
             if (candidate is null || !candidate.Database.IsRelational())
             {
@@ -19620,6 +19621,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             // Force model initialization inside the guarded block so lazy OnModelCreating or
             // connection initialization failures (such as SQLite contention) never abort the scan.
             _ = candidate.Model.GetEntityTypes();
+            _ = candidate.Database.GetDbConnection();
             dbContext = candidate;
             return true;
         }

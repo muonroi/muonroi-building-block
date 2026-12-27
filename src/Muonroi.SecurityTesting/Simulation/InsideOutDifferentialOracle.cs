@@ -807,7 +807,23 @@ public sealed class InsideOutDifferentialOracle(
                 continue;
             }
 
-            foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+            IReadOnlyList<IEntityType> entityTypes;
+            try
+            {
+                using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
+                entityTypes = [.. dbContext.Model.GetEntityTypes()];
+            }
+            catch (Exception ex)
+            {
+                effectiveLogger.LogDebug(
+                    ex,
+                    "[InsideOutDifferentialOracle] DbContextUnavailable: {DbContextType}: {Message}",
+                    dbContextType.Name,
+                    ex.Message);
+                continue;
+            }
+
+            foreach (IEntityType entityType in entityTypes)
             {
                 Type clrType = entityType.ClrType;
                 if (clrType.IsAbstract

@@ -876,6 +876,190 @@ public sealed class RuntimeRoleMatrixTests
     {
     }
 
+    [Fact]
+    public void ResolveCanonicalRouteResourceGroupKey_SkipsAspNetApiVersionToken_AndSeparatesResources()
+    {
+        MApiSecurityEndpointNode templateEp = MakeEndpoint(
+            "PUT",
+            "/umbraco/management/api/v{version:apiVersion}/template/{id}",
+            "UpdateTemplateController",
+            "Update");
+        MApiSecurityEndpointNode indexerEp = MakeEndpoint(
+            "POST",
+            "/umbraco/management/api/v{version:apiVersion}/indexer/{name}/rebuild",
+            "RebuildIndexerController",
+            "Rebuild");
+
+        StatefulCrudAttackRunner.ResolveCanonicalRouteResourceGroupKey(templateEp)
+            .Should().Be("route:umbraco/management/api/template");
+        StatefulCrudAttackRunner.ResolveCanonicalRouteResourceGroupKey(indexerEp)
+            .Should().Be("route:umbraco/management/api/indexer");
+        StatefulCrudAttackRunner.ResolveCanonicalApiBaseGroupKey(templateEp)
+            .Should().Be("api-base:umbraco/management/api");
+    }
+
+    [Fact]
+    public async Task NonDbWriteSideEffects_FileWriteCacheFlushOwnerReadChange_AndOwnerListIdHarvesting_PromoteToHigh()
+    {
+        string tempContentRoot = Path.Combine(Path.GetTempPath(), $"msec_rm_content_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempContentRoot);
+        try
+        {
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            (StatefulCrudAttackRunner runner, _) = CreateRunner(options);
+
+            ServiceCollection services = new();
+            services.AddMemoryCache();
+            services.AddSingleton<Microsoft.Extensions.Hosting.IHostEnvironment>(new TestHostEnv(tempContentRoot));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            string inMemoryIndexStatus = "healthy";
+            List<string> observedIndexerNames = [];
+
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler((req, ct) =>
+            {
+                if (!TryGetCaller(req, out int _, out bool isAdmin))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                }
+
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+                // Owner list endpoint returning real {name} = "ExternalIndex" for matrix harvesting!
+                if (req.Method == HttpMethod.Get
+                    && path.Equals("/umbraco/management/api/v1/indexer", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(OkJson(new
+                    {
+                        items = new[] { new { name = "ExternalIndex", status = inMemoryIndexStatus } }
+                    }));
+                }
+
+                // Refusing admin writes (3 per resource group so >= 2/3):
+                if (path.EndsWith("/locked-1", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/locked-2", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(isAdmin
+                        ? OkJson(new { ok = true })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden));
+                }
+
+                // 1) Non-DB write that writes a template file under ContentRootPath -> High (FileSystemWrite)!
+                if (path.Equals("/umbraco/management/api/v1/template/save-file", StringComparison.OrdinalIgnoreCase))
+                {
+                    File.WriteAllText(Path.Combine(tempContentRoot, "HomeTemplate.cshtml"), "@* modified *@");
+                    return Task.FromResult(OkJson(new { saved = true }));
+                }
+
+                // 2) Non-DB write that flushes IMemoryCache -> High (CacheOrEventSideEffect)!
+                if (path.Equals("/umbraco/management/api/v1/cache/flush", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (sp.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>()
+                        is Microsoft.Extensions.Caching.Memory.MemoryCache mc)
+                    {
+                        mc.Compact(1.0);
+                    }
+
+                    return Task.FromResult(OkJson(new { flushed = true }));
+                }
+
+                // 3) Parameterized non-DB write using harvested {name} = "ExternalIndex" that mutates in-memory state
+                // observed on owner's next GET /indexer -> High (OwnerReadStateChanged)!
+                if (path.StartsWith("/umbraco/management/api/v1/indexer/", StringComparison.OrdinalIgnoreCase)
+                    && path.EndsWith("/rebuild", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] parts = path.Trim('/').Split('/');
+                    string indexName = parts[^2];
+                    observedIndexerNames.Add(indexName);
+                    if (!string.Equals(indexName, "ExternalIndex", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+                    }
+
+                    inMemoryIndexStatus = "rebuilt-by-attacker";
+                    return Task.FromResult(OkJson(new { rebuilt = indexName }));
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "SideEffectAndHarvestApp",
+                Endpoints =
+                [
+                    // Group 1: template file write
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/template/locked-1", "TemplateLocked1Controller", "L1", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/template/locked-2", "TemplateLocked2Controller", "L2", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/template/save-file", "SaveTemplateController", "Save", policies: ["BackOffice"]),
+
+                    // Group 2: cache flush
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/cache/locked-1", "CacheLocked1Controller", "L1", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/cache/locked-2", "CacheLocked2Controller", "L2", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/cache/flush", "FlushCacheController", "Flush", policies: ["BackOffice"]),
+
+                    // Group 3: owner GET list harvests {name}="ExternalIndex", rebuild mutates state visible on next GET!
+                    MakeEndpoint("GET", "/umbraco/management/api/v{version:apiVersion}/indexer", "AllIndexerController", "All", policies: ["BackOffice"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/indexer/locked-1", "IndexerLocked1Controller", "L1", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/indexer/locked-2", "IndexerLocked2Controller", "L2", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v{version:apiVersion}/indexer/{name}/rebuild", "RebuildIndexerController", "Rebuild", policies: ["BackOffice"])
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // 1. File write under ContentRoot -> promoted from Medium to High!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /umbraco/management/api/v{version:apiVersion}/template/save-file"
+                && f.Evidence!.Contains("WriteClassification=FileSystemWrite", StringComparison.Ordinal));
+
+            // 2. Cache flush -> promoted from Medium to High!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /umbraco/management/api/v{version:apiVersion}/cache/flush"
+                && f.Evidence!.Contains("CacheFlushed=True", StringComparison.Ordinal));
+
+            // 3. Owner list harvested "ExternalIndex" -> 200 instead of 404, AND owner's next GET changed -> promoted to High!
+            observedIndexerNames.Should().Contain("ExternalIndex");
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "POST /umbraco/management/api/v{version:apiVersion}/indexer/{name}/rebuild"
+                && f.Evidence!.Contains("OwnerReadChangedAfterMutation=True", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempContentRoot))
+                {
+                    Directory.Delete(tempContentRoot, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort temp directory cleanup on Windows.
+            }
+        }
+    }
+
+    private sealed class TestHostEnv(string contentRootPath) : Microsoft.Extensions.Hosting.IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = "Testing";
+
+        public string ApplicationName { get; set; } = "TestApp";
+
+        public string ContentRootPath { get; set; } = contentRootPath;
+
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } =
+            new Microsoft.Extensions.FileProviders.NullFileProvider();
+    }
+
     private static async Task SeedBaseDbAsync(ServiceProvider sp)
     {
         await using AsyncServiceScope scope = sp.CreateAsyncScope();

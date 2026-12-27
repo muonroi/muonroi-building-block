@@ -2452,31 +2452,35 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ? context.TenantBId
                 : null;
 
+            using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
+
             foreach (Type dbContextType in dbContextTypes)
             {
                 harvestCts.Token.ThrowIfCancellationRequested();
 
                 DbContext? dbContext;
+                List<IEntityType> entityTypes;
                 try
                 {
                     dbContext = scope.ServiceProvider.GetService(dbContextType) as DbContext;
+                    if (dbContext is null)
+                    {
+                        continue;
+                    }
+
+                    entityTypes = [.. dbContext.Model.GetEntityTypes()];
                 }
                 catch (Exception ex)
                 {
                     _logger.LogDebug(
                         ex,
-                        "[EventConsumerSecuritySimulationModule] Could not resolve DbContext '{DbContextType}' during seeded entity ID harvest: {Message}",
-                        dbContextType.FullName,
+                        "[EventConsumerSecuritySimulationModule] DbContextUnavailable: {DbContextType}: {Message}",
+                        dbContextType.Name,
                         ex.Message);
                     continue;
                 }
 
-                if (dbContext is null)
-                {
-                    continue;
-                }
-
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                foreach (IEntityType entityType in entityTypes)
                 {
                     Type clrType = entityType.ClrType;
                     if (clrType.IsAbstract

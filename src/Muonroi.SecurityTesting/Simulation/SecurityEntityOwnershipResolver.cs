@@ -293,6 +293,77 @@ public sealed partial class SecurityEntityOwnershipResolver
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MembershipTableOwnershipInfo> _membershipTablesByEntityTypeName =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _unavailableDbContexts = [];
+
+    /// <summary>
+    /// Gets diagnostic records (<c>DbContextUnavailable: &lt;type&gt;: &lt;reason&gt;</c>) for any registered
+    /// <see cref="DbContext"/> types whose model or connection could not be initialized outside a request scope.
+    /// </summary>
+    public IReadOnlyList<string> UnavailableDbContexts
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return [.. _unavailableDbContexts];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ensures a minimal default <see cref="HttpContext"/> (bound to <paramref name="scopedServices"/> and
+    /// <c>https://localhost/</c>) is active on <see cref="IHttpContextAccessor"/> when none is currently set,
+    /// enabling per-request <see cref="DbContext"/> types that resolve their host/provider from request state
+    /// to initialize cleanly outside an active ASP.NET Core request pipeline.
+    /// </summary>
+    public static IDisposable EnsureDefaultHttpContextIfMissing(IServiceProvider? scopedServices)
+    {
+        if (scopedServices is null)
+        {
+            return NoOpDisposable.Instance;
+        }
+
+        IHttpContextAccessor? accessor = scopedServices.GetService<IHttpContextAccessor>();
+        if (accessor is null || accessor.HttpContext is not null)
+        {
+            return NoOpDisposable.Instance;
+        }
+
+        DefaultHttpContext synthetic = new()
+        {
+            RequestServices = scopedServices
+        };
+        synthetic.Request.Scheme = "https";
+        synthetic.Request.Host = new HostString("localhost");
+        synthetic.Request.Path = "/";
+        accessor.HttpContext = synthetic;
+        return new HttpContextAccessorRestorer(accessor);
+    }
+
+    private sealed class NoOpDisposable : IDisposable
+    {
+        public static readonly NoOpDisposable Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class HttpContextAccessorRestorer(IHttpContextAccessor accessor) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            accessor.HttpContext = null;
+        }
+    }
 
     private SecurityEntityOwnershipResolver()
     {
@@ -4175,6 +4246,7 @@ public sealed partial class SecurityEntityOwnershipResolver
             try
             {
                 using IServiceScope scope = scopeFactory.CreateScope();
+                using IDisposable httpScope = EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
                 if (scope.ServiceProvider.GetService(dbContextType) is not DbContext dbContext)
                 {
                     continue;
@@ -4189,6 +4261,7 @@ public sealed partial class SecurityEntityOwnershipResolver
             }
             catch (Exception ex)
             {
+                RecordUnavailableDbContext(dbContextType, ex);
                 logger.LogDebug(
                     ex,
                     "[SecurityEntityOwnershipResolver] Could not inspect EF IModel for '{DbContextType}': {Message}",
@@ -4202,16 +4275,17 @@ public sealed partial class SecurityEntityOwnershipResolver
         // probe loaded non-framework DbContext types registered in DI.
         if (indexed.Count == 0)
         {
-            try
+            foreach (Type candidateDbType in DiscoverLoadedDbContextTypes())
             {
-                using IServiceScope fallbackScope = scopeFactory.CreateScope();
-                foreach (Type candidateDbType in DiscoverLoadedDbContextTypes())
+                if (indexed.Contains(candidateDbType))
                 {
-                    if (indexed.Contains(candidateDbType))
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
+                try
+                {
+                    using IServiceScope fallbackScope = scopeFactory.CreateScope();
+                    using IDisposable httpScope = EnsureDefaultHttpContextIfMissing(fallbackScope.ServiceProvider);
                     if (fallbackScope.ServiceProvider.GetService(candidateDbType) is DbContext dbContext)
                     {
                         indexed.Add(candidateDbType);
@@ -4223,13 +4297,27 @@ public sealed partial class SecurityEntityOwnershipResolver
                             extraUserTableNames);
                     }
                 }
+                catch (Exception ex)
+                {
+                    RecordUnavailableDbContext(candidateDbType, ex);
+                    logger.LogDebug(
+                        ex,
+                        "[SecurityEntityOwnershipResolver] Could not inspect fallback loaded DbContext '{DbContextType}': {Message}",
+                        candidateDbType.Name,
+                        ex.Message);
+                }
             }
-            catch (Exception ex)
+        }
+    }
+
+    private void RecordUnavailableDbContext(Type dbContextType, Exception ex)
+    {
+        string entry = $"DbContextUnavailable: {dbContextType.Name}: {ex.Message}";
+        lock (_sync)
+        {
+            if (!_unavailableDbContexts.Any(e => e.StartsWith($"DbContextUnavailable: {dbContextType.Name}:", StringComparison.OrdinalIgnoreCase)))
             {
-                logger.LogDebug(
-                    ex,
-                    "[SecurityEntityOwnershipResolver] Could not inspect fallback loaded DbContexts: {Message}",
-                    ex.Message);
+                _unavailableDbContexts.Add(entry);
             }
         }
     }

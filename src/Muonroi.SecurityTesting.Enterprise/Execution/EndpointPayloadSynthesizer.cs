@@ -988,16 +988,49 @@ internal static class EndpointPayloadSynthesizer
         return null;
     }
 
-    public static IReadOnlyList<DbContext> ResolveScopedDbContexts(IServiceProvider scopedServices)
+    public static IReadOnlyList<DbContext> ResolveScopedDbContexts(
+        IServiceProvider scopedServices,
+        Action<string>? onUnavailableDbContext = null)
     {
         List<DbContext> contexts = [];
         HashSet<DbContext> unique = new(ReferenceEqualityComparer.Instance);
+        HashSet<Type> attemptedTypes = [];
 
-        void TryAddContext(DbContext? ctx)
+        using IDisposable httpScope = Muonroi.SecurityTesting.Simulation.SecurityEntityOwnershipResolver
+            .EnsureDefaultHttpContextIfMissing(scopedServices);
+
+        void TryResolveType(Type dbType)
         {
-            if (ctx is not null && unique.Add(ctx))
+            if (!attemptedTypes.Add(dbType))
             {
+                return;
+            }
+
+            try
+            {
+                if (scopedServices.GetService(dbType) is not DbContext ctx)
+                {
+                    return;
+                }
+
+                if (!unique.Add(ctx))
+                {
+                    return;
+                }
+
+                // Probe EF model and relational connection eagerly inside per-context isolation so a per-request
+                // DbContext without a configured provider outside a request never aborts downstream callers.
+                _ = ctx.Model.GetEntityTypes();
+                if (ctx.Database.IsRelational())
+                {
+                    _ = ctx.Database.GetDbConnection();
+                }
+
                 contexts.Add(ctx);
+            }
+            catch (Exception ex)
+            {
+                onUnavailableDbContext?.Invoke($"DbContextUnavailable: {dbType.Name}: {ex.Message}");
             }
         }
 
@@ -1006,16 +1039,16 @@ internal static class EndpointPayloadSynthesizer
         {
             foreach (Type dbType in registry.DbContextTypes)
             {
-                TryAddContext(scopedServices.GetService(dbType) as DbContext);
+                TryResolveType(dbType);
             }
         }
 
-        TryAddContext(scopedServices.GetService<DbContext>());
-        TryAddContext(scopedServices.GetService<Muonroi.Data.EntityFrameworkCore.Entity.MDbContext>());
+        TryResolveType(typeof(DbContext));
+        TryResolveType(typeof(Muonroi.Data.EntityFrameworkCore.Entity.MDbContext));
 
         foreach (Type candidateDbType in DiscoverLoadedDbContextTypes())
         {
-            TryAddContext(scopedServices.GetService(candidateDbType) as DbContext);
+            TryResolveType(candidateDbType);
         }
 
         return contexts;

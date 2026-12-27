@@ -1583,25 +1583,38 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             IEnumerable<Type> dbContextTypes = descriptors?.Select(static d => d.ServiceType)
                 ?? Enumerable.Empty<Type>();
 
+            using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
+
             foreach (Type dbContextType in dbContextTypes)
             {
-                if (scope.ServiceProvider.GetService(dbContextType) is not DbContext dbContext)
+                try
                 {
-                    continue;
-                }
-
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
-                {
-                    if (entityType.FindProperty("TenantId") is null)
+                    if (scope.ServiceProvider.GetService(dbContextType) is not DbContext dbContext)
                     {
                         continue;
                     }
 
-                    string? tableName = entityType.GetTableName();
-                    if (!string.IsNullOrWhiteSpace(tableName))
+                    foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
                     {
-                        tables.Add(NormalizeTableName(tableName));
+                        if (entityType.FindProperty("TenantId") is null)
+                        {
+                            continue;
+                        }
+
+                        string? tableName = entityType.GetTableName();
+                        if (!string.IsNullOrWhiteSpace(tableName))
+                        {
+                            tables.Add(NormalizeTableName(tableName));
+                        }
                     }
+                }
+                catch (Exception ex)
+                {
+                    NullLogger.Instance.LogDebug(
+                        ex,
+                        "[ScopedEfSqlAuditListener] DbContextUnavailable: {DbContextType}: {Message}",
+                        dbContextType.Name,
+                        ex.Message);
                 }
             }
         }
