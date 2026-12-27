@@ -6698,8 +6698,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         {
                             int localNonPassiveWrites = grantResult.LocalSqlWriteEvents.Count(static e =>
                                 !string.IsNullOrWhiteSpace(e.TableName)
-                                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(e.TableName)
-                                && !SecurityMeshHost.IsPassiveInfrastructureTable(e.TableName));
+                                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(e.TableName));
                             int effectiveWriteCount = Math.Max(localNonPassiveWrites, grantWriteTables.Count);
                             effectiveGrantDelta = grantDelta with
                             {
@@ -15584,8 +15583,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
         {
             if (string.IsNullOrWhiteSpace(ev.TableName)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName)
-                || SecurityMeshHost.IsPassiveInfrastructureTable(ev.TableName))
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
             {
                 continue;
             }
@@ -18499,8 +18497,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         void AddTable(string? rawTable)
         {
             if (string.IsNullOrWhiteSpace(rawTable)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable)
-                || SecurityMeshHost.IsPassiveInfrastructureTable(rawTable))
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(rawTable))
             {
                 return;
             }
@@ -18531,8 +18528,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         foreach (PeerSqlWriteEventRecord ev in step.LocalSqlWriteEvents)
         {
             if (string.IsNullOrWhiteSpace(ev.TableName)
-                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName)
-                || SecurityMeshHost.IsPassiveInfrastructureTable(ev.TableName))
+                || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
             {
                 continue;
             }
@@ -18562,8 +18558,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 foreach (PeerSqlWriteEventRecord ev in call.PeerSqlWriteEvents)
                 {
                     if (string.IsNullOrWhiteSpace(ev.TableName)
-                        || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName)
-                        || SecurityMeshHost.IsPassiveInfrastructureTable(ev.TableName))
+                        || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(ev.TableName))
                     {
                         continue;
                     }
@@ -19374,7 +19369,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 HashSet<string> cleanTables = new(StringComparer.OrdinalIgnoreCase);
                 foreach (string table in tables)
                 {
-                    if (!string.IsNullOrWhiteSpace(table) && !SecurityMeshHost.IsPassiveInfrastructureTable(table))
+                    if (!string.IsNullOrWhiteSpace(table) && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(table))
                     {
                         cleanTables.Add(table.Trim());
                     }
@@ -25428,7 +25423,7 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                     foreach (string table in tables)
                     {
-                        if (!string.IsNullOrWhiteSpace(table) && !SecurityMeshHost.IsPassiveInfrastructureTable(table))
+                        if (!string.IsNullOrWhiteSpace(table) && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(table))
                         {
                             existing.Add(table.Trim());
                         }
@@ -25464,7 +25459,6 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                 string clean = table.Trim().Trim('[', ']', '"', '`');
                 if (string.IsNullOrWhiteSpace(clean)
-                    || SecurityMeshHost.IsPassiveInfrastructureTable(clean)
                     || ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(clean))
                 {
                     return;

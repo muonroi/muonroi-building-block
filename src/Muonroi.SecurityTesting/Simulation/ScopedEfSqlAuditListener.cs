@@ -46,7 +46,9 @@ internal sealed record ScopedSqlCommandSummary(
     IReadOnlyList<string>? InsertReferencedIds,
     IReadOnlyList<PeerSqlWriteEventRecord>? WriteEvents = null,
     IReadOnlyList<string>? ReadTables = null,
-    IReadOnlyList<SqlStatementEvidenceRecord>? Statements = null);
+    IReadOnlyList<SqlStatementEvidenceRecord>? Statements = null,
+    int PassiveWriteCount = 0,
+    IReadOnlyList<WriteSinkPassiveReason>? PassiveWriteReasons = null);
 
 /// <summary>
 /// Thread-safe, AsyncLocal-scoped EF Core and ADO.NET (<c>SqlClientDiagnosticListener</c>)
@@ -914,6 +916,218 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     /// <see cref="ScopedSqlCommandSummary.MutationReferencedIds"/> (<c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c>) and
     /// <see cref="ScopedSqlCommandSummary.InsertReferencedIds"/> (<c>INSERT</c>/<c>REPLACE</c>).
     /// </summary>
+    /// <summary>
+    /// Summarizes captured SQL commands using statement-and-model write-only sink classification
+    /// (Aspect 2 Gate item 5: zero built-in table-name lists). <c>SELECT</c> reads are always recorded;
+    /// write commands are classified per statement via <paramref name="classifyWriteAsPassive"/> and
+    /// passive writes record their <see cref="WriteSinkPassiveReason"/> in
+    /// <see cref="ScopedSqlCommandSummary.PassiveWriteReasons"/>.
+    /// </summary>
+    internal static ScopedSqlCommandSummary SummarizeCommands(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        Func<ObservedSqlCommand, WriteSinkPassiveReason> classifyWriteAsPassive,
+        int maxReferencedIds = 64)
+    {
+        ArgumentNullException.ThrowIfNull(classifyWriteAsPassive);
+
+        if (commands.Count == 0)
+        {
+            return new ScopedSqlCommandSummary(
+                ReadCount: 0,
+                WriteCount: 0,
+                InsertCount: 0,
+                UpdateCount: 0,
+                DeleteCount: 0,
+                WriteTables: null,
+                ReferencedIds: null,
+                MutationReferencedIds: null,
+                InsertReferencedIds: null,
+                PassiveWriteCount: 0,
+                PassiveWriteReasons: null);
+        }
+
+        int readCount = 0;
+        int writeCount = 0;
+        int insertCount = 0;
+        int updateCount = 0;
+        int deleteCount = 0;
+        int passiveWriteCount = 0;
+        HashSet<WriteSinkPassiveReason> passiveReasons = [];
+        List<string> readTables = [];
+        HashSet<string> seenReadTables = new(StringComparer.OrdinalIgnoreCase);
+        List<string> writeTables = [];
+        HashSet<string> seenWriteTables = new(StringComparer.OrdinalIgnoreCase);
+        List<string> referencedIds = [];
+        HashSet<string> seenReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<string> mutationReferencedIds = [];
+        HashSet<string> seenMutationReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<string> insertReferencedIds = [];
+        HashSet<string> seenInsertReferencedIds = new(StringComparer.OrdinalIgnoreCase);
+        List<PeerSqlWriteEventRecord> writeEvents = [];
+        List<SqlStatementEvidenceRecord> statements = [];
+
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (cmd.Statement is not null)
+            {
+                statements.Add(cmd.Statement);
+            }
+
+            bool isSelect = string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase);
+            bool isWrite = IsWriteOperation(cmd.Operation);
+            bool isInsert = IsInsertOperation(cmd.Operation);
+            bool isUpdate = IsUpdateOperation(cmd.Operation);
+            bool isDeleteOrMerge = IsDeleteOrMergeOperation(cmd.Operation);
+
+            if (isSelect)
+            {
+                readCount++;
+
+                if (!string.IsNullOrWhiteSpace(cmd.TableName) && seenReadTables.Add(cmd.TableName))
+                {
+                    readTables.Add(cmd.TableName);
+                }
+
+                if (!string.IsNullOrWhiteSpace(cmd.CommandText))
+                {
+                    foreach (string extraReadTable in ExtractReadTablesFromSelectSql(cmd.CommandText))
+                    {
+                        if (seenReadTables.Add(extraReadTable))
+                        {
+                            readTables.Add(extraReadTable);
+                        }
+                    }
+                }
+
+                if (cmd.ReferencedIdValues is { Count: > 0 })
+                {
+                    foreach (string idVal in cmd.ReferencedIdValues)
+                    {
+                        if (!string.IsNullOrWhiteSpace(idVal)
+                            && referencedIds.Count < maxReferencedIds
+                            && seenReferencedIds.Add(idVal))
+                        {
+                            referencedIds.Add(idVal);
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if (!isWrite)
+            {
+                continue;
+            }
+
+            WriteSinkPassiveReason passiveReason = classifyWriteAsPassive(cmd);
+            if (passiveReason != WriteSinkPassiveReason.None)
+            {
+                passiveWriteCount++;
+                passiveReasons.Add(passiveReason);
+                continue;
+            }
+
+            writeCount++;
+            if (isInsert)
+            {
+                insertCount++;
+            }
+            else if (isUpdate)
+            {
+                updateCount++;
+            }
+            else if (isDeleteOrMerge)
+            {
+                deleteCount++;
+            }
+
+            if (!string.IsNullOrWhiteSpace(cmd.TableName) && seenWriteTables.Add(cmd.TableName))
+            {
+                writeTables.Add(cmd.TableName);
+            }
+
+            long seq = cmd.WriteSequenceNumber > 0
+                ? cmd.WriteSequenceNumber
+                : Interlocked.Increment(ref s_globalWriteSequence);
+            IReadOnlyList<string> updatedCols = cmd.UpdatedColumns
+                ?? (isUpdate ? ExtractUpdatedColumns(cmd.CommandText) : Array.Empty<string>());
+            writeEvents.Add(new PeerSqlWriteEventRecord(
+                SequenceNumber: seq,
+                TimestampTicks: cmd.ObservedAtUtc.UtcTicks,
+                TableName: cmd.TableName,
+                Operation: cmd.Operation,
+                UpdatedColumns: updatedCols,
+                ReferencedIds: cmd.ReferencedIdValues ?? Array.Empty<string>()));
+
+            if (cmd.ReferencedIdValues is { Count: > 0 })
+            {
+                foreach (string idVal in cmd.ReferencedIdValues)
+                {
+                    if (string.IsNullOrWhiteSpace(idVal))
+                    {
+                        continue;
+                    }
+
+                    if (referencedIds.Count < maxReferencedIds && seenReferencedIds.Add(idVal))
+                    {
+                        referencedIds.Add(idVal);
+                    }
+
+                    if ((isUpdate || isDeleteOrMerge)
+                        && mutationReferencedIds.Count < maxReferencedIds
+                        && seenMutationReferencedIds.Add(idVal))
+                    {
+                        mutationReferencedIds.Add(idVal);
+                    }
+                    else if (isInsert
+                        && insertReferencedIds.Count < maxReferencedIds
+                        && seenInsertReferencedIds.Add(idVal))
+                    {
+                        insertReferencedIds.Add(idVal);
+                    }
+                }
+            }
+        }
+
+        IReadOnlyList<string>? sortedWriteTables = null;
+        if (writeTables.Count > 0)
+        {
+            writeTables.Sort(StringComparer.OrdinalIgnoreCase);
+            sortedWriteTables = writeTables;
+        }
+
+        IReadOnlyList<string>? sortedReadTables = null;
+        if (readTables.Count > 0)
+        {
+            readTables.Sort(StringComparer.OrdinalIgnoreCase);
+            sortedReadTables = readTables;
+        }
+
+        IReadOnlyList<WriteSinkPassiveReason>? sortedPassiveReasons = passiveReasons.Count > 0
+            ? passiveReasons.OrderBy(static r => r.ToString(), StringComparer.Ordinal).ToList()
+            : null;
+
+        return new ScopedSqlCommandSummary(
+            ReadCount: readCount,
+            WriteCount: writeCount,
+            InsertCount: insertCount,
+            UpdateCount: updateCount,
+            DeleteCount: deleteCount,
+            WriteTables: sortedWriteTables,
+            ReferencedIds: referencedIds.Count > 0 ? referencedIds : Array.Empty<string>(),
+            MutationReferencedIds: mutationReferencedIds.Count > 0 ? mutationReferencedIds : Array.Empty<string>(),
+            InsertReferencedIds: insertReferencedIds.Count > 0 ? insertReferencedIds : Array.Empty<string>(),
+            WriteEvents: writeEvents.Count > 0 ? writeEvents : null,
+            ReadTables: sortedReadTables,
+            Statements: statements.Count > 0 ? statements : null,
+            PassiveWriteCount: passiveWriteCount,
+            PassiveWriteReasons: sortedPassiveReasons);
+    }
+
+    internal static IEnumerable<string> ExtractSelectReadTables(string sql) =>
+        ExtractReadTablesFromSelectSql(sql);
+
     internal static ScopedSqlCommandSummary SummarizeCommands(
         IReadOnlyList<ObservedSqlCommand> commands,
         Func<string?, bool>? isPassiveTable = null,

@@ -23341,6 +23341,22 @@ public sealed partial class StatefulCrudAttackRunner
             || string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
 
         HashSet<string>? collected = null;
+        HashSet<string> passiveWriteTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (PassiveWriteClassificationRecord p in scope.PassiveWriteClassifications)
+        {
+            if (!string.IsNullOrWhiteSpace(p.TableName))
+            {
+                foreach (string part in p.TableName.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string norm = part.Trim().Trim('[', ']', '"', '`');
+                    if (!string.IsNullOrWhiteSpace(norm))
+                    {
+                        passiveWriteTables.Add(norm);
+                    }
+                }
+            }
+        }
+
         void AddTable(string? rawTable)
         {
             if (string.IsNullOrWhiteSpace(rawTable))
@@ -23349,7 +23365,7 @@ public sealed partial class StatefulCrudAttackRunner
             }
 
             string clean = rawTable.Trim().Trim('[', ']', '"', '`');
-            if (string.IsNullOrWhiteSpace(clean) || SecurityMeshHost.IsPassiveInfrastructureTable(clean))
+            if (string.IsNullOrWhiteSpace(clean) || passiveWriteTables.Contains(clean))
             {
                 return;
             }
@@ -23359,7 +23375,10 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         Regex sqlRegex = isWriteEndpoint ? SqlWriteTableReferenceRegex : SqlTableReferenceRegex;
-        foreach (string sql in scope.ExecutedSqlCommands)
+        IEnumerable<string> commandsToInspect = isWriteEndpoint
+            ? scope.ExecutedWriteSqlCommands
+            : scope.ExecutedSqlCommands;
+        foreach (string sql in commandsToInspect)
         {
             if (string.IsNullOrWhiteSpace(sql))
             {

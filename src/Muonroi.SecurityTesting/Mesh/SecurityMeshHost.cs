@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Builder;
@@ -36,6 +37,8 @@ namespace Muonroi.SecurityTesting.Mesh;
 /// <param name="PeerSqlReadTables">Optional distinct ordered list of substantive table names read via SQL <c>SELECT</c> commands by the target peer service during this hop, or <see langword="null"/> when no substantive reads occurred.</param>
 /// <param name="PeerSqlStatements">Optional chronologically ordered per-statement SQL evidence records executed by the target peer service during this hop (Aspect 1 / S2).</param>
 /// <param name="SequenceNumber">Monotonic process-wide sequence number captured when this peer call started, strictly before any SQL executed inside the peer (Aspect 1).</param>
+/// <param name="PeerSqlPassiveWriteCount">Number of pure <c>INSERT</c> commands classified as passive journaling under the Gate item 5 statement-and-model sink rule.</param>
+/// <param name="PeerSqlPassiveReasons">Distinct auditable <see cref="WriteSinkPassiveReason"/> names recorded for passive peer writes (e.g. <c>NotInModel</c>, <c>WriteOnlySink</c>, <c>ConfiguredPassivePattern</c>), or <see langword="null"/> when none occurred.</param>
 public sealed record MeshHttpCallRecord(
     string SourceService,
     string TargetService,
@@ -62,7 +65,9 @@ public sealed record MeshHttpCallRecord(
     IReadOnlyList<PeerSqlWriteEventRecord>? PeerSqlWriteEvents = null,
     IReadOnlyList<string>? PeerSqlReadTables = null,
     IReadOnlyList<SqlStatementEvidenceRecord>? PeerSqlStatements = null,
-    long SequenceNumber = 0);
+    long SequenceNumber = 0,
+    int PeerSqlPassiveWriteCount = 0,
+    IReadOnlyList<string>? PeerSqlPassiveReasons = null);
 
 /// <summary>
 /// Represents an integration or domain event envelope routed through <see cref="InMemoryMeshEventBridge"/>.
@@ -267,30 +272,31 @@ public sealed class MeshHttpRoutingHandler : DelegatingHandler
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
 public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
 {
-    private static readonly string[] PassiveInfrastructureTablePrefixes =
-    [
-        "__efmigrationshistory",
-        "tcis_bus",
-        "cap.",
-        "hangfire",
-        "quartz",
-        "dataprotectionkeys",
-        "outbox",
-        "inbox",
-        "auditlog",
-        "auditlogs",
-        "systemlog",
-        "systemlogs",
-        "eventlog",
-        "eventlogs",
-        "schema_migrations",
-        "schemaversions"
-    ];
+    private sealed class PeerPipelineInsertShapeTracker
+    {
+        public readonly ConcurrentDictionary<string, byte> DistinctEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        private int _refusedBeforeHandlerFlag;
+
+        public void MarkRefusedBeforeHandler() => Interlocked.Exchange(ref _refusedBeforeHandlerFlag, 1);
+
+        public bool IsPerRequestPipelineWrite =>
+            DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
+    }
+
+    private sealed record RecordedPeerInsertHop(
+        int RecordIndex,
+        string TargetService,
+        IMeshServiceHost TargetHost,
+        string CallerIdentityKey,
+        IReadOnlyList<ObservedSqlCommand> Commands);
 
     private readonly object _sync = new();
     private readonly Dictionary<string, IMeshServiceHost> _services = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<MeshHttpRouteEntry>> _routesBySource = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _observedPeerSelectTablesByServiceAndCaller = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, PeerPipelineInsertShapeTracker>> _pipelinePeerInsertShapesByService = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<MeshHttpCallRecord> _recordedCalls = [];
+    private readonly List<RecordedPeerInsertHop> _recordedPeerInsertHops = [];
     private readonly AsyncLocal<string?> _activeTenantHeaderName = new();
     private readonly AsyncLocal<string?> _activeCorrelationId = new();
     private readonly ScopedEfSqlAuditListener _peerSqlListener;
@@ -668,6 +674,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         lock (_sync)
         {
             _recordedCalls.Clear();
+            _recordedPeerInsertHops.Clear();
         }
     }
 
@@ -987,6 +994,8 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         bool hadAuthorization = outboundRequest.Headers.Authorization is not null
             || outboundRequest.Headers.Contains("Authorization");
         string? tenantHeaderValue = TryExtractHeaderValue(outboundRequest, tenantHeaderName);
+        string callerIdentityKey = BuildPeerCallerIdentityKey(outboundRequest, tenantHeaderValue, hadAuthorization);
+        string peerEndpointKey = NormalizePeerEndpointKey(outboundRequest.Method.Method, originalUri.AbsolutePath);
 
         string correlationId = TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
             ?? TryExtractHeaderValue(outboundRequest, "traceparent")
@@ -1026,15 +1035,32 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 .ConfigureAwait(false);
 
             sw.Stop();
-            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(capturedPeerSql);
-
             string? grpcStatus = TryExtractResponseHeaderValue(bufferedResponse, "grpc-status");
+            int responseStatusCode = (int)bufferedResponse.StatusCode;
+            bool newlyPromotedPipelineShape = RecordPeerPipelineAndReadObservations(
+                targetService,
+                peerEndpointKey,
+                callerIdentityKey,
+                hadAuthorization,
+                responseStatusCode,
+                grpcStatus,
+                capturedPeerSql);
+            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(
+                targetService,
+                targetHost,
+                callerIdentityKey,
+                capturedPeerSql);
+
             string effectiveCorrelationId = TryExtractHeaderValue(outboundRequest, "X-Correlation-Id")
                 ?? TryExtractHeaderValue(outboundRequest, "traceparent")
                 ?? TryExtractHeaderValue(outboundRequest, "X-Request-Id")
                 ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Correlation-Id")
                 ?? TryExtractResponseHeaderValue(bufferedResponse, "X-Request-Id")
                 ?? correlationId;
+
+            IReadOnlyList<string>? peerSqlPassiveReasons = peerSqlSummary.PassiveWriteReasons is { Count: > 0 }
+                ? peerSqlSummary.PassiveWriteReasons.Select(static r => r.ToString()).ToList()
+                : null;
 
             MeshHttpCallRecord record = new(
                 sourceService,
@@ -1043,7 +1069,7 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 sanitizedUri,
                 hadAuthorization,
                 tenantHeaderValue,
-                (int)bufferedResponse.StatusCode,
+                responseStatusCode,
                 grpcStatus,
                 DateTimeOffset.UtcNow,
                 effectiveCorrelationId,
@@ -1062,11 +1088,28 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
                 PeerSqlStatements: peerSqlSummary.Statements,
-                SequenceNumber: callSequenceNumber);
+                SequenceNumber: callSequenceNumber,
+                PeerSqlPassiveWriteCount: peerSqlSummary.PassiveWriteCount,
+                PeerSqlPassiveReasons: peerSqlPassiveReasons);
 
             lock (_sync)
             {
+                int recordIdx = _recordedCalls.Count;
                 _recordedCalls.Add(record);
+                if (peerSqlSummary.InsertCount > 0 || peerSqlSummary.PassiveWriteCount > 0)
+                {
+                    _recordedPeerInsertHops.Add(new RecordedPeerInsertHop(
+                        recordIdx,
+                        targetService,
+                        targetHost,
+                        callerIdentityKey,
+                        capturedPeerSql));
+                }
+
+                if (newlyPromotedPipelineShape)
+                {
+                    ReconcileEarlierPeerInsertHopsLocked(targetService);
+                }
             }
 
             return bufferedResponse;
@@ -1074,7 +1117,19 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         catch (Exception ex)
         {
             sw.Stop();
-            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(capturedPeerSql);
+            bool newlyPromotedPipelineShape = RecordPeerPipelineAndReadObservations(
+                targetService,
+                peerEndpointKey,
+                callerIdentityKey,
+                hadAuthorization,
+                responseStatusCode: 0,
+                grpcStatus: null,
+                capturedPeerSql);
+            ScopedSqlCommandSummary peerSqlSummary = SummarizePeerSqlCommands(
+                targetService,
+                targetHost,
+                callerIdentityKey,
+                capturedPeerSql);
 
             string exceptionSummary = $"{ex.GetType().Name}: {Truncate(ex.Message, 200)}";
             _logger.LogWarning(
@@ -1087,6 +1142,10 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 correlationId,
                 sw.ElapsedMilliseconds,
                 exceptionSummary);
+
+            IReadOnlyList<string>? peerSqlPassiveReasons = peerSqlSummary.PassiveWriteReasons is { Count: > 0 }
+                ? peerSqlSummary.PassiveWriteReasons.Select(static r => r.ToString()).ToList()
+                : null;
 
             MeshHttpCallRecord failureRecord = new(
                 sourceService,
@@ -1114,11 +1173,28 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
                 PeerSqlWriteEvents: peerSqlSummary.WriteEvents,
                 PeerSqlReadTables: peerSqlSummary.ReadTables,
                 PeerSqlStatements: peerSqlSummary.Statements,
-                SequenceNumber: callSequenceNumber);
+                SequenceNumber: callSequenceNumber,
+                PeerSqlPassiveWriteCount: peerSqlSummary.PassiveWriteCount,
+                PeerSqlPassiveReasons: peerSqlPassiveReasons);
 
             lock (_sync)
             {
+                int recordIdx = _recordedCalls.Count;
                 _recordedCalls.Add(failureRecord);
+                if (peerSqlSummary.InsertCount > 0 || peerSqlSummary.PassiveWriteCount > 0)
+                {
+                    _recordedPeerInsertHops.Add(new RecordedPeerInsertHop(
+                        recordIdx,
+                        targetService,
+                        targetHost,
+                        callerIdentityKey,
+                        capturedPeerSql));
+                }
+
+                if (newlyPromotedPipelineShape)
+                {
+                    ReconcileEarlierPeerInsertHopsLocked(targetService);
+                }
             }
 
             throw;
@@ -1267,53 +1343,297 @@ public sealed class SecurityMeshHost : IAsyncDisposable, IDisposable
         return peerTask;
     }
 
-    private static ScopedSqlCommandSummary SummarizePeerSqlCommands(
+    private bool RecordPeerPipelineAndReadObservations(
+        string targetService,
+        string peerEndpointKey,
+        string callerIdentityKey,
+        bool hadAuthorization,
+        int responseStatusCode,
+        string? grpcStatus,
         IReadOnlyList<ObservedSqlCommand> commands)
     {
+        if (commands.Count == 0)
+        {
+            return false;
+        }
+
+        // Collect all SELECT tables executed during this hop.
+        HashSet<string> hopSelectedTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (!string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            AddNormalizedTable(hopSelectedTables, cmd.TableName);
+            if (cmd.Statement is not null)
+            {
+                foreach (string referenced in cmd.Statement.TablesReferenced)
+                {
+                    AddNormalizedTable(hopSelectedTables, referenced);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(cmd.CommandText))
+            {
+                foreach (string extraReadTable in ScopedEfSqlAuditListener.ExtractSelectReadTables(cmd.CommandText))
+                {
+                    AddNormalizedTable(hopSelectedTables, extraReadTable);
+                }
+            }
+        }
+
+        // Corrected Rule 2: Record read-back tables strictly under this probing caller identity,
+        // and only when the peer hop succeeded (HTTP 2xx and gRPC OK/none).
+        bool hopSucceeded = responseStatusCode is >= 200 and < 300
+            && (string.IsNullOrWhiteSpace(grpcStatus) || string.Equals(grpcStatus.Trim(), "0", StringComparison.Ordinal));
+        if (hopSucceeded && hopSelectedTables.Count > 0)
+        {
+            string callerScopeKey = $"{targetService}|{callerIdentityKey}";
+            ConcurrentDictionary<string, byte> callerObservedReads =
+                _observedPeerSelectTablesByServiceAndCaller.GetOrAdd(
+                    callerScopeKey,
+                    static _ => new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
+            foreach (string table in hopSelectedTables)
+            {
+                callerObservedReads.TryAdd(table, 0);
+            }
+        }
+
+        // Corrected Rule 1: Record pure INSERT statement shapes per peer service to detect
+        // per-request middleware writes (>= 3 distinct endpoints + >= 1 pre-handler refusal).
+        ConcurrentDictionary<string, PeerPipelineInsertShapeTracker> serviceShapes =
+            _pipelinePeerInsertShapesByService.GetOrAdd(
+                targetService,
+                static _ => new ConcurrentDictionary<string, PeerPipelineInsertShapeTracker>(StringComparer.OrdinalIgnoreCase));
+
+        bool newlyPromoted = false;
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (!string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                || WriteSinkClassifier.IsExistingRowUpsertSql(cmd.CommandText))
+            {
+                continue;
+            }
+
+            if (!WriteSinkClassifier.TryExtractInsertStatementShape(cmd.CommandText, cmd.TableName, out string shapeKey))
+            {
+                continue;
+            }
+
+            PeerPipelineInsertShapeTracker tracker = serviceShapes.GetOrAdd(
+                shapeKey,
+                static _ => new PeerPipelineInsertShapeTracker());
+            bool wasPipeline = tracker.IsPerRequestPipelineWrite;
+            tracker.DistinctEndpoints.TryAdd(peerEndpointKey, 0);
+            if (IsPeerRequestRefusedBeforeHandler(responseStatusCode, grpcStatus, hadAuthorization, hopSelectedTables, cmd.TableName))
+            {
+                tracker.MarkRefusedBeforeHandler();
+            }
+
+            if (!wasPipeline && tracker.IsPerRequestPipelineWrite)
+            {
+                newlyPromoted = true;
+            }
+        }
+
+        return newlyPromoted;
+    }
+
+    private void ReconcileEarlierPeerInsertHopsLocked(string targetService)
+    {
+        for (int i = 0; i < _recordedPeerInsertHops.Count; i++)
+        {
+            RecordedPeerInsertHop hop = _recordedPeerInsertHops[i];
+            if (!string.Equals(hop.TargetService, targetService, StringComparison.OrdinalIgnoreCase)
+                || hop.RecordIndex < 0
+                || hop.RecordIndex >= _recordedCalls.Count)
+            {
+                continue;
+            }
+
+            ScopedSqlCommandSummary updatedSummary = SummarizePeerSqlCommands(
+                hop.TargetService,
+                hop.TargetHost,
+                hop.CallerIdentityKey,
+                hop.Commands);
+            MeshHttpCallRecord existing = _recordedCalls[hop.RecordIndex];
+            IReadOnlyList<string>? updatedPassiveReasons = updatedSummary.PassiveWriteReasons is { Count: > 0 }
+                ? updatedSummary.PassiveWriteReasons.Select(static r => r.ToString()).ToList()
+                : null;
+            bool reasonsChanged = !(existing.PeerSqlPassiveReasons ?? []).SequenceEqual(
+                updatedPassiveReasons ?? [],
+                StringComparer.Ordinal);
+            if (updatedSummary.WriteCount == existing.PeerSqlWriteCount
+                && updatedSummary.PassiveWriteCount == existing.PeerSqlPassiveWriteCount
+                && !reasonsChanged)
+            {
+                continue;
+            }
+
+            _recordedCalls[hop.RecordIndex] = existing with
+            {
+                PeerSqlReadCount = updatedSummary.ReadCount,
+                PeerSqlWriteCount = updatedSummary.WriteCount,
+                PeerSqlWriteTables = updatedSummary.WriteTables,
+                PeerSqlReferencedIds = updatedSummary.ReferencedIds,
+                PeerSqlInsertCount = updatedSummary.InsertCount,
+                PeerSqlUpdateCount = updatedSummary.UpdateCount,
+                PeerSqlDeleteCount = updatedSummary.DeleteCount,
+                PeerSqlMutationReferencedIds = updatedSummary.MutationReferencedIds,
+                PeerSqlInsertReferencedIds = updatedSummary.InsertReferencedIds,
+                PeerSqlWriteEvents = updatedSummary.WriteEvents,
+                PeerSqlReadTables = updatedSummary.ReadTables,
+                PeerSqlStatements = updatedSummary.Statements,
+                PeerSqlPassiveWriteCount = updatedSummary.PassiveWriteCount,
+                PeerSqlPassiveReasons = updatedPassiveReasons
+            };
+        }
+    }
+
+    private ScopedSqlCommandSummary SummarizePeerSqlCommands(
+        string targetService,
+        IMeshServiceHost targetHost,
+        string callerIdentityKey,
+        IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        string callerScopeKey = $"{targetService}|{callerIdentityKey}";
+        _observedPeerSelectTablesByServiceAndCaller.TryGetValue(
+            callerScopeKey,
+            out ConcurrentDictionary<string, byte>? callerObservedReads);
+        _pipelinePeerInsertShapesByService.TryGetValue(
+            targetService,
+            out ConcurrentDictionary<string, PeerPipelineInsertShapeTracker>? serviceShapes);
+
+        IServiceProvider? peerServices = targetHost.TryGetStartedServices();
+        SecurityEntityOwnershipResolver? resolver = peerServices is not null
+            ? SecurityEntityOwnershipResolver.GetOrBuild(peerServices)
+            : null;
+        MuonroiSecurityTestOptions? peerOptions = peerServices?.GetService<MuonroiSecurityTestOptions>();
+        IEnumerable<string>? additionalPassivePatterns = peerOptions?.AdditionalPassiveWriteTablePatterns;
+        IEnumerable<string>? substantiveTableOverrides = peerOptions?.SubstantiveWriteTableNames;
+
         return ScopedEfSqlAuditListener.SummarizeCommands(
             commands,
-            IsPassiveInfrastructureTable,
+            cmd => WriteSinkClassifier.ClassifyWriteOperationAsPassive(
+                operation: cmd.Operation,
+                rawTableName: cmd.TableName,
+                statementSql: cmd.CommandText,
+                resolver: resolver,
+                hasObservedSelectByProbingCaller: normTable =>
+                    callerObservedReads is not null && callerObservedReads.ContainsKey(normTable),
+                isPerRequestPipelineWrite: shapeKey =>
+                    serviceShapes is not null
+                    && serviceShapes.TryGetValue(shapeKey, out PeerPipelineInsertShapeTracker? tracker)
+                    && tracker.IsPerRequestPipelineWrite,
+                additionalPassiveWriteTablePatterns: additionalPassivePatterns,
+                substantiveWriteTableNames: substantiveTableOverrides),
             maxReferencedIds: 64);
     }
 
-    internal static bool IsPassiveInfrastructureTable(string? tableName)
+    private static bool IsPeerRequestRefusedBeforeHandler(
+        int statusCode,
+        string? grpcStatus,
+        bool hadAuthorization,
+        HashSet<string> hopSelectedTables,
+        string? insertTableName)
     {
-        if (string.IsNullOrWhiteSpace(tableName))
+        if (statusCode is 401 or 403)
         {
             return true;
         }
 
-        string unquoted = tableName
-            .Trim()
-            .Replace("[", string.Empty, StringComparison.Ordinal)
-            .Replace("]", string.Empty, StringComparison.Ordinal)
-            .Replace("\"", string.Empty, StringComparison.Ordinal)
-            .Replace("`", string.Empty, StringComparison.Ordinal);
-
-        if (string.IsNullOrWhiteSpace(unquoted))
+        if (!string.IsNullOrWhiteSpace(grpcStatus))
         {
-            return true;
-        }
-
-        if (unquoted.StartsWith("cap.", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        int dotIndex = unquoted.LastIndexOf('.');
-        string bareName = dotIndex >= 0 && dotIndex + 1 < unquoted.Length
-            ? unquoted[(dotIndex + 1)..].Trim()
-            : unquoted;
-
-        foreach (string prefix in PassiveInfrastructureTablePrefixes)
-        {
-            if (bareName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            string trimmedGrpc = grpcStatus.Trim();
+            // gRPC PermissionDenied (7) or Unauthenticated (16) or Unimplemented (12).
+            if (trimmedGrpc is "7" or "16" or "12")
             {
                 return true;
             }
         }
 
-        return false;
+        if (statusCode != 404)
+        {
+            return false;
+        }
+
+        if (!hadAuthorization)
+        {
+            return true;
+        }
+
+        string normInsertTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(insertTableName ?? string.Empty);
+        foreach (string selected in hopSelectedTables)
+        {
+            if (!string.Equals(selected, normInsertTable, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static string BuildPeerCallerIdentityKey(
+        HttpRequestMessage request,
+        string? tenantHeaderValue,
+        bool hadAuthorization)
+    {
+        string authPart = "anon";
+        if (request.Headers.Authorization is { } auth)
+        {
+            authPart = $"{auth.Scheme}:{auth.Parameter}";
+        }
+        else if (hadAuthorization
+            && request.Headers.TryGetValues("Authorization", out IEnumerable<string>? rawAuthValues))
+        {
+            authPart = string.Join(",", rawAuthValues);
+        }
+
+        string? devUser = TryExtractHeaderValue(request, "X-Dev-User-Id")
+            ?? TryExtractHeaderValue(request, "X-Test-User")
+            ?? TryExtractHeaderValue(request, "X-User-Id");
+        string? devRole = TryExtractHeaderValue(request, "X-Dev-Role")
+            ?? TryExtractHeaderValue(request, "X-Test-Role");
+        string tenantPart = string.IsNullOrWhiteSpace(tenantHeaderValue) ? "no-tenant" : tenantHeaderValue.Trim();
+        return $"{authPart}|{tenantPart}|{devUser ?? "no-user"}|{devRole ?? "no-role"}";
+    }
+
+    private static string NormalizePeerEndpointKey(string httpMethod, string absolutePath)
+    {
+        string method = string.IsNullOrWhiteSpace(httpMethod) ? "GET" : httpMethod.Trim().ToUpperInvariant();
+        if (string.IsNullOrWhiteSpace(absolutePath))
+        {
+            return $"{method} /";
+        }
+
+        string[] segments = absolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            if (Guid.TryParse(seg, out _) || long.TryParse(seg, out _))
+            {
+                segments[i] = "{id}";
+            }
+        }
+
+        return $"{method} /{string.Join('/', segments)}";
+    }
+
+    private static void AddNormalizedTable(HashSet<string> destination, string? rawTable)
+    {
+        if (string.IsNullOrWhiteSpace(rawTable))
+        {
+            return;
+        }
+
+        string normalized = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
+        if (!string.IsNullOrWhiteSpace(normalized))
+        {
+            destination.Add(normalized);
+        }
     }
 
     private IMeshServiceHost GetServiceHost(string serviceName)
