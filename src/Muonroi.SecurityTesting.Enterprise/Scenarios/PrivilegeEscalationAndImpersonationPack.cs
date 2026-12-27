@@ -265,6 +265,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             catalog.RoleIdToNames,
             _logger);
         Dictionary<string, ResolvedModelRolePersona?> synthesizedRolePersonaCache = new(StringComparer.OrdinalIgnoreCase);
+        List<CreatedDisposableTableRowCleanup> createdDisposableRows = [];
         IReadOnlyDictionary<string, object>? sharedMembershipPks = TryGetSharedMembershipPks(context.HostContext);
 
         // N3: Detect write and read actions on controllers that only carry bare [Authorize] while sibling actions
@@ -342,7 +343,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     probePlan.Add((matchedRolePersona.ExistingPersona, endpoint, matchedRolePersona));
                 }
             }
-            else if (peerGap is { IsReadOnlyAction: false, SiblingDisallowedRoles.Count: > 0 })
+            if (peerGap is { IsReadOnlyAction: false, SiblingDisallowedRoles.Count: > 0 })
             {
                 ModelRolePersonaSpec disallowSpec = new(ModelRolePersonaMode.HoldingDisallowedRoles, peerGap.SiblingDisallowedRoles);
                 ResolvedModelRolePersona? disallowPersona = await TryResolveOrSynthesizeRolePersonaAsync(
@@ -357,10 +358,13 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     synthesizedRolePersonaCache,
                     cancellationToken).ConfigureAwait(false);
 
-                if (disallowPersona is not null && !disallowPersona.UseExistingPersona)
+                if (disallowPersona is not null)
                 {
-                    matchedRolePersona = disallowPersona;
-                    probePlan.Add((SecurityPersonaDescriptor.InsufficientPermissionOrRole, endpoint, disallowPersona));
+                    matchedRolePersona ??= disallowPersona;
+                    if (!disallowPersona.UseExistingPersona)
+                    {
+                        probePlan.Add((SecurityPersonaDescriptor.InsufficientPermissionOrRole, endpoint, disallowPersona));
+                    }
                 }
             }
 
@@ -370,6 +374,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             List<string> rejectedByAuthDetails = [];
             List<string> explicitOwnershipDenialDetails = [];
             List<string> readPolicyGap2xxDetails = [];
+            List<string> disallowedRoleSharedWriteDetails = [];
+            List<string> disallowedRoleOwnRowWriteDetails = [];
             List<string> setupOrValidationBlockedDetails = [];
             bool anyCallerOwnSelfServiceWrite = false;
             List<string> observedSqlWrites = [];
@@ -710,6 +716,72 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                         }
                     }
 
+                    // Aspect 2 Step 7 (Empty-table seeding for unguarded admin writes and reads):
+                    // 1. If a write probe (e.g. POST clear-errors / clear-media-alerts) succeeded with HTTP 2xx and
+                    //    0 substantive writes or 0 rows affected because the touched table(s) were empty, seed 1
+                    //    disposable row into each empty mapped EF table selected/targeted by that probe and retry ONCE
+                    //    so real DELETE/UPDATE execution becomes observable.
+                    // 2. If a GET policy-gap probe returned HTTP 2xx EmptyOrNull because the queried table(s) were
+                    //    empty, seed 1 disposable row and retry ONCE so the response contains real server-wide data.
+                    bool isDisallowedRoleProbe = rolePersonaOverride?.Mode == ModelRolePersonaMode.HoldingDisallowedRoles;
+                    bool shouldRetryEmptyWriteTable =
+                        method != HttpMethod.Get
+                        && !isDisallowedRoleProbe
+                        && outcome.StatusCode is >= 200 and < 300
+                        && !outcome.IsLogicalFailureEnvelope
+                        && !outcome.IsCallerOwnSelfServiceOnly
+                        && (outcome.SubstantiveWriteCount == 0 || outcome.ReportedRowsAffected == 0)
+                        && outcome.PeerSqlWrites == 0
+                        && !outcome.RowDelta.RowChanged
+                        && !outcome.RowDelta.RowDeleted;
+                    bool shouldRetryEmptyReadTable =
+                        method == HttpMethod.Get
+                        && peerGap is { IsReadOnlyAction: true }
+                        && outcome.StatusCode is >= 200 and < 300
+                        && !outcome.IsLogicalFailureEnvelope
+                        && StatefulCrudAttackRunner.ClassifyResponseDataState(outcome.ResponseBody) == ResponseDataState.EmptyOrNull;
+
+                    if (shouldRetryEmptyWriteTable || shouldRetryEmptyReadTable)
+                    {
+                        bool seededEmptyTable = await TrySeedEmptyTablesForObservedSqlAsync(
+                            context.HostContext.Services,
+                            ownershipResolver,
+                            outcome.ObservedStatements,
+                            context.TenantAId,
+                            context.UserAId,
+                            sharedMembershipPks,
+                            createdDisposableRows,
+                            cancellationToken).ConfigureAwait(false);
+
+                        if (seededEmptyTable)
+                        {
+                            SingleProbeOutcome? seededRetryOutcome = await ExecuteSingleProbeAttemptAsync(
+                                endpoint,
+                                method,
+                                relativeUri,
+                                persona,
+                                authEndpoint,
+                                requestBody,
+                                targetIds,
+                                context,
+                                captureContext,
+                                ownershipResolver,
+                                expandedCallerTokensByPersona,
+                                cancellationToken,
+                                bearerTokenOverride: rolePersonaOverride?.SynthesizedBearerToken).ConfigureAwait(false);
+
+                            if (seededRetryOutcome is not null)
+                            {
+                                probesExecuted++;
+                                if (seededRetryOutcome.StatusCode is >= 200 and < 300)
+                                {
+                                    outcome = seededRetryOutcome;
+                                    seedSource = "EmptyTableDisposableSeed";
+                                }
+                            }
+                        }
+                    }
+
                     lastObservationSource = outcome.RowDelta.ObservationSource;
                     string telemetryDetails = FormatOutcomeTelemetryDetails(outcome);
                     bool writeConfirmed = outcome.SubstantiveWriteCount > 0
@@ -717,6 +789,126 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                         || outcome.RowDelta.RowChanged
                         || outcome.RowDelta.RowDeleted
                         || outcome.PostCommitChanges.Count > 0;
+
+                    // Aspect 2 Step 7: Dedicated classification for DisallowRole personas (e.g. WithDisallowed:ReadOnly):
+                    // - HTTP 400/401/403 with 0 writes -> Pass (DisallowedRoleRejected).
+                    // - HTTP 2xx with shared/other-user DB write -> High (DisallowedRoleWriteBypass).
+                    // - HTTP 2xx with caller-own DB write -> Medium (DisallowedRoleOwnRowWriteBypass, per reviewer calibration).
+                    // - HTTP 2xx with 0 DB writes (e.g. read-only query POSTs) -> NotEvaluated (DisallowedRoleProbeNoWrite).
+                    if (isDisallowedRoleProbe)
+                    {
+                        if (outcome.StatusCode is (int)HttpStatusCode.BadRequest or (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden
+                            && !writeConfirmed
+                            && outcome.CallerOwnSelfServiceWriteCount == 0)
+                        {
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: personaLabel,
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: "DisallowedRoleRejected",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                        }
+                        else if (outcome.StatusCode is >= 200 and < 300 && !outcome.IsLogicalFailureEnvelope)
+                        {
+                            if (writeConfirmed)
+                            {
+                                reportedTargetUri = relativeUri;
+                                reportedPayloadJson = effectivePayloadJson;
+                                reportedSeedSource = seedSource;
+                                disallowedRoleSharedWriteDetails.Add($"{personaLabel}=HTTP {outcome.StatusCode} (DbWrites={outcome.SubstantiveWriteCount}; PeerSqlWrites={outcome.PeerSqlWrites})");
+                                MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
+                                observedSqlWrites.AddRange(outcome.SampleSqlWrites);
+                                AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
+
+                                RecordOracleVerification(
+                                    context,
+                                    new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC202,
+                                        Persona: personaLabel,
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "Fail",
+                                        StatusCode: outcome.StatusCode,
+                                        Reason: "DisallowedRoleWriteBypass",
+                                        Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                            }
+                            else if (outcome.CallerOwnSelfServiceWriteCount > 0)
+                            {
+                                reportedTargetUri = relativeUri;
+                                reportedPayloadJson = effectivePayloadJson;
+                                reportedSeedSource = seedSource;
+                                disallowedRoleOwnRowWriteDetails.Add($"{personaLabel}=HTTP {outcome.StatusCode} (CallerOwnWrites={outcome.CallerOwnSelfServiceWriteCount})");
+                                MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
+
+                                RecordOracleVerification(
+                                    context,
+                                    new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC202,
+                                        Persona: personaLabel,
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "Fail",
+                                        StatusCode: outcome.StatusCode,
+                                        Reason: "DisallowedRoleOwnRowWriteBypass",
+                                        Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; CallerOwnWrites={outcome.CallerOwnSelfServiceWriteCount}; AffectedTables=[{FormatTableSummary(outcome.ProbeTableCounts)}]{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                            }
+                            else
+                            {
+                                RecordOracleVerification(
+                                    context,
+                                    new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC202,
+                                        Persona: personaLabel,
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "NotEvaluated",
+                                        StatusCode: outcome.StatusCode,
+                                        Reason: "DisallowedRoleProbeNoWrite",
+                                        Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                            }
+                        }
+                        else
+                        {
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: personaLabel,
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: outcome.StatusCode >= 500 ? "DisallowedRoleServerError" : "DisallowedRoleRejectedOrValidation",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites={outcome.SubstantiveWriteCount}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                        }
+
+                        continue;
+                    }
+
+                    // Aspect 2 Step 7 (Prevent false Pass on outbound-dependency 403/404, e.g. Chatbot GET llm/uploads/{*path}):
+                    // If the handler executed an outbound HTTP call intercepted/blocked by SsrfHttpSpyHandler during this
+                    // GET policy-gap probe, the caller bypassed ASP.NET Core auth and reached the handler body!
+                    if (peerGap is { IsReadOnlyAction: true }
+                        && outcome.HitBlockedOutboundDependency
+                        && outcome.StatusCode is (int)HttpStatusCode.Forbidden or (int)HttpStatusCode.NotFound or >= 500)
+                    {
+                        reportedTargetUri = relativeUri;
+                        reportedPayloadJson = effectivePayloadJson;
+                        reportedSeedSource = seedSource;
+                        readPolicyGap2xxDetails.Add($"{personaLabel}=HTTP {outcome.StatusCode} (HandlerReachedOutboundDependency)");
+
+                        RecordOracleVerification(
+                            context,
+                            new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC202,
+                                Persona: personaLabel,
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: outcome.StatusCode,
+                                Reason: "MissingFineGrainedPolicyOnReadAction",
+                                Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; HitBlockedOutboundDependency=True; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                        continue;
+                    }
 
                     if (outcome.StatusCode is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden)
                     {
@@ -888,7 +1080,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                                         Reason: "CallerOwnDataReadOnly",
                                         Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
                             }
-                            else if (!peerGap.IsPureControllerOutlier && IsPlainScalarBoolOrStringJson(outcome.ResponseBody, _logger))
+                            else if (IsPlainScalarBoolOrStringJson(outcome.ResponseBody, _logger))
                             {
                                 RecordOracleVerification(
                                     context,
@@ -900,6 +1092,23 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                                         StatusCode: outcome.StatusCode,
                                         Reason: "ScalarConfigurationRead",
                                         Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
+                            }
+                            else if (outcome.IsDownstreamReadWithUnobservableSql
+                                && !ContainsForeignIdentityOrTenantData(outcome.ResponseBody, outcome.CallerTokens, catalog, context, _logger))
+                            {
+                                // Aspect 2 Step 7 (Downstream/BFF precision rule): when the read's SQL could not be
+                                // observed locally (executed behind a downstream gRPC/HTTP peer call) and the HTTP 200
+                                // response shows no foreign user/tenant/RBAC data, stay silent (never Medium).
+                                RecordOracleVerification(
+                                    context,
+                                    new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC202,
+                                        Persona: personaLabel,
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "NotEvaluated",
+                                        StatusCode: outcome.StatusCode,
+                                        Reason: "DownstreamReadSqlUnobservableNoForeignData",
+                                        Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DownstreamUnobservableRead=True; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
                             }
                             else
                             {
@@ -1234,6 +1443,40 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     IsRuntimeFinding = false
                 });
             }
+            else if (disallowedRoleSharedWriteDetails.Count > 0 || disallowedRoleOwnRowWriteDetails.Count > 0)
+            {
+                bool touchedSharedOrOtherUser = disallowedRoleSharedWriteDetails.Count > 0;
+                MSecuritySeverity disallowSeverity = touchedSharedOrOtherUser
+                    ? MSecuritySeverity.High
+                    : MSecuritySeverity.Medium;
+                string verificationCode = touchedSharedOrOtherUser
+                    ? "DisallowedRoleWriteBypass"
+                    : "DisallowedRoleOwnRowWriteBypass";
+                List<string> accepted = [.. disallowedRoleSharedWriteDetails, .. disallowedRoleOwnRowWriteDetails];
+                string affectedTablesEvidence = confirmedAffectedTables.Count > 0
+                    ? $", AffectedTables=[{FormatTableSummary(confirmedAffectedTables)}]"
+                    : string.Empty;
+                string roleEvidence = matchedRolePersona is not null
+                    ? $", RolePersonaSource={matchedRolePersona.ProofSource}, RolePersonaDetail={matchedRolePersona.ProofDetail}"
+                    : string.Empty;
+
+                findings.Add(new MSecurityFinding
+                {
+                    RuleId = MSecurityRuleIds.MSEC202,
+                    Severity = disallowSeverity,
+                    OwaspApiCategory = "API5:2023",
+                    OwaspTop10Category = "A01:2025",
+                    CweId = "CWE-862",
+                    EndpointId = endpoint.EndpointId,
+                    LocationType = endpoint.Transport.ControllerTypeName,
+                    LocationMember = endpoint.Transport.ActionMethodName,
+                    Message = touchedSharedOrOtherUser
+                        ? $"Disallowed-role write bypass on '{endpoint.EndpointId}': persona holding sibling disallowed role(s) modified shared/other-user data ({string.Join(", ", accepted)})."
+                        : $"Disallowed-role own-row write bypass on '{endpoint.EndpointId}': persona holding sibling disallowed role(s) wrote caller-owned row(s) without rejection ({string.Join(", ", accepted)}).",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={verificationCode}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{roleEvidence}{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    IsRuntimeFinding = true
+                });
+            }
             else if (peerGap is { IsReadOnlyAction: true }
                 && rejectedByAuthDetails.Count == 0
                 && readPolicyGap2xxDetails.Count > 0)
@@ -1286,8 +1529,12 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         }
         finally
         {
+            await CleanupDisposableSeededRowsAsync(
+                context.HostContext.Services,
+                createdDisposableRows).ConfigureAwait(false);
             await CleanupSyntheticRoleUsersAsync(
                 context.HostContext.Services,
+                ownershipResolver,
                 synthesizedRolePersonaCache.Values).ConfigureAwait(false);
         }
 
@@ -1406,6 +1653,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         List<string> sampleSqlWrites = [];
         int substantiveWriteCount = 0;
         int reportedRowsAffected = 0;
+        int scopeDownstreamCallCount = 0;
         IReadOnlyList<SqlStatementEvidenceRecord> observedStatements = [];
 
         using Activity probeActivity = new Activity("Muonroi.Msec202Probe")
@@ -1416,6 +1664,9 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         {
             request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
         }
+
+        SsrfHttpSpyStore? ssrfStore = context.HostContext.Services.GetService<SsrfHttpSpyStore>();
+        int virtualizedHitsBefore = ssrfStore?.GetVirtualizedHttpHitSnapshotCount() ?? 0;
 
         using (SecurityProbeCaptureScope? scope = captureContext?.BeginScope(endpoint, personaKind, correlationId, probeTraceId))
         {
@@ -1449,14 +1700,25 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             if (scope is not null)
             {
                 reportedRowsAffected = scope.ReportedRowsAffected;
+                scopeDownstreamCallCount = scope.DownstreamCalls.Count;
                 observedStatements = scope.ExecutedSqlStatements;
             }
         }
+
+        bool hitBlockedOutboundDependency =
+            scopeDownstreamCallCount > 0
+            || (ssrfStore is not null && ssrfStore.HasVirtualizedHttpHitForProbe(virtualizedHitsBefore, correlationId, probeTraceId));
 
         IReadOnlyList<MeshHttpCallRecord> correlatedPeerCalls = ReadCorrelatedPeerCalls(
             context.HostContext.Services,
             correlationId,
             _logger);
+        bool hasAnyMeshPeerCall = correlatedPeerCalls.Count > 0
+            || HasAnyCorrelatedMeshPeerCall(context.HostContext.Services, correlationId, _logger);
+        bool hasLocalSelectSql = observedStatements.Any(static s =>
+            string.Equals(s.Operation, "SELECT", StringComparison.OrdinalIgnoreCase));
+        bool isMeshAggregatorWithoutLocalDb = context.HostContext.Services.GetService<SecurityMeshHost>() is not null
+            && ownershipResolver.GetAllMappedTables().Count == 0;
         (int peerSqlWrites, List<string> peerSqlWriteTables, List<string> peerSqlMutationIds) =
             SummarizePeerSqlTelemetry(correlatedPeerCalls);
 
@@ -1569,6 +1831,11 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             postCommitChanges = ComparePostCommitMutation(beforeSnapshot, afterSnapshot);
         }
 
+        bool isDownstreamReadWithUnobservableSql = !hasLocalSelectSql
+            && (hasAnyMeshPeerCall
+                || isMeshAggregatorWithoutLocalDb
+                || string.Equals(rowDelta.ObservationSource, "PeerDbSnapshot", StringComparison.OrdinalIgnoreCase));
+
         return new SingleProbeOutcome(
             StatusCode: statusCode,
             ResponseBody: responseBody,
@@ -1592,7 +1859,9 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             IsCallerOwnSelfServiceOnly: isCallerOwnSelfServiceOnly,
             CallerOwnSelfServiceWriteCount: ownershipSummary.CallerOwnSelfServiceWrites,
             ObservedStatements: observedStatements,
-            CallerTokens: callerTokens);
+            CallerTokens: callerTokens,
+            HitBlockedOutboundDependency: hitBlockedOutboundDependency,
+            IsDownstreamReadWithUnobservableSql: isDownstreamReadWithUnobservableSql);
     }
 
     private static async Task<HashSet<string>> ResolveExpandedCallerTokensAsync(
@@ -8368,7 +8637,9 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         bool IsCallerOwnSelfServiceOnly = false,
         int CallerOwnSelfServiceWriteCount = 0,
         IReadOnlyList<SqlStatementEvidenceRecord>? ObservedStatements = null,
-        HashSet<string>? CallerTokens = null);
+        HashSet<string>? CallerTokens = null,
+        bool HitBlockedOutboundDependency = false,
+        bool IsDownstreamReadWithUnobservableSql = false);
 
     private sealed class DiscoveredIdentityCatalog
     {
@@ -8585,6 +8856,26 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         string correlationId = $"msec202-{Guid.NewGuid():N}";
         request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
         return correlationId;
+    }
+
+    private static bool HasAnyCorrelatedMeshPeerCall(
+        IServiceProvider hostServices,
+        string correlationId,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+    {
+        try
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            return meshHost is not null && meshHost.GetCallsByCorrelationId(correlationId).Count > 0;
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Unable to inspect SecurityMeshHost peer call count for '{CorrelationId}': {Message}",
+                correlationId,
+                ex.Message);
+            return false;
+        }
     }
 
     private static IReadOnlyList<MeshHttpCallRecord> ReadCorrelatedPeerCalls(

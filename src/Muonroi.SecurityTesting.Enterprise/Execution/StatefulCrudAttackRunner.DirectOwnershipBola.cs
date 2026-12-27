@@ -364,11 +364,6 @@ public sealed partial class StatefulCrudAttackRunner
             alreadyProbedIntraTenantEndpoints,
             runState);
 
-        if (probePlan.Count == 0)
-        {
-            return 0;
-        }
-
         Dictionary<string, CachedListEndpointProbe> listEndpointCache = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> consumedDeletedRows = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> emittedFindingEndpoints = new(StringComparer.OrdinalIgnoreCase);
@@ -671,7 +666,490 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
+        // Aspect 2 Step 7: Parameterless cross-user GET BOLA pass (with SQL-driven empty-table seeding).
+        // Detects unguarded admin/list GETs (zero ID params, even on controllers with zero protected siblings)
+        // that disclose Victim A's distinctive user-owned row values to Attacker B without a caller-owner SQL filter.
+        HashSet<string> parameterizedTargetIds = new(
+            probePlan.Select(static t => t.Endpoint.EndpointId),
+            StringComparer.OrdinalIgnoreCase);
+        parameterizedTargetIds.UnionWith(alreadyProbedIntraTenantEndpoints);
+        parameterizedTargetIds.UnionWith(emittedFindingEndpoints);
+
+        executed += await ExecuteParameterlessCrossUserReadBolaAsync(
+            client,
+            hostServices,
+            nonPublicEndpoints,
+            parameterizedTargetIds,
+            siblingRejectedTableRows,
+            primaryVictimUserId,
+            primaryAttackerUserId,
+            distinctVictimTokens,
+            distinctAttackerTokens,
+            discoveredVictimRows,
+            attackerOwnDistinctiveValues,
+            seedContext,
+            ownershipResolver,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            cancellationToken);
+
         return executed;
+    }
+
+    private sealed record PendingParameterlessCrossUserLeak(
+        MApiSecurityEndpointNode Endpoint,
+        TableUserOwnershipInfo LeakedTable,
+        UserOwnedTargetRowSample LeakedSample,
+        string DisclosureProof,
+        int StatusCode,
+        int OwnerStatusCode,
+        string OwnerDataState,
+        string AuditDetails,
+        string? ResponseBody);
+
+    private async Task<int> ExecuteParameterlessCrossUserReadBolaAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        IReadOnlyList<MApiSecurityEndpointNode> nonPublicEndpoints,
+        HashSet<string> alreadyHandledEndpointIds,
+        HashSet<string> siblingRejectedTableRows,
+        string primaryVictimUserId,
+        string primaryAttackerUserId,
+        HashSet<string> distinctVictimTokens,
+        HashSet<string> distinctAttackerTokens,
+        IReadOnlyList<UserOwnedTargetRowSample> initialVictimRows,
+        HashSet<string> attackerOwnDistinctiveValues,
+        DirectOwnershipSeedContext seedContext,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        List<MApiSecurityEndpointNode> candidates =
+        [
+            .. nonPublicEndpoints.Where(ep =>
+                string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                && !alreadyHandledEndpointIds.Contains(ep.EndpointId)
+                && !ep.EndpointAuth.HasAllowAnonymous
+                && !ep.EndpointAuth.HasPublicEndpointAttribute
+                && !(ep.Transport.RouteTemplate ?? string.Empty).Contains('{', StringComparison.Ordinal)
+                && !ep.Transport.Parameters.Any(static p =>
+                    !p.IsOptional
+                    && !EndpointPayloadSynthesizer.IsComplexQueryWrapperType(p.TypeName)))
+        ];
+
+        if (candidates.Count == 0)
+        {
+            return 0;
+        }
+
+        // Seed privacy-corroborated table set from any table whose rows were rejected on a sibling endpoint
+        // or passed CallerOwnDataOnly during the earlier parameterized DirectOwnershipBola pass.
+        HashSet<string> privacyCorroboratedNormTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string rejectedRowKey in siblingRejectedTableRows)
+        {
+            int colon = rejectedRowKey.IndexOf(':');
+            if (colon > 0)
+            {
+                privacyCorroboratedNormTables.Add(rejectedRowKey[..colon]);
+            }
+        }
+
+        List<PendingParameterlessCrossUserLeak> pendingLeaks = [];
+        IReadOnlyList<UserOwnedTargetRowSample> currentVictimRows = initialVictimRows;
+        int executed = 0;
+
+        foreach (MApiSecurityEndpointNode endpoint in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
+            ProbeExecutionOutcome ownerOutcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: null,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: null,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false,
+                skipAutoOwnerBaselineCache: true);
+
+            if (ownerOutcome.WasSkipped || ownerOutcome.Response is null)
+            {
+                continue;
+            }
+
+            executed++;
+            int ownerStatus;
+            string? ownerBody;
+            using (ownerOutcome.Response)
+            {
+                ownerStatus = (int)ownerOutcome.Response.StatusCode;
+                ownerBody = ownerOutcome.ResponseBody;
+            }
+
+            bool ownerIs2xx = ownerStatus is >= 200 and < 300;
+            bool ownerErrorEnvelope = ownerIs2xx && TryDetectStructuredErrorEnvelope(ownerBody, out _, _logger);
+            ResponseDataState ownerDataState = ClassifyResponseDataState(ownerBody);
+
+            // If Owner returned 2xx EmptyOrNull on a parameterless GET whose SQL touched empty mapped tables,
+            // seed 1 Victim A row in each empty table and retry Owner baseline once.
+            if (ownerIs2xx && !ownerErrorEnvelope && ownerDataState == ResponseDataState.EmptyOrNull)
+            {
+                bool seededFromSql = await TrySeedTablesFromOwnerBaselineSqlAsync(
+                    hostServices,
+                    ownershipResolver,
+                    seedContext,
+                    ownerOutcome.Scope?.ExecutedSqlStatements,
+                    primaryVictimUserId,
+                    cfg.TenantAId,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (seededFromSql)
+                {
+                    currentVictimRows = await ownershipResolver.ReadUserOwnedVictimRowsAsync(
+                        hostServices,
+                        distinctVictimTokens,
+                        distinctAttackerTokens,
+                        maxRowsPerTable: DirectOwnershipMaxVictimRowsPerTable,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                    ProbeExecutionOutcome retryOwner = await SendProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        SecurityPersonaKind.AuthorizedOwner,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId: null,
+                        tenantRouteOverride: cfg.TenantAId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        cancellationToken: cancellationToken,
+                        allowCacheSuccessfulOwnerBody: false,
+                        skipAutoOwnerBaselineCache: true);
+
+                    if (!retryOwner.WasSkipped && retryOwner.Response is not null)
+                    {
+                        executed++;
+                        using (retryOwner.Response)
+                        {
+                            ownerStatus = (int)retryOwner.Response.StatusCode;
+                            ownerBody = retryOwner.ResponseBody;
+                        }
+
+                        ownerOutcome = retryOwner;
+                        ownerIs2xx = ownerStatus is >= 200 and < 300;
+                        ownerErrorEnvelope = ownerIs2xx && TryDetectStructuredErrorEnvelope(ownerBody, out _, _logger);
+                        ownerDataState = ClassifyResponseDataState(ownerBody);
+                    }
+                }
+            }
+
+            if (!ownerIs2xx || ownerErrorEnvelope || ownerDataState != ResponseDataState.NonEmptyData)
+            {
+                continue;
+            }
+
+            // Proceed ONLY when Owner's SQL actually queried at least one domain user-owned table (hop >= 1).
+            List<TableUserOwnershipInfo> ownerQueriedUserTables = FindQueriedDomainUserOwnedTables(
+                ownerOutcome.Scope?.ExecutedSqlStatements,
+                ownershipResolver);
+            if (ownerQueriedUserTables.Count == 0)
+            {
+                continue;
+            }
+
+            ProbeExecutionOutcome attackerOutcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                SecurityPersonaKind.IntraTenantNonOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: null,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: null,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false,
+                skipAutoOwnerBaselineCache: true);
+
+            if (attackerOutcome.WasSkipped || attackerOutcome.Response is null || attackerOutcome.Scope is null)
+            {
+                continue;
+            }
+
+            executed++;
+            findings.AddRange(attackerOutcome.CapturedFindings);
+
+            using (attackerOutcome.Response)
+            {
+                HttpStatusCode statusCode = attackerOutcome.Response.StatusCode;
+                int status = (int)statusCode;
+                bool is2xx = status is >= 200 and < 300;
+                bool isErrorEnvelope = is2xx && TryDetectStructuredErrorEnvelope(attackerOutcome.ResponseBody, out _, _logger);
+                ResponseDataState attackerDataState = ClassifyResponseDataState(attackerOutcome.ResponseBody);
+
+                string dbObservation = ResolveDbObservationLabel(attackerOutcome.Scope, endpoint);
+                string auditDetails =
+                    $"DirectOwnershipBola=True; ParameterlessCrossUserRead=True; VictimUserId={primaryVictimUserId}; AttackerUserId={primaryAttackerUserId}; Status={status}; OwnerStatus={ownerStatus}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; ResolvedRoute={attackerOutcome.ResolvedRoute}; ProbeCorrelationId={attackerOutcome.ProbeCorrelationId}";
+
+                if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: status,
+                        Reason: "IntraTenantParameterlessReadRejected",
+                        Details: auditDetails,
+                        OwnerStatusCode: ownerStatus,
+                        OwnerDataState: ownerDataState.ToString()));
+                    continue;
+                }
+
+                if (!is2xx || isErrorEnvelope || attackerDataState == ResponseDataState.EmptyOrNull)
+                {
+                    if (is2xx && !isErrorEnvelope && attackerDataState == ResponseDataState.EmptyOrNull)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Pass",
+                            StatusCode: status,
+                            Reason: "IntraTenantParameterlessReadEmptyForAttacker",
+                            Details: auditDetails,
+                            OwnerStatusCode: ownerStatus,
+                            OwnerDataState: ownerDataState.ToString()));
+                    }
+
+                    continue;
+                }
+
+                List<TableUserOwnershipInfo> attackerQueriedUserTables = FindQueriedDomainUserOwnedTables(
+                    attackerOutcome.Scope.ExecutedSqlStatements,
+                    ownershipResolver);
+                if (attackerQueriedUserTables.Count == 0)
+                {
+                    continue;
+                }
+
+                bool allCallerScoped = attackerQueriedUserTables.All(u =>
+                    ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
+                        u.TableName,
+                        attackerOutcome.Scope.ExecutedSqlStatements,
+                        primaryAttackerUserId,
+                        distinctAttackerTokens));
+                if (allCallerScoped)
+                {
+                    foreach (TableUserOwnershipInfo u in attackerQueriedUserTables)
+                    {
+                        privacyCorroboratedNormTables.Add(u.NormalizedTableName);
+                    }
+
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC103,
+                        Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: status,
+                        Reason: "CallerOwnDataOnly",
+                        Details: auditDetails,
+                        OwnerStatusCode: ownerStatus,
+                        OwnerDataState: ownerDataState.ToString()));
+                    continue;
+                }
+
+                if (IsSingleBooleanResponse(attackerOutcome.ResponseBody)
+                    || IsEnumOrLookupOptionListResponse(attackerOutcome.ResponseBody)
+                    || IsMetadataOrAggregateOnlyResponse(attackerOutcome.ResponseBody))
+                {
+                    continue;
+                }
+
+                // Require positive disclosure of a distinctive Victim A row value from an unfiltered user-owned table!
+                TableUserOwnershipInfo? leakedTable = null;
+                UserOwnedTargetRowSample? leakedSample = null;
+                string disclosureProof = string.Empty;
+
+                foreach (TableUserOwnershipInfo uTable in attackerQueriedUserTables)
+                {
+                    if (ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
+                        uTable.TableName,
+                        attackerOutcome.Scope.ExecutedSqlStatements,
+                        primaryAttackerUserId,
+                        distinctAttackerTokens))
+                    {
+                        continue;
+                    }
+
+                    foreach (UserOwnedTargetRowSample sample in currentVictimRows.Where(r =>
+                        string.Equals(r.TableInfo.NormalizedTableName, uTable.NormalizedTableName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (ContainsVictimRowDisclosure(
+                            attackerOutcome.ResponseBody,
+                            sample.Snapshot,
+                            sample.PrimaryKeyColumn,
+                            sample.PrimaryKeyValue,
+                            attackerOwnDistinctiveValues,
+                            out string matchedProof))
+                        {
+                            leakedTable = uTable;
+                            leakedSample = sample;
+                            disclosureProof = matchedProof;
+                            break;
+                        }
+                    }
+
+                    if (leakedTable is not null)
+                    {
+                        break;
+                    }
+                }
+
+                if (leakedTable is null || leakedSample is null)
+                {
+                    continue;
+                }
+
+                pendingLeaks.Add(new PendingParameterlessCrossUserLeak(
+                    Endpoint: endpoint,
+                    LeakedTable: leakedTable,
+                    LeakedSample: leakedSample,
+                    DisclosureProof: disclosureProof,
+                    StatusCode: status,
+                    OwnerStatusCode: ownerStatus,
+                    OwnerDataState: ownerDataState.ToString(),
+                    AuditDetails: auditDetails,
+                    ResponseBody: attackerOutcome.ResponseBody));
+            }
+        }
+
+        // Emit parameterless cross-user BOLA ONLY when we have positive privacy corroboration for the leaked table
+        // (e.g. a sibling caller-scoped GET such as GET /my-client-devices or a sibling rejection on that table),
+        // so intentionally public/shared list endpoints (PUBLIC_LIST counter-fact) stay silent.
+        foreach (PendingParameterlessCrossUserLeak leak in pendingLeaks)
+        {
+            if (!privacyCorroboratedNormTables.Contains(leak.LeakedTable.NormalizedTableName))
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC103,
+                    Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                    EndpointId: leak.Endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: leak.StatusCode,
+                    Reason: "ParameterlessCrossUserReadUnconfirmedPrivacy",
+                    Details: $"{leak.AuditDetails}; QueriedTable={leak.LeakedTable.TableName}; TargetEntityId={leak.LeakedSample.PrimaryKeyValue}",
+                    OwnerStatusCode: leak.OwnerStatusCode,
+                    OwnerDataState: leak.OwnerDataState));
+                continue;
+            }
+
+            List<string> truthyBoolCols = GetTruthyEfBooleanColumns(leak.LeakedSample.Snapshot, leak.LeakedTable);
+            MSecuritySeverity severity = truthyBoolCols.Count > 0
+                ? MSecuritySeverity.Medium
+                : MSecuritySeverity.High;
+
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC103,
+                Severity = severity,
+                OwaspApiCategory = "API1:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-639",
+                EndpointId = leak.Endpoint.EndpointId,
+                LocationType = leak.Endpoint.Transport.ControllerTypeName,
+                LocationMember = leak.Endpoint.Transport.ActionMethodName,
+                Message =
+                    $"Direct-Ownership Intra-Tenant BOLA (Unfiltered Cross-User Read) on '{leak.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read user-owned '{leak.LeakedTable.TableName}' row belonging to user '{primaryVictimUserId}' without a caller-ownership SQL filter (HTTP {leak.StatusCode.ToString(CultureInfo.InvariantCulture)}).",
+                Evidence =
+                    $"{leak.AuditDetails}; QueriedTable={leak.LeakedTable.TableName}; TargetEntityId={leak.LeakedSample.PrimaryKeyValue}; DisclosureProof={leak.DisclosureProof}; PrivacyCorroboration=CallerScopedSiblingOrRejection; ResponseExcerpt={FormatRedactedResponseExcerpt(leak.ResponseBody)}",
+                IsRuntimeFinding = true
+            });
+
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                EndpointId: leak.Endpoint.EndpointId,
+                Outcome: "Fail",
+                StatusCode: leak.StatusCode,
+                Reason: "DirectOwnershipParameterlessCrossUserBolaConfirmed",
+                Details: $"{leak.AuditDetails}; QueriedTable={leak.LeakedTable.TableName}; TargetEntityId={leak.LeakedSample.PrimaryKeyValue}; DisclosureProof={leak.DisclosureProof}; PrivacyCorroboration=CallerScopedSiblingOrRejection",
+                OwnerStatusCode: leak.OwnerStatusCode,
+                OwnerDataState: leak.OwnerDataState));
+        }
+
+        return executed;
+    }
+
+    private static List<TableUserOwnershipInfo> FindQueriedDomainUserOwnedTables(
+        IReadOnlyList<SqlStatementEvidenceRecord>? statements,
+        SecurityEntityOwnershipResolver ownershipResolver)
+    {
+        List<TableUserOwnershipInfo> result = [];
+        if (statements is null || statements.Count == 0)
+        {
+            return result;
+        }
+
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SqlStatementEvidenceRecord stmt in statements)
+        {
+            string? cmdText = stmt.CommandText;
+            if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cmdText))
+            {
+                continue;
+            }
+
+            foreach (TableUserOwnershipInfo uTable in ownershipResolver.GetAllUserOwnedTables())
+            {
+                if (uTable.IsUserTable || uTable.IsRbacTable || uTable.UserOwnershipHopCount < 1)
+                {
+                    continue;
+                }
+
+                bool matches = string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName),
+                        uTable.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase)
+                    || stmt.TablesReferenced.Any(t => string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(t),
+                        uTable.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase))
+                    || cmdText.Contains(uTable.TableName, StringComparison.OrdinalIgnoreCase);
+
+                if (matches && seen.Add(uTable.NormalizedTableName))
+                {
+                    result.Add(uTable);
+                }
+            }
+        }
+
+        return result;
     }
 
     private async Task<(int ExecutedProbes, bool EmittedFinding)> ExecuteDirectOwnershipUserIdReadProbeAsync(
@@ -799,15 +1277,17 @@ public sealed partial class StatefulCrudAttackRunner
         if (!ownerIs2xx || ownerErrorEnvelope || ownerDataState != ResponseDataState.NonEmptyData)
         {
             string ownerReason = !ownerIs2xx
-                ? (IsFileMissingOwnerBaselineError(
-                    ownerStatus,
-                    ownerBody,
-                    ownerOutcome.CapturedFindings,
-                    ownerOutcome.Scope,
-                    target.Endpoint,
-                    ownershipResolver)
-                    ? "OwnerBaselineFileMissing"
-                    : "OwnerBaselineNonSuccess")
+                ? (ownerStatus is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden
+                    ? "OwnerBaselineRejected"
+                    : IsFileMissingOwnerBaselineError(
+                        ownerStatus,
+                        ownerBody,
+                        ownerOutcome.CapturedFindings,
+                        ownerOutcome.Scope,
+                        target.Endpoint,
+                        ownershipResolver)
+                        ? "OwnerBaselineFileMissing"
+                        : "OwnerBaselineNonSuccess")
                 : ownerErrorEnvelope
                     ? "OwnerBaselineErrorEnvelope"
                     : "OwnerBaselineEmptyOrNull";
@@ -1106,15 +1586,18 @@ public sealed partial class StatefulCrudAttackRunner
         if (!ownerIs2xx || ownerErrorEnvelope || ownerDataState != ResponseDataState.NonEmptyData)
         {
             string ownerReason = !ownerIs2xx
-                ? (IsFileMissingOwnerBaselineError(
-                    ownerStatus,
-                    ownerBody,
-                    ownerOutcome.CapturedFindings,
-                    ownerOutcome.Scope,
-                    target.Endpoint,
-                    ownershipResolver)
-                    ? "OwnerBaselineFileMissing"
-                    : "OwnerBaselineNonSuccess")
+                ? (ownerStatus is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden
+                    ? "OwnerBaselineRejected"
+                    : IsFileMissingOwnerBaselineError(
+                        ownerStatus,
+                        ownerBody,
+                        ownerOutcome.CapturedFindings,
+                        ownerOutcome.Scope,
+                        target.Endpoint,
+                        ownershipResolver,
+                        liveEntityExistsInDb: liveBeforeRow.Found)
+                        ? "OwnerBaselineFileMissing"
+                        : "OwnerBaselineNonSuccess")
                 : ownerErrorEnvelope
                     ? "OwnerBaselineErrorEnvelope"
                     : "OwnerBaselineEmptyOrNull";
@@ -5616,8 +6099,32 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyList<MSecurityFinding>? capturedFindings,
         SecurityProbeCaptureScope? scope,
         MApiSecurityEndpointNode endpoint,
-        SecurityEntityOwnershipResolver? ownershipResolver)
+        SecurityEntityOwnershipResolver? ownershipResolver,
+        bool liveEntityExistsInDb = false)
     {
+        // Also classify HTTP 404 as OwnerBaselineFileMissing when the backing DB entity row IS confirmed present
+        // (liveEntityExistsInDb == true) and the action is a file/image/cover/thumbnail endpoint (e.g. BaseApiController.PhysicalFile
+        // returning 404 NotFound when File.Exists(path) is false).
+        if (statusCode == (int)HttpStatusCode.NotFound && liveEntityExistsInDb)
+        {
+            string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+            string action = endpoint.Transport.ActionMethodName ?? string.Empty;
+            string ctrl = endpoint.Transport.ControllerTypeName ?? string.Empty;
+            bool looksLikeFileBackedRead = IsFileResultAction(endpoint)
+                || route.Contains("cover", StringComparison.OrdinalIgnoreCase)
+                || route.Contains("image", StringComparison.OrdinalIgnoreCase)
+                || route.Contains("thumbnail", StringComparison.OrdinalIgnoreCase)
+                || route.Contains("favicon", StringComparison.OrdinalIgnoreCase)
+                || route.Contains("download", StringComparison.OrdinalIgnoreCase)
+                || action.Contains("CoverImage", StringComparison.OrdinalIgnoreCase)
+                || action.Contains("Thumbnail", StringComparison.OrdinalIgnoreCase)
+                || ctrl.Contains("ImageController", StringComparison.OrdinalIgnoreCase);
+            if (looksLikeFileBackedRead)
+            {
+                return true;
+            }
+        }
+
         if (statusCode < 500)
         {
             return false;

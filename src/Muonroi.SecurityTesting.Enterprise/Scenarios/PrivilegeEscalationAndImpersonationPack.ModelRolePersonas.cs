@@ -68,6 +68,13 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
         string UserPkValue,
         List<(string? SchemaName, string TableName, string UserFkColumn)> JoinTables);
 
+    private sealed record CreatedDisposableTableRowCleanup(
+        Type DbContextType,
+        string? SchemaName,
+        string TableName,
+        string PkColumn,
+        object PkValue);
+
     private sealed record ResolvedModelRolePersona(
         bool UseExistingPersona,
         SecurityPersonaDescriptor ExistingPersona,
@@ -77,6 +84,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
         string DisplayLabel,
         string ProofSource,
         string ProofDetail,
+        ModelRolePersonaMode Mode = ModelRolePersonaMode.LackingRoles,
         CreatedSyntheticRoleUserCleanup? Cleanup = null);
 
     private sealed record LiveJwtSigningConfig(
@@ -388,12 +396,24 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
         }
         catch (JsonException ex)
         {
-            // Non-JSON plain text response (e.g. bare "true"/"false" or plain text body); log at debug and check bool literals.
+            // Non-JSON plain text response: ASP.NET Core's StringOutputFormatter writes ActionResult<string>
+            // (e.g. GET /api/Settings/base-url returning "/") as unquoted text/plain. Treat short single-line
+            // non-markup plain-text values (and bare true/false) as scalar configuration reads.
             logger?.Debug(
                 "[PrivilegeEscalationAndImpersonationPack] Response body is not JSON when checking scalar read: {Message}",
                 ex.Message);
-            return trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
-                || trimmed.Equals("false", StringComparison.OrdinalIgnoreCase);
+            if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("false", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return trimmed.Length <= 256
+                && !trimmed.Contains('\n')
+                && !trimmed.Contains('\r')
+                && !trimmed.StartsWith('<')
+                && !trimmed.StartsWith('{')
+                && !trimmed.StartsWith('[');
         }
     }
 
@@ -411,8 +431,11 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             ?? callerTokens.FirstOrDefault(static t => Guid.TryParse(t, out _))
             ?? callerTokens.First();
 
-        HashSet<string> queriedDomainUserOwnedTables = new(StringComparer.OrdinalIgnoreCase);
-        bool queriedAnyNonUserOwnedDomainTable = false;
+        HashSet<string> membershipJoinTables = new(
+            ownershipResolver.GetAllMembershipJoins().Select(static j => j.NormalizedJoinTableName),
+            StringComparer.OrdinalIgnoreCase);
+
+        int domainSelectCount = 0;
 
         foreach (SqlStatementEvidenceRecord stmt in statements)
         {
@@ -423,50 +446,206 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
                 continue;
             }
 
+            List<TableUserOwnershipInfo> stmtUserOwnedTables = [];
+            bool stmtTouchesNonAuthDomainTable = false;
+
             foreach (TableUserOwnershipInfo mapped in ownershipResolver.GetAllMappedTables())
             {
-                if (mapped.IsUserTable || mapped.IsRbacTable)
+                if (mapped.IsUserTable
+                    || mapped.IsRbacTable
+                    || membershipJoinTables.Contains(mapped.NormalizedTableName))
                 {
                     continue;
                 }
 
-                if (!cmdText.Contains(mapped.TableName, StringComparison.OrdinalIgnoreCase))
+                bool matchesTable = string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName),
+                        mapped.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase)
+                    || stmt.TablesReferenced.Any(t => string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(t),
+                        mapped.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase))
+                    || cmdText.Contains(mapped.TableName, StringComparison.OrdinalIgnoreCase);
+
+                if (!matchesTable)
                 {
                     continue;
                 }
 
+                stmtTouchesNonAuthDomainTable = true;
                 if (mapped.HasUserOwnershipPath && mapped.UserOwnershipHopCount >= 1)
                 {
-                    queriedDomainUserOwnedTables.Add(mapped.TableName);
-                }
-                else
-                {
-                    queriedAnyNonUserOwnedDomainTable = true;
+                    stmtUserOwnedTables.Add(mapped);
                 }
             }
-        }
 
-        // Only treat a GET as caller-own-data-only when it queried at least one domain user-owned table
-        // (hop >= 1, NOT AspNetUsers auth lookups), queried NO unowned/server-wide/membership tables, and
-        // exclusively filtered every queried user-owned table to the caller's own identity without OR.
-        if (queriedDomainUserOwnedTables.Count == 0 || queriedAnyNonUserOwnedDomainTable)
-        {
-            return false;
-        }
+            // Skip pure auth/user/RBAC/membership-join lookups (e.g. GetUserByIdAsync / GetLibraryIdsForUserIdAsync).
+            if (!stmtTouchesNonAuthDomainTable)
+            {
+                continue;
+            }
 
-        foreach (string tableName in queriedDomainUserOwnedTables)
-        {
-            if (!ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
-                tableName,
-                statements,
-                primaryCallerToken,
-                callerTokens))
+            domainSelectCount++;
+
+            // Every domain SELECT statement MUST anchor to at least one domain user-owned table (hop >= 1)
+            // exclusively filtered to the caller's own identity without OR (even when that SELECT joins
+            // reference/membership tables such as Series/Chapter/Volume/Library to project DTO fields).
+            if (stmtUserOwnedTables.Count == 0)
+            {
+                return false;
+            }
+
+            bool stmtHasExclusiveCallerAnchor = stmtUserOwnedTables.Any(u =>
+                ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
+                    u.TableName,
+                    [stmt],
+                    primaryCallerToken,
+                    callerTokens));
+
+            if (!stmtHasExclusiveCallerAnchor)
             {
                 return false;
             }
         }
 
-        return true;
+        return domainSelectCount > 0;
+    }
+
+    /// <summary>
+    /// Aspect 2 Step 7 (Downstream-read foreign-data check for BFF/aggregator hosts such as TEP Admin):
+    /// Returns <see langword="true"/> only when <paramref name="responseBody"/> positively discloses data belonging
+    /// to another user, another tenant, or an identity/RBAC directory naming other users.
+    /// </summary>
+    private static bool ContainsForeignIdentityOrTenantData(
+        string? responseBody,
+        HashSet<string>? callerTokens,
+        DiscoveredIdentityCatalog catalog,
+        SecurityScenarioContext context,
+        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        HashSet<string> callerSet = callerTokens ?? [];
+
+        // Check distinct cross-tenant identifier (e.g. TenantBId when distinct from TenantAId).
+        if (!string.IsNullOrWhiteSpace(context.TenantBId)
+            && !string.Equals(context.TenantBId, context.TenantAId, StringComparison.OrdinalIgnoreCase)
+            && context.TenantBId.Length >= 4
+            && responseBody.Contains(context.TenantBId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Check foreign user IDs / usernames (explicitly excluding the probed caller's own identity tokens).
+        HashSet<string> foreignUserTokens = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(context.UserAId) && !callerSet.Contains(context.UserAId))
+        {
+            foreignUserTokens.Add(context.UserAId);
+        }
+
+        foreach (string uid in catalog.UserIds)
+        {
+            if (!string.IsNullOrWhiteSpace(uid) && !callerSet.Contains(uid))
+            {
+                foreignUserTokens.Add(uid);
+            }
+        }
+
+        foreach (string uname in catalog.UserNames)
+        {
+            if (!string.IsNullOrWhiteSpace(uname) && !callerSet.Contains(uname))
+            {
+                foreignUserTokens.Add(uname);
+            }
+        }
+
+        foreach (string foreignToken in foreignUserTokens)
+        {
+            // Require >= 4 chars for substring matching so tiny numeric IDs like "1" never false-match JSON counts/menu IDs.
+            if (foreignToken.Length >= 4
+                && responseBody.Contains(foreignToken, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // For short numeric foreign user IDs, only match explicit user-identity JSON fields (userId/ownerId/createdBy/email/userName).
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (JsonElementContainsForeignUserIdentityField(doc.RootElement, foreignUserTokens))
+            {
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            // Non-JSON body already checked by substring foreign token scan above.
+            logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Non-JSON downstream read response when checking foreign identity fields: {Message}",
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static bool JsonElementContainsForeignUserIdentityField(
+        JsonElement element,
+        HashSet<string> foreignUserTokens)
+    {
+        if (foreignUserTokens.Count == 0)
+        {
+            return false;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (prop.Name.Equals("userId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("appUserId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("ownerId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("userName", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("email", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? raw = prop.Value.ValueKind == JsonValueKind.String
+                            ? prop.Value.GetString()
+                            : prop.Value.ValueKind == JsonValueKind.Number
+                                ? prop.Value.GetRawText()
+                                : null;
+                        if (!string.IsNullOrWhiteSpace(raw) && foreignUserTokens.Contains(raw.Trim()))
+                        {
+                            return true;
+                        }
+                    }
+
+                    if (JsonElementContainsForeignUserIdentityField(prop.Value, foreignUserTokens))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (JsonElementContainsForeignUserIdentityField(item, foreignUserTokens))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
     }
 
     private static IReadOnlyDictionary<string, object>? TryGetSharedMembershipPks(ISecurityTestHostContext hostContext)
@@ -553,7 +732,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
                     SynthesizedUserName: null,
                     DisplayLabel: SecurityPersonaDescriptor.InsufficientPermissionOrRole.ToString(),
                     ProofSource: "ExistingLowPrivilegePersonaHoldsDisallowedRole",
-                    ProofDetail: $"DisallowedRoles=[{string.Join(",", spec.TargetRoles)}]; PersonaRoles=[{string.Join(",", lowPrivRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]");
+                    ProofDetail: $"DisallowedRoles=[{string.Join(",", spec.TargetRoles)}]; PersonaRoles=[{string.Join(",", lowPrivRoles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase))}]",
+                    Mode: spec.Mode);
                 synthesizedCache[spec.CacheKey] = existing;
                 return existing;
             }
@@ -767,6 +947,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             DisplayLabel: spec.DisplayLabel,
             ProofSource: "ModelSynthesizedRolePersona",
             ProofDetail: detail,
+            Mode: spec.Mode,
             Cleanup: cleanup);
     }
 
@@ -1235,6 +1416,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
 
     private async Task CleanupSyntheticRoleUsersAsync(
         IServiceProvider hostServices,
+        SecurityEntityOwnershipResolver ownershipResolver,
         IReadOnlyCollection<ResolvedModelRolePersona?> synthesizedPersonas)
     {
         List<CreatedSyntheticRoleUserCleanup> cleanups = [];
@@ -1293,6 +1475,40 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
                     foreach (CreatedSyntheticRoleUserCleanup item in group)
                     {
                         object pkParamVal = CoerceScalarForRawSql(item.UserPkValue);
+
+                        // Delete any hop-1 user-owned rows created by the disposable role persona during probing
+                        // (e.g. DisallowRole write probes creating caller-own annotations/collections/devices).
+                        foreach (TableUserOwnershipInfo ownedTable in ownershipResolver.GetAllUserOwnedTables())
+                        {
+                            if (ownedTable.DbContextType != group.Key
+                                || ownedTable.UserOwnershipHopCount != 1
+                                || ownedTable.DirectUserFkColumns.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            try
+                            {
+                                string qualifiedOwned = string.IsNullOrWhiteSpace(ownedTable.SchemaName)
+                                    ? Quote(ownedTable.TableName)
+                                    : $"{Quote(ownedTable.SchemaName)}.{Quote(ownedTable.TableName)}";
+                                using DbCommand delOwned = conn.CreateCommand();
+                                delOwned.CommandText = $"DELETE FROM {qualifiedOwned} WHERE {Quote(ownedTable.DirectUserFkColumns[0])} = @u";
+                                DbParameter pO = delOwned.CreateParameter();
+                                pO.ParameterName = "@u";
+                                pO.Value = pkParamVal;
+                                delOwned.Parameters.Add(pO);
+                                _ = await delOwned.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger?.Debug(
+                                    "[PrivilegeEscalationAndImpersonationPack] Could not clean up hop-1 rows in '{Table}' for synthetic role user: {Message}",
+                                    ownedTable.TableName,
+                                    ex.Message);
+                            }
+                        }
+
                         foreach ((string? jSchema, string jTable, string jUserFk) in item.JoinTables)
                         {
                             string qualifiedJoin = string.IsNullOrWhiteSpace(jSchema)
@@ -1651,6 +1867,711 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
                 "[PrivilegeEscalationAndImpersonationPack] Failed minting model role persona JWT: {Message}",
                 ex.Message);
             return null;
+        }
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex Msec202SqlTableRefRegex = new(
+        @"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:\[[^\]]+\]\.|""[^""]+""\.|`[^`]+`\.)?(?:\[([^\]]+)\]|""([^""]+)""|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Aspect 2 Step 7 (Empty-table seeding for unguarded admin writes and reads):
+    /// When an unguarded write returns 2xx with 0 DB writes (or DELETE with 0 rows affected, e.g. ClearScrobbleErrors /
+    /// MediaErrorRepository.DeleteAll on an empty table) or an unguarded admin GET returns an empty list, inspects
+    /// the mapped EF tables referenced in the executed SQL, seeds 1 disposable row into each currently-empty table
+    /// inside <see cref="ScopedEfSqlAuditListener.BeginSuppression"/>, and tracks created rows for <c>finally</c> cleanup.
+    /// </summary>
+    private async Task<bool> TrySeedEmptyTablesForObservedSqlAsync(
+        IServiceProvider hostServices,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        IReadOnlyList<SqlStatementEvidenceRecord>? observedStatements,
+        string tenantAId,
+        string? ownerUserPk,
+        IReadOnlyDictionary<string, object>? sharedMembershipPks,
+        List<CreatedDisposableTableRowCleanup> createdRowCleanups,
+        CancellationToken cancellationToken)
+    {
+        if (observedStatements is null || observedStatements.Count == 0)
+        {
+            return false;
+        }
+
+        IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return false;
+        }
+
+        HashSet<string> referencedTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SqlStatementEvidenceRecord stmt in observedStatements)
+        {
+            if (!string.IsNullOrWhiteSpace(stmt.TableName))
+            {
+                string normMain = SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName);
+                if (!string.IsNullOrWhiteSpace(normMain))
+                {
+                    referencedTables.Add(normMain);
+                }
+            }
+
+            foreach (string t in stmt.TablesReferenced)
+            {
+                string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(t);
+                if (!string.IsNullOrWhiteSpace(norm))
+                {
+                    referencedTables.Add(norm);
+                }
+            }
+
+            string? cmdText = stmt.CommandText;
+            if (!string.IsNullOrWhiteSpace(cmdText))
+            {
+                foreach (System.Text.RegularExpressions.Match m in Msec202SqlTableRefRegex.Matches(cmdText))
+                {
+                    string rawTable = m.Groups[1].Success ? m.Groups[1].Value
+                        : m.Groups[2].Success ? m.Groups[2].Value
+                        : m.Groups[3].Success ? m.Groups[3].Value
+                        : m.Groups[4].Value;
+                    string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
+                    if (!string.IsNullOrWhiteSpace(norm))
+                    {
+                        referencedTables.Add(norm);
+                    }
+                }
+            }
+        }
+
+        if (referencedTables.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<Type> dbContextTypes =
+        [
+            .. ownershipResolver.GetAllMappedTables().Select(static t => t.DbContextType)
+        ];
+
+        bool seededAny = false;
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        foreach (Type dbContextType in dbContextTypes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(dbContextType) is not DbContext db)
+                {
+                    continue;
+                }
+
+                Dictionary<string, IEntityType> candidates = new(StringComparer.OrdinalIgnoreCase);
+                foreach (IEntityType entity in db.Model.GetEntityTypes())
+                {
+                    if (entity.IsOwned() || entity.HasSharedClrType || entity.ClrType.IsAbstract)
+                    {
+                        continue;
+                    }
+
+                    string? tName = entity.GetTableName();
+                    if (string.IsNullOrWhiteSpace(tName))
+                    {
+                        continue;
+                    }
+
+                    string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(tName);
+                    if (!referencedTables.Contains(norm))
+                    {
+                        continue;
+                    }
+
+                    TableUserOwnershipInfo? info = ownershipResolver.GetTableOwnership(tName);
+                    if (info is { IsUserTable: true } or { IsRbacTable: true })
+                    {
+                        continue;
+                    }
+
+                    IKey? pk = entity.FindPrimaryKey();
+                    if (pk is null || pk.Properties.Count != 1)
+                    {
+                        continue;
+                    }
+
+                    candidates.TryAdd(norm, entity);
+                }
+
+                if (candidates.Count == 0)
+                {
+                    continue;
+                }
+
+                List<IEntityType> ordered = TopologicallyOrderMsec202Entities(candidates);
+                Dictionary<string, object> knownPks = new(StringComparer.OrdinalIgnoreCase);
+                if (sharedMembershipPks is not null)
+                {
+                    foreach (KeyValuePair<string, object> kvp in sharedMembershipPks)
+                    {
+                        knownPks[kvp.Key] = kvp.Value;
+                    }
+                }
+
+                foreach (IEntityType entityType in ordered)
+                {
+                    string? rawTableName = entityType.GetTableName();
+                    if (string.IsNullOrWhiteSpace(rawTableName))
+                    {
+                        continue;
+                    }
+
+                    long existingCount = await ReadTableRowCountRawSqlAsync(db, entityType.GetSchema(), rawTableName, cancellationToken).ConfigureAwait(false);
+                    if (existingCount > 0)
+                    {
+                        continue;
+                    }
+
+                    (object? seededPk, string? pkCol) = await TrySeedDisposableEmptyTableRowAsync(
+                        db,
+                        entityType,
+                        tenantAId,
+                        ownerUserPk,
+                        knownPks,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (seededPk is not null && !string.IsNullOrWhiteSpace(pkCol))
+                    {
+                        string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTableName);
+                        knownPks[normTable] = seededPk;
+                        createdRowCleanups.Add(new CreatedDisposableTableRowCleanup(
+                            DbContextType: dbContextType,
+                            SchemaName: entityType.GetSchema(),
+                            TableName: rawTableName,
+                            PkColumn: pkCol,
+                            PkValue: seededPk));
+                        seededAny = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Empty-table seed skipped for DbContext '{DbContext}': {Message}",
+                    dbContextType.Name,
+                    ex.Message);
+            }
+        }
+
+        return seededAny;
+    }
+
+    private static List<IEntityType> TopologicallyOrderMsec202Entities(Dictionary<string, IEntityType> byNormTable)
+    {
+        List<IEntityType> ordered = [];
+        HashSet<string> visited = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> inStack = new(StringComparer.OrdinalIgnoreCase);
+
+        void Visit(string normTable)
+        {
+            if (visited.Contains(normTable) || !inStack.Add(normTable))
+            {
+                return;
+            }
+
+            if (byNormTable.TryGetValue(normTable, out IEntityType? entity))
+            {
+                foreach (IForeignKey fk in entity.GetForeignKeys())
+                {
+                    string? pTable = fk.PrincipalEntityType.GetTableName();
+                    if (!string.IsNullOrWhiteSpace(pTable))
+                    {
+                        string normP = SecurityEntityOwnershipResolver.NormalizeIdentifier(pTable);
+                        if (!string.Equals(normP, normTable, StringComparison.OrdinalIgnoreCase)
+                            && byNormTable.ContainsKey(normP))
+                        {
+                            Visit(normP);
+                        }
+                    }
+                }
+
+                ordered.Add(entity);
+            }
+
+            inStack.Remove(normTable);
+            visited.Add(normTable);
+        }
+
+        foreach (string key in byNormTable.Keys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase))
+        {
+            Visit(key);
+        }
+
+        return ordered;
+    }
+
+    private async Task<long> ReadTableRowCountRawSqlAsync(
+        DbContext db,
+        string? schemaName,
+        string tableName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string qualified = string.IsNullOrWhiteSpace(schemaName)
+                    ? Quote(tableName)
+                    : $"{Quote(schemaName)}.{Quote(tableName)}";
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT COUNT(1) FROM {qualified}";
+                object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return scalar is null || scalar == DBNull.Value
+                    ? 0L
+                    : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not read row count for '{Table}': {Message}",
+                tableName,
+                ex.Message);
+            return 1L;
+        }
+    }
+
+    private async Task<(object? PkValue, string? PkColumn)> TrySeedDisposableEmptyTableRowAsync(
+        DbContext db,
+        IEntityType entityType,
+        string tenantAId,
+        string? ownerUserPk,
+        IReadOnlyDictionary<string, object> knownPks,
+        CancellationToken cancellationToken)
+    {
+        IKey? pk = entityType.FindPrimaryKey();
+        string? tableName = entityType.GetTableName();
+        if (pk is null || pk.Properties.Count != 1 || string.IsNullOrWhiteSpace(tableName))
+        {
+            return (null, null);
+        }
+
+        object? instance;
+        try
+        {
+            ConstructorInfo? ctor = entityType.ClrType.GetConstructor(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                Type.EmptyTypes);
+            instance = ctor is not null
+                ? ctor.Invoke(null)
+                : RuntimeHelpers.GetUninitializedObject(entityType.ClrType);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not instantiate '{Entity}' for empty-table seed: {Message}",
+                entityType.ClrType.Name,
+                ex.Message);
+            return (null, null);
+        }
+
+        if (instance is null)
+        {
+            return (null, null);
+        }
+
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+        Dictionary<string, object> resolvedFkValues = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.Properties.Count != 1 || fk.PrincipalEntityType == entityType)
+            {
+                continue;
+            }
+
+            string? principalTable = fk.PrincipalEntityType.GetTableName();
+            if (string.IsNullOrWhiteSpace(principalTable))
+            {
+                if (fk.IsRequired)
+                {
+                    return (null, null);
+                }
+
+                continue;
+            }
+
+            string normPrincipal = SecurityEntityOwnershipResolver.NormalizeIdentifier(principalTable);
+            if (knownPks.TryGetValue(normPrincipal, out object? knownVal))
+            {
+                resolvedFkValues[fk.Properties[0].Name] = knownVal;
+                continue;
+            }
+
+            object? firstPrincipalPk = await TryReadFirstPrimaryKeyRawSqlAsync(db, fk.PrincipalEntityType, cancellationToken).ConfigureAwait(false);
+            if (firstPrincipalPk is not null)
+            {
+                resolvedFkValues[fk.Properties[0].Name] = firstPrincipalPk;
+            }
+            else if (fk.IsRequired)
+            {
+                return (null, null);
+            }
+        }
+
+        IProperty pkProp = pk.Properties[0];
+        string pkColName = pkProp.GetColumnName(storeId) ?? pkProp.Name;
+        string tag = Guid.NewGuid().ToString("N")[..8];
+
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            PropertyInfo? clrProp = prop.PropertyInfo;
+            if (clrProp is null || !clrProp.CanWrite || clrProp.GetIndexParameters().Length > 0)
+            {
+                continue;
+            }
+
+            Type targetType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            bool isPk = string.Equals(prop.Name, pkProp.Name, StringComparison.OrdinalIgnoreCase);
+            if (isPk && prop.ValueGenerated == ValueGenerated.OnAdd && (targetType == typeof(int) || targetType == typeof(long)))
+            {
+                continue;
+            }
+
+            if (resolvedFkValues.TryGetValue(prop.Name, out object? fkVal))
+            {
+                TryAssignConvertedPropertyValueSafe(clrProp, instance, fkVal);
+                continue;
+            }
+
+            if (string.Equals(prop.Name, "TenantId", StringComparison.OrdinalIgnoreCase))
+            {
+                TryAssignConvertedPropertyValueSafe(clrProp, instance, tenantAId);
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerUserPk)
+                && (string.Equals(prop.Name, "AppUserId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "UserId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "OwnerId", StringComparison.OrdinalIgnoreCase)))
+            {
+                TryAssignConvertedPropertyValueSafe(clrProp, instance, ownerUserPk);
+                continue;
+            }
+
+            if (targetType == typeof(bool))
+            {
+                clrProp.SetValue(instance, false);
+                continue;
+            }
+
+            bool shouldPopulate = !prop.IsNullable || isPk || prop.IsIndex() || prop.IsUniqueIndex();
+            if (!shouldPopulate)
+            {
+                continue;
+            }
+
+            if (targetType == typeof(string))
+            {
+                int maxLen = prop.GetMaxLength() ?? 48;
+                string raw = $"audit-seed-{entityType.ClrType.Name.ToLowerInvariant()}-{tag}";
+                clrProp.SetValue(instance, raw.Length > maxLen ? raw[..Math.Max(1, maxLen)] : raw);
+            }
+            else if (targetType == typeof(Guid))
+            {
+                clrProp.SetValue(instance, Guid.NewGuid());
+            }
+            else if (targetType == typeof(DateTime))
+            {
+                clrProp.SetValue(instance, DateTime.UtcNow);
+            }
+            else if (targetType == typeof(DateTimeOffset))
+            {
+                clrProp.SetValue(instance, DateTimeOffset.UtcNow);
+            }
+            else if (targetType == typeof(int))
+            {
+                clrProp.SetValue(instance, 1);
+            }
+            else if (targetType == typeof(long))
+            {
+                clrProp.SetValue(instance, 1L);
+            }
+            else if (targetType == typeof(short))
+            {
+                clrProp.SetValue(instance, (short)1);
+            }
+            else if (targetType == typeof(decimal))
+            {
+                clrProp.SetValue(instance, 1.0m);
+            }
+            else if (targetType == typeof(double))
+            {
+                clrProp.SetValue(instance, 1.0d);
+            }
+            else if (targetType == typeof(float))
+            {
+                clrProp.SetValue(instance, 1.0f);
+            }
+            else if (targetType.IsEnum)
+            {
+                Array values = Enum.GetValues(targetType);
+                if (values.Length > 0)
+                {
+                    clrProp.SetValue(instance, values.GetValue(0));
+                }
+            }
+        }
+
+        try
+        {
+            db.ChangeTracker.Clear();
+            db.Add(instance);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            object? pkVal = pkProp.PropertyInfo?.GetValue(instance);
+            db.ChangeTracker.Clear();
+            return (pkVal, pkColName);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            db.ChangeTracker.Clear();
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not persist disposable row in '{Table}': {Message}",
+                tableName,
+                ex.Message);
+            return (null, null);
+        }
+    }
+
+    private void TryAssignConvertedPropertyValueSafe(PropertyInfo prop, object target, object value)
+    {
+        try
+        {
+            Type dest = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+            if (dest.IsInstanceOfType(value))
+            {
+                prop.SetValue(target, value);
+                return;
+            }
+
+            if (dest == typeof(Guid) && value is string s && Guid.TryParse(s, out Guid g))
+            {
+                prop.SetValue(target, g);
+                return;
+            }
+
+            if (dest == typeof(string))
+            {
+                prop.SetValue(target, value.ToString());
+                return;
+            }
+
+            prop.SetValue(target, Convert.ChangeType(value, dest, CultureInfo.InvariantCulture));
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not assign property '{Prop}' during empty-table seed: {Message}",
+                prop.Name,
+                ex.Message);
+        }
+    }
+
+    private async Task<object?> TryReadFirstPrimaryKeyRawSqlAsync(
+        DbContext db,
+        IEntityType principalEntity,
+        CancellationToken cancellationToken)
+    {
+        string? tableName = principalEntity.GetTableName();
+        IKey? pk = principalEntity.FindPrimaryKey();
+        if (string.IsNullOrWhiteSpace(tableName) || pk is null || pk.Properties.Count != 1)
+        {
+            return null;
+        }
+
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, principalEntity.GetSchema());
+        string pkCol = pk.Properties[0].GetColumnName(storeId) ?? pk.Properties[0].Name;
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string qualified = string.IsNullOrWhiteSpace(principalEntity.GetSchema())
+                    ? Quote(tableName)
+                    : $"{Quote(principalEntity.GetSchema() ?? string.Empty)}.{Quote(tableName)}";
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = isSqlServer
+                    ? $"SELECT TOP 1 {Quote(pkCol)} FROM {qualified}"
+                    : $"SELECT {Quote(pkCol)} FROM {qualified} LIMIT 1";
+                object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return scalar is null || scalar == DBNull.Value ? null : scalar;
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[PrivilegeEscalationAndImpersonationPack] Could not read principal PK from '{Table}': {Message}",
+                tableName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private async Task CleanupDisposableSeededRowsAsync(
+        IServiceProvider hostServices,
+        IReadOnlyCollection<CreatedDisposableTableRowCleanup> cleanups)
+    {
+        if (cleanups.Count == 0)
+        {
+            return;
+        }
+
+        IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return;
+        }
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        // Delete in reverse insertion order so child rows are removed before parent rows.
+        foreach (IGrouping<Type, CreatedDisposableTableRowCleanup> group in cleanups.Reverse().GroupBy(static c => c.DbContextType))
+        {
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(group.Key) is not DbContext db)
+                {
+                    continue;
+                }
+
+                DbConnection conn = db.Database.GetDbConnection();
+                bool openedHere = conn.State != ConnectionState.Open;
+                if (openedHere)
+                {
+                    await conn.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    string connType = conn.GetType().Name;
+                    bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                        && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                        && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                    bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                    string Quote(string ident) => isSqlServer
+                        ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                        : isMySql
+                            ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                            : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                    foreach (CreatedDisposableTableRowCleanup item in group)
+                    {
+                        try
+                        {
+                            string qualified = string.IsNullOrWhiteSpace(item.SchemaName)
+                                ? Quote(item.TableName)
+                                : $"{Quote(item.SchemaName)}.{Quote(item.TableName)}";
+                            using DbCommand delCmd = conn.CreateCommand();
+                            delCmd.CommandText = $"DELETE FROM {qualified} WHERE {Quote(item.PkColumn)} = @pk";
+                            DbParameter pPk = delCmd.CreateParameter();
+                            pPk.ParameterName = "@pk";
+                            pPk.Value = CoerceScalarForRawSql(item.PkValue);
+                            delCmd.Parameters.Add(pPk);
+                            _ = await delCmd.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[PrivilegeEscalationAndImpersonationPack] Could not clean up disposable seeded row in '{Table}': {Message}",
+                                item.TableName,
+                                ex.Message);
+                        }
+                    }
+                }
+                finally
+                {
+                    if (openedHere && conn.State == ConnectionState.Open)
+                    {
+                        await conn.CloseAsync().ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Could not clean up disposable seeded rows in '{DbContext}': {Message}",
+                    group.Key.Name,
+                    ex.Message);
+            }
         }
     }
 }
