@@ -5569,15 +5569,19 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     || item.Eval.HasAuthorize
                     || string.Equals(item.Endpoint.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
                 && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
-            int totalProtectedNonAnonActions = evaluations.Count(static item =>
+            // For the GET outlier rule, ONLY true privilege checks count as gates (Policy, Roles, [Permission],
+            // [MAuthorize], or configured custom permission attributes). Denylist filters (e.g. [DisallowRole])
+            // and object-access/privacy filters (e.g. [ChapterAccess], [SeriesAccess], [LibraryAccess], [ProfilePrivacy])
+            // MUST NOT count as privilege gates!
+            int totalPrivilegeProtectedNonAnonActions = evaluations.Count(static item =>
                 !item.Endpoint.EndpointAuth.HasAllowAnonymous
                 && !item.Endpoint.EndpointAuth.HasPublicEndpointAttribute
                 && !item.Eval.HasAllowAnonymousReflected
-                && item.Eval.HasFineGrainedAuth
+                && item.Eval.HasPrivilegeGate
                 && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
-            int protectedGetSiblings = evaluations.Count(static item =>
+            int privilegeProtectedGetSiblings = evaluations.Count(static item =>
                 string.Equals(item.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-                && item.Eval.HasFineGrainedAuth);
+                && item.Eval.HasPrivilegeGate);
             int unprotectedNonAnonGets = evaluations.Count(static item =>
                 string.Equals(item.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                 && !item.Endpoint.EndpointAuth.HasAllowAnonymous
@@ -5585,25 +5589,27 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 && !item.Eval.HasAllowAnonymousReflected
                 && (item.Eval.HasAuthorize
                     || string.Equals(item.Endpoint.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
-                && !item.Eval.HasFineGrainedAuth
+                && !item.Eval.HasPrivilegeGate
                 && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
 
             // Outlier rule for GET read actions:
             // Only flag an unprotected GET when (almost) every other non-anonymous action on the same controller
-            // enforces a fine-grained gate:
-            // (a) it is the SOLE unprotected action on a controller where all other actions have a fine-grained gate
+            // enforces a true privilege gate:
+            // (a) it is the SOLE unprotected action on a controller where all other actions have a privilege gate
             //     (e.g. a single removed [Permission]/[Authorize(Policy=...)] guard), OR
-            // (b) on larger controllers (>= 5 non-anon actions), >= 80% of all non-anon actions have a fine-grained gate,
-            //     >= 2 sibling GETs are fine-grained protected, and at most 2 GETs are unprotected.
-            // This stays silent on controllers with bare class-level [Authorize], a few admin actions, and many normal user reads.
+            // (b) on larger controllers (>= 5 non-anon actions), >= 80% of all non-anon actions have a privilege gate,
+            //     >= 2 sibling GETs have a privilege gate, and at most 2 GETs are unprotected.
+            // Stays silent on controllers with bare class-level [Authorize], a few admin actions, many normal user reads,
+            // or controllers whose siblings only carry denylist ([DisallowRole]) or object-access ([*Access]) filters.
             bool isOutlierGetController =
-                (unprotectedNonAnonGets == 1
-                    && totalNonAnonControllerActions >= 2
-                    && totalProtectedNonAnonActions >= totalNonAnonControllerActions - 1)
-                || (totalNonAnonControllerActions >= 5
-                    && totalProtectedNonAnonActions * 5 >= totalNonAnonControllerActions * 4
-                    && protectedGetSiblings >= 2
-                    && unprotectedNonAnonGets is >= 1 and <= 2);
+                totalPrivilegeProtectedNonAnonActions > 0
+                && ((unprotectedNonAnonGets == 1
+                        && totalNonAnonControllerActions >= 2
+                        && totalPrivilegeProtectedNonAnonActions >= totalNonAnonControllerActions - 1)
+                    || (totalNonAnonControllerActions >= 5
+                        && totalPrivilegeProtectedNonAnonActions * 5 >= totalNonAnonControllerActions * 4
+                        && privilegeProtectedGetSiblings >= 2
+                        && unprotectedNonAnonGets is >= 1 and <= 2));
 
             foreach ((MApiSecurityEndpointNode ep, ActionAuthEvaluation eval) in evaluations)
             {
@@ -5623,17 +5629,22 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
                 bool hasBaseAuth = eval.HasAuthorize
                     || string.Equals(ep.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase);
-                if (!hasBaseAuth || eval.HasFineGrainedAuth)
+                if (!hasBaseAuth)
+                {
+                    continue;
+                }
+
+                if (isMutating && eval.HasFineGrainedAuth)
+                {
+                    continue;
+                }
+
+                if (isReadGet && (eval.HasPrivilegeGate || !isOutlierGetController))
                 {
                     continue;
                 }
 
                 if (IsSelfServiceOrAuthLifecycleRoute(ep.Transport.RouteTemplate ?? string.Empty))
-                {
-                    continue;
-                }
-
-                if (isReadGet && !isOutlierGetController)
                 {
                     continue;
                 }
@@ -5678,12 +5689,22 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     {
         List<string> fineGrainedGates = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        List<string> privilegeGates = [];
+        HashSet<string> seenPrivilege = new(StringComparer.OrdinalIgnoreCase);
 
-        void AddGate(string label)
+        void AddGate(string label, bool isPrivilegeGate)
         {
-            if (!string.IsNullOrWhiteSpace(label) && seen.Add(label))
+            if (!string.IsNullOrWhiteSpace(label))
             {
-                fineGrainedGates.Add(label);
+                if (seen.Add(label))
+                {
+                    fineGrainedGates.Add(label);
+                }
+
+                if (isPrivilegeGate && seenPrivilege.Add(label))
+                {
+                    privilegeGates.Add(label);
+                }
             }
         }
 
@@ -5693,28 +5714,30 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
 
         if (auth.Roles.Count > 0)
         {
-            AddGate($"Roles={string.Join(",", auth.Roles)}");
+            AddGate($"Roles={string.Join(",", auth.Roles)}", isPrivilegeGate: true);
         }
 
         if (auth.Policies.Count > 0)
         {
-            AddGate($"Policy={string.Join(",", auth.Policies)}");
+            AddGate($"Policy={string.Join(",", auth.Policies)}", isPrivilegeGate: true);
         }
 
         if (auth.Permissions.Count > 0)
         {
-            AddGate($"Permissions={string.Join(",", auth.Permissions.Select(static p => p.PermissionName))}");
+            AddGate($"Permissions={string.Join(",", auth.Permissions.Select(static p => p.PermissionName))}", isPrivilegeGate: true);
         }
 
         if (auth.HasRecognizedCustomAuthGate
             && !string.Equals(auth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
         {
-            AddGate(auth.RecognizedCustomAuthGateName ?? "RecognizedCustomAuth");
+            string gateName = auth.RecognizedCustomAuthGateName ?? "RecognizedCustomAuth";
+            bool customGateIsPrivilege = IsRecognizedCustomPrivilegeGateName(gateName, securityOptions);
+            AddGate(gateName, isPrivilegeGate: customGateIsPrivilege);
         }
 
         if (endpoint.Mediator?.HasMAuthorize == true)
         {
-            AddGate("MAuthorize");
+            AddGate("MAuthorize", isPrivilegeGate: true);
         }
 
         if (controllerType is not null)
@@ -5754,7 +5777,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     if (IsFineGrainedAuthAttributeInstance(attr, securityOptions, out string? gateLabel)
                         && !string.IsNullOrWhiteSpace(gateLabel))
                     {
-                        AddGate(gateLabel);
+                        bool isPrivilege = IsPrivilegeGateAttributeInstance(attr, securityOptions, out _);
+                        AddGate(gateLabel, isPrivilegeGate: isPrivilege);
                     }
                 }
             }
@@ -5763,7 +5787,102 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
         return new ActionAuthEvaluation(
             HasAuthorize: hasAuthorize,
             HasAllowAnonymousReflected: hasAllowAnonymousReflected,
-            FineGrainedGates: fineGrainedGates);
+            FineGrainedGates: fineGrainedGates,
+            PrivilegeGates: privilegeGates);
+    }
+
+    private static bool IsRecognizedCustomPrivilegeGateName(string gateName, MuonroiSecurityTestOptions? securityOptions)
+    {
+        string normalized = StripAttributeAndGenericSuffix(gateName);
+        if (securityOptions is not null
+            && (securityOptions.RecognizedAuthAttributeNames.Contains(gateName)
+                || securityOptions.RecognizedAuthAttributeNames.Contains(normalized)
+                || securityOptions.RecognizedAuthAttributeNames.Contains(normalized + "Attribute")
+                || securityOptions.RecognizedAuthFilterTypeNames.Contains(gateName)
+                || securityOptions.RecognizedAuthFilterTypeNames.Contains(normalized)))
+        {
+            return true;
+        }
+
+        return KnownFineGrainedAuthAttributeShortNames.Contains(normalized)
+            || normalized.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("FeatureAuth", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPrivilegeGateAttributeInstance(
+        object attr,
+        MuonroiSecurityTestOptions? securityOptions,
+        out string? gateLabel)
+    {
+        gateLabel = null;
+        if (attr is IAllowAnonymous or MPublicEndpointAttribute or HttpMethodAttribute or RouteAttribute)
+        {
+            return false;
+        }
+
+        Type attrType = attr.GetType();
+        if (attr is IAuthorizeData authData)
+        {
+            if (!string.IsNullOrWhiteSpace(authData.Policy))
+            {
+                gateLabel = $"Policy={authData.Policy}";
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(authData.Roles))
+            {
+                gateLabel = $"Roles={authData.Roles}";
+                return true;
+            }
+        }
+
+        if (securityOptions is not null && securityOptions.RecognizedAuthAttributeNames.Count > 0)
+        {
+            if (TryMatchRecognizedTypeHierarchy(attrType, securityOptions.RecognizedAuthAttributeNames, out string? matchedAttr))
+            {
+                gateLabel = matchedAttr;
+                return true;
+            }
+        }
+
+        if (attr is ServiceFilterAttribute serviceFilter && securityOptions is not null)
+        {
+            if ((securityOptions.RecognizedAuthFilterTypeNames.Count > 0
+                    && TryMatchRecognizedTypeHierarchy(serviceFilter.ServiceType, securityOptions.RecognizedAuthFilterTypeNames, out gateLabel))
+                || (securityOptions.RecognizedAuthAttributeNames.Count > 0
+                    && TryMatchRecognizedTypeHierarchy(serviceFilter.ServiceType, securityOptions.RecognizedAuthAttributeNames, out gateLabel)))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        if (attr is TypeFilterAttribute typeFilter && securityOptions is not null)
+        {
+            if ((securityOptions.RecognizedAuthFilterTypeNames.Count > 0
+                    && TryMatchRecognizedTypeHierarchy(typeFilter.ImplementationType, securityOptions.RecognizedAuthFilterTypeNames, out gateLabel))
+                || (securityOptions.RecognizedAuthAttributeNames.Count > 0
+                    && TryMatchRecognizedTypeHierarchy(typeFilter.ImplementationType, securityOptions.RecognizedAuthAttributeNames, out gateLabel)))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        // Explicitly DO NOT treat generic IAuthorizationFilter / IAsyncAuthorizationFilter (e.g. DisallowRoleAttribute,
+        // ChapterAccessAttribute, SeriesAccessAttribute, LibraryAccessAttribute, ProfilePrivacyAttribute) as privilege gates.
+        string normalizedShort = StripAttributeAndGenericSuffix(attrType.Name);
+        if (KnownFineGrainedAuthAttributeShortNames.Contains(normalizedShort)
+            || normalizedShort.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+            || normalizedShort.Contains("FeatureAuth", StringComparison.OrdinalIgnoreCase))
+        {
+            gateLabel = FormatAttributeShortName(attrType);
+            return true;
+        }
+
+        return false;
     }
 
     private static IReadOnlyList<MethodInfo> ResolveControllerActionMethods(
@@ -7744,9 +7863,12 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     private sealed record ActionAuthEvaluation(
         bool HasAuthorize,
         bool HasAllowAnonymousReflected,
-        IReadOnlyList<string> FineGrainedGates)
+        IReadOnlyList<string> FineGrainedGates,
+        IReadOnlyList<string> PrivilegeGates)
     {
         public bool HasFineGrainedAuth => FineGrainedGates.Count > 0;
+
+        public bool HasPrivilegeGate => PrivilegeGates.Count > 0;
     }
 
     internal sealed record ResolvedTargetIds(

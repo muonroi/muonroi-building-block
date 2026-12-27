@@ -287,7 +287,20 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
                 MakeAuthEndpoint("GET", "/api/v1/kavita-users/opds-info", "KavitaUsersLikeController", "GetOpdsInfo", hasAuthorize: true),
                 MakeAuthEndpoint("GET", "/api/v1/kavita-users/account-summary", "KavitaUsersLikeController", "GetAccountSummary", hasAuthorize: true),
                 MakeAuthEndpoint("GET", "/api/v1/kavita-users/preferences", "KavitaUsersLikeController", "GetPreferences", hasAuthorize: true),
-                MakeAuthEndpoint("GET", "/api/v1/kavita-users/reading-state", "KavitaUsersLikeController", "GetReadingState", hasAuthorize: true)
+                MakeAuthEndpoint("GET", "/api/v1/kavita-users/reading-state", "KavitaUsersLikeController", "GetReadingState", hasAuthorize: true),
+
+                // Controller F (ReviewLikeController — Kavita ReviewController shape):
+                // NO privilege policy at all; siblings only carry a denylist filter [DisallowRole(ReadOnlyRole)] -> SILENT on GET!
+                MakeAuthEndpoint("GET", "/api/v1/review/all", typeof(Step5ReviewLikeController).AssemblyQualifiedName!, nameof(Step5ReviewLikeController.GetAll), hasAuthorize: true),
+                MakeAuthEndpoint("POST", "/api/v1/review/create", typeof(Step5ReviewLikeController).AssemblyQualifiedName!, nameof(Step5ReviewLikeController.Create), hasAuthorize: true, recognizedCustomAuthGateName: "DisallowRoleAttribute"),
+                MakeAuthEndpoint("DELETE", "/api/v1/review/{id}", typeof(Step5ReviewLikeController).AssemblyQualifiedName!, nameof(Step5ReviewLikeController.Delete), hasAuthorize: true, recognizedCustomAuthGateName: "DisallowRoleAttribute"),
+
+                // Controller G (AnnotationLikeController — Kavita patched AnnotationController shape):
+                // siblings carry object-access filters [ChapterAccess]/[SeriesAccess], NOT privilege gates -> SILENT on GET Annotation/{id}!
+                MakeAuthEndpoint("GET", "/api/v1/annotation/{id}", typeof(Step5AnnotationLikeController).AssemblyQualifiedName!, nameof(Step5AnnotationLikeController.GetById), hasAuthorize: true),
+                MakeAuthEndpoint("GET", "/api/v1/annotation/all", typeof(Step5AnnotationLikeController).AssemblyQualifiedName!, nameof(Step5AnnotationLikeController.GetAllForChapter), hasAuthorize: true, recognizedCustomAuthGateName: "ChapterAccessAttribute"),
+                MakeAuthEndpoint("GET", "/api/v1/annotation/all-for-series", typeof(Step5AnnotationLikeController).AssemblyQualifiedName!, nameof(Step5AnnotationLikeController.GetAllForSeries), hasAuthorize: true, recognizedCustomAuthGateName: "SeriesAccessAttribute"),
+                MakeAuthEndpoint("POST", "/api/v1/annotation/create", typeof(Step5AnnotationLikeController).AssemblyQualifiedName!, nameof(Step5AnnotationLikeController.Create), hasAuthorize: true, recognizedCustomAuthGateName: "ChapterAccessAttribute")
             ]
         };
 
@@ -311,6 +324,8 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
         gaps.Should().NotContainKey("GET /api/v1/kavita-users/account-summary", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
         gaps.Should().NotContainKey("GET /api/v1/kavita-users/preferences", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
         gaps.Should().NotContainKey("GET /api/v1/kavita-users/reading-state", "Kavita-like controllers with a few admin actions and many normal user reads must stay silent");
+        gaps.Should().NotContainKey("GET /api/v1/review/all", "denylist filters like [DisallowRole] are not privilege gates and must stay silent on GET");
+        gaps.Should().NotContainKey("GET /api/v1/annotation/{id}", "object-access filters like [ChapterAccess]/[SeriesAccess] are not privilege gates and must stay silent on GET");
 
         // 2. Runtime execution of PrivilegeEscalationAndImpersonationPack:
         //    - GET /api/v1/conversations/{id} returns 200 -> MSEC202 Medium (NEVER High/Critical!)
@@ -416,7 +431,8 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
         bool hasAuthorize,
         bool allowAnonymous = false,
         string[]? permissions = null,
-        string[]? policies = null) => new()
+        string[]? policies = null,
+        string? recognizedCustomAuthGateName = null) => new()
     {
         EndpointId = $"{method} {route}",
         Transport = new MApiTransportMetadata
@@ -434,9 +450,72 @@ public sealed class Aspect2Step5BoolCapAndGetPolicyGapTests
             HasAuthorizeAttribute = hasAuthorize,
             HasAllowAnonymous = allowAnonymous,
             Permissions = permissions?.Select(static p => new MPermissionRequirementDescriptor { PermissionName = p }).ToList() ?? [],
-            Policies = policies?.ToList() ?? []
+            Policies = policies?.ToList() ?? [],
+            HasRecognizedCustomAuthGate = !string.IsNullOrWhiteSpace(recognizedCustomAuthGateName),
+            RecognizedCustomAuthGateName = recognizedCustomAuthGateName
         }
     };
+
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class DisallowRoleAttribute : Attribute, Microsoft.AspNetCore.Mvc.Filters.IAuthorizationFilter
+    {
+        public void OnAuthorization(Microsoft.AspNetCore.Mvc.Filters.AuthorizationFilterContext context)
+        {
+        }
+    }
+
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class ChapterAccessAttribute : Attribute, Microsoft.AspNetCore.Mvc.Filters.IAsyncAuthorizationFilter
+    {
+        public Task OnAuthorizationAsync(Microsoft.AspNetCore.Mvc.Filters.AuthorizationFilterContext context) => Task.CompletedTask;
+    }
+
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class SeriesAccessAttribute : Attribute, Microsoft.AspNetCore.Mvc.Filters.IAsyncAuthorizationFilter
+    {
+        public Task OnAuthorizationAsync(Microsoft.AspNetCore.Mvc.Filters.AuthorizationFilterContext context) => Task.CompletedTask;
+    }
+
+    [Microsoft.AspNetCore.Authorization.Authorize]
+    private sealed class Step5ReviewLikeController
+    {
+        public void GetAll()
+        {
+        }
+
+        [DisallowRole]
+        public void Create()
+        {
+        }
+
+        [DisallowRole]
+        public void Delete()
+        {
+        }
+    }
+
+    [Microsoft.AspNetCore.Authorization.Authorize]
+    private sealed class Step5AnnotationLikeController
+    {
+        public void GetById()
+        {
+        }
+
+        [ChapterAccess]
+        public void GetAllForChapter()
+        {
+        }
+
+        [SeriesAccess]
+        public void GetAllForSeries()
+        {
+        }
+
+        [ChapterAccess]
+        public void Create()
+        {
+        }
+    }
 
     private static bool TryGetCallerId(HttpRequestMessage req, out int callerId)
     {
