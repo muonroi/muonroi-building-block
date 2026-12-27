@@ -3,7 +3,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Muonroi.SecurityTesting.Enterprise.Auth;
+using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
@@ -208,7 +210,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         // Step 4: Model-driven "seed with a difference" (only when both Victim A and Attacker B exist as real rows
         // in a discovered user table): ensures victim-only membership chains and private rows in empty user-owned tables.
-        await EnsureDirectAndMembershipSeedDataAsync(
+        DirectOwnershipSeedContext seedContext = await EnsureDirectAndMembershipSeedDataAsync(
             hostServices,
             ownershipResolver,
             primaryVictimUserId,
@@ -217,6 +219,12 @@ public sealed partial class StatefulCrudAttackRunner
             distinctAttackerTokens,
             cfg.TenantAId,
             cancellationToken);
+
+        if (seedContext.SharedPkByTable.Count > 0 && runState.HostContext is not null)
+        {
+            runState.HostContext.Properties[PrivilegeEscalationAndImpersonationPack.SharedMembershipPksPropertyKey] =
+                seedContext.SharedPkByTable;
+        }
 
         IReadOnlyList<UserOwnedTargetRowSample> discoveredVictimRows = await ownershipResolver.ReadUserOwnedVictimRowsAsync(
             hostServices,
@@ -429,6 +437,7 @@ public sealed partial class StatefulCrudAttackRunner
                     distinctAttackerTokens,
                     discoveredVictimRows,
                     attackerOwnDistinctiveValues,
+                    seedContext,
                     ownershipResolver,
                     authAdapter,
                     effectiveProfile,
@@ -675,6 +684,7 @@ public sealed partial class StatefulCrudAttackRunner
         HashSet<string> distinctAttackerTokens,
         IReadOnlyList<UserOwnedTargetRowSample> discoveredVictimRows,
         HashSet<string> attackerOwnDistinctiveValues,
+        DirectOwnershipSeedContext seedContext,
         SecurityEntityOwnershipResolver ownershipResolver,
         ISecurityAuthAdapter authAdapter,
         SecurityAuditProfile effectiveProfile,
@@ -686,10 +696,10 @@ public sealed partial class StatefulCrudAttackRunner
         string? targetEntityId = target.Binding.Transport == DirectOwnershipParameterTransport.Route
             ? primaryVictimUserId
             : null;
-        Dictionary<string, string> paramOverrides = new(StringComparer.OrdinalIgnoreCase)
-        {
-            [target.Binding.ParameterName] = primaryVictimUserId
-        };
+        Dictionary<string, string> paramOverrides = BuildUserIdReadQueryOverrides(
+            target,
+            primaryVictimUserId,
+            seedContext);
 
         int executed = 0;
 
@@ -736,10 +746,68 @@ public sealed partial class StatefulCrudAttackRunner
         bool ownerErrorEnvelope = ownerIs2xx && TryDetectStructuredErrorEnvelope(ownerBody, out _, _logger);
         ResponseDataState ownerDataState = ClassifyResponseDataState(ownerBody);
 
+        // Aspect 2 Step 6 (SQL-driven seeding for user-scoped statistics/profile reads):
+        // If Owner baseline returned HTTP 2xx with EmptyOrNull, seed 1 Victim A row in each empty mapped
+        // table selected by the Owner baseline's SQL (anchored in the shared membership hierarchy) and retry ONCE.
+        if (ownerIs2xx && !ownerErrorEnvelope && ownerDataState == ResponseDataState.EmptyOrNull)
+        {
+            bool seededFromSql = await TrySeedTablesFromOwnerBaselineSqlAsync(
+                hostServices,
+                ownershipResolver,
+                seedContext,
+                ownerOutcome.Scope?.ExecutedSqlStatements,
+                primaryVictimUserId,
+                cfg.TenantAId,
+                cancellationToken).ConfigureAwait(false);
+
+            if (seededFromSql)
+            {
+                ProbeExecutionOutcome retryOwnerOutcome = await SendProbeAsync(
+                    client,
+                    hostServices,
+                    target.Endpoint,
+                    SecurityPersonaKind.AuthorizedOwner,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    targetEntityId: targetEntityId,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: paramOverrides,
+                    propertyOverrides: null,
+                    cancellationToken: cancellationToken,
+                    allowCacheSuccessfulOwnerBody: false,
+                    skipAutoOwnerBaselineCache: true);
+
+                if (!retryOwnerOutcome.WasSkipped && retryOwnerOutcome.Response is not null)
+                {
+                    executed++;
+                    using (retryOwnerOutcome.Response)
+                    {
+                        ownerStatus = (int)retryOwnerOutcome.Response.StatusCode;
+                        ownerBody = retryOwnerOutcome.ResponseBody;
+                    }
+
+                    ownerOutcome = retryOwnerOutcome;
+                    ownerIs2xx = ownerStatus is >= 200 and < 300;
+                    ownerErrorEnvelope = ownerIs2xx && TryDetectStructuredErrorEnvelope(ownerBody, out _, _logger);
+                    ownerDataState = ClassifyResponseDataState(ownerBody);
+                }
+            }
+        }
+
         if (!ownerIs2xx || ownerErrorEnvelope || ownerDataState != ResponseDataState.NonEmptyData)
         {
             string ownerReason = !ownerIs2xx
-                ? "OwnerBaselineNonSuccess"
+                ? (IsFileMissingOwnerBaselineError(
+                    ownerStatus,
+                    ownerBody,
+                    ownerOutcome.CapturedFindings,
+                    ownerOutcome.Scope,
+                    target.Endpoint,
+                    ownershipResolver)
+                    ? "OwnerBaselineFileMissing"
+                    : "OwnerBaselineNonSuccess")
                 : ownerErrorEnvelope
                     ? "OwnerBaselineErrorEnvelope"
                     : "OwnerBaselineEmptyOrNull";
@@ -1038,7 +1106,15 @@ public sealed partial class StatefulCrudAttackRunner
         if (!ownerIs2xx || ownerErrorEnvelope || ownerDataState != ResponseDataState.NonEmptyData)
         {
             string ownerReason = !ownerIs2xx
-                ? "OwnerBaselineNonSuccess"
+                ? (IsFileMissingOwnerBaselineError(
+                    ownerStatus,
+                    ownerBody,
+                    ownerOutcome.CapturedFindings,
+                    ownerOutcome.Scope,
+                    target.Endpoint,
+                    ownershipResolver)
+                    ? "OwnerBaselineFileMissing"
+                    : "OwnerBaselineNonSuccess")
                 : ownerErrorEnvelope
                     ? "OwnerBaselineErrorEnvelope"
                     : "OwnerBaselineEmptyOrNull";
@@ -5501,5 +5577,199 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return cleaned;
+    }
+
+    private static readonly string[] FileMissingErrorIndicators =
+    [
+        "FileNotFoundException",
+        "DirectoryNotFoundException",
+        "Could not find file",
+        "Could not find a part of the path",
+        "File does not exist",
+        "No such file or directory",
+        "bad-copy-files",
+        "EpubReader",
+        "ZipArchive",
+        "ArchiveService",
+        "BookService",
+        "ImageService",
+        "System.IO.File",
+        "IOException"
+    ];
+
+    private static readonly string[] SqlErrorIndicators =
+    [
+        "SqliteException",
+        "SqlException",
+        "PostgresException",
+        "NpgsqlException",
+        "MySqlException",
+        "no such table",
+        "no such column",
+        "Invalid object name",
+        "FOREIGN KEY constraint"
+    ];
+
+    internal static bool IsFileMissingOwnerBaselineError(
+        int statusCode,
+        string? responseBody,
+        IReadOnlyList<MSecurityFinding>? capturedFindings,
+        SecurityProbeCaptureScope? scope,
+        MApiSecurityEndpointNode endpoint,
+        SecurityEntityOwnershipResolver? ownershipResolver)
+    {
+        if (statusCode < 500)
+        {
+            return false;
+        }
+
+        StringBuilder diagnosticText = new();
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            diagnosticText.AppendLine(responseBody);
+        }
+
+        if (capturedFindings is not null)
+        {
+            foreach (MSecurityFinding f in capturedFindings)
+            {
+                if (!string.IsNullOrWhiteSpace(f.Message))
+                {
+                    diagnosticText.AppendLine(f.Message);
+                }
+
+                if (!string.IsNullOrWhiteSpace(f.Evidence))
+                {
+                    diagnosticText.AppendLine(f.Evidence);
+                }
+            }
+        }
+
+        string combined = diagnosticText.ToString();
+
+        // Exclude database/SQL errors from being misclassified as missing backing files.
+        foreach (string sqlIndicator in SqlErrorIndicators)
+        {
+            if (combined.Contains(sqlIndicator, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        foreach (string fileIndicator in FileMissingErrorIndicators)
+        {
+            if (combined.Contains(fileIndicator, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // Secondary structural signal (for apps whose global exception middleware hides the stack trace,
+        // or where an empty backing-file collection throws ArgumentOutOfRangeException on .Files[0]):
+        // the endpoint returns a FileResult or its SQL queried a mapped entity table with a FilePath/StoragePath column.
+        if (IsFileResultAction(endpoint))
+        {
+            return true;
+        }
+
+        if (scope is not null
+            && ownershipResolver is not null
+            && DidSqlQueryFilePathTable(scope.ExecutedSqlStatements, ownershipResolver))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFileResultAction(MApiSecurityEndpointNode endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint.Transport.ControllerTypeName)
+            || string.IsNullOrWhiteSpace(endpoint.Transport.ActionMethodName))
+        {
+            return false;
+        }
+
+        Type? ctrlType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.ControllerTypeName);
+        if (ctrlType is null)
+        {
+            return false;
+        }
+
+        foreach (MethodInfo method in ctrlType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (!string.Equals(method.Name, endpoint.Transport.ActionMethodName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            Type ret = method.ReturnType;
+            if (ret.IsGenericType && ret.GetGenericTypeDefinition() == typeof(Task<>))
+            {
+                ret = ret.GetGenericArguments()[0];
+            }
+
+            if (typeof(Microsoft.AspNetCore.Mvc.FileResult).IsAssignableFrom(ret))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DidSqlQueryFilePathTable(
+        IReadOnlyList<SqlStatementEvidenceRecord>? statements,
+        SecurityEntityOwnershipResolver ownershipResolver)
+    {
+        if (statements is null || statements.Count == 0)
+        {
+            return false;
+        }
+
+        List<string> filePathTables = [];
+        foreach (TableUserOwnershipInfo mapped in ownershipResolver.GetAllMappedTables())
+        {
+            Type? clrType = EndpointPayloadSynthesizer.ResolveClrType(mapped.EntityClrTypeName);
+            if (clrType is null)
+            {
+                continue;
+            }
+
+            bool hasFilePathProp = clrType.GetProperties(BindingFlags.Public | BindingFlags.Instance).Any(static prop =>
+                string.Equals(prop.Name, "FilePath", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, "StoragePath", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, "BlobPath", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prop.Name, "DiskPath", StringComparison.OrdinalIgnoreCase));
+            if (hasFilePathProp)
+            {
+                filePathTables.Add(mapped.TableName);
+            }
+        }
+
+        if (filePathTables.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (SqlStatementEvidenceRecord stmt in statements)
+        {
+            string? cmdText = stmt.CommandText;
+            if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cmdText))
+            {
+                continue;
+            }
+
+            foreach (string tableName in filePathTables)
+            {
+                if (cmdText.Contains(tableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 }

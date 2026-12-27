@@ -10,6 +10,21 @@ namespace Muonroi.SecurityTesting.Enterprise.Execution;
 
 public sealed partial class StatefulCrudAttackRunner
 {
+    private sealed record DirectOwnershipSeedContext(
+        Dictionary<string, object> VictimPkByTable,
+        Dictionary<string, object> VictimMembershipPkByTable,
+        Dictionary<string, object> SharedPkByTable)
+    {
+        public static DirectOwnershipSeedContext Empty => new(
+            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+    }
+
+    private static readonly Regex Step6SqlTableReferenceRegex = new(
+        @"\b(?:FROM|JOIN)\s+(?:\[[^\]]+\]\.|""[^""]+""\.|`[^`]+`\.)?(?:\[([^\]]+)\]|""([^""]+)""|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
     /// Step 4 (Seed With a Difference): Model-driven EF Core seeder that ensures:
     /// (1) Every discovered user-resource membership join table (e.g. <c>AppUserLibrary</c>, <c>ProjectMember</c>)
@@ -21,7 +36,7 @@ public sealed partial class StatefulCrudAttackRunner
     /// Executes strictly inside <see cref="ScopedEfSqlAuditListener.BeginSuppression"/> and ONLY when both Victim A
     /// and Attacker B resolve to real persisted user primary keys in a discovered user table.
     /// </summary>
-    private async Task EnsureDirectAndMembershipSeedDataAsync(
+    private async Task<DirectOwnershipSeedContext> EnsureDirectAndMembershipSeedDataAsync(
         IServiceProvider hostServices,
         SecurityEntityOwnershipResolver ownershipResolver,
         string primaryVictimUserId,
@@ -34,7 +49,7 @@ public sealed partial class StatefulCrudAttackRunner
         IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
         if (scopeFactory is null)
         {
-            return;
+            return DirectOwnershipSeedContext.Empty;
         }
 
         // Verify both personas exist as actual rows in a discovered user table before touching the DB,
@@ -52,7 +67,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         if (!victimExistsInUserTable || !attackerExistsInUserTable)
         {
-            return;
+            return DirectOwnershipSeedContext.Empty;
         }
 
         using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
@@ -624,6 +639,8 @@ public sealed partial class StatefulCrudAttackRunner
                     ex.Message);
             }
         }
+
+        return new DirectOwnershipSeedContext(victimPkByTable, victimMembershipPkByTable, sharedPkByTable);
     }
 
     private async Task<bool> DoesAnyUserTableContainPrimaryKeyAsync(
@@ -2025,5 +2042,725 @@ public sealed partial class StatefulCrudAttackRunner
                     ex.Message);
             }
         }
+    }
+
+    /// <summary>
+    /// Aspect 2 Step 6 (Proactive membership-filter &amp; year query population for user-scoped reads):
+    /// Inspects the endpoint's query parameters (including expanded properties of <c>[FromQuery]</c> filter DTOs)
+    /// and populates any collection/scalar membership filter parameter (e.g. <c>Libraries</c> matching the discovered
+    /// <c>Library</c> membership table) with the shared-membership PK (so both Victim A and Attacker B pass
+    /// membership-intersection filters, isolating the user-privacy check), and sets numeric <c>year</c> params
+    /// to the current UTC year.
+    /// </summary>
+    private static Dictionary<string, string> BuildUserIdReadQueryOverrides(
+        DirectOwnershipProbeTarget target,
+        string primaryVictimUserId,
+        DirectOwnershipSeedContext seedContext)
+    {
+        Dictionary<string, string> overrides = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [target.Binding.ParameterName] = primaryVictimUserId
+        };
+
+        Dictionary<string, object> preferredMembershipPks = new(seedContext.VictimMembershipPkByTable, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, object> kvp in seedContext.SharedPkByTable)
+        {
+            preferredMembershipPks[kvp.Key] = kvp.Value;
+        }
+
+        foreach (MApiParameterDescriptor param in target.Endpoint.Transport.Parameters)
+        {
+            if (!string.Equals(param.Source, "Query", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(param.Name)
+                || string.Equals(param.Name, target.Binding.ParameterName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (EndpointPayloadSynthesizer.IsComplexQueryWrapperType(param.TypeName))
+            {
+                Type? wrapperType = EndpointPayloadSynthesizer.ResolveClrType(param.TypeName);
+                if (wrapperType is null)
+                {
+                    continue;
+                }
+
+                foreach (PropertyInfo prop in wrapperType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (!prop.CanWrite || prop.GetIndexParameters().Length > 0 || overrides.ContainsKey(prop.Name))
+                    {
+                        continue;
+                    }
+
+                    if (TryMatchMembershipFilterParameter(prop.Name, prop.PropertyType, preferredMembershipPks, out string matchedPk))
+                    {
+                        overrides[prop.Name] = matchedPk;
+                    }
+                }
+
+                continue;
+            }
+
+            if (string.Equals(param.Name, "year", StringComparison.OrdinalIgnoreCase)
+                && (param.TypeName?.Contains("Int", StringComparison.OrdinalIgnoreCase) == true
+                    || param.TypeName?.Contains("long", StringComparison.OrdinalIgnoreCase) == true))
+            {
+                overrides[param.Name] = DateTime.UtcNow.Year.ToString(CultureInfo.InvariantCulture);
+                continue;
+            }
+
+            if (!overrides.ContainsKey(param.Name))
+            {
+                Type? clrType = EndpointPayloadSynthesizer.ResolveClrType(param.TypeName);
+                if (TryMatchMembershipFilterParameter(param.Name, clrType, preferredMembershipPks, out string matchedPk))
+                {
+                    overrides[param.Name] = matchedPk;
+                }
+            }
+        }
+
+        return overrides;
+    }
+
+    private static bool TryMatchMembershipFilterParameter(
+        string paramName,
+        Type? clrType,
+        IReadOnlyDictionary<string, object> membershipPks,
+        out string matchedPk)
+    {
+        matchedPk = string.Empty;
+        if (membershipPks.Count == 0 || string.IsNullOrWhiteSpace(paramName))
+        {
+            return false;
+        }
+
+        if (clrType is not null)
+        {
+            Type unwrapped = Nullable.GetUnderlyingType(clrType) ?? clrType;
+            bool isNumericOrGuid = unwrapped == typeof(int)
+                || unwrapped == typeof(long)
+                || unwrapped == typeof(Guid)
+                || unwrapped == typeof(string);
+            bool isCollectionOfNumericOrGuid = false;
+            if (!isNumericOrGuid && unwrapped != typeof(string) && typeof(IEnumerable).IsAssignableFrom(unwrapped))
+            {
+                Type? elem = unwrapped.IsArray
+                    ? unwrapped.GetElementType()
+                    : unwrapped.GetInterfaces()
+                        .FirstOrDefault(static i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                        ?.GetGenericArguments()[0];
+                if (elem is not null)
+                {
+                    Type elemUnwrapped = Nullable.GetUnderlyingType(elem) ?? elem;
+                    isCollectionOfNumericOrGuid = elemUnwrapped == typeof(int)
+                        || elemUnwrapped == typeof(long)
+                        || elemUnwrapped == typeof(Guid)
+                        || elemUnwrapped == typeof(string);
+                }
+            }
+
+            if (!isNumericOrGuid && !isCollectionOfNumericOrGuid)
+            {
+                return false;
+            }
+        }
+
+        string stem = paramName.Length > 3 && paramName.EndsWith("Ids", StringComparison.OrdinalIgnoreCase)
+            ? paramName[..^3]
+            : paramName.Length > 2 && paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                ? paramName[..^2]
+                : paramName;
+        string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(stem);
+        if (string.IsNullOrWhiteSpace(norm))
+        {
+            return false;
+        }
+
+        string[] candidates =
+        [
+            norm,
+            norm.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && norm.Length > 3 ? norm[..^3] + "y" : norm,
+            norm.EndsWith("es", StringComparison.OrdinalIgnoreCase) && norm.Length > 3 ? norm[..^2] : norm,
+            norm.EndsWith("s", StringComparison.OrdinalIgnoreCase) && norm.Length > 2 ? norm[..^1] : norm,
+            norm + "s",
+            norm.EndsWith("y", StringComparison.OrdinalIgnoreCase) && norm.Length > 2 ? norm[..^1] + "ies" : norm
+        ];
+
+        foreach (string candidate in candidates)
+        {
+            if (membershipPks.TryGetValue(candidate, out object? val) && val is not null)
+            {
+                string? s = val.ToString();
+                if (!string.IsNullOrWhiteSpace(s))
+                {
+                    matchedPk = s;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Aspect 2 Step 6 (SQL-driven seeding for user-scoped statistics/profile reads):
+    /// When an Owner baseline on a <c>userId</c>-parameterized read returns <c>OwnerBaselineEmptyOrNull</c>,
+    /// parses the mapped EF Core tables referenced in the Owner baseline's <c>SELECT</c> SQL statements,
+    /// topologically orders them by FK dependencies, and ensures 1 live Victim A row exists in each empty
+    /// referenced table (including lookup entities, 1-to-1 metadata children, user-owned activity tables
+    /// anchored in the shared membership hierarchy, and composite-PK / implicit many-to-many join tables)
+    /// inside <see cref="ScopedEfSqlAuditListener.BeginSuppression"/>.
+    /// </summary>
+    private async Task<bool> TrySeedTablesFromOwnerBaselineSqlAsync(
+        IServiceProvider hostServices,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        DirectOwnershipSeedContext seedContext,
+        IReadOnlyList<SqlStatementEvidenceRecord>? ownerSqlStatements,
+        string primaryVictimUserId,
+        string tenantAId,
+        CancellationToken cancellationToken)
+    {
+        if (ownerSqlStatements is null || ownerSqlStatements.Count == 0)
+        {
+            return false;
+        }
+
+        IServiceScopeFactory? scopeFactory = hostServices.GetService<IServiceScopeFactory>();
+        if (scopeFactory is null)
+        {
+            return false;
+        }
+
+        HashSet<string> referencedTables = new(StringComparer.OrdinalIgnoreCase);
+        StringBuilder combinedSql = new();
+        foreach (SqlStatementEvidenceRecord stmt in ownerSqlStatements)
+        {
+            string? cmdText = stmt.CommandText;
+            if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cmdText))
+            {
+                continue;
+            }
+
+            combinedSql.AppendLine(cmdText);
+            foreach (Match m in Step6SqlTableReferenceRegex.Matches(cmdText))
+            {
+                string rawTable = m.Groups[1].Success ? m.Groups[1].Value
+                    : m.Groups[2].Success ? m.Groups[2].Value
+                    : m.Groups[3].Success ? m.Groups[3].Value
+                    : m.Groups[4].Value;
+                string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
+                if (!string.IsNullOrWhiteSpace(norm))
+                {
+                    referencedTables.Add(norm);
+                }
+            }
+        }
+
+        if (referencedTables.Count == 0)
+        {
+            return false;
+        }
+
+        string fullOwnerSql = combinedSql.ToString();
+        bool seededAnyRow = false;
+
+        // Build anchor PK map: Victim A's direct rows overlaid with Shared membership hierarchy (so both
+        // Victim A and Attacker B pass membership intersection filters on shared libraries/projects).
+        Dictionary<string, object> anchorPks = new(seedContext.VictimPkByTable, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, object> kvp in seedContext.SharedPkByTable)
+        {
+            anchorPks[kvp.Key] = kvp.Value;
+        }
+
+        HashSet<Type> dbContextTypes =
+        [
+            .. ownershipResolver.GetAllMappedTables().Select(static t => t.DbContextType)
+        ];
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        foreach (Type dbContextType in dbContextTypes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                using IServiceScope scope = scopeFactory.CreateScope();
+                if (scope.ServiceProvider.GetService(dbContextType) is not DbContext db)
+                {
+                    continue;
+                }
+
+                Dictionary<string, IEntityType> matchedEntities = new(StringComparer.OrdinalIgnoreCase);
+                foreach (IEntityType entity in db.Model.GetEntityTypes())
+                {
+                    if (entity.IsOwned() || entity.ClrType.IsAbstract)
+                    {
+                        continue;
+                    }
+
+                    string? tName = entity.GetTableName();
+                    if (string.IsNullOrWhiteSpace(tName))
+                    {
+                        continue;
+                    }
+
+                    string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(tName);
+                    if (!referencedTables.Contains(norm))
+                    {
+                        continue;
+                    }
+
+                    TableUserOwnershipInfo? mappedInfo = ownershipResolver.GetTableOwnership(tName);
+                    if (mappedInfo is { IsUserTable: true } or { IsRbacTable: true })
+                    {
+                        continue;
+                    }
+
+                    matchedEntities.TryAdd(norm, entity);
+                }
+
+                if (matchedEntities.Count == 0)
+                {
+                    continue;
+                }
+
+                List<IEntityType> orderedEntities = TopologicallyOrderEntitiesByFk(matchedEntities);
+
+                foreach (IEntityType entityType in orderedEntities)
+                {
+                    string? rawTableName = entityType.GetTableName();
+                    if (string.IsNullOrWhiteSpace(rawTableName))
+                    {
+                        continue;
+                    }
+
+                    string tableName = rawTableName;
+                    string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(tableName);
+                    IKey? pk = entityType.FindPrimaryKey();
+                    if (pk is null || pk.Properties.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    // Case A: Composite-PK join table (including EF Core implicit many-to-many property-bag join tables
+                    // such as GenreSeriesMetadata, SeriesMetadataTag, and explicit composite join entities like ChapterPeople).
+                    if (pk.Properties.Count >= 2)
+                    {
+                        bool insertedJoin = await TrySeedCompositeJoinTableFromSqlAsync(
+                            db,
+                            entityType,
+                            anchorPks,
+                            fullOwnerSql,
+                            cancellationToken).ConfigureAwait(false);
+                        if (insertedJoin)
+                        {
+                            seededAnyRow = true;
+                        }
+
+                        continue;
+                    }
+
+                    if (entityType.HasSharedClrType)
+                    {
+                        continue;
+                    }
+
+                    TableUserOwnershipInfo? ownershipInfo = ownershipResolver.GetTableOwnership(tableName);
+
+                    // Case B: User-owned table (hops 1..4) — ensure Victim A has a row anchored in the shared membership hierarchy.
+                    if (ownershipInfo is { HasUserOwnershipPath: true })
+                    {
+                        Dictionary<string, object> explicitFks = new(StringComparer.OrdinalIgnoreCase);
+                        string? ownerParentFkCol = null;
+                        object? ownerParentPkVal = null;
+                        if (ownershipInfo.UserOwnershipHopCount == 1 && ownershipInfo.DirectUserFkColumns.Count > 0)
+                        {
+                            ownerParentFkCol = ownershipInfo.DirectUserFkColumns[0];
+                            ownerParentPkVal = primaryVictimUserId;
+                            explicitFks[ownerParentFkCol] = primaryVictimUserId;
+                        }
+                        else if (ownershipInfo.UserOwnershipHopCount >= 2 && ownershipInfo.OwnershipChainToUser.Count > 0)
+                        {
+                            EntityOwnershipFkHop firstHop = ownershipInfo.OwnershipChainToUser[0];
+                            string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(firstHop.PrincipalTableName);
+                            if (anchorPks.TryGetValue(normParent, out object? parentPk))
+                            {
+                                ownerParentFkCol = firstHop.ForeignKeyColumn;
+                                ownerParentPkVal = parentPk;
+                                explicitFks[ownerParentFkCol] = parentPk;
+                            }
+                        }
+
+                        if (ownerParentFkCol is null || ownerParentPkVal is null)
+                        {
+                            continue;
+                        }
+
+                        // Check if Victim A already has a row linked to the shared membership root (if this entity references one).
+                        bool alreadySeededForAnchor = false;
+                        if (TryFindFirstSharedMembershipFkForEntity(entityType, ownerParentFkCol, seedContext.SharedPkByTable, out string? sharedFkCol, out object? sharedFkPk)
+                            && !string.IsNullOrWhiteSpace(sharedFkCol)
+                            && sharedFkPk is not null)
+                        {
+                            alreadySeededForAnchor = await DoesParentHaveChildWithFkValueAsync(
+                                db,
+                                entityType,
+                                ownerParentFkCol,
+                                ownerParentPkVal,
+                                sharedFkCol,
+                                sharedFkPk,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                        else if (anchorPks.ContainsKey(normTable))
+                        {
+                            alreadySeededForAnchor = true;
+                        }
+
+                        if (!alreadySeededForAnchor)
+                        {
+                            object? seededPk = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                entityType,
+                                tenantAId,
+                                ownerUserPk: primaryVictimUserId,
+                                explicitFkColumnValues: explicitFks,
+                                knownVictimPksByTable: anchorPks,
+                                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                            if (seededPk is not null)
+                            {
+                                anchorPks[normTable] = seededPk;
+                                seedContext.VictimPkByTable[normTable] = seededPk;
+                                seededAnyRow = true;
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    // Case C: Non-user-owned child/metadata table with an FK to an already-anchored entity
+                    // (e.g. SeriesMetadata -> Series_S) or standalone lookup table (e.g. Genre, Tag, Person).
+                    StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+                    string? anchorFkCol = null;
+                    object? anchorFkVal = null;
+                    foreach (IForeignKey fk in entityType.GetForeignKeys())
+                    {
+                        if (fk.Properties.Count != 1 || fk.PrincipalEntityType == entityType)
+                        {
+                            continue;
+                        }
+
+                        string? principalTable = fk.PrincipalEntityType.GetTableName();
+                        if (string.IsNullOrWhiteSpace(principalTable))
+                        {
+                            continue;
+                        }
+
+                        string normPrincipal = SecurityEntityOwnershipResolver.NormalizeIdentifier(principalTable);
+                        if (anchorPks.TryGetValue(normPrincipal, out object? principalPk))
+                        {
+                            anchorFkCol = fk.Properties[0].GetColumnName(storeId) ?? fk.Properties[0].Name;
+                            anchorFkVal = principalPk;
+                            break;
+                        }
+                    }
+
+                    if (anchorFkCol is not null && anchorFkVal is not null)
+                    {
+                        object? existingChildPk = await TryReadExistingChildPkByFkAsync(
+                            db,
+                            entityType,
+                            anchorFkCol,
+                            anchorFkVal,
+                            cancellationToken).ConfigureAwait(false);
+                        if (existingChildPk is not null)
+                        {
+                            anchorPks[normTable] = existingChildPk;
+                            continue;
+                        }
+
+                        Dictionary<string, object> explicitFks = new(StringComparer.OrdinalIgnoreCase)
+                        {
+                            [anchorFkCol] = anchorFkVal
+                        };
+                        object? seededChildPk = await TrySeedPrivateModelEntityAsync(
+                            db,
+                            entityType,
+                            tenantAId,
+                            ownerUserPk: null,
+                            explicitFkColumnValues: explicitFks,
+                            knownVictimPksByTable: anchorPks,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        if (seededChildPk is not null)
+                        {
+                            anchorPks[normTable] = seededChildPk;
+                            seededAnyRow = true;
+                        }
+                    }
+                    else
+                    {
+                        object? existingAnyPk = await TryReadFirstPrimaryKeyValueSqlAsync(db, entityType, cancellationToken).ConfigureAwait(false);
+                        if (existingAnyPk is not null)
+                        {
+                            anchorPks.TryAdd(normTable, existingAnyPk);
+                            continue;
+                        }
+
+                        object? seededLookupPk = await TrySeedPrivateModelEntityAsync(
+                            db,
+                            entityType,
+                            tenantAId,
+                            ownerUserPk: null,
+                            explicitFkColumnValues: null,
+                            knownVictimPksByTable: anchorPks,
+                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                        if (seededLookupPk is not null)
+                        {
+                            anchorPks[normTable] = seededLookupPk;
+                            seededAnyRow = true;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Step 6 SQL-driven user-stats seeding skipped for DbContext '{DbContext}': {Message}",
+                    dbContextType.Name,
+                    ex.Message);
+            }
+        }
+
+        return seededAnyRow;
+    }
+
+    private static List<IEntityType> TopologicallyOrderEntitiesByFk(Dictionary<string, IEntityType> entitiesByNormTable)
+    {
+        List<IEntityType> ordered = [];
+        HashSet<string> visited = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> inStack = new(StringComparer.OrdinalIgnoreCase);
+
+        void Visit(string normTable)
+        {
+            if (visited.Contains(normTable) || !inStack.Add(normTable))
+            {
+                return;
+            }
+
+            if (entitiesByNormTable.TryGetValue(normTable, out IEntityType? entity))
+            {
+                foreach (IForeignKey fk in entity.GetForeignKeys())
+                {
+                    string? pTable = fk.PrincipalEntityType.GetTableName();
+                    if (!string.IsNullOrWhiteSpace(pTable))
+                    {
+                        string normP = SecurityEntityOwnershipResolver.NormalizeIdentifier(pTable);
+                        if (!string.Equals(normP, normTable, StringComparison.OrdinalIgnoreCase)
+                            && entitiesByNormTable.ContainsKey(normP))
+                        {
+                            Visit(normP);
+                        }
+                    }
+                }
+
+                ordered.Add(entity);
+            }
+
+            inStack.Remove(normTable);
+            visited.Add(normTable);
+        }
+
+        foreach (string key in entitiesByNormTable.Keys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase))
+        {
+            Visit(key);
+        }
+
+        return ordered;
+    }
+
+    private async Task<bool> TrySeedCompositeJoinTableFromSqlAsync(
+        DbContext db,
+        IEntityType entityType,
+        IReadOnlyDictionary<string, object> anchorPks,
+        string ownerSql,
+        CancellationToken cancellationToken)
+    {
+        string? tableName = entityType.GetTableName();
+        IKey? pk = entityType.FindPrimaryKey();
+        if (string.IsNullOrWhiteSpace(tableName) || pk is null || pk.Properties.Count < 2)
+        {
+            return false;
+        }
+
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+        Dictionary<string, object> columnValues = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.Properties.Count != 1)
+            {
+                continue;
+            }
+
+            string? principalTable = fk.PrincipalEntityType.GetTableName();
+            if (string.IsNullOrWhiteSpace(principalTable))
+            {
+                return false;
+            }
+
+            string normPrincipal = SecurityEntityOwnershipResolver.NormalizeIdentifier(principalTable);
+            if (!anchorPks.TryGetValue(normPrincipal, out object? principalPk))
+            {
+                return false;
+            }
+
+            string colName = fk.Properties[0].GetColumnName(storeId) ?? fk.Properties[0].Name;
+            columnValues[colName] = CoerceRawScalarParameter(principalPk.ToString() ?? string.Empty);
+        }
+
+        // Populate any remaining non-FK primary key or non-nullable properties (e.g. enum Role in ChapterPeople)
+        // by extracting an exact integer equality predicate from the owner SQL if present (e.g. "Role" = 3).
+        foreach (IProperty prop in entityType.GetProperties())
+        {
+            string colName = prop.GetColumnName(storeId) ?? prop.Name;
+            if (columnValues.ContainsKey(colName))
+            {
+                continue;
+            }
+
+            bool isKey = pk.Properties.Contains(prop);
+            if (!isKey && prop.IsNullable)
+            {
+                continue;
+            }
+
+            Type targetType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            if ((targetType.IsEnum || targetType == typeof(int) || targetType == typeof(long))
+                && TryExtractIntegerPredicateForColumnFromSql(ownerSql, colName, out int sqlLiteralInt))
+            {
+                columnValues[colName] = sqlLiteralInt;
+            }
+            else if (targetType.IsEnum)
+            {
+                Array vals = Enum.GetValues(targetType);
+                columnValues[colName] = vals.Length > 0 ? Convert.ToInt32(vals.GetValue(0), CultureInfo.InvariantCulture) : 0;
+            }
+            else if (targetType == typeof(int) || targetType == typeof(long))
+            {
+                columnValues[colName] = 1;
+            }
+            else if (targetType == typeof(bool))
+            {
+                columnValues[colName] = false;
+            }
+            else if (targetType == typeof(string))
+            {
+                columnValues[colName] = $"seed-{Guid.NewGuid():N}"[..16];
+            }
+            else if (targetType == typeof(DateTime))
+            {
+                columnValues[colName] = DateTime.UtcNow;
+            }
+            else if (targetType == typeof(DateTimeOffset))
+            {
+                columnValues[colName] = DateTimeOffset.UtcNow;
+            }
+            else if (targetType == typeof(Guid))
+            {
+                columnValues[colName] = Guid.NewGuid();
+            }
+        }
+
+        if (columnValues.Count < pk.Properties.Count)
+        {
+            return false;
+        }
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string? schemaName = entityType.GetSchema();
+                string qualifiedTable = string.IsNullOrWhiteSpace(schemaName)
+                    ? Quote(tableName)
+                    : $"{Quote(schemaName)}.{Quote(tableName)}";
+
+                List<KeyValuePair<string, object>> pairs = [.. columnValues];
+                string colList = string.Join(", ", pairs.Select(p => Quote(p.Key)));
+                string paramList = string.Join(", ", pairs.Select((_, idx) => $"@p{idx}"));
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = $"INSERT INTO {qualifiedTable} ({colList}) VALUES ({paramList})";
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    DbParameter p = cmd.CreateParameter();
+                    p.ParameterName = $"@p{i}";
+                    p.Value = pairs[i].Value;
+                    cmd.Parameters.Add(p);
+                }
+
+                int rows = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return rows > 0;
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Step 6 composite join insert skipped for '{Table}': {Message}",
+                tableName,
+                ex.Message);
+            return false;
+        }
+    }
+
+    internal static bool TryExtractIntegerPredicateForColumnFromSql(string sql, string columnName, out int value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(sql) || string.IsNullOrWhiteSpace(columnName))
+        {
+            return false;
+        }
+
+        string escaped = Regex.Escape(columnName);
+        Match m = Regex.Match(
+            sql,
+            $@"(?:""|\b|\[|`){escaped}(?:""|\b|\]|`)\s*=\s*(\d+)\b",
+            RegexOptions.IgnoreCase);
+        return m.Success && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
     }
 }
