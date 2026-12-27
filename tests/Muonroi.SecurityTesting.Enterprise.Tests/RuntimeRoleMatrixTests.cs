@@ -3,12 +3,14 @@ using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Tests;
@@ -910,9 +912,18 @@ public sealed class RuntimeRoleMatrixTests
             (StatefulCrudAttackRunner runner, _) = CreateRunner(options);
 
             ServiceCollection services = new();
-            services.AddMemoryCache();
+            // Configure SizeLimit on the app's IMemoryCache to prove the scanner NEVER writes into the app's cache.
+            services.AddMemoryCache(o => o.SizeLimit = 1024);
             services.AddSingleton<Microsoft.Extensions.Hosting.IHostEnvironment>(new TestHostEnv(tempContentRoot));
             await using ServiceProvider sp = services.BuildServiceProvider();
+
+            // Simulate an app-owned cached entry populated by the app itself with an explicit Size.
+            Microsoft.Extensions.Caching.Memory.IMemoryCache appCache =
+                sp.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>();
+            appCache.Set(
+                "app:warm-entry",
+                "cached-value",
+                new Microsoft.Extensions.Caching.Memory.MemoryCacheEntryOptions { Size = 1 });
 
             string inMemoryIndexStatus = "healthy";
             List<string> observedIndexerNames = [];
@@ -940,6 +951,11 @@ public sealed class RuntimeRoleMatrixTests
                 if (path.EndsWith("/locked-1", StringComparison.OrdinalIgnoreCase)
                     || path.EndsWith("/locked-2", StringComparison.OrdinalIgnoreCase))
                 {
+                    if (isAdmin)
+                    {
+                        appCache.Set("app:warm-entry", "cached-value", new MemoryCacheEntryOptions { Size = 1 });
+                    }
+
                     return Task.FromResult(isAdmin
                         ? OkJson(new { ok = true })
                         : new HttpResponseMessage(HttpStatusCode.Forbidden));
@@ -1046,6 +1062,181 @@ public sealed class RuntimeRoleMatrixTests
                 // Best-effort temp directory cleanup on Windows.
             }
         }
+    }
+
+    [Fact]
+    public async Task SizeLimitMemoryCache_AndThrowingPostSimulationPhase_CompletesAuditAndRecordsPhaseFailed()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"msec_rm_sizelimit_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string sarif1 = Path.Combine(tempDir, "size-limit.sarif");
+        string sarif2 = Path.Combine(tempDir, "phase-failed.sarif");
+        try
+        {
+            // 1) App with AddMemoryCache(o => o.SizeLimit = 1024) running full SecurityAuditOrchestrator + deferred role matrix:
+            //    audit must finish cleanly, write SARIF report, and run role matrix without touching app IMemoryCache.
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) = CreateRunner(options);
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "SizeLimitCacheApp",
+                Endpoints =
+                [
+                    MakeEndpoint("POST", "/api/settings/locked-1", "SettingsController", "L1", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/api/settings/locked-2", "SettingsController", "L2", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/api/settings/open-flush", "SettingsController", "Flush", policies: ["User"])
+                ]
+            };
+
+            ServiceCollection services = new();
+            services.AddMemoryCache(o => o.SizeLimit = 1024);
+            services.AddSingleton<ISecuritySuiteEnterprisePlugin>(
+                new EnterpriseSecuritySuitePlugin(
+                    new AlwaysLicensedGate(),
+                    runner,
+                    new Muonroi.SecurityTesting.Enterprise.Compliance.SecurityComplianceEvidenceExporter(),
+                    dbInterceptor,
+                    Microsoft.Extensions.Options.Options.Create(options)));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+
+            // Pre-populate an app-owned sized entry so cache flush is observable read-only without scanner writes.
+            Microsoft.Extensions.Caching.Memory.IMemoryCache appCache =
+                sp.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>();
+            appCache.Set("app:config", "v1", new Microsoft.Extensions.Caching.Memory.MemoryCacheEntryOptions { Size = 1 });
+
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler((req, _) =>
+            {
+                if (!TryGetCaller(req, out int _, out bool isAdmin))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                }
+
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                if (path.EndsWith("/locked-1", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/locked-2", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Real apps populate sized auth/config cache entries while processing requests.
+                    appCache.Set("app:config", "v1", new MemoryCacheEntryOptions { Size = 1 });
+                    return Task.FromResult(isAdmin
+                        ? OkJson(new { ok = true })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden));
+                }
+
+                if (path.EndsWith("/open-flush", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (appCache is Microsoft.Extensions.Caching.Memory.MemoryCache mc)
+                    {
+                        mc.Compact(1.0);
+                    }
+
+                    return Task.FromResult(OkJson(new { flushed = true }));
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            SecurityAuditOrchestrator orchestrator = new(scanner: new StaticGraphScanner(graph));
+            MSecurityAuditReport report = await orchestrator.RunAuditAsync(
+                host,
+                new MuonroiSecurityTestOptions
+                {
+                    EnableBoundaryValidationRunner = false,
+                    EnableDeepRuntimeSimulation = false,
+                    EnableBuiltInBusinessLogicPacks = false,
+                    EnableBuiltInSinkProbes = false,
+                    EnableEventConsumerSimulation = false,
+                    EnableBehavioralAuthVerification = false,
+                    EnableEnterprisePluginIfRegistered = true,
+                    SarifOutputPath = sarif1
+                });
+
+            File.Exists(sarif1).Should().BeTrue("orchestrator must complete and write SARIF report");
+            report.EnvironmentHealthGaps.Should().NotContain(g => g.StartsWith("PhaseFailed:", StringComparison.Ordinal));
+            report.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.EndpointId == "POST /api/settings/open-flush"
+                && f.Severity == MSecuritySeverity.High,
+                "role matrix must run cleanly on an app with SizeLimit IMemoryCache");
+
+            // 2) Throwing post-simulation phase must be isolated, record PhaseFailed: PostSimulationRoleMatrix: <reason>,
+            //    and still write the SARIF report.
+            ServiceCollection failingServices = new();
+            failingServices.AddSingleton<ISecuritySuiteEnterprisePlugin>(new ThrowingPostSimulationRoleMatrixPlugin());
+            await using ServiceProvider failingSp = failingServices.BuildServiceProvider();
+
+            MatrixHostContext failingHost = new(failingSp, () => new HttpClient(new MatrixDelegateHandler((_, _) =>
+                Task.FromResult(OkJson(new { ok = true }))))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MSecurityAuditReport failedPhaseReport = await orchestrator.RunAuditAsync(
+                failingHost,
+                new MuonroiSecurityTestOptions
+                {
+                    EnableBoundaryValidationRunner = false,
+                    EnableDeepRuntimeSimulation = false,
+                    EnableBuiltInBusinessLogicPacks = false,
+                    EnableBuiltInSinkProbes = false,
+                    EnableEventConsumerSimulation = false,
+                    EnableBehavioralAuthVerification = false,
+                    EnableEnterprisePluginIfRegistered = true,
+                    SarifOutputPath = sarif2
+                });
+
+            File.Exists(sarif2).Should().BeTrue("orchestrator must still write its report when a post-simulation phase throws");
+            failedPhaseReport.EnvironmentHealthGaps.Should().Contain(
+                g => g.StartsWith("PhaseFailed: PostSimulationRoleMatrix: simulated-matrix-boom", StringComparison.Ordinal));
+            failedPhaseReport.OracleVerifications.Should().Contain(
+                v => string.Equals(v.Reason, "PhaseFailed", StringComparison.Ordinal)
+                    && v.Details != null
+                    && v.Details.StartsWith("PhaseFailed: PostSimulationRoleMatrix: simulated-matrix-boom", StringComparison.Ordinal));
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort temp directory cleanup on Windows.
+            }
+        }
+    }
+
+    private sealed class StaticGraphScanner(MApiSecurityGraph graph) : IApiAnatomyScanner
+    {
+        public MApiSecurityGraph Scan(IServiceProvider serviceProvider) => graph;
+    }
+
+    private sealed class AlwaysLicensedGate : Muonroi.SecurityTesting.Enterprise.License.ISecurityEnterpriseLicenseGate
+    {
+        public bool IsLicensed(Muonroi.Governance.License.ILicenseGuard? overrideGuard = null) => true;
+
+        public void EnsureLicensed(Muonroi.Governance.License.ILicenseGuard? overrideGuard = null)
+        {
+        }
+    }
+
+    private sealed class ThrowingPostSimulationRoleMatrixPlugin : ISecuritySuiteEnterprisePlugin
+    {
+        public Task<MSecurityEnterpriseRunResult> ExecuteEnterpriseAuditAsync(
+            ISecurityTestHostContext hostContext,
+            MApiSecurityGraph graph,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new MSecurityEnterpriseRunResult());
+
+        public Task<MSecurityEnterpriseRunResult?> ExecutePostSimulationRoleMatrixAsync(
+            ISecurityTestHostContext hostContext,
+            MApiSecurityGraph graph,
+            IReadOnlyList<MSecurityFinding> priorFindings,
+            CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("simulated-matrix-boom");
     }
 
     private sealed class TestHostEnv(string contentRootPath) : Microsoft.Extensions.Hosting.IHostEnvironment

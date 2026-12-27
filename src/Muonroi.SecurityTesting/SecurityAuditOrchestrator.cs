@@ -399,64 +399,121 @@ public sealed class SecurityAuditOrchestrator
         // are all active). Resolves active adapter identically to other checks; never returns silently.
         if (effectiveOptions.EnableBehavioralAuthVerification)
         {
-            await VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
-                    hostContext,
-                    personaCanaryClient,
-                    graph,
-                    effectiveOptions,
-                    allFindings,
-                    oracleVerifications,
-                    personaGuard,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                await VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        graph,
+                        effectiveOptions,
+                        allFindings,
+                        oracleVerifications,
+                        personaGuard,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "BehavioralAuthVerification", ex);
+            }
         }
 
         // 6. Business-Logic Attack Scenarios (custom DSL scenarios, DI-registered scenarios, and built-in OSS packs)
-        int ossScenarioProbes = await ExecuteBusinessLogicScenariosAsync(
-                hostContext,
-                graph,
-                effectiveOptions,
-                allFindings,
-                cancellationToken)
-            .ConfigureAwait(false);
+        int ossScenarioProbes = 0;
+        try
+        {
+            ossScenarioProbes = await ExecuteBusinessLogicScenariosAsync(
+                    hostContext,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordPhaseFailure(hostContext, oracleVerifications, "BusinessLogicScenarios", ex);
+        }
 
         int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + preEnterpriseConsumerProbes + ossScenarioProbes;
 
         if (ossScenarioProbes > 0)
         {
-            _ = await personaGuard
-                .VerifyCanariesAndRestoreIfLostAsync(
-                    hostContext,
-                    personaCanaryClient,
-                    oracleVerifications,
-                    allFindings,
-                    _logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PersonaCanaryRestoreAfterScenarios", ex);
+            }
         }
 
         // 7. Pluggable IAST Sink Probes (custom probes, DI-registered probes, and built-in OSS sink probes MSEC111-MSEC113)
-        int ossIastProbes = await ExecuteIastProbesAsync(
-                hostContext,
-                graph,
-                effectiveOptions,
-                allFindings,
-                cancellationToken)
-            .ConfigureAwait(false);
+        int ossIastProbes = 0;
+        try
+        {
+            ossIastProbes = await ExecuteIastProbesAsync(
+                    hostContext,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordPhaseFailure(hostContext, oracleVerifications, "IastProbes", ex);
+        }
 
         iastProbesExecuted += ossIastProbes;
 
         if (ossIastProbes > 0)
         {
-            _ = await personaGuard
-                .VerifyCanariesAndRestoreIfLostAsync(
-                    hostContext,
-                    personaCanaryClient,
-                    oracleVerifications,
-                    allFindings,
-                    _logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PersonaCanaryRestoreAfterIast", ex);
+            }
         }
 
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
@@ -485,73 +542,84 @@ public sealed class SecurityAuditOrchestrator
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
-            (
-                int flowChains,
-                int flowChainsAttempted,
-                int flowChainsCompleted,
-                int flowChainsEvaluated,
-                int simulationProbes,
-                IReadOnlyList<SecurityFlowTranscript> capturedTranscripts,
-                IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces,
-                IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
-                IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
-                IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
-                IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
-                IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses,
-                IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
-                IReadOnlyList<string> mergedOwnershipUnverifiedEndpoints,
-                bool mergedTokenRevocationDeclared,
-                string? mergedTokenRevocationWarning,
-                int mergedSimulationRequestsUsed,
-                int mergedSimulationMaxRequests,
-                int mergedBudgetExhaustedChainsCount,
-                IReadOnlyDictionary<string, int> mergedBudgetExhaustedChainsByType
-            ) = await ExecuteDeepSimulationAsync(
-                    hostContext,
-                    graph,
-                    effectiveOptions,
-                    allFindings,
-                    skipEventConsumerSimulation: eventConsumerSimulationExecuted,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            simulationFlowChainsExecuted = flowChains;
-            simulationFlowChainsAttempted = flowChainsAttempted;
-            simulationFlowChainsCompleted = flowChainsCompleted;
-            simulationFlowChainsEvaluated = flowChainsEvaluated;
-            businessLogicProbesExecuted += simulationProbes;
-            flowTranscripts = capturedTranscripts;
-            flowChainsByType = mergedFlowChainsByType;
-            flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
-            endpointArchetypeSummary = mergedEndpointArchetypeSummary;
-            personaOperationalStatuses = mergedPersonaOperationalStatuses;
-            personaResourceCapabilities = mergedPersonaResourceCapabilities;
-            ownershipUnverifiedEndpoints = mergedOwnershipUnverifiedEndpoints;
-            tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
-            tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
-            simulationRequestsUsed = mergedSimulationRequestsUsed;
-            simulationMaxRequests = mergedSimulationMaxRequests;
-            budgetExhaustedChainsCount = mergedBudgetExhaustedChainsCount;
-            budgetExhaustedChainsByType = mergedBudgetExhaustedChainsByType;
-            if (simulationSurfaces.Count > 0)
+            try
             {
-                asyncSurfaceRecords.AddRange(simulationSurfaces);
-            }
+                (
+                    int flowChains,
+                    int flowChainsAttempted,
+                    int flowChainsCompleted,
+                    int flowChainsEvaluated,
+                    int simulationProbes,
+                    IReadOnlyList<SecurityFlowTranscript> capturedTranscripts,
+                    IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces,
+                    IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
+                    IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
+                    IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
+                    IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
+                    IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses,
+                    IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
+                    IReadOnlyList<string> mergedOwnershipUnverifiedEndpoints,
+                    bool mergedTokenRevocationDeclared,
+                    string? mergedTokenRevocationWarning,
+                    int mergedSimulationRequestsUsed,
+                    int mergedSimulationMaxRequests,
+                    int mergedBudgetExhaustedChainsCount,
+                    IReadOnlyDictionary<string, int> mergedBudgetExhaustedChainsByType
+                ) = await ExecuteDeepSimulationAsync(
+                        hostContext,
+                        graph,
+                        effectiveOptions,
+                        allFindings,
+                        skipEventConsumerSimulation: eventConsumerSimulationExecuted,
+                        cancellationToken)
+                    .ConfigureAwait(false);
 
-            if (simulationOracleVerifications.Count > 0)
+                simulationFlowChainsExecuted = flowChains;
+                simulationFlowChainsAttempted = flowChainsAttempted;
+                simulationFlowChainsCompleted = flowChainsCompleted;
+                simulationFlowChainsEvaluated = flowChainsEvaluated;
+                businessLogicProbesExecuted += simulationProbes;
+                flowTranscripts = capturedTranscripts;
+                flowChainsByType = mergedFlowChainsByType;
+                flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
+                endpointArchetypeSummary = mergedEndpointArchetypeSummary;
+                personaOperationalStatuses = mergedPersonaOperationalStatuses;
+                personaResourceCapabilities = mergedPersonaResourceCapabilities;
+                ownershipUnverifiedEndpoints = mergedOwnershipUnverifiedEndpoints;
+                tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
+                tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
+                simulationRequestsUsed = mergedSimulationRequestsUsed;
+                simulationMaxRequests = mergedSimulationMaxRequests;
+                budgetExhaustedChainsCount = mergedBudgetExhaustedChainsCount;
+                budgetExhaustedChainsByType = mergedBudgetExhaustedChainsByType;
+                if (simulationSurfaces.Count > 0)
+                {
+                    asyncSurfaceRecords.AddRange(simulationSurfaces);
+                }
+
+                if (simulationOracleVerifications.Count > 0)
+                {
+                    oracleVerifications.AddRange(simulationOracleVerifications);
+                }
+
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                oracleVerifications.AddRange(simulationOracleVerifications);
+                throw;
             }
-
-            _ = await personaGuard
-                .VerifyCanariesAndRestoreIfLostAsync(
-                    hostContext,
-                    personaCanaryClient,
-                    oracleVerifications,
-                    allFindings,
-                    _logger,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "DeepRuntimeSimulation", ex);
+            }
         }
 
         // 7b. Execute deferred Enterprise Runtime Role Matrix LAST (after every other OSS, Enterprise,
@@ -559,21 +627,32 @@ public sealed class SecurityAuditOrchestrator
         // alter state needed by any other rule and findings corroborate/deduplicate cleanly against prior rules.
         if (enterprisePlugin is not null)
         {
-            MSecurityEnterpriseRunResult? roleMatrixResult = await enterprisePlugin
-                .ExecutePostSimulationRoleMatrixAsync(hostContext, graph, allFindings, cancellationToken)
-                .ConfigureAwait(false);
-            if (roleMatrixResult is not null)
+            try
             {
-                if (roleMatrixResult.Findings.Count > 0)
+                MSecurityEnterpriseRunResult? roleMatrixResult = await enterprisePlugin
+                    .ExecutePostSimulationRoleMatrixAsync(hostContext, graph, allFindings, cancellationToken)
+                    .ConfigureAwait(false);
+                if (roleMatrixResult is not null)
                 {
-                    allFindings.AddRange(roleMatrixResult.Findings);
-                }
+                    if (roleMatrixResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(roleMatrixResult.Findings);
+                    }
 
-                personaProbesExecuted += roleMatrixResult.PersonaProbesExecuted;
-                if (roleMatrixResult.OracleVerifications.Count > 0)
-                {
-                    oracleVerifications.AddRange(roleMatrixResult.OracleVerifications);
+                    personaProbesExecuted += roleMatrixResult.PersonaProbesExecuted;
+                    if (roleMatrixResult.OracleVerifications.Count > 0)
+                    {
+                        oracleVerifications.AddRange(roleMatrixResult.OracleVerifications);
+                    }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PostSimulationRoleMatrix", ex);
             }
         }
 
@@ -749,17 +828,38 @@ public sealed class SecurityAuditOrchestrator
         // FinalGraphSha256, and consolidated probe totals (including OSS IAST probes) before writing reports.
         if (enterprisePlugin is not null)
         {
-            (string? finalPackPath, string? finalPackSha256) = await enterprisePlugin
-                .FinalizeEvidencePackAsync(report, cancellationToken)
-                .ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(finalPackPath))
+            try
             {
-                report.EvidencePackFilePath = finalPackPath;
-                report.EvidencePackSha256 = finalPackSha256;
+                (string? finalPackPath, string? finalPackSha256) = await enterprisePlugin
+                    .FinalizeEvidencePackAsync(report, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(finalPackPath))
+                {
+                    report.EvidencePackFilePath = finalPackPath;
+                    report.EvidencePackSha256 = finalPackSha256;
+                }
+                else if (!string.IsNullOrWhiteSpace(finalPackSha256))
+                {
+                    report.EvidencePackSha256 = finalPackSha256;
+                }
             }
-            else if (!string.IsNullOrWhiteSpace(finalPackSha256))
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                report.EvidencePackSha256 = finalPackSha256;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "FinalizeEvidencePack", ex);
+                if (hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? refreshedGapsObj)
+                    && refreshedGapsObj is IEnumerable<string> refreshedGaps)
+                {
+                    report.EnvironmentHealthGaps = refreshedGaps
+                        .Where(static g => !string.IsNullOrWhiteSpace(g))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+
+                report.OracleVerifications = oracleVerifications.AsReadOnly();
             }
         }
 
@@ -6769,6 +6869,52 @@ public sealed class SecurityAuditOrchestrator
 
         MApiSecurityEndpointNode? matched = TryMatchEndpoint(graph, obs.Method, obs.Path);
         return matched is not null && registry.IsTimedOut(matched.EndpointId);
+    }
+
+    private void RecordPhaseFailure(
+        ISecurityTestHostContext hostContext,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        string phaseName,
+        Exception ex)
+    {
+        string entry = $"PhaseFailed: {phaseName}: {ex.Message}";
+        _logger.LogError(ex, "[SecurityAuditOrchestrator] {Entry}", entry);
+
+        List<string> merged = [];
+        if (hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? existing))
+        {
+            if (existing is IEnumerable<string> existingGaps)
+            {
+                foreach (string item in existingGaps)
+                {
+                    if (!string.IsNullOrWhiteSpace(item)
+                        && !merged.Contains(item, StringComparer.OrdinalIgnoreCase))
+                    {
+                        merged.Add(item);
+                    }
+                }
+            }
+            else if (existing is string singleGap && !string.IsNullOrWhiteSpace(singleGap))
+            {
+                merged.Add(singleGap);
+            }
+        }
+
+        if (!merged.Contains(entry, StringComparer.OrdinalIgnoreCase))
+        {
+            merged.Add(entry);
+        }
+
+        hostContext.Properties[EnvironmentHealthGapsPropertyKey] = merged;
+
+        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: "MSEC000",
+            Persona: "Orchestrator",
+            EndpointId: $"Phase:{phaseName}",
+            Outcome: "NotEvaluated",
+            StatusCode: 0,
+            Reason: "PhaseFailed",
+            Details: entry));
     }
 }
 

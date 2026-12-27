@@ -704,60 +704,39 @@ public sealed partial class StatefulCrudAttackRunner
                 }
 
                 // Side-effect monitors (scoped strictly to mutating matrix probes):
-                // 1) Content-root file writes (FileSystemWatcher), 2) IMemoryCache flush canary.
+                // 1) Content-root file writes (FileSystemWatcher).
+                // 2) Read-only MemoryCache.Count drop observation — NEVER write scanner entries into the app's
+                //    IMemoryCache (apps with SizeLimit configured will throw on entries without Size).
                 using ContentRootFileWriteMonitor? fileMonitor = isMutating
                     ? ContentRootFileWriteMonitor.TryStart(hostServices, _logger)
                     : null;
-                IMemoryCache? memoryCache = isMutating ? hostServices.GetService<IMemoryCache>() : null;
-                string? cacheCanaryKey = null;
-                if (memoryCache is not null)
-                {
-                    cacheCanaryKey = $"__msec_rm_cache_canary_{Guid.NewGuid():N}";
-                    memoryCache.Set(
-                        cacheCanaryKey,
-                        "alive",
-                        new MemoryCacheEntryOptions
-                        {
-                            Priority = CacheItemPriority.Normal,
-                            AbsoluteExpirationRelativeToNow = TimeSpan.FromMinutes(1)
-                        });
-                }
+                MemoryCache? concreteMemoryCache = isMutating
+                    ? hostServices.GetService<IMemoryCache>() as MemoryCache
+                    : null;
+                int? cacheEntryCountBefore = concreteMemoryCache?.Count;
 
-                ProbeExecutionOutcome outcome;
-                bool cacheFlushed = false;
-                try
-                {
-                    outcome = await SendProbeAsync(
-                            client,
-                            hostServices,
-                            endpoint,
-                            persona,
-                            authAdapter,
-                            effectiveProfile,
-                            cfg,
-                            runState,
-                            targetEntityId: targetId,
-                            tenantRouteOverride: cfg.TenantAId,
-                            parameterOverrides: mergedParameterOverrides,
-                            propertyOverrides: null,
-                            cancellationToken: cancellationToken,
-                            allowCacheSuccessfulOwnerBody: false,
-                            bypassPayloadOverride: bypassOwnerPayloadOverride,
-                            skipAutoOwnerBaselineCache: true)
-                        .ConfigureAwait(false);
+                ProbeExecutionOutcome outcome = await SendProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId: targetId,
+                        tenantRouteOverride: cfg.TenantAId,
+                        parameterOverrides: mergedParameterOverrides,
+                        propertyOverrides: null,
+                        cancellationToken: cancellationToken,
+                        allowCacheSuccessfulOwnerBody: false,
+                        bypassPayloadOverride: bypassOwnerPayloadOverride,
+                        skipAutoOwnerBaselineCache: true)
+                    .ConfigureAwait(false);
 
-                    if (memoryCache is not null && cacheCanaryKey is not null)
-                    {
-                        cacheFlushed = !memoryCache.TryGetValue(cacheCanaryKey, out _);
-                    }
-                }
-                finally
-                {
-                    if (memoryCache is not null && cacheCanaryKey is not null)
-                    {
-                        memoryCache.Remove(cacheCanaryKey);
-                    }
-                }
+                bool cacheFlushed = concreteMemoryCache is not null
+                    && cacheEntryCountBefore is > 0
+                    && concreteMemoryCache.Count < cacheEntryCountBefore.Value;
 
                 if (outcome.WasSkipped)
                 {
