@@ -410,14 +410,20 @@ public sealed class CausalChainLayerOracle
             evidence.Append($", CausalLayer={originLayer.Value}, CausalError={originErrorCode}");
         }
 
-        // Wave 15: DbWrites counts substantive mutations only; passive log/audit/telemetry
-        // journaling (for example INSERT INTO SystemLogs on a rejected probe) is reported
-        // separately and is neither a read nor a mutation leak.
-        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - scope.ExecutedWriteSqlCommands.Count - scope.ExecutedPassiveWriteSqlCommands.Count}");
-        evidence.Append($", DbWrites={scope.ExecutedWriteSqlCommands.Count}");
-        if (scope.ExecutedPassiveWriteSqlCommands.Count > 0)
+        // Gate item 5: DbWrites counts substantive mutations only; passive journaling
+        // (write-only sink or table outside registered DbContext models) is reported separately
+        // along with its explicit PassiveReason for auditability.
+        IReadOnlyCollection<string> substantiveWrites = scope.ExecutedWriteSqlCommands;
+        IReadOnlyList<PassiveWriteClassificationRecord> passiveWrites = scope.PassiveWriteClassifications;
+        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - substantiveWrites.Count - passiveWrites.Count}");
+        evidence.Append($", DbWrites={substantiveWrites.Count}");
+        if (passiveWrites.Count > 0)
         {
-            evidence.Append($", PassiveDbWrites={scope.ExecutedPassiveWriteSqlCommands.Count}");
+            evidence.Append($", PassiveDbWrites={passiveWrites.Count}");
+            string passiveReasons = string.Join(
+                "|",
+                passiveWrites.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal));
+            evidence.Append($", PassiveReason={passiveReasons}");
         }
         evidence.Append($", MessagesPublished={scope.PublishedMessages.Count}");
         evidence.Append($", JobsScheduled={scope.ScheduledJobs.Count}");
@@ -432,9 +438,9 @@ public sealed class CausalChainLayerOracle
             evidence.Append($", LeakedJobs=[{string.Join(", ", scope.ScheduledJobs)}]");
         }
 
-        if (scope.ExecutedWriteSqlCommands.Count > 0)
+        if (substantiveWrites.Count > 0)
         {
-            evidence.Append($", LeakedSqlWrites=[{string.Join(" | ", scope.ExecutedWriteSqlCommands)}]");
+            evidence.Append($", LeakedSqlWrites=[{string.Join(" | ", substantiveWrites)}]");
         }
 
         return new LayerOracleVerdict(

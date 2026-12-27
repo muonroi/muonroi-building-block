@@ -409,6 +409,17 @@ public sealed class Wave33W2Msec101VolatileCreateTests
     private sealed class W2OrdersDbContext(DbContextOptions<W2OrdersDbContext> options) : DbContext(options)
     {
         public DbSet<W2OrderEntity> Orders => Set<W2OrderEntity>();
+        public DbSet<W2OrderLineEntity> OrderLines => Set<W2OrderLineEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<W2OrderEntity>().ToTable("Orders");
+            modelBuilder.Entity<W2OrderLineEntity>(b =>
+            {
+                b.ToTable("OrderLines");
+                b.HasOne(l => l.Order).WithMany().HasForeignKey(l => l.OrderId);
+            });
+        }
     }
 
     private sealed class W2OrderEntity
@@ -417,6 +428,14 @@ public sealed class Wave33W2Msec101VolatileCreateTests
         public string TenantId { get; set; } = string.Empty;
         public string OrderNo { get; set; } = string.Empty;
         public string Status { get; set; } = string.Empty;
+    }
+
+    private sealed class W2OrderLineEntity
+    {
+        public Guid Id { get; set; }
+        public Guid OrderId { get; set; }
+        public W2OrderEntity? Order { get; set; }
+        public string Sku { get; set; } = string.Empty;
     }
 
     private sealed class DevHeaderCustomAdapter(string tenantA, string tenantB, string userA, string userB) : ISecurityAuthAdapter

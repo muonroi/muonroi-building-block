@@ -1,28 +1,65 @@
+using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
 /// <summary>
+/// Reason why a recorded SQL write was classified as passive journaling under the statement-and-model sink rule
+/// (Gate item 5: zero built-in table-name lists).
+/// </summary>
+public enum PassiveWriteReason
+{
+    /// <summary>Write is substantive (not passive).</summary>
+    None = 0,
+
+    /// <summary>Target table of an <c>INSERT</c> is not mapped in any registered EF Core <see cref="DbContext"/> model.</summary>
+    NotInModel = 1,
+
+    /// <summary>
+    /// Target table of an <c>INSERT</c> is in a <see cref="DbContext"/> model, has no incoming navigation or FK from
+    /// any other entity, has no FK to a user or tenant table, and has not been read by any <c>SELECT</c> in this run.
+    /// </summary>
+    WriteOnlySink = 2,
+
+    /// <summary>Target table matched an explicit user-configured <c>AdditionalPassiveWriteTablePatterns</c> entry.</summary>
+    ConfiguredPassivePattern = 3
+}
+
+/// <summary>
+/// Auditable record of a passive write classification produced by <see cref="SecurityProbeCaptureScope"/>.
+/// </summary>
+public sealed record PassiveWriteClassificationRecord(
+    string CommandText,
+    string TableName,
+    PassiveWriteReason Reason);
+
+/// <summary>
 /// Captures SQL, HTTP SSRF, sensitive leak, message bus, and background job telemetry for a single active runtime security probe.
 /// </summary>
 public sealed class SecurityProbeCaptureScope : IDisposable
 {
+    private sealed record CapturedWriteEntry(
+        string CommandText,
+        int? RowsAffected,
+        string? DatabaseIsolationKey,
+        IReadOnlyList<(string Operation, string TableName)> WriteOperations);
+
     private readonly Action<SecurityProbeCaptureScope> _onDispose;
     private readonly Action? _onSqlObserved;
+    private readonly Action<string>? _onSelectTableObserved;
+    private readonly Func<string, bool>? _hasObservedSelectOnTable;
+    private readonly Func<SecurityEntityOwnershipResolver?>? _getOwnershipResolver;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
-    private readonly ConcurrentQueue<string> _executedWriteSqlCommands = new();
+    private readonly ConcurrentQueue<CapturedWriteEntry> _capturedWriteEntries = new();
     private readonly object _sqlStatementsSync = new();
     private readonly List<SqlStatementEvidenceRecord> _executedSqlStatements = [];
-    private readonly ConcurrentQueue<string> _executedWriteDatabaseKeys = new();
-    private readonly ConcurrentQueue<string> _executedPassiveWriteSqlCommands = new();
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
     private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly ConcurrentQueue<MSecurityFinding> _iastFindings = new();
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
     private readonly ConcurrentQueue<DownstreamCallTracePoint> _downstreamCalls = new();
-    private int _reportedRowsAffected;
     private int _hitVirtualHttpDownstream;
     private int _disposed;
 
@@ -51,13 +88,19 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         IReadOnlyList<string>? additionalPassiveWriteTablePatterns = null,
         IReadOnlyList<string>? substantiveWriteTableNames = null,
         string? correlationId = null,
-        string? traceId = null)
+        string? traceId = null,
+        Action<string>? onSelectTableObserved = null,
+        Func<string, bool>? hasObservedSelectOnTable = null,
+        Func<SecurityEntityOwnershipResolver?>? getOwnershipResolver = null)
     {
         ProbeId = MGuard.NotEmpty(probeId);
         Endpoint = MGuard.NotNull(endpoint);
         Persona = persona;
         _onDispose = MGuard.NotNull(onDispose);
         _onSqlObserved = onSqlObserved;
+        _onSelectTableObserved = onSelectTableObserved;
+        _hasObservedSelectOnTable = hasObservedSelectOnTable;
+        _getOwnershipResolver = getOwnershipResolver;
         _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns ?? [];
         _substantiveWriteTableNames = substantiveWriteTableNames ?? [];
         CorrelationId = string.IsNullOrWhiteSpace(correlationId) ? null : correlationId.Trim();
@@ -86,14 +129,28 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     public bool HasObservedSqlCommand => !_executedSqlCommands.IsEmpty;
 
     /// <summary>
-    /// Gets all substantive mutating SQL commands (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>,
-    /// <c>MERGE</c>, <c>REPLACE</c> against domain tables) observed during this probe. Wave 15:
-    /// writes that touch only passive log/audit/telemetry tables (for example a durable
-    /// <c>SystemLogs</c> request journal appended even for correctly rejected 401/403/404
-    /// probes) are excluded here and reported via <see cref="ExecutedPassiveWriteSqlCommands"/>;
-    /// a batched command that also mutates a domain table still counts.
+    /// Gets all substantive mutating SQL commands observed during this probe under the statement-and-model sink rule
+    /// (Gate item 5): <c>UPDATE</c>/<c>DELETE</c>/<c>MERGE</c> always count as substantive regardless of table name;
+    /// <c>INSERT</c> is excluded as passive only when the table is not in any <see cref="DbContext"/> model
+    /// (<c>NotInModel</c>), is a write-only sink (<c>WriteOnlySink</c>), or matches user-configured
+    /// <c>AdditionalPassiveWriteTablePatterns</c> (<c>ConfiguredPassivePattern</c>).
     /// </summary>
-    public IReadOnlyCollection<string> ExecutedWriteSqlCommands => _executedWriteSqlCommands;
+    public IReadOnlyCollection<string> ExecutedWriteSqlCommands
+    {
+        get
+        {
+            List<string> substantive = [];
+            foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+            {
+                if (!TryClassifyWriteEntryAsPassive(entry, out _, out _))
+                {
+                    substantive.Add(entry.CommandText);
+                }
+            }
+
+            return substantive;
+        }
+    }
 
     /// <summary>
     /// Gets chronologically ordered per-statement SQL evidence records (<c>SELECT</c> and DML)
@@ -112,6 +169,15 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
     internal int AddSqlStatementRecord(SqlStatementEvidenceRecord record)
     {
+        if (string.Equals(record.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+        {
+            NotifyObservedSelectTable(record.TableName);
+            foreach (string referenced in record.TablesReferenced)
+            {
+                NotifyObservedSelectTable(referenced);
+            }
+        }
+
         lock (_sqlStatementsSync)
         {
             int idx = _executedSqlStatements.Count;
@@ -145,14 +211,66 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// Gets relational database isolation keys (for example <c>DataSource|Database</c> or distinct
     /// in-memory connection identifiers) observed for substantive mutating SQL commands in this probe (Wave 35 Y1).
     /// </summary>
-    public IReadOnlyCollection<string> ExecutedWriteDatabaseKeys => _executedWriteDatabaseKeys;
+    public IReadOnlyCollection<string> ExecutedWriteDatabaseKeys
+    {
+        get
+        {
+            List<string> keys = [];
+            foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.DatabaseIsolationKey)
+                    && !TryClassifyWriteEntryAsPassive(entry, out _, out _))
+                {
+                    keys.Add(entry.DatabaseIsolationKey);
+                }
+            }
+
+            return keys;
+        }
+    }
 
     /// <summary>
-    /// Gets mutating SQL commands observed during this probe that touched only passive
-    /// log/audit/telemetry/infrastructure tables (Wave 15). Kept for evidence
-    /// (for example <c>AuditOnlyTables</c>) but never counted as a mutation leak.
+    /// Gets mutating SQL commands observed during this probe that were classified as passive journaling
+    /// under the statement-and-model sink rule. Kept for auditability with reasons in
+    /// <see cref="PassiveWriteClassifications"/>.
     /// </summary>
-    public IReadOnlyCollection<string> ExecutedPassiveWriteSqlCommands => _executedPassiveWriteSqlCommands;
+    public IReadOnlyCollection<string> ExecutedPassiveWriteSqlCommands
+    {
+        get
+        {
+            List<string> passive = [];
+            foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+            {
+                if (TryClassifyWriteEntryAsPassive(entry, out _, out _))
+                {
+                    passive.Add(entry.CommandText);
+                }
+            }
+
+            return passive;
+        }
+    }
+
+    /// <summary>
+    /// Gets auditable passive write classifications with explicit reasons
+    /// (<c>PassiveReason=NotInModel|WriteOnlySink|ConfiguredPassivePattern</c>).
+    /// </summary>
+    public IReadOnlyList<PassiveWriteClassificationRecord> PassiveWriteClassifications
+    {
+        get
+        {
+            List<PassiveWriteClassificationRecord> records = [];
+            foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+            {
+                if (TryClassifyWriteEntryAsPassive(entry, out PassiveWriteReason reason, out string tableLabel))
+                {
+                    records.Add(new PassiveWriteClassificationRecord(entry.CommandText, tableLabel, reason));
+                }
+            }
+
+            return records;
+        }
+    }
 
     /// <summary>Gets all IAST sink findings (<c>MSEC105</c>–<c>MSEC107</c>) recorded during this probe.</summary>
     public IReadOnlyCollection<MSecurityFinding> IastFindings => _iastFindings;
@@ -177,7 +295,22 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <summary>
     /// Gets the cumulative number of database rows reported as affected by non-passive mutating SQL commands during this probe.
     /// </summary>
-    public int ReportedRowsAffected => Volatile.Read(ref _reportedRowsAffected);
+    public int ReportedRowsAffected
+    {
+        get
+        {
+            int total = 0;
+            foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+            {
+                if (entry.RowsAffected is > 0 && !TryClassifyWriteEntryAsPassive(entry, out _, out _))
+                {
+                    total += entry.RowsAffected.Value;
+                }
+            }
+
+            return total;
+        }
+    }
 
     /// <summary>Gets a value indicating whether any outbound HTTP call in this probe was satisfied by a virtualized 200 OK downstream stub (Wave 36 V1).</summary>
     public bool HitVirtualHttpDownstream => Volatile.Read(ref _hitVirtualHttpDownstream) != 0;
@@ -186,7 +319,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
     /// <summary>Gets a value indicating whether any state-mutating side effect occurred during this probe.</summary>
     public bool HasSideEffects =>
-        !_executedWriteSqlCommands.IsEmpty ||
+        ExecutedWriteSqlCommands.Count > 0 ||
         !_publishedMessages.IsEmpty ||
         !_scheduledJobs.IsEmpty;
 
@@ -232,42 +365,47 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
         _executedSqlCommands.Enqueue(commandText);
         _onSqlObserved?.Invoke();
+
+        IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsedStatements =
+            SqlStatementSqlParser.ParseBatchStatements(commandText);
+
+        foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsedStatements)
+        {
+            if (string.Equals(p.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+            {
+                NotifyObservedSelectTable(p.TableName);
+                foreach (string referenced in p.TablesReferenced)
+                {
+                    NotifyObservedSelectTable(referenced);
+                }
+            }
+        }
+
         if (!isWriteCommand)
         {
             return;
         }
 
-        // Wave 15: classify every write verb (INSERT/UPDATE/DELETE/MERGE/REPLACE), not only
-        // observability INSERTs, through the shared passive-table classifier. A durable log
-        // append such as INSERT INTO SystemLogs on a correctly rejected probe is journaling,
-        // not a mutation leak; a batch that also writes a domain table stays substantive.
-        if (PassiveWriteTableClassifier.IsPassiveWriteSql(
-                commandText,
-                _additionalPassiveWriteTablePatterns,
-                _substantiveWriteTableNames))
+        List<(string Operation, string TableName)> writeOps = [];
+        foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsedStatements)
         {
-            _executedPassiveWriteSqlCommands.Enqueue(commandText);
-            return;
+            if (SqlStatementSqlParser.IsWriteOperation(p.Operation))
+            {
+                writeOps.Add((p.Operation, p.TableName));
+            }
         }
 
-        _executedWriteSqlCommands.Enqueue(commandText);
-        if (!string.IsNullOrWhiteSpace(databaseIsolationKey))
-        {
-            _executedWriteDatabaseKeys.Enqueue(databaseIsolationKey.Trim());
-        }
-
-        if (rowsAffected is > 0)
-        {
-            Interlocked.Add(ref _reportedRowsAffected, rowsAffected.Value);
-        }
+        _capturedWriteEntries.Enqueue(new CapturedWriteEntry(
+            CommandText: commandText,
+            RowsAffected: rowsAffected,
+            DatabaseIsolationKey: string.IsNullOrWhiteSpace(databaseIsolationKey) ? null : databaseIsolationKey.Trim(),
+            WriteOperations: writeOps));
 
         if (recordSyntheticStatements)
         {
-            IReadOnlyList<SqlStatementSqlParser.ParsedBatchStatement> parsed =
-                SqlStatementSqlParser.ParseBatchStatements(commandText);
             DateTimeOffset now = DateTimeOffset.UtcNow;
-            int dmlCount = parsed.Count(static p => SqlStatementSqlParser.IsWriteOperation(p.Operation));
-            foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsed)
+            int dmlCount = writeOps.Count;
+            foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsedStatements)
             {
                 if (!SqlStatementSqlParser.IsWriteOperation(p.Operation))
                 {
@@ -284,7 +422,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
                     databaseIsolationKey: databaseIsolationKey,
                     rowsReturned: null,
                     rowsAffected: effectiveRows,
-                    filterParamsByStatement: parsed.Count > 1);
+                    filterParamsByStatement: parsedStatements.Count > 1);
                 if (parameterValues is { Count: > 0 })
                 {
                     List<string> mergedIds = [.. stmt.ReferencedIds];
@@ -305,6 +443,133 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         }
     }
 
+    private void NotifyObservedSelectTable(string? rawTable)
+    {
+        if (string.IsNullOrWhiteSpace(rawTable) || _onSelectTableObserved is null)
+        {
+            return;
+        }
+
+        string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
+        if (!string.IsNullOrWhiteSpace(norm))
+        {
+            _onSelectTableObserved(norm);
+        }
+    }
+
+    private static readonly Regex UpsertUpdateClauseRegex = new(
+        @"\bON\s+CONFLICT\b[\s\S]*?\bDO\s+UPDATE\b|\bON\s+DUPLICATE\s+KEY\s+UPDATE\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private bool TryClassifyWriteEntryAsPassive(
+        CapturedWriteEntry entry,
+        out PassiveWriteReason reason,
+        out string passiveTableLabel)
+    {
+        reason = PassiveWriteReason.None;
+        passiveTableLabel = string.Empty;
+
+        if (entry.WriteOperations.Count == 0)
+        {
+            // Unparseable write SQL (e.g. stored procedure EXEC) fails closed and counts as substantive.
+            return false;
+        }
+
+        SecurityEntityOwnershipResolver? resolver = _getOwnershipResolver?.Invoke();
+
+        PassiveWriteReason batchReason = PassiveWriteReason.None;
+        List<string> passiveTables = [];
+
+        foreach ((string op, string rawTable) in entry.WriteOperations)
+        {
+            PassiveWriteReason opReason = SecurityProbeCaptureContext.ClassifyWriteOperationAsPassive(
+                operation: op,
+                rawTableName: rawTable,
+                statementSql: entry.CommandText,
+                resolver: resolver,
+                hasObservedSelectOnTable: _hasObservedSelectOnTable,
+                additionalPassiveWriteTablePatterns: _additionalPassiveWriteTablePatterns,
+                substantiveWriteTableNames: _substantiveWriteTableNames);
+
+            if (opReason == PassiveWriteReason.None)
+            {
+                return false;
+            }
+
+            if (batchReason == PassiveWriteReason.None)
+            {
+                batchReason = opReason;
+            }
+
+            passiveTables.Add(rawTable);
+        }
+
+        if (batchReason == PassiveWriteReason.None)
+        {
+            return false;
+        }
+
+        reason = batchReason;
+        passiveTableLabel = string.Join(",", passiveTables.Distinct(StringComparer.OrdinalIgnoreCase));
+        return true;
+    }
+
+    internal static bool IsExistingRowUpsertSql(string? statementSql) =>
+        !string.IsNullOrWhiteSpace(statementSql) && UpsertUpdateClauseRegex.IsMatch(statementSql);
+
+    internal static bool MatchesConfiguredPassivePattern(
+        string tableName,
+        IReadOnlyList<string> additionalPassivePatterns)
+    {
+        if (additionalPassivePatterns.Count == 0)
+        {
+            return false;
+        }
+
+        string compactTable = CompactAlphaNumericTableName(tableName);
+        if (compactTable.Length == 0)
+        {
+            return false;
+        }
+
+        foreach (string pattern in additionalPassivePatterns)
+        {
+            string compactPattern = CompactAlphaNumericTableName(pattern);
+            if (compactPattern.Length > 0 && compactTable.Contains(compactPattern, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string CompactAlphaNumericTableName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string unquoted = raw.Trim();
+        int dot = unquoted.LastIndexOf('.');
+        if (dot >= 0 && dot + 1 < unquoted.Length)
+        {
+            unquoted = unquoted[(dot + 1)..];
+        }
+
+        StringBuilder sb = new(unquoted.Length);
+        foreach (char ch in unquoted)
+        {
+            if (char.IsLetterOrDigit(ch))
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+            }
+        }
+
+        return sb.ToString();
+    }
+
     /// <summary>
     /// Summarizes all executed write SQL commands in this scope grouped by extracted table name.
     /// </summary>
@@ -312,7 +577,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     internal Dictionary<string, int> SummarizeExecutedWriteTables()
     {
         Dictionary<string, int> tableCounts = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string sql in _executedWriteSqlCommands)
+        foreach (string sql in ExecutedWriteSqlCommands)
         {
             IReadOnlyList<string> tables = DbCommandTaintInterceptor.ExtractMutatedTableNames(sql);
             if (tables.Count == 0)
@@ -382,6 +647,10 @@ public sealed class SecurityProbeCaptureContext
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
     private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
+    private readonly ConcurrentDictionary<string, byte> _observedSelectTables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _resolverSync = new();
+    private IServiceProvider? _hostServices;
+    private SecurityEntityOwnershipResolver? _ownershipResolver;
     private SecurityProbeCaptureScope? _activeFallbackScope;
     private int _totalObservedSqlCommands;
 
@@ -389,18 +658,159 @@ public sealed class SecurityProbeCaptureContext
     /// Initializes a new instance of the <see cref="SecurityProbeCaptureContext"/> class.
     /// </summary>
     /// <param name="additionalPassiveWriteTablePatterns">
-    /// Optional extra passive log/audit/telemetry table-name patterns from security test options
-    /// (Wave 15), merged on top of the built-in patterns.
+    /// Optional extra passive table-name patterns from security test options (explicit user configuration).
     /// </param>
     /// <param name="substantiveWriteTableNames">
-    /// Optional exact table names forced substantive even when they match a passive pattern.
+    /// Optional exact table names forced substantive (explicit user configuration; always wins).
+    /// </param>
+    /// <param name="serviceProvider">
+    /// Optional host <see cref="IServiceProvider"/> used to inspect registered EF Core <see cref="DbContext"/> models
+    /// for statement-and-model write-only sink classification.
     /// </param>
     public SecurityProbeCaptureContext(
         IEnumerable<string>? additionalPassiveWriteTablePatterns = null,
-        IEnumerable<string>? substantiveWriteTableNames = null)
+        IEnumerable<string>? substantiveWriteTableNames = null,
+        IServiceProvider? serviceProvider = null)
     {
         _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns?.ToArray() ?? [];
         _substantiveWriteTableNames = substantiveWriteTableNames?.ToArray() ?? [];
+        _hostServices = serviceProvider;
+    }
+
+    /// <summary>
+    /// Attaches host <see cref="IServiceProvider"/> services so EF Core <see cref="DbContext"/> model metadata
+    /// is available for statement-and-model write-only sink classification.
+    /// </summary>
+    internal void AttachHostServices(IServiceProvider? services)
+    {
+        if (services is null)
+        {
+            return;
+        }
+
+        lock (_resolverSync)
+        {
+            if (ReferenceEquals(_hostServices, services) && _ownershipResolver is not null)
+            {
+                return;
+            }
+
+            _hostServices = services;
+            _ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(services);
+        }
+    }
+
+    internal SecurityEntityOwnershipResolver? ResolveOwnershipResolver()
+    {
+        lock (_resolverSync)
+        {
+            if (_ownershipResolver is not null)
+            {
+                return _ownershipResolver;
+            }
+
+            if (_hostServices is null)
+            {
+                return null;
+            }
+
+            _ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(_hostServices);
+            return _ownershipResolver;
+        }
+    }
+
+    internal void RecordObservedSelectTable(string normalizedTableName)
+    {
+        if (!string.IsNullOrWhiteSpace(normalizedTableName))
+        {
+            _observedSelectTables.TryAdd(normalizedTableName, 0);
+        }
+    }
+
+    internal bool HasObservedSelectOnTable(string normalizedTableName)
+        => !string.IsNullOrWhiteSpace(normalizedTableName)
+           && _observedSelectTables.ContainsKey(normalizedTableName);
+
+    /// <summary>
+    /// Classifies a single SQL write operation under the Gate item 5 statement-and-model write-only sink rule
+    /// (zero built-in table-name lists):
+    /// <list type="number">
+    /// <item>User-configured <c>SubstantiveWriteTableNames</c> always wins (<see cref="PassiveWriteReason.None"/>).</item>
+    /// <item>User-configured <c>AdditionalPassiveWriteTablePatterns</c> marks passive (<see cref="PassiveWriteReason.ConfiguredPassivePattern"/>).</item>
+    /// <item><c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>, <c>REPLACE</c>, and upserts (<c>ON CONFLICT DO UPDATE</c> /
+    /// <c>ON DUPLICATE KEY UPDATE</c>) always count as substantive regardless of table name.</item>
+    /// <item>Pure append-only <c>INSERT</c> is passive ONLY when EF <see cref="DbContext"/> model metadata is available
+    /// and the table is either not in any registered model (<see cref="PassiveWriteReason.NotInModel"/>) or is in a model
+    /// with no user/RBAC/tenant role, no incoming navigation/FK from any other entity, no FK to a user or tenant table,
+    /// and no <c>SELECT</c> recorded in this run (<see cref="PassiveWriteReason.WriteOnlySink"/>). Without any registered
+    /// <see cref="DbContext"/> model, writes fail closed as substantive.</item>
+    /// </list>
+    /// </summary>
+    internal static PassiveWriteReason ClassifyWriteOperationAsPassive(
+        string? operation,
+        string? rawTableName,
+        string? statementSql,
+        SecurityEntityOwnershipResolver? resolver,
+        Func<string, bool>? hasObservedSelectOnTable,
+        IReadOnlyList<string>? additionalPassiveWriteTablePatterns,
+        IReadOnlyList<string>? substantiveWriteTableNames)
+    {
+        if (string.IsNullOrWhiteSpace(rawTableName))
+        {
+            return PassiveWriteReason.None;
+        }
+
+        // Rule 3a: explicit user-configured substantive override always wins.
+        if (substantiveWriteTableNames is { Count: > 0 }
+            && PassiveWriteTableClassifier.IsForcedSubstantive(rawTableName, substantiveWriteTableNames))
+        {
+            return PassiveWriteReason.None;
+        }
+
+        // Rule 3b: explicit user-configured passive pattern (configuration, not built-in name list).
+        if (additionalPassiveWriteTablePatterns is { Count: > 0 }
+            && SecurityProbeCaptureScope.MatchesConfiguredPassivePattern(rawTableName, additionalPassiveWriteTablePatterns))
+        {
+            return PassiveWriteReason.ConfiguredPassivePattern;
+        }
+
+        // Rule 1: UPDATE, DELETE, MERGE, REPLACE, and ON CONFLICT/ON DUPLICATE KEY UPDATE modify existing rows
+        // and ALWAYS count as substantive, whatever the table is called.
+        if (!string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+            || SecurityProbeCaptureScope.IsExistingRowUpsertSql(statementSql))
+        {
+            return PassiveWriteReason.None;
+        }
+
+        // Rule 2: Pure INSERT is passive journaling ONLY when EF DbContext model metadata is available and the table
+        // is a write-only sink (NotInModel or WriteOnlySink). Without any registered DbContext model, fail closed.
+        if (resolver is not { HasModelMetadata: true })
+        {
+            return PassiveWriteReason.None;
+        }
+
+        string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTableName);
+        if (string.IsNullOrWhiteSpace(normTable))
+        {
+            return PassiveWriteReason.None;
+        }
+
+        if (!resolver.TryGetTableWriteSinkMetadata(normTable, out TableWriteSinkMetadata? sinkMeta)
+            || sinkMeta is null)
+        {
+            return PassiveWriteReason.NotInModel;
+        }
+
+        bool isReadInRun = hasObservedSelectOnTable is not null && hasObservedSelectOnTable(normTable);
+        if (!sinkMeta.IsUserOrRbacOrTenantTable
+            && !sinkMeta.HasIncomingNavigationOrFk
+            && !sinkMeta.HasFkToUserOrTenantTable
+            && !isReadInRun)
+        {
+            return PassiveWriteReason.WriteOnlySink;
+        }
+
+        return PassiveWriteReason.None;
     }
 
     /// <summary>Gets extra passive-table patterns configured for this capture context (Wave 15).</summary>
@@ -434,7 +844,11 @@ public sealed class SecurityProbeCaptureContext
     /// <summary>
     /// Resets cumulative host-wide telemetry counters at the start of a new audit run.
     /// </summary>
-    public void ResetTelemetry() => Interlocked.Exchange(ref _totalObservedSqlCommands, 0);
+    public void ResetTelemetry()
+    {
+        Interlocked.Exchange(ref _totalObservedSqlCommands, 0);
+        _observedSelectTables.Clear();
+    }
 
     /// <summary>
     /// Gets a value indicating whether the current asynchronous execution flow belongs to an active probe on this host instance.
@@ -610,7 +1024,10 @@ public sealed class SecurityProbeCaptureContext
             additionalPassiveWriteTablePatterns: _additionalPassiveWriteTablePatterns,
             substantiveWriteTableNames: _substantiveWriteTableNames,
             correlationId: correlationId,
-            traceId: traceId);
+            traceId: traceId,
+            onSelectTableObserved: RecordObservedSelectTable,
+            hasObservedSelectOnTable: HasObservedSelectOnTable,
+            getOwnershipResolver: ResolveOwnershipResolver);
 
         _ambientScope.Value = scope;
         Volatile.Write(ref _activeFallbackScope, scope);

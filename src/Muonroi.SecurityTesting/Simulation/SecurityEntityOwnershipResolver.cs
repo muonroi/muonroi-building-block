@@ -222,6 +222,17 @@ public sealed record MembershipTargetRowSample(
     FlowEntityRowSnapshot Snapshot);
 
 /// <summary>
+/// Structural EF Core <see cref="IModel"/> write-sink metadata for a mapped table, used by
+/// statement-and-model passive write classification (Gate item 5: zero built-in table-name lists).
+/// </summary>
+public sealed record TableWriteSinkMetadata(
+    string TableName,
+    string NormalizedTableName,
+    bool IsUserOrRbacOrTenantTable,
+    bool HasIncomingNavigationOrFk,
+    bool HasFkToUserOrTenantTable);
+
+/// <summary>
 /// Authoritative, zero-hardcoded-table-name owner resolver built from EF Core <see cref="IModel"/> foreign keys
 /// (hops 0..4), pre-attack DB snapshots, and 2-pair empirical corroboration (Aspect 2 — Step 2).
 /// Shared across OSS (<see cref="FlowDataStateOracle"/>, <see cref="CrossTenantVerdictGate"/>,
@@ -273,6 +284,8 @@ public sealed class SecurityEntityOwnershipResolver
     private readonly HashSet<string> _userTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _rbacTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>> _dependentTablesByPrincipalTable =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TableWriteSinkMetadata> _writeSinkMetadataByNormalizedTable =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MembershipJoinInfo> _membershipJoinsByNormalizedJoinTable =
         new(StringComparer.OrdinalIgnoreCase);
@@ -377,6 +390,29 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         return resolver;
+    }
+
+    /// <summary>
+    /// Looks up structural EF Core <see cref="IModel"/> write-sink metadata for <paramref name="tableOrEntityName"/>.
+    /// </summary>
+    public bool TryGetTableWriteSinkMetadata(string? tableOrEntityName, out TableWriteSinkMetadata? metadata)
+    {
+        metadata = null;
+        if (string.IsNullOrWhiteSpace(tableOrEntityName))
+        {
+            return false;
+        }
+
+        string norm = NormalizeIdentifier(tableOrEntityName);
+        if (string.IsNullOrWhiteSpace(norm))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            return _writeSinkMetadataByNormalizedTable.TryGetValue(norm, out metadata);
+        }
     }
 
     /// <summary>
@@ -4249,6 +4285,54 @@ public sealed class SecurityEntityOwnershipResolver
             }
         }
 
+        // Discover tenant entities purely structurally from EF Core IModel: any entity that is the principal
+        // of a TenantId foreign key or exposes tenant-registry metadata (TenantId/Identifier + ConnectionString).
+        HashSet<IEntityType> tenantEntities = [];
+        HashSet<IEntityType> entitiesWithIncomingRef = [];
+        foreach (IEntityType entity in mappedEntities)
+        {
+            foreach (IForeignKey fk in entity.GetForeignKeys())
+            {
+                if (fk.PrincipalEntityType != entity)
+                {
+                    entitiesWithIncomingRef.Add(fk.PrincipalEntityType);
+                    if (fk.Properties.Any(static p =>
+                        string.Equals(p.Name, "TenantId", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(p.Name, "MTenantId", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        tenantEntities.Add(fk.PrincipalEntityType);
+                    }
+                }
+            }
+
+            foreach (INavigation nav in entity.GetNavigations())
+            {
+                if (nav.TargetEntityType != entity)
+                {
+                    entitiesWithIncomingRef.Add(nav.TargetEntityType);
+                }
+            }
+
+            foreach (ISkipNavigation skipNav in entity.GetSkipNavigations())
+            {
+                if (skipNav.TargetEntityType != entity)
+                {
+                    entitiesWithIncomingRef.Add(skipNav.TargetEntityType);
+                }
+            }
+
+            bool hasConnectionStringProp = entity.GetProperties().Any(static p =>
+                string.Equals(p.Name, "ConnectionString", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(p.Name, "WriteConnectionString", StringComparison.OrdinalIgnoreCase));
+            bool hasTenantIdentifierProp = entity.GetProperties().Any(static p =>
+                string.Equals(p.Name, "TenantId", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(p.Name, "Identifier", StringComparison.OrdinalIgnoreCase));
+            if (hasConnectionStringProp && hasTenantIdentifierProp)
+            {
+                tenantEntities.Add(entity);
+            }
+        }
+
         lock (_sync)
         {
             foreach (IEntityType entity in mappedEntities)
@@ -4269,6 +4353,32 @@ public sealed class SecurityEntityOwnershipResolver
 
                 bool isUser = userEntities.Contains(entity);
                 bool isRbac = rbacEntities.Contains(entity);
+                bool isTenant = tenantEntities.Contains(entity);
+                bool hasIncomingNavOrFk = entitiesWithIncomingRef.Contains(entity);
+                bool hasFkToUserOrTenant = entity.GetForeignKeys().Any(fk =>
+                    fk.PrincipalEntityType != entity
+                    && (userEntities.Contains(fk.PrincipalEntityType)
+                        || tenantEntities.Contains(fk.PrincipalEntityType)));
+
+                TableWriteSinkMetadata sinkMeta = new(
+                    TableName: tableName,
+                    NormalizedTableName: normalizedTable,
+                    IsUserOrRbacOrTenantTable: isUser || isRbac || isTenant,
+                    HasIncomingNavigationOrFk: hasIncomingNavOrFk,
+                    HasFkToUserOrTenantTable: hasFkToUserOrTenant);
+                if (_writeSinkMetadataByNormalizedTable.TryGetValue(normalizedTable, out TableWriteSinkMetadata? existingSink))
+                {
+                    _writeSinkMetadataByNormalizedTable[normalizedTable] = new TableWriteSinkMetadata(
+                        TableName: existingSink.TableName,
+                        NormalizedTableName: normalizedTable,
+                        IsUserOrRbacOrTenantTable: existingSink.IsUserOrRbacOrTenantTable || sinkMeta.IsUserOrRbacOrTenantTable,
+                        HasIncomingNavigationOrFk: existingSink.HasIncomingNavigationOrFk || sinkMeta.HasIncomingNavigationOrFk,
+                        HasFkToUserOrTenantTable: existingSink.HasFkToUserOrTenantTable || sinkMeta.HasFkToUserOrTenantTable);
+                }
+                else
+                {
+                    _writeSinkMetadataByNormalizedTable[normalizedTable] = sinkMeta;
+                }
 
                 List<string> privilegeCols = [];
                 List<string> booleanCols = [];

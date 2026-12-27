@@ -92,7 +92,8 @@ public static class EnterpriseSecurityServiceCollectionExtensions
                 [
                     .. enterpriseOptions.SubstantiveWriteTableNames,
                     .. ossOptions?.SubstantiveWriteTableNames ?? []
-                ]);
+                ],
+                serviceProvider: sp);
         });
         services.TryAddSingleton<DbCommandTaintInterceptor>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IInterceptor, DbCommandTaintInterceptor>(

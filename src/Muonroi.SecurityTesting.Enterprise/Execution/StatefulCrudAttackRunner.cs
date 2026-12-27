@@ -737,6 +737,7 @@ public sealed partial class StatefulCrudAttackRunner
         ISecurityAuthAdapter authAdapter = ResolveAuthAdapter(hostContext, cfg);
         SecurityAuditProfile effectiveProfile = ResolveAuditProfile(hostContext, cfg);
         _captureContext.ResetTelemetry();
+        _captureContext.AttachHostServices(hostContext.Services);
         _dbInterceptor.Reset();
         _ssrfSpyStore.Reset();
         _sensitiveLeakSpy.Reset();
