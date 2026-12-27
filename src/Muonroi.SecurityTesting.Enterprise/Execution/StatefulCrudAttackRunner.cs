@@ -1116,6 +1116,7 @@ public sealed partial class StatefulCrudAttackRunner
         findings.AddRange(_sensitiveLeakSpy.Findings);
 
         EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings);
+        ReconcileDeferredPerRequestPipelineFindings(runState, findings);
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
         IReadOnlyList<string> unsupportedPersonas = [.. runState.UnsupportedPersonas.OrderBy(static p => p, StringComparer.Ordinal)];
@@ -4146,6 +4147,7 @@ public sealed partial class StatefulCrudAttackRunner
                                 allowCacheSuccessfulOwnerBody: false).ConfigureAwait(false);
                         },
                         confirmedTenantBWriteDbKeys: runState.ConfirmedTenantBWriteDatabaseKeys,
+                        runState: runState,
                         cancellationToken: cancellationToken);
                     continue;
                 }
@@ -4232,7 +4234,13 @@ public sealed partial class StatefulCrudAttackRunner
                         evidenceBuilder.Append($"; ResponseExcerpt={FormatRedactedResponseExcerpt(outcome.ResponseBody)}");
                     }
 
-                    findings.Add(new MSecurityFinding
+                    int? tokenOracleIndex = null;
+                    if (IsTokenLifecyclePersona(persona))
+                    {
+                        tokenOracleIndex = runState.OracleVerifications.Count - 1;
+                    }
+
+                    MSecurityFinding msec101Finding = new()
                     {
                         RuleId = MSecurityRuleIds.MSEC101,
                         Severity = MSecuritySeverity.Critical,
@@ -4245,7 +4253,15 @@ public sealed partial class StatefulCrudAttackRunner
                         Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint {reason}.",
                         Evidence = evidenceBuilder.ToString(),
                         IsRuntimeFinding = true
-                    });
+                    };
+                    findings.Add(msec101Finding);
+                    if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
+                    {
+                        runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                            msec101Finding,
+                            outcome.Scope,
+                            tokenOracleIndex));
+                    }
                 }
             }
         }
@@ -4447,6 +4463,7 @@ public sealed partial class StatefulCrudAttackRunner
         Func<CancellationToken, Task<ProbeExecutionOutcome>>? crossTenantControlReprobeAsync = null,
         IReadOnlyCollection<string>? confirmedTenantBWriteDbKeys = null,
         IServiceProvider? hostServices = null,
+        RunTrackingState? runState = null,
         CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -4735,7 +4752,7 @@ public sealed partial class StatefulCrudAttackRunner
                 return;
             }
 
-            findings.Add(new MSecurityFinding
+            MSecurityFinding mismatchLeakFinding = new()
             {
                 RuleId = MSecurityRuleIds.MSEC101,
                 Severity = MSecuritySeverity.Critical,
@@ -4748,7 +4765,15 @@ public sealed partial class StatefulCrudAttackRunner
                 Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint returned HTTP {(int)verdict.StatusCode} for persona 'TenantHeaderClaimMismatch' but leaked server-side mutations/events.",
                 Evidence = $"{baseEvidence}{headersSegment}",
                 IsRuntimeFinding = true
-            });
+            };
+            findings.Add(mismatchLeakFinding);
+            if (runState is not null && outcome.Scope is not null)
+            {
+                runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                    mismatchLeakFinding,
+                    outcome.Scope,
+                    OracleVerificationIndex: null));
+            }
             return;
         }
 
@@ -6326,7 +6351,7 @@ public sealed partial class StatefulCrudAttackRunner
                     evidence = $"{evidence}; AppliedHeaders={outcome.AppliedHeaders}";
                 }
 
-                findings.Add(new MSecurityFinding
+                MSecurityFinding msec102Finding = new()
                 {
                     RuleId = MSecurityRuleIds.MSEC102,
                     Severity = MSecuritySeverity.Critical,
@@ -6339,7 +6364,15 @@ public sealed partial class StatefulCrudAttackRunner
                     Message = $"Broken Function Level Authorization (BFLA) on '{endpoint.EndpointId}': endpoint {reason}.",
                     Evidence = evidence,
                     IsRuntimeFinding = true
-                });
+                };
+                findings.Add(msec102Finding);
+                if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
+                {
+                    runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                        msec102Finding,
+                        outcome.Scope,
+                        OracleVerificationIndex: null));
+                }
             }
         }
 
@@ -9736,6 +9769,12 @@ public sealed partial class StatefulCrudAttackRunner
                     response = maybeRetryResponse;
                 }
             }
+
+            // Gate item 5 (corrected rule): record final response status on the capture scope so
+            // per-request pipeline writes (>=3 endpoints + refusal before handler) and persona-scoped
+            // read-back tracking immediately observe the response outcome.
+            scope.RecordResponseStatusCode((int)response.StatusCode);
+            runState.ProbeScopesByCorrelationId[probeCorrelationId] = scope;
 
             IReadOnlyList<CapturedGrpcCallRecord> probeVirtualGrpcCalls = RuntimeFailureClassifier.GetVirtualGrpcCallsForProbe(
                 hostServices,
@@ -19141,6 +19180,114 @@ public sealed partial class StatefulCrudAttackRunner
         public Dictionary<string, string> TenantBSeededEntities { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public bool TenantBSeedAttempted { get; set; }
+
+        public Dictionary<string, SecurityProbeCaptureScope> ProbeScopesByCorrelationId { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public List<DeferredSideEffectOnlyFinding> SideEffectOnlyFindings { get; } = [];
+    }
+
+    private sealed record DeferredSideEffectOnlyFinding(
+        MSecurityFinding Finding,
+        SecurityProbeCaptureScope Scope,
+        int? OracleVerificationIndex);
+
+    /// <summary>
+    /// Reconciles non-2xx side-effect-only findings from early endpoints (endpoints #1 and #2) once a pure
+    /// <c>INSERT</c> statement shape crosses the per-request pipeline write threshold (&gt;= 3 distinct endpoints
+    /// with at least one pre-handler refusal) later in the same run (Gate item 5 corrected rule), and annotates
+    /// oracle verification records with auditable <c>PassiveReason=...</c> whenever passive writes occurred.
+    /// </summary>
+    private static void ReconcileDeferredPerRequestPipelineFindings(
+        RunTrackingState runState,
+        List<MSecurityFinding> findings)
+    {
+        foreach (DeferredSideEffectOnlyFinding candidate in runState.SideEffectOnlyFindings)
+        {
+            // Scope evaluates HasSideEffects live over captured writes against the completed run state.
+            if (candidate.Scope.HasSideEffects)
+            {
+                continue;
+            }
+
+            findings.Remove(candidate.Finding);
+
+            if (candidate.OracleVerificationIndex is int idx
+                && idx >= 0
+                && idx < runState.OracleVerifications.Count)
+            {
+                SecurityOracleVerificationRecord existing = runState.OracleVerifications[idx];
+                if (string.Equals(existing.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(existing.Reason, "SideEffectLeakOnRejectedToken", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(existing.Reason, "PreDenialDbWriteOccurred", StringComparison.OrdinalIgnoreCase)))
+                {
+                    IReadOnlyList<PassiveWriteClassificationRecord> passive = candidate.Scope.PassiveWriteClassifications;
+                    string passiveReasonSegment = passive.Count > 0
+                        ? $"; PassiveDbWrites={passive.Count}; PassiveReason={string.Join("|", passive.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal))}"
+                        : string.Empty;
+                    string reconciledOutcome = existing.StatusCode is 401 or 403 or 404
+                        && existing.OwnerStatusCode is >= 200 and < 300
+                            ? "Pass"
+                            : "NotEvaluated";
+                    string reconciledReason = string.Equals(reconciledOutcome, "Pass", StringComparison.Ordinal)
+                        ? "RejectedWithPassivePipelineWriteOnly"
+                        : "PassivePipelineWriteOnly";
+                    runState.OracleVerifications[idx] = existing with
+                    {
+                        Outcome = reconciledOutcome,
+                        Reason = reconciledReason,
+                        Details = $"{existing.Details}{passiveReasonSegment}"
+                    };
+                }
+            }
+        }
+
+        // Annotate any oracle verification record whose probe recorded passive writes with PassiveReason=...
+        // so every passive classification is auditable in summary.json / oracle ledgers.
+        if (runState.ProbeScopesByCorrelationId.Count == 0 || runState.OracleVerifications.Count == 0)
+        {
+            return;
+        }
+
+        const string corrPrefix = "ProbeCorrelationId=";
+        for (int i = 0; i < runState.OracleVerifications.Count; i++)
+        {
+            SecurityOracleVerificationRecord rec = runState.OracleVerifications[i];
+            if (string.IsNullOrWhiteSpace(rec.Details)
+                || rec.Details.Contains("PassiveReason=", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int corrStart = rec.Details.IndexOf(corrPrefix, StringComparison.Ordinal);
+            if (corrStart < 0)
+            {
+                continue;
+            }
+
+            int valStart = corrStart + corrPrefix.Length;
+            int valEnd = rec.Details.IndexOf(';', valStart);
+            string corrId = (valEnd >= 0 ? rec.Details[valStart..valEnd] : rec.Details[valStart..]).Trim();
+            if (string.IsNullOrWhiteSpace(corrId)
+                || !runState.ProbeScopesByCorrelationId.TryGetValue(corrId, out SecurityProbeCaptureScope? scope))
+            {
+                continue;
+            }
+
+            IReadOnlyList<PassiveWriteClassificationRecord> passive = scope.PassiveWriteClassifications;
+            if (passive.Count == 0)
+            {
+                continue;
+            }
+
+            string passiveReasons = string.Join(
+                "|",
+                passive.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal).OrderBy(static s => s, StringComparer.Ordinal));
+            runState.OracleVerifications[i] = rec with
+            {
+                Details = $"{rec.Details}; PassiveDbWrites={passive.Count}; PassiveReason={passiveReasons}"
+            };
+        }
     }
 
     private async Task<string?> TryResolveTenantBOwnEntityIdAsync(
@@ -22575,7 +22722,7 @@ public sealed partial class StatefulCrudAttackRunner
             localMsg += UnconfirmedParentFkMessageSuffix;
         }
 
-        findings.Add(new MSecurityFinding
+        MSecurityFinding preDenialLocalFinding = new()
         {
             RuleId = MSecurityRuleIds.MSEC103,
             Severity = MSecuritySeverity.Medium,
@@ -22588,8 +22735,10 @@ public sealed partial class StatefulCrudAttackRunner
             Message = localMsg,
             Evidence = $"PreDenialDbWrite=True; LocalDbWrites={localDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}{ownerStatusSegment}{gateSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
             IsRuntimeFinding = true
-        });
+        };
+        findings.Add(preDenialLocalFinding);
 
+        int preDenialOracleIdx = runState.OracleVerifications.Count;
         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
             RuleId: MSecurityRuleIds.MSEC103,
             Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
@@ -22600,6 +22749,13 @@ public sealed partial class StatefulCrudAttackRunner
             Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PreDenialDbWrite=True; LocalDbWrites={localDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}{gateSegment}{auditSuffix}",
             OwnerStatusCode: ownerStatusCode,
             OwnerDataState: ownerDataState));
+        if (crossTenantOutcome.Scope is not null && delta is not { RowChanged: true } and not { RowDeleted: true })
+        {
+            runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                preDenialLocalFinding,
+                crossTenantOutcome.Scope,
+                preDenialOracleIdx));
+        }
         return true;
     }
 

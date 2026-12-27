@@ -23,7 +23,14 @@ public enum PassiveWriteReason
     WriteOnlySink = 2,
 
     /// <summary>Target table matched an explicit user-configured <c>AdditionalPassiveWriteTablePatterns</c> entry.</summary>
-    ConfiguredPassivePattern = 3
+    ConfiguredPassivePattern = 3,
+
+    /// <summary>
+    /// Pure <c>INSERT</c> whose statement shape (same normalized table and canonical column set) was emitted across
+    /// at least 3 distinct endpoints in this run, with at least one request refused before the handler
+    /// (HTTP 401, 403, or a routing/auth 404). Middleware writes it regardless of endpoint behavior.
+    /// </summary>
+    PerRequestPipelineWrite = 4
 }
 
 /// <summary>
@@ -43,15 +50,18 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         string CommandText,
         int? RowsAffected,
         string? DatabaseIsolationKey,
-        IReadOnlyList<(string Operation, string TableName)> WriteOperations);
+        IReadOnlyList<(string Operation, string TableName, string StatementSql)> WriteOperations);
 
     private readonly Action<SecurityProbeCaptureScope> _onDispose;
     private readonly Action? _onSqlObserved;
-    private readonly Action<string>? _onSelectTableObserved;
-    private readonly Func<string, bool>? _hasObservedSelectOnTable;
+    private readonly Action<SecurityPersonaKind, string, SecurityProbeCaptureScope>? _onSelectTableObserved;
+    private readonly Func<SecurityPersonaKind, string, bool>? _hasObservedSelectByPersona;
+    private readonly Action<string, string, bool>? _onInsertShapeObserved;
+    private readonly Func<string, bool>? _isPerRequestPipelineWrite;
     private readonly Func<SecurityEntityOwnershipResolver?>? _getOwnershipResolver;
     private readonly ConcurrentQueue<string> _executedSqlCommands = new();
     private readonly ConcurrentQueue<CapturedWriteEntry> _capturedWriteEntries = new();
+    private readonly ConcurrentDictionary<string, byte> _scopeSelectedTables = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _sqlStatementsSync = new();
     private readonly List<SqlStatementEvidenceRecord> _executedSqlStatements = [];
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
@@ -60,6 +70,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     private readonly ConcurrentQueue<string> _publishedMessages = new();
     private readonly ConcurrentQueue<string> _scheduledJobs = new();
     private readonly ConcurrentQueue<DownstreamCallTracePoint> _downstreamCalls = new();
+    private int _recordedStatusCode = -1;
     private int _hitVirtualHttpDownstream;
     private int _disposed;
 
@@ -89,8 +100,10 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         IReadOnlyList<string>? substantiveWriteTableNames = null,
         string? correlationId = null,
         string? traceId = null,
-        Action<string>? onSelectTableObserved = null,
-        Func<string, bool>? hasObservedSelectOnTable = null,
+        Action<SecurityPersonaKind, string, SecurityProbeCaptureScope>? onSelectTableObserved = null,
+        Func<SecurityPersonaKind, string, bool>? hasObservedSelectByPersona = null,
+        Action<string, string, bool>? onInsertShapeObserved = null,
+        Func<string, bool>? isPerRequestPipelineWrite = null,
         Func<SecurityEntityOwnershipResolver?>? getOwnershipResolver = null)
     {
         ProbeId = MGuard.NotEmpty(probeId);
@@ -99,12 +112,97 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         _onDispose = MGuard.NotNull(onDispose);
         _onSqlObserved = onSqlObserved;
         _onSelectTableObserved = onSelectTableObserved;
-        _hasObservedSelectOnTable = hasObservedSelectOnTable;
+        _hasObservedSelectByPersona = hasObservedSelectByPersona;
+        _onInsertShapeObserved = onInsertShapeObserved;
+        _isPerRequestPipelineWrite = isPerRequestPipelineWrite;
         _getOwnershipResolver = getOwnershipResolver;
         _additionalPassiveWriteTablePatterns = additionalPassiveWriteTablePatterns ?? [];
         _substantiveWriteTableNames = substantiveWriteTableNames ?? [];
         CorrelationId = string.IsNullOrWhiteSpace(correlationId) ? null : correlationId.Trim();
         TraceId = string.IsNullOrWhiteSpace(traceId) ? null : traceId.Trim();
+    }
+
+    /// <summary>Gets the HTTP status code recorded for this probe response, or <see langword="null"/> if none was recorded.</summary>
+    public int? RecordedStatusCode
+    {
+        get
+        {
+            int raw = Volatile.Read(ref _recordedStatusCode);
+            return raw >= 0 ? raw : null;
+        }
+    }
+
+    /// <summary>
+    /// Records the HTTP status code returned for this probe so per-request pipeline writes
+    /// (<see cref="PassiveWriteReason.PerRequestPipelineWrite"/>) and persona-scoped read-back checks
+    /// can observe whether the request succeeded or was refused before the handler.
+    /// </summary>
+    /// <param name="statusCode">The HTTP status code returned by the host.</param>
+    public void RecordResponseStatusCode(int statusCode)
+    {
+        if (statusCode <= 0)
+        {
+            return;
+        }
+
+        Volatile.Write(ref _recordedStatusCode, statusCode);
+
+        if (_onInsertShapeObserved is null)
+        {
+            return;
+        }
+
+        foreach (CapturedWriteEntry entry in _capturedWriteEntries)
+        {
+            foreach ((string op, string rawTable, string stmtSql) in entry.WriteOperations)
+            {
+                if (!string.Equals(op, "INSERT", StringComparison.OrdinalIgnoreCase)
+                    || IsExistingRowUpsertSql(stmtSql))
+                {
+                    continue;
+                }
+
+                if (SecurityProbeCaptureContext.TryExtractInsertStatementShape(stmtSql, rawTable, out string shapeKey))
+                {
+                    bool refusedBeforeHandler = IsRefusedBeforeHandlerForTable(statusCode, rawTable);
+                    _onInsertShapeObserved(Endpoint.EndpointId, shapeKey, refusedBeforeHandler);
+                }
+            }
+        }
+    }
+
+    private bool IsRefusedBeforeHandlerForTable(int statusCode, string? insertTableName)
+    {
+        if (statusCode is 401 or 403)
+        {
+            return true;
+        }
+
+        if (statusCode != 404)
+        {
+            return false;
+        }
+
+        // Unauthenticated / invalid-token personas receiving 404 are refused by routing or auth middleware.
+        if (Persona is SecurityPersonaKind.Anonymous
+            or SecurityPersonaKind.ExpiredToken
+            or SecurityPersonaKind.RevokedToken
+            or SecurityPersonaKind.TamperedAlgorithm)
+        {
+            return true;
+        }
+
+        // Routing 404 executes zero SELECTs against other domain tables before the middleware INSERT.
+        string normInsertTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(insertTableName ?? string.Empty);
+        foreach (string selected in _scopeSelectedTables.Keys)
+        {
+            if (!string.Equals(selected, normInsertTable, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Gets the unique correlation identifier for this probe execution.</summary>
@@ -386,12 +484,23 @@ public sealed class SecurityProbeCaptureScope : IDisposable
             return;
         }
 
-        List<(string Operation, string TableName)> writeOps = [];
+        List<(string Operation, string TableName, string StatementSql)> writeOps = [];
+        int? currentStatus = RecordedStatusCode;
         foreach (SqlStatementSqlParser.ParsedBatchStatement p in parsedStatements)
         {
             if (SqlStatementSqlParser.IsWriteOperation(p.Operation))
             {
-                writeOps.Add((p.Operation, p.TableName));
+                string stmtSql = string.IsNullOrWhiteSpace(p.StatementSql) ? commandText : p.StatementSql;
+                writeOps.Add((p.Operation, p.TableName, stmtSql));
+
+                if (_onInsertShapeObserved is not null
+                    && string.Equals(p.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                    && !IsExistingRowUpsertSql(stmtSql)
+                    && SecurityProbeCaptureContext.TryExtractInsertStatementShape(stmtSql, p.TableName, out string shapeKey))
+                {
+                    bool refused = currentStatus.HasValue && IsRefusedBeforeHandlerForTable(currentStatus.Value, p.TableName);
+                    _onInsertShapeObserved(Endpoint.EndpointId, shapeKey, refused);
+                }
             }
         }
 
@@ -445,16 +554,19 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 
     private void NotifyObservedSelectTable(string? rawTable)
     {
-        if (string.IsNullOrWhiteSpace(rawTable) || _onSelectTableObserved is null)
+        if (string.IsNullOrWhiteSpace(rawTable))
         {
             return;
         }
 
         string norm = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTable);
-        if (!string.IsNullOrWhiteSpace(norm))
+        if (string.IsNullOrWhiteSpace(norm))
         {
-            _onSelectTableObserved(norm);
+            return;
         }
+
+        _scopeSelectedTables.TryAdd(norm, 0);
+        _onSelectTableObserved?.Invoke(Persona, norm, this);
     }
 
     private static readonly Regex UpsertUpdateClauseRegex = new(
@@ -480,14 +592,17 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         PassiveWriteReason batchReason = PassiveWriteReason.None;
         List<string> passiveTables = [];
 
-        foreach ((string op, string rawTable) in entry.WriteOperations)
+        foreach ((string op, string rawTable, string stmtSql) in entry.WriteOperations)
         {
             PassiveWriteReason opReason = SecurityProbeCaptureContext.ClassifyWriteOperationAsPassive(
                 operation: op,
                 rawTableName: rawTable,
-                statementSql: entry.CommandText,
+                statementSql: stmtSql,
                 resolver: resolver,
-                hasObservedSelectOnTable: _hasObservedSelectOnTable,
+                hasObservedSelectByProbingPersona: _hasObservedSelectByPersona is not null
+                    ? normTable => _hasObservedSelectByPersona(Persona, normTable)
+                    : null,
+                isPerRequestPipelineWrite: _isPerRequestPipelineWrite,
                 additionalPassiveWriteTablePatterns: _additionalPassiveWriteTablePatterns,
                 substantiveWriteTableNames: _substantiveWriteTableNames);
 
@@ -644,10 +759,31 @@ public sealed class SecurityProbeCaptureScope : IDisposable
 /// </summary>
 public sealed class SecurityProbeCaptureContext
 {
+    private sealed record ObservedSelectEntry(
+        SecurityPersonaKind Persona,
+        string NormalizedTable,
+        SecurityProbeCaptureScope Scope);
+
+    private sealed class PipelineInsertShapeTracker
+    {
+        public readonly ConcurrentDictionary<string, byte> DistinctEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        private int _refusedBeforeHandlerFlag;
+
+        public void MarkRefusedBeforeHandler() => Interlocked.Exchange(ref _refusedBeforeHandlerFlag, 1);
+
+        public bool IsPerRequestPipelineWrite =>
+            DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
+    }
+
+    private static readonly Regex InsertTableAndColumnListRegex = new(
+        @"\bINSERT\s+(?:OR\s+\w+\s+|IGNORE\s+)?INTO\s+(?:[""`\[\]]?[A-Za-z0-9_\-]+[""`\[\]]?\.)?[""`\[\]]?(?<table>[A-Za-z0-9_\-]+)[""`\[\]]?\s*(?:\((?<cols>[^)]+)\))?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
     private readonly IReadOnlyList<string> _additionalPassiveWriteTablePatterns;
     private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
-    private readonly ConcurrentDictionary<string, byte> _observedSelectTables = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<ObservedSelectEntry> _observedSelectEntries = new();
+    private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineInsertShapes = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _resolverSync = new();
     private IServiceProvider? _hostServices;
     private SecurityEntityOwnershipResolver? _ownershipResolver;
@@ -719,31 +855,147 @@ public sealed class SecurityProbeCaptureContext
         }
     }
 
-    internal void RecordObservedSelectTable(string normalizedTableName)
+    internal void RecordObservedSelectTable(
+        SecurityPersonaKind persona,
+        string normalizedTableName,
+        SecurityProbeCaptureScope scope)
     {
         if (!string.IsNullOrWhiteSpace(normalizedTableName))
         {
-            _observedSelectTables.TryAdd(normalizedTableName, 0);
+            _observedSelectEntries.Enqueue(new ObservedSelectEntry(persona, normalizedTableName, scope));
         }
     }
 
-    internal bool HasObservedSelectOnTable(string normalizedTableName)
-        => !string.IsNullOrWhiteSpace(normalizedTableName)
-           && _observedSelectTables.ContainsKey(normalizedTableName);
+    internal bool HasObservedSelectByPersona(SecurityPersonaKind persona, string normalizedTableName)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedTableName))
+        {
+            return false;
+        }
+
+        foreach (ObservedSelectEntry entry in _observedSelectEntries)
+        {
+            if (entry.Persona != persona
+                || !string.Equals(entry.NormalizedTable, normalizedTableName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            // A read counts only when the probing persona actually received a 2xx response
+            // (or in unit tests where no HTTP status code was attached to the scope).
+            int? status = entry.Scope.RecordedStatusCode;
+            if (status is null or (>= 200 and < 300))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal void RecordInsertShapeObservation(string endpointId, string shapeKey, bool refusedBeforeHandler)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId) || string.IsNullOrWhiteSpace(shapeKey))
+        {
+            return;
+        }
+
+        PipelineInsertShapeTracker tracker = _pipelineInsertShapes.GetOrAdd(
+            shapeKey,
+            static _ => new PipelineInsertShapeTracker());
+        tracker.DistinctEndpoints.TryAdd(endpointId.Trim(), 0);
+        if (refusedBeforeHandler)
+        {
+            tracker.MarkRefusedBeforeHandler();
+        }
+    }
+
+    internal bool IsPerRequestPipelineWrite(string shapeKey)
+    {
+        if (string.IsNullOrWhiteSpace(shapeKey))
+        {
+            return false;
+        }
+
+        return _pipelineInsertShapes.TryGetValue(shapeKey, out PipelineInsertShapeTracker? tracker)
+            && tracker.IsPerRequestPipelineWrite;
+    }
+
+    internal static bool TryExtractInsertStatementShape(
+        string? statementSql,
+        string? fallbackTableName,
+        out string shapeKey)
+    {
+        shapeKey = string.Empty;
+        string? tableRaw = fallbackTableName;
+        string? colsRaw = null;
+
+        if (!string.IsNullOrWhiteSpace(statementSql))
+        {
+            Match match = InsertTableAndColumnListRegex.Match(statementSql);
+            if (match.Success)
+            {
+                if (match.Groups["table"].Success && !string.IsNullOrWhiteSpace(match.Groups["table"].Value))
+                {
+                    tableRaw = match.Groups["table"].Value;
+                }
+
+                if (match.Groups["cols"].Success && !string.IsNullOrWhiteSpace(match.Groups["cols"].Value))
+                {
+                    colsRaw = match.Groups["cols"].Value;
+                }
+            }
+        }
+
+        string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(tableRaw ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(normTable))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(colsRaw))
+        {
+            shapeKey = $"{normTable}|(*)";
+            return true;
+        }
+
+        List<string> cols = [];
+        foreach (string part in colsRaw.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string normCol = SecurityEntityOwnershipResolver.NormalizeIdentifier(part);
+            if (!string.IsNullOrWhiteSpace(normCol))
+            {
+                cols.Add(normCol.ToLowerInvariant());
+            }
+        }
+
+        if (cols.Count == 0)
+        {
+            shapeKey = $"{normTable}|(*)";
+            return true;
+        }
+
+        cols.Sort(StringComparer.Ordinal);
+        shapeKey = $"{normTable}|({string.Join(",", cols)})";
+        return true;
+    }
 
     /// <summary>
-    /// Classifies a single SQL write operation under the Gate item 5 statement-and-model write-only sink rule
+    /// Classifies a single SQL write operation under the corrected Gate item 5 statement-and-model sink rule
     /// (zero built-in table-name lists):
     /// <list type="number">
     /// <item>User-configured <c>SubstantiveWriteTableNames</c> always wins (<see cref="PassiveWriteReason.None"/>).</item>
     /// <item>User-configured <c>AdditionalPassiveWriteTablePatterns</c> marks passive (<see cref="PassiveWriteReason.ConfiguredPassivePattern"/>).</item>
     /// <item><c>UPDATE</c>, <c>DELETE</c>, <c>MERGE</c>, <c>REPLACE</c>, and upserts (<c>ON CONFLICT DO UPDATE</c> /
     /// <c>ON DUPLICATE KEY UPDATE</c>) always count as substantive regardless of table name.</item>
-    /// <item>Pure append-only <c>INSERT</c> is passive ONLY when EF <see cref="DbContext"/> model metadata is available
+    /// <item>Pure append-only <c>INSERT</c> is passive if it is a per-request pipeline write (same table + column set
+    /// emitted across at least 3 distinct endpoints with at least one request refused before the handler: 401, 403,
+    /// or routing/auth 404 -> <see cref="PassiveWriteReason.PerRequestPipelineWrite"/>).</item>
+    /// <item>Otherwise, pure <c>INSERT</c> is passive when EF <see cref="DbContext"/> model metadata is available
     /// and the table is either not in any registered model (<see cref="PassiveWriteReason.NotInModel"/>) or is in a model
     /// with no user/RBAC/tenant role, no incoming navigation/FK from any other entity, no FK to a user or tenant table,
-    /// and no <c>SELECT</c> recorded in this run (<see cref="PassiveWriteReason.WriteOnlySink"/>). Without any registered
-    /// <see cref="DbContext"/> model, writes fail closed as substantive.</item>
+    /// and no <c>SELECT</c> recorded in this run by the probing persona itself (<see cref="PassiveWriteReason.WriteOnlySink"/>).
+    /// Without any registered <see cref="DbContext"/> model (and not a per-request pipeline write), writes fail closed as substantive.</item>
     /// </list>
     /// </summary>
     internal static PassiveWriteReason ClassifyWriteOperationAsPassive(
@@ -751,7 +1003,8 @@ public sealed class SecurityProbeCaptureContext
         string? rawTableName,
         string? statementSql,
         SecurityEntityOwnershipResolver? resolver,
-        Func<string, bool>? hasObservedSelectOnTable,
+        Func<string, bool>? hasObservedSelectByProbingPersona,
+        Func<string, bool>? isPerRequestPipelineWrite,
         IReadOnlyList<string>? additionalPassiveWriteTablePatterns,
         IReadOnlyList<string>? substantiveWriteTableNames)
     {
@@ -774,16 +1027,25 @@ public sealed class SecurityProbeCaptureContext
             return PassiveWriteReason.ConfiguredPassivePattern;
         }
 
-        // Rule 1: UPDATE, DELETE, MERGE, REPLACE, and ON CONFLICT/ON DUPLICATE KEY UPDATE modify existing rows
-        // and ALWAYS count as substantive, whatever the table is called.
+        // Existing-row mutations (UPDATE, DELETE, MERGE, REPLACE, ON CONFLICT/ON DUPLICATE KEY UPDATE)
+        // ALWAYS count as substantive, whatever the table is called.
         if (!string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
             || SecurityProbeCaptureScope.IsExistingRowUpsertSql(statementSql))
         {
             return PassiveWriteReason.None;
         }
 
-        // Rule 2: Pure INSERT is passive journaling ONLY when EF DbContext model metadata is available and the table
-        // is a write-only sink (NotInModel or WriteOnlySink). Without any registered DbContext model, fail closed.
+        // Corrected Rule 1: Per-request pipeline write (middleware logging emitted across >= 3 distinct endpoints
+        // with the same table + column set and at least one pre-handler refusal: 401, 403, or routing/auth 404).
+        if (isPerRequestPipelineWrite is not null
+            && TryExtractInsertStatementShape(statementSql, rawTableName, out string shapeKey)
+            && isPerRequestPipelineWrite(shapeKey))
+        {
+            return PassiveWriteReason.PerRequestPipelineWrite;
+        }
+
+        // Corrected Rule 2: Write-only sink (NotInModel or isolated model entity not read back by the probing persona).
+        // Without any registered DbContext model (and not a per-request pipeline write), fail closed as substantive.
         if (resolver is not { HasModelMetadata: true })
         {
             return PassiveWriteReason.None;
@@ -801,11 +1063,12 @@ public sealed class SecurityProbeCaptureContext
             return PassiveWriteReason.NotInModel;
         }
 
-        bool isReadInRun = hasObservedSelectOnTable is not null && hasObservedSelectOnTable(normTable);
+        bool isReadByProbingPersona = hasObservedSelectByProbingPersona is not null
+            && hasObservedSelectByProbingPersona(normTable);
         if (!sinkMeta.IsUserOrRbacOrTenantTable
             && !sinkMeta.HasIncomingNavigationOrFk
             && !sinkMeta.HasFkToUserOrTenantTable
-            && !isReadInRun)
+            && !isReadByProbingPersona)
         {
             return PassiveWriteReason.WriteOnlySink;
         }
@@ -847,7 +1110,11 @@ public sealed class SecurityProbeCaptureContext
     public void ResetTelemetry()
     {
         Interlocked.Exchange(ref _totalObservedSqlCommands, 0);
-        _observedSelectTables.Clear();
+        while (_observedSelectEntries.TryDequeue(out _))
+        {
+        }
+
+        _pipelineInsertShapes.Clear();
     }
 
     /// <summary>
@@ -1026,7 +1293,9 @@ public sealed class SecurityProbeCaptureContext
             correlationId: correlationId,
             traceId: traceId,
             onSelectTableObserved: RecordObservedSelectTable,
-            hasObservedSelectOnTable: HasObservedSelectOnTable,
+            hasObservedSelectByPersona: HasObservedSelectByPersona,
+            onInsertShapeObserved: RecordInsertShapeObservation,
+            isPerRequestPipelineWrite: IsPerRequestPipelineWrite,
             getOwnershipResolver: ResolveOwnershipResolver);
 
         _ambientScope.Value = scope;

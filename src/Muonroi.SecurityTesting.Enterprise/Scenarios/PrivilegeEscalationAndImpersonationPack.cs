@@ -245,6 +245,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
+        List<(MSecurityFinding Finding, List<SecurityProbeCaptureScope> Scopes)> localDbOnlyCriticalFindings = [];
         int probesExecuted = 0;
 
         MuonroiSecurityTestOptions? securityOptions = context.HostContext.Services.GetService<MuonroiSecurityTestOptions>();
@@ -406,6 +407,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             Dictionary<string, int> confirmedAffectedTables = new(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, int> auditOnlyObservedTables = new(StringComparer.OrdinalIgnoreCase);
             HashSet<PassiveWriteReason> auditOnlyObservedReasons = [];
+            List<SecurityProbeCaptureScope> endpointConfirmedLocalWriteScopes = [];
             HashSet<string> aggregatedPeerWriteTables = new(StringComparer.OrdinalIgnoreCase);
             HashSet<string> aggregatedPeerMutationIds = new(StringComparer.OrdinalIgnoreCase);
             int aggregatedPeerSqlWrites = 0;
@@ -850,6 +852,10 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                                 MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
                             auditOnlyObservedReasons.UnionWith(outcome.ProbePassiveReasons);
+                            if (outcome.CapturedScope is not null)
+                            {
+                                endpointConfirmedLocalWriteScopes.Add(outcome.CapturedScope);
+                            }
                                 observedSqlWrites.AddRange(outcome.SampleSqlWrites);
                                 AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
 
@@ -873,6 +879,10 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                                 MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
                             auditOnlyObservedReasons.UnionWith(outcome.ProbePassiveReasons);
+                            if (outcome.CapturedScope is not null)
+                            {
+                                endpointConfirmedLocalWriteScopes.Add(outcome.CapturedScope);
+                            }
 
                                 RecordOracleVerification(
                                     context,
@@ -952,6 +962,10 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                             MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
                             auditOnlyObservedReasons.UnionWith(outcome.ProbePassiveReasons);
+                            if (outcome.CapturedScope is not null)
+                            {
+                                endpointConfirmedLocalWriteScopes.Add(outcome.CapturedScope);
+                            }
                             observedSqlWrites.AddRange(outcome.SampleSqlWrites);
                             AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
 
@@ -1012,6 +1026,10 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                             MergeTableCounts(confirmedAffectedTables, outcome.ProbeTableCounts);
                             MergeTableCounts(auditOnlyObservedTables, outcome.ProbeAuditOnlyTables);
                             auditOnlyObservedReasons.UnionWith(outcome.ProbePassiveReasons);
+                            if (outcome.CapturedScope is not null)
+                            {
+                                endpointConfirmedLocalWriteScopes.Add(outcome.CapturedScope);
+                            }
                             observedSqlWrites.AddRange(outcome.SampleSqlWrites);
                             AccumulatePeerAndDeltaEvidence(outcome, ref aggregatedPeerSqlWrites, aggregatedPeerWriteTables, aggregatedPeerMutationIds, ref anyRowChanged);
 
@@ -1425,7 +1443,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     severity = MSecuritySeverity.Medium;
                 }
 
-                findings.Add(new MSecurityFinding
+                MSecurityFinding confirmedFinding = new()
                 {
                     RuleId = MSecurityRuleIds.MSEC202,
                     Severity = severity,
@@ -1438,7 +1456,16 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     Message = $"{verificationTag} on '{endpoint.EndpointId}': unprivileged persona(s) accepted ({string.Join(", ", accepted)}).",
                     Evidence = $"TargetUri={targetUriForEvidence}, Verification={verificationCode}, Accepted=[{string.Join(", ", accepted)}]{affectedTablesEvidence}{postCommitEvidence}{rowsAffectedEvidence}{sqlEvidence}{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = true
-                });
+                };
+                findings.Add(confirmedFinding);
+                if (severity == MSecuritySeverity.Critical
+                    && !anyPostCommitVerified
+                    && aggregatedPeerSqlWrites == 0
+                    && !anyRowChanged
+                    && endpointConfirmedLocalWriteScopes.Count > 0)
+                {
+                    localDbOnlyCriticalFindings.Add((confirmedFinding, endpointConfirmedLocalWriteScopes));
+                }
             }
             else if (authBypassEnvelopeErrorDetails.Count > 0)
             {
@@ -1584,6 +1611,48 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                 synthesizedRolePersonaCache.Values).ConfigureAwait(false);
         }
 
+        // Gate item 5 (corrected rule): reconcile early-endpoint MSEC202 Critical DbWriteConfirmed findings
+        // if all captured local writes are now classified as PerRequestPipelineWrite after >= 3 endpoints ran.
+        foreach ((MSecurityFinding finding, List<SecurityProbeCaptureScope> scopes) in localDbOnlyCriticalFindings)
+        {
+            if (scopes.Any(static s => s.ExecutedWriteSqlCommands.Count > 0))
+            {
+                continue;
+            }
+
+            List<PassiveWriteClassificationRecord> allPassive = scopes
+                .SelectMany(static s => s.PassiveWriteClassifications)
+                .ToList();
+            if (allPassive.Count == 0)
+            {
+                continue;
+            }
+
+            int idx = findings.IndexOf(finding);
+            if (idx < 0)
+            {
+                continue;
+            }
+
+            string passiveReasons = string.Join(
+                "|",
+                allPassive.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal).OrderBy(static s => s, StringComparer.Ordinal));
+            findings[idx] = new MSecurityFinding
+            {
+                RuleId = finding.RuleId,
+                Severity = MSecuritySeverity.High,
+                OwaspApiCategory = finding.OwaspApiCategory,
+                OwaspTop10Category = finding.OwaspTop10Category,
+                CweId = finding.CweId,
+                EndpointId = finding.EndpointId,
+                LocationType = finding.LocationType,
+                LocationMember = finding.LocationMember,
+                Message = finding.Message,
+                Evidence = $"{finding.Evidence}, ReconciledPassiveDbWrites={allPassive.Count}, PassiveReason={passiveReasons}",
+                IsRuntimeFinding = finding.IsRuntimeFinding
+            };
+        }
+
         return new SecurityScenarioResult
         {
             Findings = findings,
@@ -1702,6 +1771,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         int reportedRowsAffected = 0;
         int scopeDownstreamCallCount = 0;
         IReadOnlyList<SqlStatementEvidenceRecord> observedStatements = [];
+        SecurityProbeCaptureScope? capturedScope = null;
 
         using Activity probeActivity = new Activity("Muonroi.Msec202Probe")
             .SetIdFormat(ActivityIdFormat.W3C)
@@ -1746,6 +1816,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
 
             if (scope is not null)
             {
+                scope.RecordResponseStatusCode(statusCode);
+                capturedScope = scope;
                 reportedRowsAffected = scope.ReportedRowsAffected;
                 scopeDownstreamCallCount = scope.DownstreamCalls.Count;
                 observedStatements = scope.ExecutedSqlStatements;
@@ -1802,8 +1874,11 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             .. _options.Value.AdditionalPassiveWriteTablePatterns,
             .. captureContext?.AdditionalPassiveWriteTablePatterns ?? []
         ];
-        Func<string, bool>? hasObservedSelectOnTable = captureContext is not null
-            ? captureContext.HasObservedSelectOnTable
+        Func<string, bool>? hasObservedSelectByProbingPersona = captureContext is not null
+            ? normTable => captureContext.HasObservedSelectByPersona(personaKind, normTable)
+            : null;
+        Func<string, bool>? isPerRequestPipelineWrite = captureContext is not null
+            ? captureContext.IsPerRequestPipelineWrite
             : null;
 
         foreach (ClassifiedWriteStatementOwnership entry in ownershipSummary.Statements)
@@ -1824,7 +1899,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             PassiveWriteReason passiveReason = ClassifyMsec202WriteAsPassive(
                 entry,
                 ownershipResolver,
-                hasObservedSelectOnTable,
+                hasObservedSelectByProbingPersona,
+                isPerRequestPipelineWrite,
                 additionalPassivePatterns,
                 substantiveTableOverrides,
                 rowDelta);
@@ -1915,7 +1991,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             ObservedStatements: observedStatements,
             CallerTokens: callerTokens,
             HitBlockedOutboundDependency: hitBlockedOutboundDependency,
-            IsDownstreamReadWithUnobservableSql: isDownstreamReadWithUnobservableSql);
+            IsDownstreamReadWithUnobservableSql: isDownstreamReadWithUnobservableSql,
+            CapturedScope: capturedScope);
     }
 
     private static async Task<HashSet<string>> ResolveExpandedCallerTokensAsync(
@@ -2024,7 +2101,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     private static PassiveWriteReason ClassifyMsec202WriteAsPassive(
         ClassifiedWriteStatementOwnership entry,
         SecurityEntityOwnershipResolver ownershipResolver,
-        Func<string, bool>? hasObservedSelectOnTable,
+        Func<string, bool>? hasObservedSelectByProbingPersona,
+        Func<string, bool>? isPerRequestPipelineWrite,
         IReadOnlyList<string> additionalPassivePatterns,
         IReadOnlyList<string> substantiveTableOverrides,
         FlowDataDelta rowDelta)
@@ -2044,7 +2122,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             rawTableName: entry.Statement.TableName,
             statementSql: entry.Statement.CommandText,
             resolver: ownershipResolver,
-            hasObservedSelectOnTable: hasObservedSelectOnTable,
+            hasObservedSelectByProbingPersona: hasObservedSelectByProbingPersona,
+            isPerRequestPipelineWrite: isPerRequestPipelineWrite,
             additionalPassiveWriteTablePatterns: additionalPassivePatterns,
             substantiveWriteTableNames: substantiveTableOverrides);
     }
@@ -8635,7 +8714,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         IReadOnlyList<SqlStatementEvidenceRecord>? ObservedStatements = null,
         HashSet<string>? CallerTokens = null,
         bool HitBlockedOutboundDependency = false,
-        bool IsDownstreamReadWithUnobservableSql = false);
+        bool IsDownstreamReadWithUnobservableSql = false,
+        SecurityProbeCaptureScope? CapturedScope = null);
 
     private sealed class DiscoveredIdentityCatalog
     {

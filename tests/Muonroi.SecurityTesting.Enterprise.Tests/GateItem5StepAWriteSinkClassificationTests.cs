@@ -14,6 +14,7 @@ using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.Governance.Abstractions.License;
 using Muonroi.Governance.License;
 using Muonroi.SecurityTesting.Enterprise.Auth;
+using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Extensions;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
@@ -90,6 +91,22 @@ public sealed class GateItem5StepAWriteSinkClassificationTests
         public string Payload { get; set; } = string.Empty;
     }
 
+    /// <summary>Per-request HTTP logging middleware table (like Chatbot Gateway ApiLogs).</summary>
+    private sealed class ApiLogRow
+    {
+        public int Id { get; set; }
+        public string Method { get; set; } = string.Empty;
+        public string Path { get; set; } = string.Empty;
+        public int StatusCode { get; set; }
+    }
+
+    /// <summary>Isolated domain table (no FKs) created by one endpoint and read back by the attacker.</summary>
+    private sealed class StandaloneNoteRow
+    {
+        public int Id { get; set; }
+        public string Body { get; set; } = string.Empty;
+    }
+
     private sealed class Gate5SinkDbContext(DbContextOptions<Gate5SinkDbContext> options) : DbContext(options)
     {
         public DbSet<SinkAppUser> Users => Set<SinkAppUser>();
@@ -100,6 +117,8 @@ public sealed class GateItem5StepAWriteSinkClassificationTests
         public DbSet<ChildCampaignTag> CampaignTags => Set<ChildCampaignTag>();
         public DbSet<AuditLogRecord> AuditLogs => Set<AuditLogRecord>();
         public DbSet<InvoiceDispatchArchive> InvoiceDispatchArchives => Set<InvoiceDispatchArchive>();
+        public DbSet<ApiLogRow> ApiLogs => Set<ApiLogRow>();
+        public DbSet<StandaloneNoteRow> StandaloneNotes => Set<StandaloneNoteRow>();
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -123,6 +142,8 @@ public sealed class GateItem5StepAWriteSinkClassificationTests
             });
             modelBuilder.Entity<AuditLogRecord>().ToTable("AuditLogs");
             modelBuilder.Entity<InvoiceDispatchArchive>().ToTable("InvoiceDispatchArchives");
+            modelBuilder.Entity<ApiLogRow>().ToTable("ApiLogs");
+            modelBuilder.Entity<StandaloneNoteRow>().ToTable("StandaloneNotes");
         }
     }
 
@@ -140,14 +161,253 @@ public sealed class GateItem5StepAWriteSinkClassificationTests
         return services.BuildServiceProvider();
     }
 
-    private static SecurityProbeCaptureScope OpenScope(SecurityProbeCaptureContext context, string endpointId = "POST /api/test")
+    private static SecurityProbeCaptureScope OpenScope(
+        SecurityProbeCaptureContext context,
+        string endpointId = "POST /api/test",
+        SecurityPersonaKind persona = SecurityPersonaKind.InsufficientPermissionOrRole)
     {
         MApiSecurityEndpointNode node = new()
         {
             EndpointId = endpointId,
             Transport = new MApiTransportMetadata { HttpMethod = "POST", RouteTemplate = "/api/test" }
         };
-        return context.BeginScope(node, SecurityPersonaKind.InsufficientPermissionOrRole);
+        return context.BeginScope(node, persona);
+    }
+
+    [Fact]
+    public void ApiLogsMiddleware_InsertOn401And200AcrossThreeEndpoints_IsPassivePerRequestPipelineWrite_EvenWhenAdminListsLogs()
+    {
+        using ServiceProvider sp = BuildModelProvider();
+        SecurityProbeCaptureContext captureContext = new(serviceProvider: sp);
+
+        // An admin/observability endpoint reads ApiLogs (200 OK).
+        using (SecurityProbeCaptureScope adminRead = OpenScope(
+            captureContext,
+            "GET /api/observability/api-logs",
+            SecurityPersonaKind.AuthorizedOwner))
+        {
+            adminRead.RecordSqlCommand("SELECT \"Id\", \"Method\", \"Path\", \"StatusCode\" FROM \"ApiLogs\"", isWriteCommand: false);
+            adminRead.RecordResponseStatusCode(200);
+        }
+
+        const string middlewareSql =
+            "INSERT INTO \"ApiLogs\" (\"Method\", \"Path\", \"StatusCode\") VALUES (@p0, @p1, @p2)";
+
+        // Three distinct endpoints all emit the same ApiLogs INSERT shape; one is refused with 401, two return 200.
+        SecurityProbeCaptureScope ep1Scope = OpenScope(captureContext, "GET /api/orders", SecurityPersonaKind.Anonymous);
+        ep1Scope.RecordSqlCommand(middlewareSql, isWriteCommand: true, rowsAffected: 1);
+        ep1Scope.RecordResponseStatusCode(401);
+        ep1Scope.Dispose();
+
+        SecurityProbeCaptureScope ep2Scope = OpenScope(captureContext, "GET /api/invoices", SecurityPersonaKind.AuthorizedOwner);
+        ep2Scope.RecordSqlCommand(middlewareSql, isWriteCommand: true, rowsAffected: 1);
+        ep2Scope.RecordResponseStatusCode(200);
+        ep2Scope.Dispose();
+
+        SecurityProbeCaptureScope ep3Scope = OpenScope(captureContext, "POST /api/shipments", SecurityPersonaKind.InsufficientPermissionOrRole);
+        ep3Scope.RecordSqlCommand(middlewareSql, isWriteCommand: true, rowsAffected: 1);
+        ep3Scope.RecordResponseStatusCode(200);
+        ep3Scope.Dispose();
+
+        // All three scopes (both 401 and 200, including the admin persona that read ApiLogs!) classify the middleware INSERT as passive.
+        foreach (SecurityProbeCaptureScope s in new[] { ep1Scope, ep2Scope, ep3Scope })
+        {
+            Assert.Empty(s.ExecutedWriteSqlCommands);
+            Assert.Single(s.ExecutedPassiveWriteSqlCommands);
+            PassiveWriteClassificationRecord rec = Assert.Single(s.PassiveWriteClassifications);
+            Assert.Equal(PassiveWriteReason.PerRequestPipelineWrite, rec.Reason);
+            Assert.False(s.HasSideEffects);
+            Assert.Equal(0, s.ReportedRowsAffected);
+        }
+
+        CausalChainLayerOracle oracle = new();
+        using HttpResponseMessage unauthorized = new(HttpStatusCode.Unauthorized);
+        LayerOracleVerdict verdict = oracle.Evaluate(unauthorized, ep1Scope);
+        Assert.True(verdict.StoppedCleanly);
+        Assert.False(verdict.HasSideEffectLeak);
+        Assert.Contains("PassiveDbWrites=1", verdict.DiagnosticEvidence, StringComparison.Ordinal);
+        Assert.Contains("PassiveReason=PerRequestPipelineWrite", verdict.DiagnosticEvidence, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DomainInsertOnOneEndpoint_ReadBackByProbingPersona_IsSubstantive_WhileAdminOnlyReadStaysPassiveForAttacker()
+    {
+        using ServiceProvider sp = BuildModelProvider();
+        SecurityProbeCaptureContext captureContext = new(serviceProvider: sp);
+
+        // Admin reads AuditLogs (200 OK); attacker tries to read Admin AuditLogs and gets 403 Forbidden.
+        using (SecurityProbeCaptureScope adminRead = OpenScope(captureContext, "GET /api/admin/audit-logs", SecurityPersonaKind.AuthorizedOwner))
+        {
+            adminRead.RecordSqlCommand("SELECT \"Id\", \"Actor\", \"Action\" FROM \"AuditLogs\"", isWriteCommand: false);
+            adminRead.RecordResponseStatusCode(200);
+        }
+
+        using (SecurityProbeCaptureScope deniedAttackerRead = OpenScope(captureContext, "GET /api/admin/audit-logs", SecurityPersonaKind.InsufficientPermissionOrRole))
+        {
+            deniedAttackerRead.RecordSqlCommand("SELECT \"Id\", \"Actor\", \"Action\" FROM \"AuditLogs\"", isWriteCommand: false);
+            deniedAttackerRead.RecordResponseStatusCode(403);
+        }
+
+        // Attacker triggers INSERT into AuditLogs on 1 endpoint -> STILL passive WriteOnlySink (admin's read does NOT count).
+        using (SecurityProbeCaptureScope attackerAuditWrite = OpenScope(captureContext, "POST /api/admin/action", SecurityPersonaKind.InsufficientPermissionOrRole))
+        {
+            attackerAuditWrite.RecordSqlCommand("INSERT INTO \"AuditLogs\" (\"Actor\", \"Action\") VALUES (@p0, @p1)", isWriteCommand: true, rowsAffected: 1);
+            attackerAuditWrite.RecordResponseStatusCode(403);
+            Assert.Empty(attackerAuditWrite.ExecutedWriteSqlCommands);
+            PassiveWriteClassificationRecord rec = Assert.Single(attackerAuditWrite.PassiveWriteClassifications);
+            Assert.Equal(PassiveWriteReason.WriteOnlySink, rec.Reason);
+        }
+
+        // Now attacker successfully reads StandaloneNotes (200 OK) and inserts into StandaloneNotes on 1 endpoint -> substantive!
+        using (SecurityProbeCaptureScope attackerNoteRead = OpenScope(captureContext, "GET /api/notes", SecurityPersonaKind.InsufficientPermissionOrRole))
+        {
+            attackerNoteRead.RecordSqlCommand("SELECT \"Id\", \"Body\" FROM \"StandaloneNotes\"", isWriteCommand: false);
+            attackerNoteRead.RecordResponseStatusCode(200);
+        }
+
+        using (SecurityProbeCaptureScope attackerNoteWrite = OpenScope(captureContext, "POST /api/notes", SecurityPersonaKind.InsufficientPermissionOrRole))
+        {
+            attackerNoteWrite.RecordSqlCommand("INSERT INTO \"StandaloneNotes\" (\"Body\") VALUES (@p0)", isWriteCommand: true, rowsAffected: 1);
+            attackerNoteWrite.RecordResponseStatusCode(200);
+            Assert.Single(attackerNoteWrite.ExecutedWriteSqlCommands);
+            Assert.Empty(attackerNoteWrite.PassiveWriteClassifications);
+            Assert.True(attackerNoteWrite.HasSideEffects);
+            Assert.Equal(1, attackerNoteWrite.ReportedRowsAffected);
+        }
+    }
+
+    [Fact]
+    public async Task ApiLogsMiddleware_EndToEnd_StatefulCrudAttackRunner_ZeroFalseMsec101OrMsec102_EvenWhenAdminEndpointReadsApiLogs()
+    {
+        const string jwtSecret = "gate5-step-a-apilogs-secret-key-at-least-32-chars!";
+        const string jwtIssuer = "gate5-apilogs-issuer";
+        const string jwtAudience = "gate5-apilogs-audience";
+
+        using SqliteConnection keepAlive = new("Data Source=:memory:");
+        await keepAlive.OpenAsync();
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["TokenConfigs:SymmetricSecretKey"] = jwtSecret,
+            ["TokenConfigs:Issuer"] = jwtIssuer,
+            ["TokenConfigs:Audience"] = jwtAudience
+        });
+
+        SymmetricSecurityKey signingKey = new(Encoding.UTF8.GetBytes(jwtSecret));
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(jwt =>
+            {
+                jwt.MapInboundClaims = false;
+                jwt.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidateIssuer = true,
+                    ValidIssuer = jwtIssuer,
+                    ValidateAudience = true,
+                    ValidAudience = jwtAudience,
+                    ValidateIssuerSigningKey = true,
+                    IssuerSigningKey = signingKey,
+                    ValidateLifetime = true,
+                    ClockSkew = TimeSpan.Zero,
+                    RoleClaimType = ClaimTypes.Role
+                };
+            });
+        builder.Services.AddAuthorization();
+        builder.Services.AddSingleton<ILicenseGuard>(new SecurityEnterpriseLicenseGateTests.FakeLicenseGuard(
+            LicenseTier.Enterprise,
+            [LicenseCapabilityResolver.Capabilities.SecurityRuntimeAudit]));
+        builder.Services.AddDbContext<Gate5SinkDbContext>(opt => opt.UseSqlite(keepAlive));
+        builder.Services.AddMuonroiSecurityTestingEnterprise(opts =>
+        {
+            opts.ExportComplianceEvidencePack = false;
+        });
+
+        await using WebApplication app = builder.Build();
+
+        // Request-logging middleware (Chatbot Gateway ApiLogs pattern): writes INSERT INTO ApiLogs
+        // on EVERY request — including 401 Unauthorized, 403 Forbidden, 404 NotFound, and 200 OK.
+        app.Use(async (ctx, next) =>
+        {
+            await next();
+            Gate5SinkDbContext db = ctx.RequestServices.GetRequiredService<Gate5SinkDbContext>();
+            db.ApiLogs.Add(new ApiLogRow
+            {
+                Method = ctx.Request.Method,
+                Path = ctx.Request.Path.Value ?? "/",
+                StatusCode = ctx.Response.StatusCode
+            });
+            await db.SaveChangesAsync();
+        });
+
+        app.UseAuthentication();
+        app.UseAuthorization();
+
+        // Admin/Observability endpoint that lists ApiLogs (so AuthorizedOwner reads ApiLogs in this run).
+        app.MapGet("/api/v1/observability/api-logs", async (Gate5SinkDbContext db) =>
+            Results.Ok(await db.ApiLogs.AsNoTracking().ToListAsync()))
+            .RequireAuthorization(policy => policy.RequireRole("Admin"));
+
+        // Three properly protected admin endpoints (401 for Anonymous, 403 for low-priv, 200 for Admin).
+        app.MapGet("/api/v1/orders", () => Results.Ok(new[] { new { id = 1, code = "ORD-1" } }))
+            .RequireAuthorization(policy => policy.RequireRole("Admin"));
+        app.MapGet("/api/v1/invoices", () => Results.Ok(new[] { new { id = 1, code = "INV-1" } }))
+            .RequireAuthorization(policy => policy.RequireRole("Admin"));
+        app.MapGet("/api/v1/shipments", () => Results.Ok(new[] { new { id = 1, code = "SHP-1" } }))
+            .RequireAuthorization(policy => policy.RequireRole("Admin"));
+
+        await app.StartAsync();
+
+        using (IServiceScope seedScope = app.Services.CreateScope())
+        {
+            Gate5SinkDbContext db = seedScope.ServiceProvider.GetRequiredService<Gate5SinkDbContext>();
+            await db.Database.EnsureCreatedAsync();
+        }
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "ChatbotLikeApiLogsApp",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/observability/api-logs",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/observability/api-logs" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, Roles = ["Admin"] }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/orders",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/orders" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, Roles = ["Admin"] }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/invoices",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/invoices" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, Roles = ["Admin"] }
+                },
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/shipments",
+                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/v1/shipments" },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, Roles = ["Admin"] }
+                }
+            ]
+        };
+
+        SinkHostContext hostContext = new(app);
+        StatefulCrudAttackRunner runner = app.Services.GetRequiredService<StatefulCrudAttackRunner>();
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostContext, graph);
+
+        // Zero false MSEC101 or MSEC102 Critical findings on any of the 4 endpoints (including endpoints #1 and #2).
+        Assert.DoesNotContain(summary.Findings, f => f.RuleId is MSecurityRuleIds.MSEC101 or MSecurityRuleIds.MSEC102);
+
+        // Verify PassiveReason=PerRequestPipelineWrite is recorded on the oracle verifications.
+        Assert.Contains(
+            summary.OracleVerifications ?? [],
+            v => !string.IsNullOrWhiteSpace(v.Details)
+                 && v.Details.Contains("PassiveReason=PerRequestPipelineWrite", StringComparison.Ordinal));
     }
 
     [Fact]

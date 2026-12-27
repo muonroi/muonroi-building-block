@@ -381,6 +381,7 @@ public sealed class CausalChainLayerOracle
         MGuard.NotNull(scope);
 
         int code = (int)response.StatusCode;
+        scope.RecordResponseStatusCode(code);
         bool is2xx = code is >= 200 and < 300;
         bool hasSideEffectLeak = scope.HasSideEffects;
 
