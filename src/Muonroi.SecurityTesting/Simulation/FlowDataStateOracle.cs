@@ -1579,11 +1579,12 @@ public static class FlowDataStateOracle
 
         if (isCrossTenantCheck)
         {
+            bool hasLocalMutationForOwnershipCheck = isDeleteRequest
+                ? (delta.RowDeleted || delta.ChangedColumns.Count > 0)
+                : (delta.RowChanged || delta.RowDeleted || delta.RowCreated);
             bool hasMutationForOwnershipCheck = effectiveAttackSucceeded
                 && delta.CanObserveDb
-                && (delta.RowChanged
-                    || delta.RowDeleted
-                    || delta.RowCreated
+                && (hasLocalMutationForOwnershipCheck
                     || (delta.PeerSqlWriteCount > 0
                         && (string.IsNullOrWhiteSpace(targetEntityId)
                             || delta.PeerSqlMutationIds.Count == 0
@@ -1741,7 +1742,13 @@ public static class FlowDataStateOracle
                     || delta.PeerSqlMutationIds.Count == 0
                     || delta.PeerSqlMutationIds.Contains(targetEntityId, StringComparer.OrdinalIgnoreCase));
 
-            if (delta.RowChanged || delta.RowDeleted || peerMutationMatched)
+            // Unauthorized DELETE requires an actual deleted or changed row (never RowDeleted=False && ChangedColumns=[]
+            // caused by RowCreated=True when a concurrent row appeared between snapshots).
+            bool hasObservedTargetMutation = isDeleteRequest
+                ? (delta.RowDeleted || delta.ChangedColumns.Count > 0)
+                : (delta.RowChanged || delta.RowDeleted);
+
+            if (hasObservedTargetMutation || peerMutationMatched)
             {
                 return new FlowLawEvaluationResult(
                     LawId: "Law1",

@@ -167,7 +167,8 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         SecurityEntityOwnershipResolver ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(hostServices);
-        if (!ownershipResolver.HasDiscoveredUserTables)
+        bool hasDirectDbConnection = hostServices.GetService<DbConnection>() is not null;
+        if (!ownershipResolver.HasDiscoveredUserTables && !hasDirectDbConnection)
         {
             return 0;
         }
@@ -175,7 +176,11 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyList<TableUserOwnershipInfo> allMappedTables = ownershipResolver.GetAllMappedTables();
         IReadOnlyList<TableUserOwnershipInfo> userOwnedTables = ownershipResolver.GetAllUserOwnedTables();
         IReadOnlyList<MembershipTableOwnershipInfo> membershipTables = ownershipResolver.GetAllMembershipScopedTables();
-        if (userOwnedTables.Count == 0 && membershipTables.Count == 0)
+        if (userOwnedTables.Count == 0
+            && membershipTables.Count == 0
+            && !ownershipResolver.HasTreeScopedMemberships
+            && !ownershipResolver.HasModelMetadata
+            && !hasDirectDbConnection)
         {
             return 0;
         }

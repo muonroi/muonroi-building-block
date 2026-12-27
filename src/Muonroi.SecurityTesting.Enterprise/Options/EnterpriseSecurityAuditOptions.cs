@@ -182,6 +182,20 @@ public sealed class EnterpriseSecurityAuditOptions
     public bool EnableAutoSyntheticEmptyReadOnlyTableSeeding { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether the Runtime Role Matrix (<c>MSEC102</c> sibling-outlier oracle)
+    /// executes during an Enterprise audit run to detect policy-gated and custom-authorization privilege outliers
+    /// across lower-privileged personas without hardcoded policy or route names. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableRuntimeRoleMatrix { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of non-public endpoints evaluated by the Runtime Role Matrix per run.
+    /// Endpoints beyond this cap are explicitly recorded as <c>NotEvaluated</c> (<c>RoleMatrixEndpointCapExceeded</c>).
+    /// Defaults to <c>600</c>.
+    /// </summary>
+    public int MaxRoleMatrixEndpoints { get; set; } = 600;
+
+    /// <summary>
     /// Gets or sets an optional per-request HTTP timeout override for Enterprise attack runners, business-logic packs,
     /// and extended IAST probes. When <see langword="null"/>, inherits <c>MuonroiSecurityTestOptions.PerRequestTimeout</c>
     /// from the active host context (defaulting to 15 seconds). Set to <see cref="TimeSpan.Zero"/> or

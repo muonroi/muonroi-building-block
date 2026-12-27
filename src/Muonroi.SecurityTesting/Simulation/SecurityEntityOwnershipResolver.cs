@@ -241,7 +241,7 @@ public sealed record TableWriteSinkMetadata(
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
-public sealed class SecurityEntityOwnershipResolver
+public sealed partial class SecurityEntityOwnershipResolver
 {
     private const int MaxOwnershipHops = 4;
     private const int MaxPreSnapshotRowsPerTable = 512;
@@ -1368,10 +1368,6 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         IReadOnlyList<MembershipTableOwnershipInfo> membershipTables = GetAllMembershipScopedTables();
-        if (membershipTables.Count == 0)
-        {
-            return [];
-        }
 
         List<MembershipTargetRowSample> samples = [];
         int scanLimit = Math.Max(maxRowsPerTable * 16, 64);
@@ -1553,6 +1549,33 @@ public sealed class SecurityEntityOwnershipResolver
                     "[SecurityEntityOwnershipResolver] Could not inspect victim-only membership rows for DbContext '{DbContext}': {Message}",
                     ctxGroup.Key.Name,
                     ex.Message);
+            }
+        }
+
+        // Aspect 2 — Step 3 (Tree-Scoped Access): merge victim-only rows discovered through
+        // self-referencing hierarchy FKs (EF Core IModel or read-only DB-schema FK fallback).
+        IReadOnlyList<MembershipTargetRowSample> treeSamples = await ReadVictimOnlyTreeScopedRowsAsync(
+                services,
+                victimIdentityTokens,
+                attackerIdentityTokens,
+                maxRowsPerTable,
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (treeSamples.Count > 0)
+        {
+            HashSet<string> existingKeys = new(StringComparer.OrdinalIgnoreCase);
+            foreach (MembershipTargetRowSample existing in samples)
+            {
+                existingKeys.Add($"{existing.MembershipTable.TableInfo.NormalizedTableName}|{existing.PrimaryKeyValue}");
+            }
+
+            foreach (MembershipTargetRowSample treeSample in treeSamples)
+            {
+                string key = $"{treeSample.MembershipTable.TableInfo.NormalizedTableName}|{treeSample.PrimaryKeyValue}";
+                if (existingKeys.Add(key))
+                {
+                    samples.Add(treeSample);
+                }
             }
         }
 
@@ -4521,6 +4544,7 @@ public sealed class SecurityEntityOwnershipResolver
             if (userEntities.Count > 0)
             {
                 IndexMembershipJoinsAndDescendants(dbContextType, mappedEntities, userEntities, rbacEntities);
+                IndexTreeScopedMembershipsFromEfModel(dbContextType, mappedEntities, userEntities, rbacEntities);
             }
         }
     }

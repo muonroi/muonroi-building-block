@@ -248,6 +248,12 @@ internal static class EndpointPayloadSynthesizer
     public static bool HasRoleOrPermissionRequirements(MApiSecurityEndpointNode endpoint) =>
         endpoint.EndpointAuth.Roles.Count > 0 ||
         endpoint.EndpointAuth.Permissions.Count > 0 ||
+        endpoint.EndpointAuth.Policies.Count > 0 ||
+        (endpoint.Mediator is not null && (endpoint.Mediator.Roles.Count > 0 || endpoint.Mediator.Permissions.Count > 0));
+
+    public static bool HasExplicitRoleOrPermissionRequirements(MApiSecurityEndpointNode endpoint) =>
+        endpoint.EndpointAuth.Roles.Count > 0 ||
+        endpoint.EndpointAuth.Permissions.Count > 0 ||
         (endpoint.Mediator is not null && (endpoint.Mediator.Roles.Count > 0 || endpoint.Mediator.Permissions.Count > 0));
 
     public static bool HasEntityRouteParameter(MApiSecurityEndpointNode endpoint)

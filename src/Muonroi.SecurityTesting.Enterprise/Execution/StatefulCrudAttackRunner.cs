@@ -976,6 +976,22 @@ public sealed partial class StatefulCrudAttackRunner
             findings,
             cancellationToken);
 
+        // Phase 3D (Aspect 2 — Step 3, Non-Destructive): Runtime Role Matrix cell collection
+        // (GET first, then non-destructive mutations) while seeded entities are still alive.
+        personaProbes += await CollectRuntimeRoleMatrixCellsAsync(
+            client,
+            hostContext.Services,
+            graph,
+            nonDestructiveEndpoints,
+            seededIds,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            destructivePhase: false,
+            cancellationToken);
+
         // Phase 2B: Destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA) after Phase 3 BOLA completes.
         foreach (MApiSecurityEndpointNode endpoint in destructiveEndpoints)
         {
@@ -1045,6 +1061,34 @@ public sealed partial class StatefulCrudAttackRunner
                 runState,
                 cancellationToken);
         }
+
+        // Phase 3D (Aspect 2 — Step 3, Destructive LAST + Unified Matrix Evaluation):
+        // Collect destructive Runtime Role Matrix cells last on disposable/seeded targets only,
+        // then evaluate all Read-vs-Read and Write-vs-Write sibling groups across every persona.
+        personaProbes += await CollectRuntimeRoleMatrixCellsAsync(
+            client,
+            hostContext.Services,
+            graph,
+            destructiveEndpoints,
+            seededIds,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            destructivePhase: true,
+            cancellationToken);
+
+        await EvaluateRuntimeRoleMatrixFindingsAsync(
+            client,
+            hostContext.Services,
+            graph,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            cancellationToken);
 
         // Phase 4: MSEC104 (Mass Assignment / Over-Posting on POST/PUT/PATCH).
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
@@ -3996,6 +4040,21 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken)
             : null;
 
+        bool hasDeclaredAuthRequirement = HasDeclaredAuthenticationRequirement(endpoint, hostServices);
+        if (!hasDeclaredAuthRequirement
+            && ShouldSkipPersona(SecurityPersonaDescriptor.Anonymous, effectiveProfile, authAdapter, runState))
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.Anonymous),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: 0,
+                Reason: "NoAuthenticationRequirement",
+                Details: "HasAuthorize=False; FallbackPolicy=None; AnonymousPersonaUnsupported=True"));
+            return 0;
+        }
+
         bool anonymousAccepted2xx = false;
         int? anonymousAcceptedStatusCode = null;
 
@@ -4159,6 +4218,29 @@ public sealed partial class StatefulCrudAttackRunner
                 {
                     anonymousAccepted2xx = true;
                     anonymousAcceptedStatusCode = (int)verdict.StatusCode;
+                    runState.AnonymousAccepted2xxEndpoints.Add(endpoint.EndpointId);
+                }
+
+                // MSEC101 rule (Holdout Class 2 exact form): MSEC101 runs ONLY on endpoints that require
+                // authentication — a declared [Authorize]/policy/role/permission/custom gate, an active
+                // FallbackPolicy covering the route, or runtime proof that Anonymous is refused (401/403).
+                // Without any authentication requirement, anonymous access is MSEC001's scope, NEVER MSEC101.
+                if (persona == SecurityPersonaKind.Anonymous && !hasDeclaredAuthRequirement)
+                {
+                    bool refusedAnonymousWithoutCredentials =
+                        verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+                    if (!refusedAnonymousWithoutCredentials)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "NoAuthenticationRequirement",
+                            Details: $"HasAuthorize=False; FallbackPolicy=None; AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
                 }
 
                 // Aspect 2 Step 2b: Public static HTML SPA shell (matching real anonymous GET / or nonexistent
@@ -6337,6 +6419,18 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken)
             : null;
 
+        PreProbeOwnershipSnapshot? preProbeSnapshot = null;
+        if (IsMutatingHttpMethod(endpoint.Transport.HttpMethod))
+        {
+            SecurityEntityOwnershipResolver ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(hostServices);
+            if (ownershipResolver.HasDiscoveredUserTables)
+            {
+                preProbeSnapshot = await ownershipResolver
+                    .CapturePreProbeSnapshotAsync(hostServices, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
             hostServices,
@@ -6366,6 +6460,41 @@ public sealed partial class StatefulCrudAttackRunner
         using (outcome.Response)
         {
             LayerOracleVerdict verdict = _layerOracle.Evaluate(outcome.Response, outcome.Scope);
+
+            // Cache every InsufficientPermissionOrRole outcome so Runtime Role Matrix reuses it
+            // as sibling evidence with zero duplicate HTTP calls.
+            runState.CachedRoleMatrixCells[(endpoint.EndpointId, SecurityPersonaKind.InsufficientPermissionOrRole)] =
+                new CachedRoleMatrixCell(
+                    Endpoint: endpoint,
+                    Persona: SecurityPersonaKind.InsufficientPermissionOrRole,
+                    StatusCode: verdict.StatusCode,
+                    Accepted2xx: verdict.Accepted2xx,
+                    HasSideEffectLeak: verdict.HasSideEffectLeak,
+                    ResponseBody: outcome.ResponseBody,
+                    Scope: outcome.Scope,
+                    Envelope: outcome.Envelope,
+                    ResolvedRoute: outcome.ResolvedRoute,
+                    ProbeCorrelationId: outcome.ProbeCorrelationId,
+                    AppliedHeaders: outcome.AppliedHeaders,
+                    TargetEntityId: targetEntityId,
+                    HitVirtualGrpcDownstream: outcome.HitVirtualGrpcDownstream,
+                    DiagnosticEvidence: verdict.DiagnosticEvidence,
+                    PreProbeSnapshot: preProbeSnapshot,
+                    ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType);
+
+            bool hasExplicitRoleOrPerm = EndpointPayloadSynthesizer.HasExplicitRoleOrPermissionRequirements(endpoint);
+            bool hasUnmetPolicyRoleReq = !hasExplicitRoleOrPerm
+                && endpoint.EndpointAuth.Policies.Count > 0
+                && TryPolicyHasUnmetExplicitRoleRequirement(hostServices, endpoint.EndpointAuth.Policies, outcome.Envelope, _logger);
+
+            if (!hasExplicitRoleOrPerm && !hasUnmetPolicyRoleReq)
+            {
+                // Policy-only endpoint without a positively unmet RolesAuthorizationRequirement:
+                // defer to the Runtime Role Matrix sibling-outlier oracle instead of blindly emitting Critical
+                // (a custom policy such as RequireNonDemoUser or SectionAccess may legitimately allow this persona).
+                return 1;
+            }
+
             if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
             {
                 string reason = verdict.Accepted2xx
@@ -6393,6 +6522,7 @@ public sealed partial class StatefulCrudAttackRunner
                     IsRuntimeFinding = true
                 };
                 findings.Add(msec102Finding);
+                runState.EmittedMsec102Endpoints.Add(endpoint.EndpointId);
                 if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
                 {
                     runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
@@ -19212,6 +19342,16 @@ public sealed partial class StatefulCrudAttackRunner
             new(StringComparer.OrdinalIgnoreCase);
 
         public List<DeferredSideEffectOnlyFinding> SideEffectOnlyFindings { get; } = [];
+
+        public HashSet<string> AnonymousAccepted2xxEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> EmittedMsec102Endpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> RoleMatrixProbedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<(string EndpointId, SecurityPersonaKind Persona), CachedRoleMatrixCell> CachedRoleMatrixCells { get; } = [];
+
+        public bool? IntraTenantNonOwnerSharesCredentialWithInsufficientRole { get; set; }
     }
 
     private sealed record DeferredSideEffectOnlyFinding(

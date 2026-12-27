@@ -109,23 +109,21 @@ public sealed class HoldoutPrecisionClass2Msec101Tests
                 || f.EndpointId.Contains("/custom-healthz", StringComparison.OrdinalIgnoreCase)
                 || f.EndpointId.Contains("{*path:nonfile}", StringComparison.OrdinalIgnoreCase)));
 
-        // 2. Unrecognized custom public route GET /cms/public-feed (accepts Anonymous 200 AND bad tokens 200):
-        // ExpiredToken, TamperedAlgorithm, and RevokedToken MUST NOT emit MSEC101 Critical, and MUST record
-        // NotEvaluated with Reason = PublicEndpointAcceptsAnonymous.
+        // 2. Unrecognized custom route GET /cms/public-feed with NO authentication requirement
+        // (HasAuthorize=False, no FallbackPolicy, accepts Anonymous 200):
+        // MUST emit ZERO MSEC101 findings (for Anonymous AND all token-lifecycle personas), and record
+        // NotEvaluated with Reason = NoAuthenticationRequirement.
         result.Findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC101
-            && f.EndpointId == "GET /cms/public-feed"
-            && (f.Message.Contains("ExpiredToken", StringComparison.Ordinal)
-                || f.Message.Contains("TamperedAlgorithm", StringComparison.Ordinal)
-                || f.Message.Contains("RevokedToken", StringComparison.Ordinal)));
+            && f.EndpointId == "GET /cms/public-feed");
 
         result.OracleVerifications.Should().NotBeNull();
         result.OracleVerifications!.Should().Contain(v =>
             v.RuleId == MSecurityRuleIds.MSEC101
             && v.EndpointId == "GET /cms/public-feed"
-            && v.Persona == nameof(SecurityPersonaDescriptor.ExpiredToken)
+            && v.Persona == nameof(SecurityPersonaDescriptor.Anonymous)
             && v.Outcome == "NotEvaluated"
-            && v.Reason == "PublicEndpointAcceptsAnonymous");
+            && v.Reason == "NoAuthenticationRequirement");
 
         // 3. Protected [Authorize] endpoint where Anonymous gets 401 and ExpiredToken gets 200 (ValidateLifetime=false):
         // MUST STILL emit MSEC101 Critical for ExpiredToken (zero false negatives on real broken auth!).
