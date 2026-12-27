@@ -183,7 +183,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         bsPoison.Details.Should().Contain("WriteTables=[");
         bsPoison.Details.Should().Contain("bus_infra.Published");
         bsPoison.Details.Should().Contain("InfraBusWritesOnly=True");
-        bsPoison.Details.Should().Contain("PassiveReason=NotInModel");
+        bsPoison.Details.Should().Contain("PassiveReason=PerMessagePipelineWrite");
 
         SecurityAsyncPhaseOutcome validPhase = phases.Should().ContainSingle(p => p.Phase == "ValidEvent").Subject;
         validPhase.SqlWrites.Should().BeGreaterThan(0);
@@ -193,7 +193,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         validPhase.Details.Should().Contain("WorkItems");
         validPhase.Details.Should().Contain("BusinessWriteTables=[WorkItems]");
         validPhase.Details.Should().Contain("InfraWriteTables=[bus_infra.Published]");
-        validPhase.Details.Should().Contain("PassiveReason=NotInModel");
+        validPhase.Details.Should().Contain("PassiveReason=PerMessagePipelineWrite");
     }
 
     // =========================================================================

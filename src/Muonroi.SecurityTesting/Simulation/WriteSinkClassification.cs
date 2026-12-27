@@ -32,7 +32,14 @@ public enum WriteSinkPassiveReason
     /// at least 3 distinct endpoints in this run, with at least one request refused before the handler
     /// (HTTP 401, 403, routing/auth 404, or gRPC Unauthenticated/PermissionDenied).
     /// </summary>
-    PerRequestPipelineWrite = 4
+    PerRequestPipelineWrite = 4,
+
+    /// <summary>
+    /// Pure <c>INSERT</c> whose statement shape (same normalized table and canonical column set) was emitted on
+    /// deliveries of at least 3 different event types handled by the consumer host, or on every write-executing
+    /// delivery of the consumer probe (including non-valid/poison/cross-tenant deliveries).
+    /// </summary>
+    PerMessagePipelineWrite = 5
 }
 
 /// <summary>
@@ -71,7 +78,8 @@ internal static class WriteSinkClassifier
         Func<string, bool>? isPerRequestPipelineWrite,
         IEnumerable<string>? additionalPassiveWriteTablePatterns,
         IEnumerable<string>? substantiveWriteTableNames,
-        bool evaluateWriteOnlySink = true)
+        bool evaluateWriteOnlySink = true,
+        Func<string, bool>? isPerMessagePipelineWrite = null)
     {
         if (string.IsNullOrWhiteSpace(rawTableName))
         {
@@ -107,6 +115,17 @@ internal static class WriteSinkClassifier
             && isPerRequestPipelineWrite(shapeKey))
         {
             return WriteSinkPassiveReason.PerRequestPipelineWrite;
+        }
+
+        // Per-message pipeline write (analogous rule for event consumers, zero table-name lists):
+        // same pure-INSERT statement shape emitted across >= 3 different event types on the host,
+        // or on every write-executing delivery of the consumer probe (including non-valid/poison deliveries).
+        // Evaluated before the DbContext model check so Tier-3/unbootstrapped model hosts still classify accurately.
+        if (isPerMessagePipelineWrite is not null
+            && TryExtractInsertStatementShape(statementSql, rawTableName, out string msgShapeKey)
+            && isPerMessagePipelineWrite(msgShapeKey))
+        {
+            return WriteSinkPassiveReason.PerMessagePipelineWrite;
         }
 
         // Corrected Rule 2: Write-only sink (NotInModel or isolated model entity not read back by the probing caller).
@@ -309,12 +328,70 @@ internal sealed class WriteSinkRunTracker
             DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
     }
 
+    private sealed class MessagePipelineInsertShapeTracker
+    {
+        public readonly ConcurrentDictionary<string, byte> DistinctEventTypes = new(StringComparer.OrdinalIgnoreCase);
+        public readonly ConcurrentDictionary<string, byte> DistinctDuplicateEventTypes = new(StringComparer.OrdinalIgnoreCase);
+        private int _observedOnNonValidOrPoisonDeliveryFlag;
+
+        public void MarkNonValidOrPoisonDelivery() => Interlocked.Exchange(ref _observedOnNonValidOrPoisonDeliveryFlag, 1);
+
+        public bool ObservedOnNonValidOrPoisonDelivery => Volatile.Read(ref _observedOnNonValidOrPoisonDeliveryFlag) != 0;
+    }
+
+    private sealed class ConsumerProbeDeliveryTracker
+    {
+        private readonly object _gate = new();
+        private int _deliveriesWithSqlWrites;
+        private readonly Dictionary<string, int> _shapeDeliveryCounts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _shapesSeenOnNonValidDelivery = new(StringComparer.OrdinalIgnoreCase);
+
+        public void RecordDelivery(
+            HashSet<string> pureInsertShapesInDelivery,
+            bool hasAnySqlWrite,
+            bool isNonValidOrPoisonDelivery)
+        {
+            if (!hasAnySqlWrite && pureInsertShapesInDelivery.Count == 0)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                _deliveriesWithSqlWrites++;
+                foreach (string shape in pureInsertShapesInDelivery)
+                {
+                    _shapeDeliveryCounts[shape] = _shapeDeliveryCounts.TryGetValue(shape, out int count) ? count + 1 : 1;
+                    if (isNonValidOrPoisonDelivery)
+                    {
+                        _shapesSeenOnNonValidDelivery.Add(shape);
+                    }
+                }
+            }
+        }
+
+        public bool IsWrittenOnEveryDeliveryOfProbe(string shapeKey)
+        {
+            lock (_gate)
+            {
+                return _deliveriesWithSqlWrites >= 3
+                    && _shapeDeliveryCounts.TryGetValue(shapeKey, out int count)
+                    && count == _deliveriesWithSqlWrites
+                    && _shapesSeenOnNonValidDelivery.Contains(shapeKey);
+            }
+        }
+    }
+
     private readonly SecurityEntityOwnershipResolver? _resolver;
     private readonly MuonroiSecurityTestOptions? _options;
     private readonly bool _evaluateWriteOnlySink;
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _observedSelectTablesByCaller =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineInsertShapes =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, MessagePipelineInsertShapeTracker> _messagePipelineInsertShapes =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConsumerProbeDeliveryTracker> _consumerProbeDeliveries =
         new(StringComparer.OrdinalIgnoreCase);
 
     public WriteSinkRunTracker(
@@ -436,6 +513,108 @@ internal sealed class WriteSinkRunTracker
         && _pipelineInsertShapes.TryGetValue(shapeKey, out PipelineInsertShapeTracker? tracker)
         && tracker.IsPerRequestPipelineWrite;
 
+    public void RecordConsumerDelivery(
+        string callerKey,
+        string eventTypeKey,
+        bool succeeded,
+        bool refusedBeforeHandler,
+        bool isNonValidOrPoisonDelivery,
+        bool isDuplicateDelivery,
+        IReadOnlyList<ObservedSqlCommand> commands)
+    {
+        _ = RecordCommandsAndObserve(
+            endpointKey: callerKey,
+            callerKey: callerKey,
+            succeeded: succeeded,
+            refusedBeforeHandler: refusedBeforeHandler,
+            commands: commands);
+
+        if (commands.Count == 0)
+        {
+            return;
+        }
+
+        bool hasAnySqlWrite = false;
+        HashSet<string> pureInsertShapes = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ObservedSqlCommand cmd in commands)
+        {
+            if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
+            {
+                hasAnySqlWrite = true;
+            }
+
+            if (!string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                || WriteSinkClassifier.IsExistingRowUpsertSql(cmd.CommandText))
+            {
+                continue;
+            }
+
+            if (WriteSinkClassifier.TryExtractInsertStatementShape(cmd.CommandText, cmd.TableName, out string shapeKey))
+            {
+                pureInsertShapes.Add(shapeKey);
+            }
+        }
+
+        if (!hasAnySqlWrite && pureInsertShapes.Count == 0)
+        {
+            return;
+        }
+
+        ConsumerProbeDeliveryTracker probeTracker = _consumerProbeDeliveries.GetOrAdd(
+            callerKey,
+            static _ => new ConsumerProbeDeliveryTracker());
+        probeTracker.RecordDelivery(pureInsertShapes, hasAnySqlWrite, isNonValidOrPoisonDelivery);
+
+        foreach (string shapeKey in pureInsertShapes)
+        {
+            MessagePipelineInsertShapeTracker hostTracker = _messagePipelineInsertShapes.GetOrAdd(
+                shapeKey,
+                static _ => new MessagePipelineInsertShapeTracker());
+            if (!string.IsNullOrWhiteSpace(eventTypeKey))
+            {
+                hostTracker.DistinctEventTypes.TryAdd(eventTypeKey.Trim(), 0);
+                if (isDuplicateDelivery)
+                {
+                    hostTracker.DistinctDuplicateEventTypes.TryAdd(eventTypeKey.Trim(), 0);
+                }
+            }
+
+            if (isNonValidOrPoisonDelivery)
+            {
+                hostTracker.MarkNonValidOrPoisonDelivery();
+            }
+        }
+    }
+
+    public bool IsPerMessagePipelineWrite(string callerKey, string shapeKey)
+    {
+        if (string.IsNullOrWhiteSpace(shapeKey))
+        {
+            return false;
+        }
+
+        // Clause 1: same pure-INSERT statement shape appears across >= 3 distinct event types handled by the host
+        // (and either appeared on a non-valid/poison/cross-tenant delivery OR on duplicate redelivery across >= 3 event types).
+        if (_messagePipelineInsertShapes.TryGetValue(shapeKey, out MessagePipelineInsertShapeTracker? hostTracker)
+            && hostTracker.DistinctEventTypes.Count >= 3
+            && (hostTracker.ObservedOnNonValidOrPoisonDelivery
+                || hostTracker.DistinctDuplicateEventTypes.Count >= 3))
+        {
+            return true;
+        }
+
+        // Clause 2: same pure-INSERT statement shape appears on every write-executing delivery of this consumer probe
+        // (>= 3 deliveries including at least one non-valid/poison/cross-tenant delivery).
+        if (!string.IsNullOrWhiteSpace(callerKey)
+            && _consumerProbeDeliveries.TryGetValue(callerKey, out ConsumerProbeDeliveryTracker? probeTracker)
+            && probeTracker.IsWrittenOnEveryDeliveryOfProbe(shapeKey))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     public WriteSinkPassiveReason ClassifyWrite(string callerKey, ObservedSqlCommand command) =>
         WriteSinkClassifier.ClassifyWriteOperationAsPassive(
             operation: command.Operation,
@@ -446,7 +625,8 @@ internal sealed class WriteSinkRunTracker
             isPerRequestPipelineWrite: IsPerRequestPipelineWrite,
             additionalPassiveWriteTablePatterns: _options?.AdditionalPassiveWriteTablePatterns,
             substantiveWriteTableNames: _options?.SubstantiveWriteTableNames,
-            evaluateWriteOnlySink: _evaluateWriteOnlySink);
+            evaluateWriteOnlySink: _evaluateWriteOnlySink,
+            isPerMessagePipelineWrite: shapeKey => IsPerMessagePipelineWrite(callerKey, shapeKey));
 
     /// <summary>
     /// Checks only user-configured <c>AdditionalPassiveWriteTablePatterns</c> (with <c>SubstantiveWriteTableNames</c>
