@@ -1080,7 +1080,9 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                                         Reason: "CallerOwnDataReadOnly",
                                         Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}{rolePersonaTag}"));
                             }
-                            else if (IsPlainScalarBoolOrStringJson(outcome.ResponseBody, _logger))
+                            else if (IsPlainScalarBoolOrStringJson(outcome.ResponseBody, _logger)
+                                && !(IsPlainScalarBoolJson(outcome.ResponseBody)
+                                    && DoesReadSqlQueryUnfilteredProtectedDomainTable(outcome.ObservedStatements, ownershipResolver, outcome.CallerTokens)))
                             {
                                 RecordOracleVerification(
                                     context,

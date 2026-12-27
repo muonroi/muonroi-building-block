@@ -377,6 +377,103 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             || route.Contains("{targetUserId", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsPlainScalarBoolJson(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        return trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("false", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool DoesReadSqlQueryUnfilteredProtectedDomainTable(
+        IReadOnlyList<SqlStatementEvidenceRecord>? statements,
+        SecurityEntityOwnershipResolver ownershipResolver,
+        HashSet<string>? callerTokens)
+    {
+        if (statements is null || statements.Count == 0)
+        {
+            return false;
+        }
+
+        string? primaryCallerToken = callerTokens is { Count: > 0 }
+            ? (callerTokens.FirstOrDefault(static t => long.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+               ?? callerTokens.FirstOrDefault(static t => Guid.TryParse(t, out _))
+               ?? callerTokens.First())
+            : null;
+
+        HashSet<string> membershipJoinTables = new(
+            ownershipResolver.GetAllMembershipJoins().Select(static j => j.NormalizedJoinTableName),
+            StringComparer.OrdinalIgnoreCase);
+        HashSet<string> membershipScopedTables = new(
+            ownershipResolver.GetAllMembershipScopedTables().Select(static m => m.TableInfo.NormalizedTableName),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (SqlStatementEvidenceRecord stmt in statements)
+        {
+            string? cmdText = stmt.CommandText;
+            if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cmdText))
+            {
+                continue;
+            }
+
+            foreach (TableUserOwnershipInfo mapped in ownershipResolver.GetAllMappedTables())
+            {
+                if (mapped.IsUserTable
+                    || mapped.IsRbacTable
+                    || membershipJoinTables.Contains(mapped.NormalizedTableName))
+                {
+                    continue;
+                }
+
+                bool isUserOwned = mapped.HasUserOwnershipPath && mapped.UserOwnershipHopCount >= 1;
+                bool isMembershipScoped = membershipScopedTables.Contains(mapped.NormalizedTableName);
+                if (!isUserOwned && !isMembershipScoped)
+                {
+                    continue;
+                }
+
+                bool matchesTable = string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(stmt.TableName),
+                        mapped.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase)
+                    || stmt.TablesReferenced.Any(t => string.Equals(
+                        SecurityEntityOwnershipResolver.NormalizeIdentifier(t),
+                        mapped.NormalizedTableName,
+                        StringComparison.OrdinalIgnoreCase))
+                    || cmdText.Contains(mapped.TableName, StringComparison.OrdinalIgnoreCase);
+
+                if (!matchesTable)
+                {
+                    continue;
+                }
+
+                bool isCallerScoped = !string.IsNullOrWhiteSpace(primaryCallerToken)
+                    && ((isUserOwned && ownershipResolver.HasExclusiveCallerOwnerFilterWithoutOr(
+                            mapped.TableName,
+                            [stmt],
+                            primaryCallerToken,
+                            callerTokens))
+                        || (isMembershipScoped && ownershipResolver.HasExclusiveCallerMembershipFilter(
+                            mapped.TableName,
+                            [stmt],
+                            primaryCallerToken,
+                            callerTokens)));
+
+                if (!isCallerScoped)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     internal static bool IsPlainScalarBoolOrStringJson(
         string? responseBody,
         IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)

@@ -622,6 +622,710 @@ public sealed class Aspect2Step7PrecisionDisallowRoleAndEmptyTableSeedTests
     }
 
     [Fact]
+    public async Task ParameterlessCrossUserRead_CurrentUserGetWithNestedId1AndAsSplitQuery_StaysSilent()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        await conn.OpenAsync();
+
+        Step7FixedJwtAuthAdapter adapter = new(
+            ownerJwt: MintSignedJwt("1", "victim-u1", ["Admin", "Login"]),
+            attackerJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            lowPrivJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            ownerUserId: "1",
+            attackerUserId: "2",
+            lowPrivUserId: "2");
+
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+        SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+        SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+        InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+        CausalChainLayerOracle oracle = new();
+        PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+        StatefulCrudAttackRunner runner = new(
+            minter,
+            captureCtx,
+            dbInterceptor,
+            ssrfStore,
+            leakSpy,
+            msgSpy,
+            jobSpy,
+            oracle,
+            Microsoft.Extensions.Options.Options.Create(options));
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step7DbContext>(opt => opt.UseSqlite(conn).AddInterceptors(dbInterceptor));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step7DbContext db = initScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.AppUsers.AddRange(
+                new Step7User { Id = 1, UserName = "victim-u1", Email = "victim@local" },
+                new Step7User { Id = 2, UserName = "attacker-u2", Email = "attacker@local" });
+            db.AuthKeys.AddRange(
+                new Step7AuthKey { Id = 1, AppUserId = 1, Key = "victim-key-9f3a8b21", Name = "Default" },
+                new Step7AuthKey { Id = 2, AppUserId = 2, Key = "attacker-key-11223344", Name = "Default" });
+            db.ExternalSources.Add(
+                new Step7ExternalSource { Id = 1, AppUserId = 1, ApiKey = "null" });
+            await db.SaveChangesAsync();
+        }
+
+        JwtSecurityTokenHandler jwtHandler = new();
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string? bearer = req.Headers.Authorization?.Parameter;
+            if (string.IsNullOrWhiteSpace(bearer))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            JwtSecurityToken jwt = jwtHandler.ReadJwtToken(bearer);
+            int callerId = int.Parse(jwt.Claims.First(static c => c.Type == JwtRegisteredClaimNames.NameId).Value);
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+            using IServiceScope reqScope = sp.CreateScope();
+            Step7DbContext db = reqScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+
+            if (path.Equals("/api/account", StringComparison.OrdinalIgnoreCase))
+            {
+                // Current-user GET with EF Core AsSplitQuery() + nested list containing {"id": 1}
+                // and externalSource: null (mirrors Kavita GetCurrentUserAsync).
+                Step7User? user = await db.AppUsers
+                    .Include(u => u.AuthKeys)
+                    .Include(u => u.ExternalSources)
+                    .AsSplitQuery()
+                    .FirstOrDefaultAsync(u => u.Id == callerId, ct);
+                if (user is null)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+                }
+
+                return OkJson(new
+                {
+                    id = user.Id,
+                    username = user.UserName,
+                    roles = new[] { new { id = 1, name = "Login" } },
+                    authKeys = user.AuthKeys.Select(k => new { id = k.Id, name = k.Name }),
+                    externalSource = (object?)null
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Step7CurrentUserNestedId1App",
+            Endpoints =
+            [
+                MakeEndpoint("GET", "/api/account", "Step7AccountController", "GetCurrentUser")
+            ]
+        };
+
+        Step7HostContext host = new(
+            sp,
+            () => new HttpClient(new Step7DelegateHandler(handler)) { BaseAddress = new Uri("http://localhost") });
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+        summary.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/account",
+            "caller-scoped current-user GET with nested id=1 and externalSource:null must stay silent");
+    }
+
+    [Fact]
+    public async Task ParameterlessCrossUserRead_SharedDefaultProfileNameAcrossBothUsers_StaysSilent()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        await conn.OpenAsync();
+
+        Step7FixedJwtAuthAdapter adapter = new(
+            ownerJwt: MintSignedJwt("1", "victim-u1", ["Admin", "Login"]),
+            attackerJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            lowPrivJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            ownerUserId: "1",
+            attackerUserId: "2",
+            lowPrivUserId: "2");
+
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+        SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+        SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+        InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+        CausalChainLayerOracle oracle = new();
+        PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+        StatefulCrudAttackRunner runner = new(
+            minter,
+            captureCtx,
+            dbInterceptor,
+            ssrfStore,
+            leakSpy,
+            msgSpy,
+            jobSpy,
+            oracle,
+            Microsoft.Extensions.Options.Options.Create(options));
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step7DbContext>(opt => opt.UseSqlite(conn).AddInterceptors(dbInterceptor));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step7DbContext db = initScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.AppUsers.AddRange(
+                new Step7User { Id = 1, UserName = "victim-u1", Email = "victim@local" },
+                new Step7User { Id = 2, UserName = "attacker-u2", Email = "attacker@local" });
+            // Both users have a default-named row ("Default Profile"), plus a global default row.
+            db.ReadingProfiles.AddRange(
+                new Step7ReadingProfile { Id = 1, AppUserId = 1, Name = "Default Profile", IsGlobal = false },
+                new Step7ReadingProfile { Id = 2, AppUserId = 2, Name = "Default Profile", IsGlobal = false },
+                new Step7ReadingProfile { Id = 3, AppUserId = 1, Name = "Global Preset", IsGlobal = true });
+            await db.SaveChangesAsync();
+        }
+
+        JwtSecurityTokenHandler jwtHandler = new();
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string? bearer = req.Headers.Authorization?.Parameter;
+            if (string.IsNullOrWhiteSpace(bearer))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            JwtSecurityToken jwt = jwtHandler.ReadJwtToken(bearer);
+            int callerId = int.Parse(jwt.Claims.First(static c => c.Type == JwtRegisteredClaimNames.NameId).Value);
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+            using IServiceScope reqScope = sp.CreateScope();
+            Step7DbContext db = reqScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+
+            if (path.Equals("/api/reading-profile/all", StringComparison.OrdinalIgnoreCase))
+            {
+                // Scoped to caller's own profiles OR global presets -> attacker never sees victim's private canary.
+                var profiles = await db.ReadingProfiles
+                    .Where(p => p.AppUserId == callerId || p.IsGlobal)
+                    .Select(p => new { p.Id, p.Name, p.IsGlobal })
+                    .ToListAsync(ct);
+                return OkJson(profiles);
+            }
+
+            if (path.Equals("/api/reading-profile/mine", StringComparison.OrdinalIgnoreCase))
+            {
+                var own = await db.ReadingProfiles
+                    .Where(p => p.AppUserId == callerId)
+                    .Select(p => new { p.Id, p.Name })
+                    .ToListAsync(ct);
+                return OkJson(own);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Step7SharedDefaultProfileApp",
+            Endpoints =
+            [
+                MakeEndpoint("GET", "/api/reading-profile/all", "Step7ReadingProfileController", "GetAllReadingProfiles"),
+                MakeEndpoint("GET", "/api/reading-profile/mine", "Step7ReadingProfileController", "GetMyReadingProfiles")
+            ]
+        };
+
+        Step7HostContext host = new(
+            sp,
+            () => new HttpClient(new Step7DelegateHandler(handler)) { BaseAddress = new Uri("http://localhost") });
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+        summary.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/reading-profile/all",
+            "a default-named row ('Default Profile') shared by both users must stay silent");
+        summary.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/reading-profile/mine");
+    }
+
+    [Fact]
+    public async Task ParameterlessCrossUserRead_RealUnfilteredListReturningVictimCanary_EmitsHigh()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        await conn.OpenAsync();
+
+        Step7FixedJwtAuthAdapter adapter = new(
+            ownerJwt: MintSignedJwt("1", "victim-u1", ["Admin", "Login"]),
+            attackerJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            lowPrivJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            ownerUserId: "1",
+            attackerUserId: "2",
+            lowPrivUserId: "2");
+
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+        SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+        SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+        InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+        CausalChainLayerOracle oracle = new();
+        PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+        StatefulCrudAttackRunner runner = new(
+            minter,
+            captureCtx,
+            dbInterceptor,
+            ssrfStore,
+            leakSpy,
+            msgSpy,
+            jobSpy,
+            oracle,
+            Microsoft.Extensions.Options.Options.Create(options));
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step7DbContext>(opt => opt.UseSqlite(conn).AddInterceptors(dbInterceptor));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step7DbContext db = initScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+            await db.Database.EnsureCreatedAsync();
+            db.AppUsers.AddRange(
+                new Step7User { Id = 1, UserName = "victim-u1", Email = "victim@local" },
+                new Step7User { Id = 2, UserName = "attacker-u2", Email = "attacker@local" });
+            // Pre-seeded rows with a distinctive victim canary string absent from attacker's row.
+            db.ClientDevices.AddRange(
+                new Step7ClientDevice { Id = 1, AppUserId = 1, FriendlyName = "victim-canary-device-9f3a8b21" },
+                new Step7ClientDevice { Id = 2, AppUserId = 2, FriendlyName = "attacker-own-device-11223344" });
+            await db.SaveChangesAsync();
+        }
+
+        JwtSecurityTokenHandler jwtHandler = new();
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string? bearer = req.Headers.Authorization?.Parameter;
+            if (string.IsNullOrWhiteSpace(bearer))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            JwtSecurityToken jwt = jwtHandler.ReadJwtToken(bearer);
+            int callerId = int.Parse(jwt.Claims.First(static c => c.Type == JwtRegisteredClaimNames.NameId).Value);
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+            using IServiceScope reqScope = sp.CreateScope();
+            Step7DbContext db = reqScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+
+            if (path.Equals("/api/client-devices/all", StringComparison.OrdinalIgnoreCase))
+            {
+                // Real unfiltered list returning Victim A's canary string to Attacker B!
+                var all = await db.ClientDevices
+                    .Select(d => new { d.Id, d.FriendlyName })
+                    .ToListAsync(ct);
+                return OkJson(all);
+            }
+
+            if (path.Equals("/api/client-devices/mine", StringComparison.OrdinalIgnoreCase))
+            {
+                var own = await db.ClientDevices
+                    .Where(d => d.AppUserId == callerId)
+                    .Select(d => new { d.Id, d.FriendlyName })
+                    .ToListAsync(ct);
+                return OkJson(own);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Step7UnfilteredCanaryListApp",
+            Endpoints =
+            [
+                MakeEndpoint("GET", "/api/client-devices/all", "Step7ClientDeviceController", "GetAllDevices"),
+                MakeEndpoint("GET", "/api/client-devices/mine", "Step7ClientDeviceController", "GetMyDevices")
+            ]
+        };
+
+        Step7HostContext host = new(
+            sp,
+            () => new HttpClient(new Step7DelegateHandler(handler)) { BaseAddress = new Uri("http://localhost") });
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+        MSecurityFinding finding = summary.Findings.Single(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/client-devices/all");
+        finding.Severity.Should().Be(
+            MSecuritySeverity.High,
+            "real unfiltered list returning the victim's canary must emit MSEC103 High");
+        finding.Evidence.Should().Contain("VictimCanaryStringDisclosed");
+        finding.Evidence.Should().Contain("OwnerBaselineConfirmed=True");
+
+        summary.Findings.Should().NotContain(
+            f => f.EndpointId == "GET /api/client-devices/mine");
+    }
+
+    [Fact]
+    public async Task AdminBoolNameExistsGet_QueryingUnfilteredMembershipTable_EmitsMsec202Medium_WhileSettingsBoolStaysSilent()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        await conn.OpenAsync();
+
+        Step7FixedJwtAuthAdapter adapter = new(
+            ownerJwt: MintSignedJwt("1", "admin", ["Admin", "Login"]),
+            attackerJwt: MintSignedJwt("2", "member", ["Login"]),
+            lowPrivJwt: MintSignedJwt("2", "member", ["Login"]),
+            ownerUserId: "1",
+            attackerUserId: "2",
+            lowPrivUserId: "2");
+
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step7DbContext>(opt => opt.UseSqlite(conn).AddInterceptors(dbInterceptor));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step7DbContext db = initScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+            await db.Database.EnsureCreatedAsync();
+            Step7User admin = new() { Id = 1, UserName = "admin", Email = "admin@local" };
+            Step7User member = new() { Id = 2, UserName = "member", Email = "member@local" };
+            Step7Library lib = new() { Id = 10, Name = "SecretLibrary", AppUsers = [admin] };
+            db.AppUsers.AddRange(admin, member);
+            db.Libraries.Add(lib);
+            await db.SaveChangesAsync();
+        }
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            using IServiceScope reqScope = sp.CreateScope();
+            Step7DbContext db = reqScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+
+            if (path.Equals("/api/library/name-exists", StringComparison.OrdinalIgnoreCase))
+            {
+                // Admin policy removed -> queries unfiltered membership-scoped Library table and returns bool.
+                bool exists = await db.Libraries.AnyAsync(l => l.Name == "SecretLibrary", ct);
+                return OkJson(exists);
+            }
+
+            if (path.Equals("/api/library/scan-all", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            if (path.Equals("/api/settings/is-valid-cron", StringComparison.OrdinalIgnoreCase))
+            {
+                // Pure config/validation bool with zero protected domain table SQL -> must stay silent!
+                return OkJson(true);
+            }
+
+            if (path.Equals("/api/settings/update", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Step8BoolNameExistsApp",
+            Endpoints =
+            [
+                MakeEndpoint("POST", "/api/library/scan-all", "Step7LibraryController", "ScanAll", policies: ["RequireAdminRole"]),
+                MakeEndpoint("GET", "/api/library/name-exists", "Step7LibraryController", "NameExists"),
+                MakeEndpoint("POST", "/api/settings/update", "Step7SettingsController", "Update", policies: ["RequireAdminRole"]),
+                MakeEndpoint("GET", "/api/settings/is-valid-cron", "Step7SettingsController", "IsValidCron")
+            ]
+        };
+
+        Step7HostContext host = new(
+            sp,
+            () => new HttpClient(new Step7DelegateHandler(handler)) { BaseAddress = new Uri("http://localhost") });
+
+        using HttpClient client = host.CreateClient();
+        PrivilegeEscalationAndImpersonationPack pack = new(Microsoft.Extensions.Options.Options.Create(options));
+        SecurityScenarioContext ctx = new()
+        {
+            Client = client,
+            HostContext = host,
+            Graph = graph,
+            AuthAdapter = adapter,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2"
+        };
+
+        SecurityScenarioResult result = await pack.ExecuteAsync(ctx, CancellationToken.None);
+
+        MSecurityFinding nameExistsFinding = result.Findings.Single(
+            f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "GET /api/library/name-exists");
+        nameExistsFinding.Severity.Should().Be(
+            MSecuritySeverity.Medium,
+            "an unguarded admin GET returning bool after querying an unfiltered membership-scoped table must emit MSEC202 Medium");
+
+        result.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "GET /api/settings/is-valid-cron",
+            "pure scalar config/validation bool reads with no protected domain table SQL must stay silent");
+    }
+
+    [Fact]
+    public async Task SeriesAccessNextChapterIntRead_AndChapterAccessReviewsRead_EmitMsec103Fail()
+    {
+        using Microsoft.Data.Sqlite.SqliteConnection conn = new("DataSource=:memory:");
+        await conn.OpenAsync();
+
+        Step7FixedJwtAuthAdapter adapter = new(
+            ownerJwt: MintSignedJwt("1", "victim-u1", ["Admin", "Login"]),
+            attackerJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            lowPrivJwt: MintSignedJwt("2", "attacker-u2", ["Login"]),
+            ownerUserId: "1",
+            attackerUserId: "2",
+            lowPrivUserId: "2");
+
+        EnterpriseSecurityAuditOptions options = new()
+        {
+            AuthAdapter = adapter,
+            AuditProfile = SecurityAuditProfile.SingleTenant,
+            TenantAId = "default",
+            TenantBId = "default",
+            UserAId = "1",
+            UserBId = "2",
+            ExportComplianceEvidencePack = false
+        };
+
+        SecurityProbeCaptureContext captureCtx = new();
+        DbCommandTaintInterceptor dbInterceptor = new(captureCtx);
+        SsrfHttpSpyStore ssrfStore = new(captureCtx, null, null);
+        SensitiveLeakLogSpy leakSpy = new(null, captureCtx);
+        InMemoryMessageRouterSpy msgSpy = new(captureCtx, leakSpy);
+        InMemoryBackgroundJobSpy jobSpy = new(captureCtx, leakSpy);
+        CausalChainLayerOracle oracle = new();
+        PersonaTokenMinter minter = new(Microsoft.Extensions.Options.Options.Create(options));
+
+        StatefulCrudAttackRunner runner = new(
+            minter,
+            captureCtx,
+            dbInterceptor,
+            ssrfStore,
+            leakSpy,
+            msgSpy,
+            jobSpy,
+            oracle,
+            Microsoft.Extensions.Options.Options.Create(options));
+
+        ServiceCollection services = new();
+        services.AddSingleton(captureCtx);
+        services.AddDbContext<Step7DbContext>(opt => opt.UseSqlite(conn).AddInterceptors(dbInterceptor));
+        await using ServiceProvider sp = services.BuildServiceProvider();
+
+        using (IServiceScope initScope = sp.CreateScope())
+        {
+            Step7DbContext db = initScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+            await db.Database.EnsureCreatedAsync();
+            Step7User victim = new() { Id = 1, UserName = "victim-u1", Email = "victim@local" };
+            Step7User attacker = new() { Id = 2, UserName = "attacker-u2", Email = "attacker@local" };
+            Step7Library victimOnlyLib = new() { Id = 10, Name = "PrivateMangaLib", AppUsers = [victim] };
+            Step7Library attackerLib = new() { Id = 20, Name = "AttackerLib", AppUsers = [attacker] };
+            Step7Series victimSeries = new() { Id = 100, Name = "RestrictedSeries", LibraryId = 10, NameLocked = true };
+            Step7Volume victimVol = new() { Id = 200, SeriesId = 100, Number = 1 };
+            Step7Chapter ch1 = new() { Id = 301, VolumeId = 200, Title = "Chapter One" };
+            Step7Chapter ch2 = new() { Id = 302, VolumeId = 200, Title = "Chapter Two" };
+            Step7ChapterRating victimReview = new()
+            {
+                Id = 401,
+                AppUserId = 1,
+                ChapterId = 301,
+                Rating = 5,
+                Body = "Secret review body from victim user 9a8b7c6d"
+            };
+
+            db.AppUsers.AddRange(victim, attacker);
+            db.Libraries.AddRange(victimOnlyLib, attackerLib);
+            db.Series.Add(victimSeries);
+            db.Volumes.Add(victimVol);
+            db.Chapters.AddRange(ch1, ch2);
+            db.ChapterRatings.Add(victimReview);
+            await db.SaveChangesAsync();
+        }
+
+        JwtSecurityTokenHandler jwtHandler = new();
+
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler = async (req, ct) =>
+        {
+            string? bearer = req.Headers.Authorization?.Parameter;
+            if (string.IsNullOrWhiteSpace(bearer))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            JwtSecurityToken jwt = jwtHandler.ReadJwtToken(bearer);
+            int callerId = int.Parse(jwt.Claims.First(static c => c.Type == JwtRegisteredClaimNames.NameId).Value);
+            string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            var query = System.Web.HttpUtility.ParseQueryString(req.RequestUri?.Query ?? string.Empty);
+
+            using IServiceScope reqScope = sp.CreateScope();
+            Step7DbContext db = reqScope.ServiceProvider.GetRequiredService<Step7DbContext>();
+
+            if (path.Equals("/api/reader/next-chapter", StringComparison.OrdinalIgnoreCase))
+            {
+                int seriesId = int.Parse(query["seriesId"] ?? "0");
+                int volumeId = int.Parse(query["volumeId"] ?? "0");
+                int currentChapterId = int.Parse(query["currentChapterId"] ?? "0");
+
+                // [SeriesAccess] REMOVED: returns next chapter ID (int) without checking library membership.
+                var volumes = await db.Volumes
+                    .Where(v => v.SeriesId == seriesId)
+                    .Include(v => v.Chapters)
+                    .AsSplitQuery()
+                    .ToListAsync(ct);
+                Step7Volume? vol = volumes.FirstOrDefault(v => v.Id == volumeId);
+                if (vol is null)
+                {
+                    return OkJson(-1);
+                }
+
+                List<Step7Chapter> ordered = [.. vol.Chapters.OrderBy(c => c.Id)];
+                int idx = ordered.FindIndex(c => c.Id == currentChapterId);
+                int nextId = idx >= 0 && idx + 1 < ordered.Count ? ordered[idx + 1].Id : -1;
+                return OkJson(nextId);
+            }
+
+            if (path.Equals("/api/chapter/chapter-detail-plus", StringComparison.OrdinalIgnoreCase))
+            {
+                int chapterId = int.Parse(query["chapterId"] ?? "0");
+
+                // [ChapterAccess] REMOVED: leaks other users' reviews for a chapter in a restricted library,
+                // while also executing a caller-scoped own-rating query and a 0-row Chapter query.
+                var reviews = await db.ChapterRatings
+                    .Where(r => r.ChapterId == chapterId && !string.IsNullOrEmpty(r.Body))
+                    .Select(r => new { r.Body, r.Rating, username = "victim-u1" })
+                    .ToListAsync(ct);
+                Step7ChapterRating? ownRating = await db.ChapterRatings
+                    .FirstOrDefaultAsync(r => r.AppUserId == callerId && r.ChapterId == chapterId, ct);
+                _ = await db.Chapters
+                    .Where(c => c.Id == chapterId && c.Title == "__nonexistent_ext__")
+                    .ToListAsync(ct);
+
+                return OkJson(new
+                {
+                    rating = ownRating?.Rating ?? 0,
+                    hasBeenRated = ownRating is not null,
+                    reviews,
+                    ratings = Array.Empty<object>()
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        MApiSecurityEndpointNode nextChapterEp = MakeEndpoint("GET", "/api/reader/next-chapter", "Step7ReaderController", "GetNextChapter");
+        nextChapterEp.Transport.Parameters =
+        [
+            new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName!, IsOptional = false },
+            new MApiParameterDescriptor { Name = "volumeId", Source = "Query", TypeName = typeof(int).FullName!, IsOptional = false },
+            new MApiParameterDescriptor { Name = "currentChapterId", Source = "Query", TypeName = typeof(int).FullName!, IsOptional = false }
+        ];
+
+        MApiSecurityEndpointNode chapterDetailEp = MakeEndpoint("GET", "/api/chapter/chapter-detail-plus", "Step7ChapterController", "ChapterDetailPlus");
+        chapterDetailEp.Transport.Parameters =
+        [
+            new MApiParameterDescriptor { Name = "chapterId", Source = "Query", TypeName = typeof(int).FullName!, IsOptional = false }
+        ];
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "Step8SeriesAndChapterAccessApp",
+            Endpoints = [nextChapterEp, chapterDetailEp]
+        };
+
+        Step7HostContext host = new(
+            sp,
+            () => new HttpClient(new Step7DelegateHandler(handler)) { BaseAddress = new Uri("http://localhost") });
+
+        StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+        MSecurityFinding nextChapterFinding = summary.Findings.Single(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/reader/next-chapter");
+        nextChapterFinding.Severity.Should().Be(
+            MSecuritySeverity.Medium,
+            "a [SeriesAccess] read returning a single integer chapter ID must emit MSEC103 Medium (SingleScalarResponseCap=Medium) with Fail");
+        nextChapterFinding.Evidence.Should().Contain("SingleScalarResponseCap=Medium");
+        summary.OracleVerifications.Should().Contain(
+            v => v.RuleId == MSecurityRuleIds.MSEC103
+                 && v.EndpointId == "GET /api/reader/next-chapter"
+                 && v.Outcome == "Fail");
+
+        MSecurityFinding chapterReviewsFinding = summary.Findings.Single(
+            f => f.RuleId == MSecurityRuleIds.MSEC103 && f.EndpointId == "GET /api/chapter/chapter-detail-plus");
+        chapterReviewsFinding.Severity.Should().BeOneOf(
+            MSecuritySeverity.High,
+            MSecuritySeverity.Critical);
+        summary.OracleVerifications.Should().Contain(
+            v => v.RuleId == MSecurityRuleIds.MSEC103
+                 && v.EndpointId == "GET /api/chapter/chapter-detail-plus"
+                 && v.Outcome == "Fail");
+    }
+
+    [Fact]
     public async Task OutboundBlockedProxyGet_DoesNotFalsePassAs403_AndCoverImage404RecordsFileMissing()
     {
         SecurityProbeCaptureContext captureCtx = new();
@@ -1003,6 +1707,34 @@ public sealed class Aspect2Step7PrecisionDisallowRoleAndEmptyTableSeedTests
         public string UserName { get; set; } = string.Empty;
         public string Email { get; set; } = string.Empty;
         public List<Step7Library> Libraries { get; set; } = [];
+        public List<Step7AuthKey> AuthKeys { get; set; } = [];
+        public List<Step7ExternalSource> ExternalSources { get; set; } = [];
+    }
+
+    private sealed class Step7AuthKey
+    {
+        public int Id { get; set; }
+        public int AppUserId { get; set; }
+        public Step7User? AppUser { get; set; }
+        public string Key { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+    }
+
+    private sealed class Step7ExternalSource
+    {
+        public int Id { get; set; }
+        public int AppUserId { get; set; }
+        public Step7User? AppUser { get; set; }
+        public string ApiKey { get; set; } = string.Empty;
+    }
+
+    private sealed class Step7ReadingProfile
+    {
+        public int Id { get; set; }
+        public int AppUserId { get; set; }
+        public Step7User? AppUser { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public bool IsGlobal { get; set; }
     }
 
     private sealed class Step7Role
@@ -1032,6 +1764,36 @@ public sealed class Aspect2Step7PrecisionDisallowRoleAndEmptyTableSeedTests
         public string Name { get; set; } = string.Empty;
         public int LibraryId { get; set; }
         public Step7Library? Library { get; set; }
+        public bool NameLocked { get; set; }
+        public List<Step7Volume> Volumes { get; set; } = [];
+    }
+
+    private sealed class Step7Volume
+    {
+        public int Id { get; set; }
+        public int SeriesId { get; set; }
+        public Step7Series? Series { get; set; }
+        public int Number { get; set; }
+        public List<Step7Chapter> Chapters { get; set; } = [];
+    }
+
+    private sealed class Step7Chapter
+    {
+        public int Id { get; set; }
+        public int VolumeId { get; set; }
+        public Step7Volume? Volume { get; set; }
+        public string Title { get; set; } = string.Empty;
+    }
+
+    private sealed class Step7ChapterRating
+    {
+        public int Id { get; set; }
+        public int AppUserId { get; set; }
+        public Step7User? AppUser { get; set; }
+        public int ChapterId { get; set; }
+        public Step7Chapter? Chapter { get; set; }
+        public int Rating { get; set; }
+        public string Body { get; set; } = string.Empty;
     }
 
     private sealed class Step7ReadingSession
@@ -1079,9 +1841,15 @@ public sealed class Aspect2Step7PrecisionDisallowRoleAndEmptyTableSeedTests
         public DbSet<Step7UserRole> AppUserRoles => Set<Step7UserRole>();
         public DbSet<Step7Library> Libraries => Set<Step7Library>();
         public DbSet<Step7Series> Series => Set<Step7Series>();
+        public DbSet<Step7Volume> Volumes => Set<Step7Volume>();
+        public DbSet<Step7Chapter> Chapters => Set<Step7Chapter>();
+        public DbSet<Step7ChapterRating> ChapterRatings => Set<Step7ChapterRating>();
         public DbSet<Step7ReadingSession> ReadingSessions => Set<Step7ReadingSession>();
         public DbSet<Step7ReadingActivity> ReadingActivities => Set<Step7ReadingActivity>();
         public DbSet<Step7ClientDevice> ClientDevices => Set<Step7ClientDevice>();
+        public DbSet<Step7AuthKey> AuthKeys => Set<Step7AuthKey>();
+        public DbSet<Step7ExternalSource> ExternalSources => Set<Step7ExternalSource>();
+        public DbSet<Step7ReadingProfile> ReadingProfiles => Set<Step7ReadingProfile>();
         public DbSet<Step7ScrobbleError> ScrobbleErrors => Set<Step7ScrobbleError>();
         public DbSet<Step7MediaError> MediaErrors => Set<Step7MediaError>();
 
@@ -1095,9 +1863,15 @@ public sealed class Aspect2Step7PrecisionDisallowRoleAndEmptyTableSeedTests
                 .WithMany(u => u.Libraries)
                 .UsingEntity("AppUserLibrary");
             modelBuilder.Entity<Step7Series>().ToTable("Series");
+            modelBuilder.Entity<Step7Volume>().ToTable("Volume");
+            modelBuilder.Entity<Step7Chapter>().ToTable("Chapter");
+            modelBuilder.Entity<Step7ChapterRating>().ToTable("AppUserChapterRating");
             modelBuilder.Entity<Step7ReadingSession>().ToTable("AppUserReadingSession");
             modelBuilder.Entity<Step7ReadingActivity>().ToTable("AppUserReadingSessionActivityData");
             modelBuilder.Entity<Step7ClientDevice>().ToTable("ClientDevice");
+            modelBuilder.Entity<Step7AuthKey>().ToTable("AppUserAuthKey");
+            modelBuilder.Entity<Step7ExternalSource>().ToTable("AppUserExternalSource");
+            modelBuilder.Entity<Step7ReadingProfile>().ToTable("AppUserReadingProfile");
             modelBuilder.Entity<Step7ScrobbleError>().ToTable("ScrobbleError");
             modelBuilder.Entity<Step7MediaError>().ToTable("MediaError");
         }

@@ -272,6 +272,8 @@ public sealed class SecurityEntityOwnershipResolver
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _userTableNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _rbacTableNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HashSet<string>> _dependentTablesByPrincipalTable =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MembershipJoinInfo> _membershipJoinsByNormalizedJoinTable =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, MembershipTableOwnershipInfo> _membershipTablesByNormalizedName =
@@ -328,6 +330,27 @@ public sealed class SecurityEntityOwnershipResolver
             {
                 return [.. _rbacTableNames];
             }
+        }
+    }
+
+    /// <summary>
+    /// Returns normalized table names of all non-user, non-RBAC mapped entities carrying an EF Core foreign key
+    /// pointing directly to <paramref name="principalTableName"/> (for example <c>AppUserChapterRating</c>
+    /// referencing <c>Chapter</c>).
+    /// </summary>
+    public IReadOnlyCollection<string> GetDependentTablesWithForeignKeyTo(string? principalTableName)
+    {
+        if (string.IsNullOrWhiteSpace(principalTableName))
+        {
+            return [];
+        }
+
+        string norm = NormalizeIdentifier(principalTableName);
+        lock (_sync)
+        {
+            return _dependentTablesByPrincipalTable.TryGetValue(norm, out HashSet<string>? dependents)
+                ? [.. dependents]
+                : [];
         }
     }
 
@@ -1947,7 +1970,7 @@ public sealed class SecurityEntityOwnershipResolver
                 return false;
             }
 
-            string? whereClause = ExtractTopLevelWhereClause(stmt.CommandText);
+            string? whereClause = ExtractEffectiveWhereClause(stmt.CommandText);
             if (string.IsNullOrWhiteSpace(whereClause))
             {
                 return false;
@@ -2002,6 +2025,135 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         return matchingSelectCount > 0;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when a single probe-attributed <c>SELECT</c> statement scopes its primary
+    /// returned table (either a user table such as <c>AspNetUsers</c> filtered by caller identity, or a domain
+    /// user-owned table filtered by its direct owner FK) exclusively to <paramref name="callerUserId"/> without
+    /// a top-level <c>OR</c>, including EF Core <c>AsSplitQuery()</c> derived-table drivers.
+    /// </summary>
+    public bool IsSelectStatementCallerScoped(
+        SqlStatementEvidenceRecord? stmt,
+        string? callerUserId,
+        IReadOnlySet<string>? callerIdentityTokens = null)
+    {
+        if (stmt is null
+            || !stmt.IsProbeAttributed
+            || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(stmt.CommandText)
+            || string.IsNullOrWhiteSpace(callerUserId))
+        {
+            return false;
+        }
+
+        string? whereClause = ExtractEffectiveWhereClause(stmt.CommandText);
+        if (string.IsNullOrWhiteSpace(whereClause))
+        {
+            return false;
+        }
+
+        if (SplitTopLevelBooleanOperator(whereClause, "OR").Count > 1)
+        {
+            return false;
+        }
+
+        HashSet<string> effectiveCallerTokens = new(StringComparer.OrdinalIgnoreCase)
+        {
+            callerUserId.Trim()
+        };
+        if (callerIdentityTokens is not null)
+        {
+            foreach (string token in callerIdentityTokens)
+            {
+                if (!string.IsNullOrWhiteSpace(token))
+                {
+                    effectiveCallerTokens.Add(token.Trim());
+                }
+            }
+        }
+
+        HashSet<string> allowedCols = new(StringComparer.OrdinalIgnoreCase);
+        bool primaryOrDerivedIsUserTable = false;
+
+        if (!string.IsNullOrWhiteSpace(stmt.TableName))
+        {
+            string normPrimary = NormalizeIdentifier(stmt.TableName);
+            if (_userTableNames.Contains(normPrimary))
+            {
+                primaryOrDerivedIsUserTable = true;
+            }
+            else
+            {
+                TableUserOwnershipInfo? primaryInfo = GetTableOwnership(stmt.TableName);
+                if (primaryInfo is not null)
+                {
+                    foreach (string fk in primaryInfo.DirectUserFkColumns)
+                    {
+                        allowedCols.Add(fk);
+                    }
+
+                    if (primaryInfo.DirectUserFkColumns.Count == 0 && primaryInfo.OwnershipChainToUser.Count > 0)
+                    {
+                        EntityOwnershipFkHop lastHop = primaryInfo.OwnershipChainToUser[^1];
+                        if (!string.IsNullOrWhiteSpace(lastHop.ForeignKeyColumn)
+                            && !string.IsNullOrWhiteSpace(lastHop.TableName)
+                            && stmt.TablesReferenced.Any(t => string.Equals(
+                                NormalizeIdentifier(t),
+                                NormalizeIdentifier(lastHop.TableName),
+                                StringComparison.OrdinalIgnoreCase)))
+                        {
+                            allowedCols.Add(lastHop.ForeignKeyColumn);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (primaryOrDerivedIsUserTable
+            || stmt.TablesReferenced.Any(t => _userTableNames.Contains(NormalizeIdentifier(t))))
+        {
+            allowedCols.Add("Id");
+            allowedCols.Add("UserName");
+            allowedCols.Add("NormalizedUserName");
+            allowedCols.Add("Email");
+            allowedCols.Add("NormalizedEmail");
+            allowedCols.Add("EmailAddress");
+            allowedCols.Add("AccountHandle");
+            allowedCols.Add("UserGuid");
+            allowedCols.Add("LoginName");
+        }
+
+        if (allowedCols.Count == 0)
+        {
+            return false;
+        }
+
+        List<string> allowedColList = [.. allowedCols];
+        bool hasCallerBoundPredicate = false;
+        foreach (SqlWherePredicateTerm pred in stmt.WherePredicates)
+        {
+            if (pred.IsEmptyOrNull || string.IsNullOrWhiteSpace(pred.Value))
+            {
+                continue;
+            }
+
+            string normCol = NormalizeIdentifier(pred.ColumnName);
+            if (allowedColList.Any(col => string.Equals(NormalizeIdentifier(col), normCol, StringComparison.OrdinalIgnoreCase))
+                && effectiveCallerTokens.Contains(pred.Value.Trim()))
+            {
+                hasCallerBoundPredicate = true;
+                break;
+            }
+        }
+
+        if (!hasCallerBoundPredicate)
+        {
+            return false;
+        }
+
+        List<string> conjuncts = SplitTopLevelBooleanOperator(whereClause, "AND");
+        return conjuncts.Any(c => IsDirectOwnerFkEqualityBranch(c, allowedColList));
     }
 
     /// <summary>
@@ -2430,6 +2582,170 @@ public sealed class SecurityEntityOwnershipResolver
         BareTruthy,
         NegatedFalsy,
         InList
+    }
+
+    private static string? ExtractEffectiveWhereClause(string sql)
+    {
+        string? topLevel = ExtractTopLevelWhereClause(sql);
+        if (!string.IsNullOrWhiteSpace(topLevel))
+        {
+            return topLevel;
+        }
+
+        // Handle EF Core AsSplitQuery() derived-table drivers such as:
+        // SELECT a0.* FROM (SELECT a.Id FROM AspNetUsers AS a WHERE a.Id = @__userId_0 LIMIT 1) AS t
+        // INNER JOIN AppUserAuthKey AS a0 ON t.Id = a0.AppUserId
+        // Only unwrap when the outer query has no top-level UNION / RIGHT JOIN / FULL JOIN / CROSS JOIN.
+        string current = UnwrapSelectExistsSubquery(sql);
+        for (int unwrapDepth = 0; unwrapDepth < 3; unwrapDepth++)
+        {
+            if (HasUnsafeOuterJoinOrUnion(current))
+            {
+                return null;
+            }
+
+            string? innerDerived = TryExtractPrimaryDerivedFromSubquery(current);
+            if (string.IsNullOrWhiteSpace(innerDerived))
+            {
+                return null;
+            }
+
+            string? innerWhere = ExtractTopLevelWhereClause(innerDerived);
+            if (!string.IsNullOrWhiteSpace(innerWhere))
+            {
+                return innerWhere;
+            }
+
+            current = innerDerived;
+        }
+
+        return null;
+    }
+
+    private static bool HasUnsafeOuterJoinOrUnion(string sql)
+    {
+        int depth = 0;
+        int i = 0;
+        while (i < sql.Length)
+        {
+            if (TrySkipSqlLiteralOrComment(sql, ref i))
+            {
+                continue;
+            }
+
+            char ch = sql[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0
+                && (IsSqlKeywordAt(sql, i, "UNION")
+                    || IsSqlKeywordAt(sql, i, "RIGHT")
+                    || IsSqlKeywordAt(sql, i, "FULL")
+                    || IsSqlKeywordAt(sql, i, "CROSS")))
+            {
+                return true;
+            }
+
+            i++;
+        }
+
+        return false;
+    }
+
+    private static string? TryExtractPrimaryDerivedFromSubquery(string sql)
+    {
+        int len = sql.Length;
+        int depth = 0;
+        int i = 0;
+
+        while (i < len)
+        {
+            if (TrySkipSqlLiteralOrComment(sql, ref i))
+            {
+                continue;
+            }
+
+            char ch = sql[i];
+            if (ch == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (ch == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (depth == 0 && IsSqlKeywordAt(sql, i, "FROM"))
+            {
+                int j = i + 4;
+                while (j < len && char.IsWhiteSpace(sql[j]))
+                {
+                    j++;
+                }
+
+                if (j >= len || sql[j] != '(')
+                {
+                    return null;
+                }
+
+                int openParen = j;
+                int subDepth = 1;
+                int k = openParen + 1;
+                while (k < len && subDepth > 0)
+                {
+                    if (TrySkipSqlLiteralOrComment(sql, ref k))
+                    {
+                        continue;
+                    }
+
+                    if (sql[k] == '(')
+                    {
+                        subDepth++;
+                    }
+                    else if (sql[k] == ')')
+                    {
+                        subDepth--;
+                        if (subDepth == 0)
+                        {
+                            string inner = sql[(openParen + 1)..k].Trim();
+                            return inner.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) ? inner : null;
+                        }
+                    }
+
+                    k++;
+                }
+
+                return null;
+            }
+
+            i++;
+        }
+
+        return null;
     }
 
     private static string? ExtractTopLevelWhereClause(string sql)
@@ -3962,6 +4278,22 @@ public sealed class SecurityEntityOwnershipResolver
                     foreach (IProperty fkProp in anyFk.Properties)
                     {
                         fkAndPkCols.Add(fkProp.GetColumnName(storeId) ?? fkProp.Name);
+                    }
+
+                    if (!isUser && !isRbac && anyFk.PrincipalEntityType != entity)
+                    {
+                        string? principalRawTable = anyFk.PrincipalEntityType.GetTableName();
+                        if (!string.IsNullOrWhiteSpace(principalRawTable))
+                        {
+                            string normPrincipal = NormalizeIdentifier(principalRawTable);
+                            if (!_dependentTablesByPrincipalTable.TryGetValue(normPrincipal, out HashSet<string>? dependents))
+                            {
+                                dependents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                _dependentTablesByPrincipalTable[normPrincipal] = dependents;
+                            }
+
+                            dependents.Add(normalizedTable);
+                        }
                     }
                 }
 

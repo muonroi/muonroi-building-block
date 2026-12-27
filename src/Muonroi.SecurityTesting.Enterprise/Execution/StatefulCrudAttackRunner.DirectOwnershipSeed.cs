@@ -13,12 +13,14 @@ public sealed partial class StatefulCrudAttackRunner
     private sealed record DirectOwnershipSeedContext(
         Dictionary<string, object> VictimPkByTable,
         Dictionary<string, object> VictimMembershipPkByTable,
-        Dictionary<string, object> SharedPkByTable)
+        Dictionary<string, object> SharedPkByTable,
+        HashSet<string> VictimSeededCanaryValues)
     {
         public static DirectOwnershipSeedContext Empty => new(
             new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+            new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
     }
 
     private static readonly Regex Step6SqlTableReferenceRegex = new(
@@ -78,6 +80,7 @@ public sealed partial class StatefulCrudAttackRunner
         Dictionary<string, object> victimPkByTable = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> victimMembershipPkByTable = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> attackerPkByTable = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> victimSeededCanaryValues = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> sharedPkByTable = new(StringComparer.OrdinalIgnoreCase);
 
         IReadOnlyList<UserOwnedTargetRowSample> existingVictimDirectRows = await ownershipResolver.ReadUserOwnedVictimRowsAsync(
@@ -166,7 +169,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 ownerUserPk: null,
                                 explicitFkColumnValues: null,
                                 knownVictimPksByTable: victimPkByTable,
-                                cancellationToken: cancellationToken);
+                                cancellationToken: cancellationToken,
+                                recordCanaryStrings: victimSeededCanaryValues);
 
                             if (seededRootPk is not null)
                             {
@@ -257,7 +261,8 @@ public sealed partial class StatefulCrudAttackRunner
                             ownerUserPk: null,
                             explicitFkColumnValues: explicitFks,
                             knownVictimPksByTable: victimPkByTable,
-                            cancellationToken: cancellationToken);
+                            cancellationToken: cancellationToken,
+                            recordCanaryStrings: victimSeededCanaryValues);
 
                         if (seededChildPk is not null)
                         {
@@ -476,7 +481,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 ownerUserPk: primaryVictimUserId,
                                 explicitFkColumnValues: explicitFks,
                                 knownVictimPksByTable: victimPkByTable,
-                                cancellationToken: cancellationToken);
+                                cancellationToken: cancellationToken,
+                                recordCanaryStrings: victimSeededCanaryValues);
 
                             if (seededPk is not null)
                             {
@@ -530,7 +536,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 ownerUserPk: primaryVictimUserId,
                                 explicitFkColumnValues: anchoredFks,
                                 knownVictimPksByTable: anchoredVictimPks,
-                                cancellationToken: cancellationToken);
+                                cancellationToken: cancellationToken,
+                                recordCanaryStrings: victimSeededCanaryValues);
                             if (seededAnchoredPk is not null)
                             {
                                 victimPkByTable[table.NormalizedTableName] = seededAnchoredPk;
@@ -640,7 +647,11 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        return new DirectOwnershipSeedContext(victimPkByTable, victimMembershipPkByTable, sharedPkByTable);
+        return new DirectOwnershipSeedContext(
+            victimPkByTable,
+            victimMembershipPkByTable,
+            sharedPkByTable,
+            victimSeededCanaryValues);
     }
 
     private async Task<bool> DoesAnyUserTableContainPrimaryKeyAsync(
@@ -702,7 +713,8 @@ public sealed partial class StatefulCrudAttackRunner
         string? ownerUserPk,
         Dictionary<string, object>? explicitFkColumnValues,
         Dictionary<string, object> knownVictimPksByTable,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        HashSet<string>? recordCanaryStrings = null)
     {
         Type clr = entityType.ClrType;
         if (clr.IsAbstract || clr.IsValueType || entityType.IsOwned() || entityType.HasSharedClrType)
@@ -798,6 +810,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         string pkPropName = pk.Properties[0].Name;
         string uniqueTag = Guid.NewGuid().ToString("N")[..8];
+        List<string>? pendingCanaryStrings = recordCanaryStrings is not null ? [] : null;
 
         foreach (IProperty prop in entityType.GetProperties())
         {
@@ -883,6 +896,14 @@ public sealed partial class StatefulCrudAttackRunner
             if (sampleVal is not null)
             {
                 TryAssignConvertedPropertyValue(clrProp, instance, sampleVal);
+                if (pendingCanaryStrings is not null
+                    && !isPk
+                    && targetType == typeof(string)
+                    && sampleVal is string canaryStr
+                    && canaryStr.Trim().Length >= 8)
+                {
+                    pendingCanaryStrings.Add(canaryStr.Trim());
+                }
             }
         }
 
@@ -892,6 +913,14 @@ public sealed partial class StatefulCrudAttackRunner
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             object? generatedPk = pk.Properties[0].PropertyInfo?.GetValue(instance);
             db.ChangeTracker.Clear();
+            if (recordCanaryStrings is not null && pendingCanaryStrings is not null)
+            {
+                foreach (string canary in pendingCanaryStrings)
+                {
+                    recordCanaryStrings.Add(canary);
+                }
+            }
+
             return generatedPk;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -2426,7 +2455,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 ownerUserPk: primaryVictimUserId,
                                 explicitFkColumnValues: explicitFks,
                                 knownVictimPksByTable: anchorPks,
-                                cancellationToken: cancellationToken).ConfigureAwait(false);
+                                cancellationToken: cancellationToken,
+                                recordCanaryStrings: seedContext.VictimSeededCanaryValues).ConfigureAwait(false);
 
                             if (seededPk is not null)
                             {
