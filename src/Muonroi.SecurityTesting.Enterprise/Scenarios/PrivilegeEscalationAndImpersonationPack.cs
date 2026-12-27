@@ -136,6 +136,23 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         "delegate"
     ];
 
+    private static readonly string[] PureAuthSessionLifecycleRouteExclusions =
+    [
+        "login",
+        "logout",
+        "signin",
+        "sign-in",
+        "signout",
+        "sign-out",
+        "refresh",
+        "refresh-token",
+        "refreshtoken",
+        "register",
+        "signup",
+        "sign-up",
+        "forgot-password"
+    ];
+
     private static readonly string[] SelfServiceRouteExclusions =
     [
         "me",
@@ -358,6 +375,11 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     synthesizedRolePersonaCache,
                     cancellationToken).ConfigureAwait(false);
 
+                if (peerGap.IsDisallowRoleOnlyGap && !isPrivilegeRoute)
+                {
+                    probePlan.Clear();
+                }
+
                 if (disallowPersona is not null)
                 {
                     matchedRolePersona ??= disallowPersona;
@@ -436,7 +458,10 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     hasPayloadOverride ? overridePayloadJson : null,
                     seedTracker,
                     _logger,
-                    preferSharedMembershipPks: peerGap is { IsReadOnlyAction: true } ? sharedMembershipPks : null);
+                    preferSharedMembershipPks: (peerGap is { IsReadOnlyAction: true }
+                        || rolePersonaOverride?.Mode == ModelRolePersonaMode.HoldingDisallowedRoles)
+                        ? sharedMembershipPks
+                        : null);
 
                 string payloadJson;
                 string? requestBody;
@@ -2851,6 +2876,34 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         }
 
         return BusinessLogicScenarioHelper.ParseHttpMethod(httpMethod);
+    }
+
+    private static bool IsPureAuthSessionLifecycleRoute(string routeTemplate)
+    {
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (HasTargetPrincipalRouteParameter(segments))
+        {
+            return false;
+        }
+
+        foreach (string rawSegment in segments)
+        {
+            string segment = rawSegment.Trim();
+            if (segment.StartsWith('{') && segment.EndsWith('}'))
+            {
+                continue;
+            }
+
+            foreach (string exclusion in PureAuthSessionLifecycleRouteExclusions)
+            {
+                if (string.Equals(segment, exclusion, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool IsSelfServiceOrAuthLifecycleRoute(string routeTemplate)
@@ -6081,11 +6134,21 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             string controllerTypeName = group.Key;
             Type? controllerType = EndpointPayloadSynthesizer.ResolveClrType(controllerTypeName);
 
-            // If the controller class itself declares a fine-grained policy/role/permission/custom auth attribute,
-            // every non-anonymous action on the controller inherits that gate — no peer-action gap exists.
-            if (controllerType is not null && HasClassLevelFineGrainedAuth(controllerType, securityOptions))
+            bool hasClassLevelFineGrained = controllerType is not null
+                && HasClassLevelFineGrainedAuth(controllerType, securityOptions);
+            HashSet<string> classDisallowedRoles = new(StringComparer.OrdinalIgnoreCase);
+            if (controllerType is not null)
             {
-                continue;
+                foreach (object classAttr in controllerType.GetCustomAttributes(inherit: true))
+                {
+                    if (TryExtractDisallowedRolesFromAttribute(classAttr, out List<string> classDisallowed))
+                    {
+                        foreach (string role in classDisallowed)
+                        {
+                            classDisallowedRoles.Add(role);
+                        }
+                    }
+                }
             }
 
             List<(MApiSecurityEndpointNode Endpoint, ActionAuthEvaluation Eval)> evaluations = [];
@@ -6131,7 +6194,14 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                 }
             }
 
-            if (siblingProtectedSummaries.Count == 0)
+            // If the controller class itself declares fine-grained auth AND no sibling writes declare
+            // [DisallowRole(X)], no peer-action gap exists on this controller.
+            if (hasClassLevelFineGrained && siblingDisallowedRolesWrite.Count == 0)
+            {
+                continue;
+            }
+
+            if (siblingProtectedSummaries.Count == 0 && siblingDisallowedRolesWrite.Count == 0)
             {
                 continue;
             }
@@ -6243,18 +6313,15 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     continue;
                 }
 
-                if (isMutating && eval.HasFineGrainedAuth)
-                {
-                    continue;
-                }
-
-                if (IsSelfServiceOrAuthLifecycleRoute(ep.Transport.RouteTemplate ?? string.Empty))
-                {
-                    continue;
-                }
-
                 if (isReadGet)
                 {
+                    if (hasClassLevelFineGrained
+                        || siblingProtectedSummaries.Count == 0
+                        || IsSelfServiceOrAuthLifecycleRoute(ep.Transport.RouteTemplate ?? string.Empty))
+                    {
+                        continue;
+                    }
+
                     if (eval.HasPrivilegeGate)
                     {
                         continue;
@@ -6291,14 +6358,47 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                     continue;
                 }
 
-                gaps[ep.EndpointId] = new PeerActionPolicyGapInfo(
-                    ControllerTypeName: controllerTypeName,
-                    SiblingProtectedActions: siblingProtectedSummaries,
-                    DistinctSiblingGates: distinctSiblingGates,
-                    IsReadOnlyAction: false,
-                    IsPureControllerOutlier: false,
-                    SiblingRequiredRoles: [.. siblingRequiredRolesAll.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
-                    SiblingDisallowedRoles: [.. siblingDisallowedRolesWrite.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)]);
+                // Mutating action: compute any sibling [DisallowRole(X)] missing on this action.
+                List<string> missingDisallowedRoles = siblingDisallowedRolesWrite
+                    .Where(r => !classDisallowedRoles.Contains(r)
+                        && !eval.DisallowedRoles.Any(ed => string.Equals(ed, r, StringComparison.OrdinalIgnoreCase)))
+                    .OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                bool qualifiesAsGeneralWriteGap = !hasClassLevelFineGrained
+                    && !eval.HasFineGrainedAuth
+                    && !IsSelfServiceOrAuthLifecycleRoute(ep.Transport.RouteTemplate ?? string.Empty)
+                    && siblingProtectedSummaries.Count > 0;
+
+                if (qualifiesAsGeneralWriteGap)
+                {
+                    gaps[ep.EndpointId] = new PeerActionPolicyGapInfo(
+                        ControllerTypeName: controllerTypeName,
+                        SiblingProtectedActions: siblingProtectedSummaries,
+                        DistinctSiblingGates: distinctSiblingGates,
+                        IsReadOnlyAction: false,
+                        IsPureControllerOutlier: false,
+                        SiblingRequiredRoles: [.. siblingRequiredRolesAll.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
+                        SiblingDisallowedRoles: missingDisallowedRoles,
+                        IsDisallowRoleOnlyGap: false);
+                }
+                else if (missingDisallowedRoles.Count > 0
+                    && !IsPureAuthSessionLifecycleRoute(ep.Transport.RouteTemplate ?? string.Empty))
+                {
+                    // Every write on a controller whose siblings carry [DisallowRole(X)] and which lacks the
+                    // attribute — including actions carrying object-access filters (e.g. [SeriesAccess],
+                    // [LibraryAccess], [ChapterAccess], [ReadingListAccess]) or self-service write routes
+                    // (e.g. reset-password, profile, me) — MUST be probed with the HoldingDisallowedRoles persona!
+                    gaps[ep.EndpointId] = new PeerActionPolicyGapInfo(
+                        ControllerTypeName: controllerTypeName,
+                        SiblingProtectedActions: siblingProtectedSummaries,
+                        DistinctSiblingGates: distinctSiblingGates,
+                        IsReadOnlyAction: false,
+                        IsPureControllerOutlier: false,
+                        SiblingRequiredRoles: [],
+                        SiblingDisallowedRoles: missingDisallowedRoles,
+                        IsDisallowRoleOnlyGap: true);
+                }
             }
         }
 
@@ -8583,7 +8683,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         bool IsReadOnlyAction = false,
         bool IsPureControllerOutlier = false,
         IReadOnlyList<string>? SiblingRequiredRoles = null,
-        IReadOnlyList<string>? SiblingDisallowedRoles = null);
+        IReadOnlyList<string>? SiblingDisallowedRoles = null,
+        bool IsDisallowRoleOnlyGap = false);
 
     private sealed record ActionAuthEvaluation(
         bool HasAuthorize,

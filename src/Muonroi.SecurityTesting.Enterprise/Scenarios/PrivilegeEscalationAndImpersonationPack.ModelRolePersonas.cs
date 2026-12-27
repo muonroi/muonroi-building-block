@@ -1498,6 +1498,17 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             }
         }
 
+        // Clone 1-to-1 unique user companion rows (e.g. AppUserPreferences) from the template user so handlers
+        // dereferencing required 1-to-1 user navigations do not throw NullReferenceException (HTTP 500).
+        // CleanupSyntheticRoleUsersAsync already removes all hop-1 user-owned rows for createdUserId.
+        await TryCloneOneToOneUserCompanionRowsAsync(
+            db,
+            userEntityType,
+            templateEnvelope?.SubjectUserId,
+            createdUserId,
+            uniqueSuffix,
+            cancellationToken).ConfigureAwait(false);
+
         StoreObjectIdentifier userStoreId = StoreObjectIdentifier.Table(primaryUserTable.TableName, userEntityType.GetSchema());
         string userPkCol = pkProp.GetColumnName(userStoreId) ?? pkProp.Name;
         CreatedSyntheticRoleUserCleanup cleanupRecord = new(
@@ -1509,6 +1520,179 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             JoinTables: createdJoinTables);
 
         return (createdUserId, synthUserName, cleanupRecord);
+    }
+
+    private async Task TryCloneOneToOneUserCompanionRowsAsync(
+        DbContext db,
+        IEntityType userEntityType,
+        string? templateUserId,
+        string createdUserId,
+        string uniqueSuffix,
+        CancellationToken cancellationToken)
+    {
+        foreach (IEntityType entityType in db.Model.GetEntityTypes())
+        {
+            if (entityType == userEntityType
+                || entityType.IsOwned()
+                || entityType.HasSharedClrType
+                || entityType.ClrType.IsAbstract)
+            {
+                continue;
+            }
+
+            IForeignKey? uniqueUserFk = entityType.GetForeignKeys().FirstOrDefault(fk =>
+                fk.IsUnique
+                && fk.PrincipalEntityType == userEntityType
+                && fk.Properties.Count == 1);
+            if (uniqueUserFk is null)
+            {
+                continue;
+            }
+
+            IKey? pk = entityType.FindPrimaryKey();
+            if (pk is null || pk.Properties.Count != 1)
+            {
+                continue;
+            }
+
+            IProperty fkProp = uniqueUserFk.Properties[0];
+            IProperty pkProp = pk.Properties[0];
+            object? coercedCreatedUserId = CoerceKeyValueForProperty(createdUserId, fkProp.ClrType);
+            if (coercedCreatedUserId is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                object? templateRow = null;
+                if (!string.IsNullOrWhiteSpace(templateUserId))
+                {
+                    object? coercedTemplateUserId = CoerceKeyValueForProperty(templateUserId, fkProp.ClrType);
+                    if (coercedTemplateUserId is not null)
+                    {
+                        IQueryable? setObj = typeof(DbContext)
+                            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                            .FirstOrDefault(static m => m.Name == nameof(DbContext.Set) && m.IsGenericMethod && m.GetParameters().Length == 0)
+                            ?.MakeGenericMethod(entityType.ClrType)
+                            .Invoke(db, null) as IQueryable;
+
+                        if (setObj is not null)
+                        {
+                            foreach (object candidate in setObj.Cast<object>().Take(32))
+                            {
+                                object? fkVal = fkProp.PropertyInfo?.GetValue(candidate);
+                                if (fkVal is not null && string.Equals(fkVal.ToString(), coercedTemplateUserId.ToString(), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    templateRow = candidate;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ConstructorInfo? ctor = entityType.ClrType.GetConstructor(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    Type.EmptyTypes);
+                object? clone = ctor is not null
+                    ? ctor.Invoke(null)
+                    : RuntimeHelpers.GetUninitializedObject(entityType.ClrType);
+                if (clone is null)
+                {
+                    continue;
+                }
+
+                foreach (IProperty prop in entityType.GetProperties())
+                {
+                    PropertyInfo? clrProp = prop.PropertyInfo;
+                    if (clrProp is null || !clrProp.CanWrite || clrProp.GetIndexParameters().Length > 0)
+                    {
+                        continue;
+                    }
+
+                    Type coreType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+                    bool isPk = string.Equals(prop.Name, pkProp.Name, StringComparison.OrdinalIgnoreCase);
+                    bool isUserFk = string.Equals(prop.Name, fkProp.Name, StringComparison.OrdinalIgnoreCase);
+
+                    if (isUserFk)
+                    {
+                        clrProp.SetValue(clone, coercedCreatedUserId);
+                        continue;
+                    }
+
+                    if (isPk)
+                    {
+                        if (prop.ValueGenerated == ValueGenerated.OnAdd && (coreType == typeof(int) || coreType == typeof(long)))
+                        {
+                            continue;
+                        }
+
+                        if (coreType == typeof(Guid))
+                        {
+                            clrProp.SetValue(clone, Guid.NewGuid());
+                        }
+                        else if (coreType == typeof(string))
+                        {
+                            clrProp.SetValue(clone, $"seccomp_{uniqueSuffix}");
+                        }
+
+                        continue;
+                    }
+
+                    if (templateRow is not null && clrProp.CanRead)
+                    {
+                        object? existingVal = clrProp.GetValue(templateRow);
+                        if (existingVal is not null)
+                        {
+                            clrProp.SetValue(clone, existingVal);
+                            continue;
+                        }
+                    }
+
+                    if (!prop.IsNullable)
+                    {
+                        if (coreType == typeof(string))
+                        {
+                            clrProp.SetValue(clone, $"seccomp_{uniqueSuffix}");
+                        }
+                        else if (coreType == typeof(Guid))
+                        {
+                            clrProp.SetValue(clone, Guid.NewGuid());
+                        }
+                        else if (coreType == typeof(DateTime))
+                        {
+                            clrProp.SetValue(clone, DateTime.UtcNow);
+                        }
+                        else if (coreType == typeof(DateTimeOffset))
+                        {
+                            clrProp.SetValue(clone, DateTimeOffset.UtcNow);
+                        }
+                        else if (coreType == typeof(bool))
+                        {
+                            clrProp.SetValue(clone, false);
+                        }
+                    }
+                }
+
+                db.ChangeTracker.Clear();
+                db.Add(clone);
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                db.ChangeTracker.Clear();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                db.ChangeTracker.Clear();
+                _logger?.Debug(
+                    "[PrivilegeEscalationAndImpersonationPack] Could not clone 1-to-1 user companion '{Entity}' for synthetic role user: {Message}",
+                    entityType.ClrType.Name,
+                    ex.Message);
+            }
+        }
     }
 
     private async Task CleanupSyntheticRoleUsersAsync(

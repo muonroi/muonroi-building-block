@@ -704,6 +704,7 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityEndpointNode Endpoint,
         TableUserOwnershipInfo LeakedTable,
         UserOwnedTargetRowSample LeakedSample,
+        FlowEntityRowSnapshot LiveSampleSnapshot,
         string DisclosureProof,
         int StatusCode,
         int OwnerStatusCode,
@@ -1026,7 +1027,9 @@ public sealed partial class StatefulCrudAttackRunner
 
                 TableUserOwnershipInfo? leakedTable = null;
                 UserOwnedTargetRowSample? leakedSample = null;
+                FlowEntityRowSnapshot? liveLeakedSnapshot = null;
                 string disclosureProof = string.Empty;
+                bool suppressedBySharedVisibilityBranch = false;
 
                 foreach (TableUserOwnershipInfo uTable in unfilteredPrimaryTables)
                 {
@@ -1066,8 +1069,30 @@ public sealed partial class StatefulCrudAttackRunner
                             distinctAttackerTokens,
                             out string matchedProof))
                         {
+                            // Re-capture the live row snapshot before accepting the leak: if an earlier probe
+                            // (e.g. an admin promote action) flipped a global/public flag like IsGlobal = 1 on
+                            // this row AND the query explicitly uses `WHERE AppUserId = @caller OR IsGlobal = 1`,
+                            // the row is visible by design (CallerOwnershipFilterWithSharedVisibilityBranch).
+                            FlowEntityRowSnapshot liveSnapshot = await ownershipResolver.CaptureLiveRowSnapshotAsync(
+                                hostServices,
+                                uTable,
+                                sample.PrimaryKeyValue,
+                                cancellationToken).ConfigureAwait(false);
+                            FlowEntityRowSnapshot effectiveSnapshot = liveSnapshot.Found ? liveSnapshot : sample.Snapshot;
+
+                            if (ownershipResolver.HasCallerOwnershipFilterWithSharedVisibilityBranch(
+                                uTable.TableName,
+                                attackerOutcome.Scope.ExecutedSqlStatements,
+                                primaryAttackerUserId,
+                                leakedRowSnapshot: effectiveSnapshot))
+                            {
+                                suppressedBySharedVisibilityBranch = true;
+                                continue;
+                            }
+
                             leakedTable = uTable;
                             leakedSample = sample;
+                            liveLeakedSnapshot = effectiveSnapshot;
                             disclosureProof = matchedProof;
                             break;
                         }
@@ -1079,8 +1104,22 @@ public sealed partial class StatefulCrudAttackRunner
                     }
                 }
 
-                if (leakedTable is null || leakedSample is null)
+                if (leakedTable is null || leakedSample is null || liveLeakedSnapshot is null)
                 {
+                    if (suppressedBySharedVisibilityBranch)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.IntraTenantNonOwner),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: status,
+                            Reason: "CallerOwnershipFilterWithSharedVisibilityBranch",
+                            Details: auditDetails,
+                            OwnerStatusCode: ownerStatus,
+                            OwnerDataState: ownerDataState.ToString()));
+                    }
+
                     continue;
                 }
 
@@ -1088,6 +1127,7 @@ public sealed partial class StatefulCrudAttackRunner
                     Endpoint: endpoint,
                     LeakedTable: leakedTable,
                     LeakedSample: leakedSample,
+                    LiveSampleSnapshot: liveLeakedSnapshot,
                     DisclosureProof: disclosureProof,
                     StatusCode: status,
                     OwnerStatusCode: ownerStatus,
@@ -1117,7 +1157,7 @@ public sealed partial class StatefulCrudAttackRunner
                 continue;
             }
 
-            List<string> truthyBoolCols = GetTruthyEfBooleanColumns(leak.LeakedSample.Snapshot, leak.LeakedTable);
+            List<string> truthyBoolCols = GetTruthyEfBooleanColumns(leak.LiveSampleSnapshot, leak.LeakedTable);
             MSecuritySeverity severity = truthyBoolCols.Count > 0
                 ? MSecuritySeverity.Medium
                 : MSecuritySeverity.High;
