@@ -843,19 +843,37 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                      && f.Severity >= MSecuritySeverity.High,
                 "substituting Attacker B's own accessible SeriesId while keeping Victim A's Bookmark.Id must bypass HasAccessToSeries and catch unfiltered AppUserBookmark fetch");
 
-            // 3. gjx7 shape: GET /api/Annotation/all?chapterId=... reads AppUserPreferences JSON (ShareAnnotations/ViewOtherAnnotations default false) -> Critical via counterfactual!
+            // 3. gjx7 shape: GET /api/Annotation/all?chapterId=... reads AppUserPreferences JSON (ShareAnnotations/ViewOtherAnnotations default false) -> High counterfactual!
             vulnReport.Findings.Should().Contain(
                 f => f.RuleId == MSecurityRuleIds.MSEC103
                      && f.EndpointId == "GET /api/Annotation/all"
-                     && f.Severity == MSecuritySeverity.Critical,
-                "opt-in sharing counterfactual on AppUserPreferences JSON must expose missing membership check on GET /api/Annotation/all");
+                     && f.Severity == MSecuritySeverity.High
+                     && f.Evidence != null
+                     && f.Evidence.Contains("Counterfactual=True", StringComparison.Ordinal)
+                     && f.Message.Contains("ShareAnnotations", StringComparison.OrdinalIgnoreCase),
+                "opt-in sharing counterfactual on AppUserPreferences JSON must cap at High, mark Counterfactual=True, and name switched settings in Message");
 
-            // 4. 6cpx shape: GET /api/ReadingList/lists-for-series?seriesId=... checks AppUserId == caller || Promoted -> Critical via counterfactual!
+            // 4. 6cpx counterfactual shape: GET /api/ReadingList/lists-for-series?seriesId=... checks AppUserId == caller || Promoted -> High counterfactual!
             vulnReport.Findings.Should().Contain(
                 f => f.RuleId == MSecurityRuleIds.MSEC103
                      && f.EndpointId == "GET /api/ReadingList/lists-for-series"
-                     && f.Severity == MSecuritySeverity.Critical,
-                "opt-in sharing counterfactual on SQL WHERE-referenced ReadingList.Promoted must expose missing membership check on GET /api/ReadingList/lists-for-series");
+                     && f.Severity == MSecuritySeverity.High
+                     && f.Evidence != null
+                     && f.Evidence.Contains("Counterfactual=True", StringComparison.Ordinal)
+                     && f.Message.Contains("ReadingList.Promoted=true", StringComparison.OrdinalIgnoreCase),
+                "opt-in sharing counterfactual on SQL WHERE-referenced ReadingList.Promoted must cap at High, mark Counterfactual=True, and name switched settings in Message");
+
+            // 4b. 6cpx direct shape: GET /api/ReadingList/items?readingListId=... filters by caller's libraries without [ReadingListAccess] -> High!
+            vulnReport.Findings.Should().Contain(
+                f => f.RuleId == MSecurityRuleIds.MSEC103
+                     && f.EndpointId == "GET /api/ReadingList/items"
+                     && f.Severity >= MSecuritySeverity.High,
+                "shared-membership item inside Victim A's private ReadingList must expose missing [ReadingListAccess] on GET /api/ReadingList/items");
+
+            // 4c. Prove composite-PK AppUserLibrary strictly beat single-PK ScrobbleHold for Series/Volume/Chapter!
+            vulnReport.OracleVerifications.Should().NotContain(
+                v => v.Details != null && v.Details.Contains("ScrobbleHold->Series", StringComparison.OrdinalIgnoreCase),
+                "single-PK ScrobbleHold must never overwrite composite-PK AppUserLibrary for Series/Volume/Chapter");
 
             // 5. Safe SQL-membership-filtered endpoint (even when Promoted=true, Library membership still blocks) -> 0 findings!
             vulnReport.Findings.Should().NotContain(
@@ -1053,15 +1071,53 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                     }
                 }
 
-                List<Step4bChapter> chaps = patched
-                    ? await db.Chapters
-                        .Where(c => chapterIds.Contains(c.Id) && c.Volume!.Series!.Library!.AppUsers.Any(u => u.Id == callerId))
-                        .ToListAsync(ct)
-                    : await db.Chapters
+                List<Step4bChapter> chaps;
+                if (patched)
+                {
+                    // Exact 2-query materialized membership lookup pattern (GetUserLibraries(callerId).ToListAsync()
+                    // followed by Where(c => allowedLibraries.Contains(c.Volume.Series.LibraryId))).
+                    List<int> allowedLibraries = await db.Libraries
+                        .Where(l => l.AppUsers.Any(u => u.Id == callerId))
+                        .Select(l => l.Id)
+                        .ToListAsync(ct);
+                    chaps = await db.Chapters
+                        .Where(c => chapterIds.Contains(c.Id) && allowedLibraries.Contains(c.Volume!.Series!.LibraryId))
+                        .ToListAsync(ct);
+                }
+                else
+                {
+                    chaps = await db.Chapters
                         .Where(c => chapterIds.Contains(c.Id))
                         .ToListAsync(ct);
+                }
+
                 Dictionary<int, long> sizes = chaps.ToDictionary(static c => c.Id, static _ => 4096L);
                 return OkJson(sizes);
+            }
+
+            // 3b. 6cpx direct: GET /api/ReadingList/items?readingListId=... (filters by userLibraries, missing [ReadingListAccess] on vuln)
+            if (req.Method == HttpMethod.Get && path.Equals("/api/ReadingList/items", StringComparison.OrdinalIgnoreCase))
+            {
+                int readingListId = query.TryGetValue("readingListId", out string? rawRlid) && int.TryParse(rawRlid, out int parsedRlid) ? parsedRlid : 0;
+                if (patched)
+                {
+                    bool hasListAccess = await db.ReadingLists
+                        .AnyAsync(r => r.Id == readingListId && (r.AppUserId == callerId || r.Promoted), ct);
+                    if (!hasListAccess)
+                    {
+                        return NotFoundJson();
+                    }
+                }
+
+                List<int> userLibraries = await db.Libraries
+                    .Where(l => l.AppUsers.Any(u => u.Id == callerId))
+                    .Select(l => l.Id)
+                    .ToListAsync(ct);
+                var items = await db.ReadingListItems
+                    .Where(i => i.ReadingListId == readingListId && userLibraries.Contains(i.Series!.LibraryId))
+                    .Select(i => new { i.Id, i.ReadingListId, SeriesName = i.Series!.Name, i.SeriesId })
+                    .ToListAsync(ct);
+                return OkJson(items);
             }
 
             // 4. gjx7: GET /api/Annotation/all?chapterId=... (RestrictBySocialPreferences using AppUserPreferences JSON)
@@ -1145,6 +1201,7 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 MakeEndpoint("POST", "/api/Download/bookmarks", "DownloadController", "DownloadBookmarkPages", requestBodyType: typeof(DownloadBookmarksDto)),
                 BuildBodyEndpointWithResponse("POST", "/api/Download/bulk-chapter-size", "DownloadController", "GetBulkChapterSize", typeof(Step4bBulkChapterIdsDto), typeof(Dictionary<int, long>).FullName!),
                 MakeEndpoint("GET", "/api/Annotation/all", "AnnotationController", "GetAnnotations", parameters: [new MApiParameterDescriptor { Name = "chapterId", Source = "Query", TypeName = typeof(int).FullName! }]),
+                MakeEndpoint("GET", "/api/ReadingList/items", "ReadingListController", "GetListForUser", parameters: [new MApiParameterDescriptor { Name = "readingListId", Source = "Query", TypeName = typeof(int).FullName! }]),
                 MakeEndpoint("GET", "/api/ReadingList/lists-for-series", "ReadingListController", "GetListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }]),
                 MakeEndpoint("GET", "/api/ReadingList/safe-lists-for-series", "ReadingListController", "GetSafeListsForSeries", parameters: [new MApiParameterDescriptor { Name = "seriesId", Source = "Query", TypeName = typeof(int).FullName! }])
             ]
@@ -1198,11 +1255,21 @@ public sealed class Aspect2Step4MembershipAndSeedTests
         }
     };
 
+    public enum Step4bAgeRating
+    {
+        Unknown = 0,
+        Everyone = 1
+    }
+
     public sealed class AppUserCollectionDto
     {
         public int Id { get; set; }
 
         public string Title { get; set; } = string.Empty;
+
+        public Step4bAgeRating AgeRating { get; set; }
+
+        public DateTime LastSyncUtc { get; set; }
     }
 
     public sealed class Step4bUpdateSeriesForTagDto
@@ -1292,9 +1359,28 @@ public sealed class Aspect2Step4MembershipAndSeedTests
 
         public bool Promoted { get; set; }
 
+        public Step4bAgeRating AgeRating { get; set; }
+
+        public DateTime LastSyncUtc { get; set; }
+
         public int AppUserId { get; set; }
 
         public Step4bUser? AppUser { get; set; }
+    }
+
+    private sealed class Step4bScrobbleHold
+    {
+        public int Id { get; set; }
+
+        public int AppUserId { get; set; }
+
+        public Step4bUser? AppUser { get; set; }
+
+        public int SeriesId { get; set; }
+
+        public Step4bSeries? Series { get; set; }
+
+        public DateTime CreatedUtc { get; set; }
     }
 
     private sealed class Step4bBookmark
@@ -1366,6 +1452,8 @@ public sealed class Aspect2Step4MembershipAndSeedTests
         public int ChapterId { get; set; }
 
         public Step4bReadingList? ReadingList { get; set; }
+
+        public Step4bSeries? Series { get; set; }
     }
 
     private sealed class Step4bDbContext(DbContextOptions<Step4bDbContext> options) : DbContext(options)
@@ -1379,6 +1467,8 @@ public sealed class Aspect2Step4MembershipAndSeedTests
         public DbSet<Step4bVolume> Volumes => Set<Step4bVolume>();
 
         public DbSet<Step4bChapter> Chapters => Set<Step4bChapter>();
+
+        public DbSet<Step4bScrobbleHold> ScrobbleHolds => Set<Step4bScrobbleHold>();
 
         public DbSet<Step4bUnownedTag> Tags => Set<Step4bUnownedTag>();
 
@@ -1407,6 +1497,10 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 .HasOne(v => v.Series).WithMany().HasForeignKey(v => v.SeriesId);
             modelBuilder.Entity<Step4bChapter>().ToTable("Chapter")
                 .HasOne(c => c.Volume).WithMany().HasForeignKey(c => c.VolumeId);
+            modelBuilder.Entity<Step4bScrobbleHold>().ToTable("ScrobbleHold")
+                .HasOne(h => h.AppUser).WithMany().HasForeignKey(h => h.AppUserId);
+            modelBuilder.Entity<Step4bScrobbleHold>()
+                .HasOne(h => h.Series).WithMany().HasForeignKey(h => h.SeriesId);
             modelBuilder.Entity<Step4bUnownedTag>().ToTable("Tag");
             modelBuilder.Entity<Step4bCollection>().ToTable("AppUserCollection")
                 .HasOne(c => c.AppUser).WithMany().HasForeignKey(c => c.AppUserId);
@@ -1425,6 +1519,8 @@ public sealed class Aspect2Step4MembershipAndSeedTests
                 .HasOne(r => r.AppUser).WithMany().HasForeignKey(r => r.AppUserId);
             modelBuilder.Entity<Step4bReadingListItem>().ToTable("ReadingListItem")
                 .HasOne(i => i.ReadingList).WithMany(r => r.Items).HasForeignKey(i => i.ReadingListId);
+            modelBuilder.Entity<Step4bReadingListItem>()
+                .HasOne(i => i.Series).WithMany().HasForeignKey(i => i.SeriesId);
         }
     }
 }

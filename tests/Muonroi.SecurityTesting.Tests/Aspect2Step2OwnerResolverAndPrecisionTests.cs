@@ -736,8 +736,9 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
                      && f.EndpointId == ep
                      && f.Severity == MSecuritySeverity.High
                      && f.Evidence != null
-                     && f.Evidence.Contains("BehavioralVerification=RuntimeProvenPrivilegeRead", StringComparison.Ordinal),
-                $"Step 4 collection-first harvesting and multi-ID probing must promote '{ep}' to High with runtime proof");
+                     && f.Evidence.Contains("BehavioralVerification=RuntimeProvenPrivilegeRead", StringComparison.Ordinal)
+                     && f.Evidence.Contains("CandidateSources=[", StringComparison.Ordinal),
+                $"Step 4 collection-first harvesting and multi-ID probing must promote '{ep}' to High with runtime proof and candidate provenance");
         }
     }
 
@@ -1077,13 +1078,15 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
                 {
                     if (roleId == PopulatedRole3)
                     {
+                        // Return 25 distinct permission GUIDs (matching real Chatbot) to prove permission IDs
+                        // never pollute roleId candidates before GET /api/v1/auth/role-users/{roleId:guid} runs.
+                        object[] perms = Enumerable.Range(1, 25)
+                            .Select(i => (object)new { entityId = Guid.Parse($"99999999-0000-0000-0000-{i:D12}"), permissionName = $"Perm.{i}" })
+                            .ToArray();
                         return Results.Ok(new
                         {
                             isOk = true,
-                            result = new object[]
-                            {
-                                new { entityId = PopulatedRole3, permissionName = "System.Admin" }
-                            }
+                            result = perms
                         });
                     }
 

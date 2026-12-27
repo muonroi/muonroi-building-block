@@ -360,7 +360,7 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                         : overridePayloadJson;
                     requestBody = payloadJson;
                 }
-                else if (method == HttpMethod.Delete)
+                else if (method == HttpMethod.Delete || method == HttpMethod.Get)
                 {
                     payloadJson = "{}";
                     requestBody = null;
@@ -778,6 +778,24 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                                     Reason: passReason,
                                     Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0; LogicalError={outcome.LogicalErrorDetail ?? "AuthDenied"}{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
                         }
+                        else if (peerGap is { IsReadOnlyAction: true })
+                        {
+                            // Aspect 2 Gate item 2 (GET peer-action policy gap): a read action lacking sibling
+                            // fine-grained authorization that returned HTTP 2xx without 401/403 stays capped at Medium
+                            // here (higher severity requires explicit runtime foreign-account/RBAC proof).
+                            setupOrValidationBlockedDetails.Add($"{persona}=HTTP {outcome.StatusCode} (ReadPolicyGapNotRejected)");
+
+                            RecordOracleVerification(
+                                context,
+                                new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC202,
+                                    Persona: persona.ToString(),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: outcome.StatusCode,
+                                    Reason: "MissingFineGrainedPolicyOnReadAction",
+                                    Details: $"TargetUri={relativeUri}; EntitySeedSource={seedSource}; DbWrites=0{telemetryDetails}{testDoubleDetailTag}{peerGapDetailTag}"));
+                        }
                         else if (outcome.IsEntityNotFound)
                         {
                             // S2: Entity-not-found marker (e.g. "User does not exist", "UserNotFound", "Target module not found")
@@ -1077,10 +1095,13 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 && setupOrValidationBlockedDetails.Count > 0
                 && !anyCallerOwnSelfServiceWrite)
             {
-                // Static/structural peer-action policy gap: write action uses only bare [Authorize] while sibling
-                // action(s) on the same controller enforce fine-grained policy/role/feature authorization, and
-                // runtime probing did NOT block the unprivileged caller with HTTP 401/403 (blocked only at
-                // validation/routing or persona setup).
+                // Static/structural peer-action policy gap: write or read action uses only bare [Authorize] while
+                // sibling action(s) on the same controller enforce fine-grained policy/role/permission authorization,
+                // and runtime probing did NOT block the unprivileged caller with HTTP 401/403.
+                string actionKind = peerGap.IsReadOnlyAction ? "Read" : "Write";
+                string verificationCode = peerGap.IsReadOnlyAction
+                    ? "StaticMissingPolicyOnReadAction"
+                    : "StaticMissingPolicyOnWriteAction";
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC202,
@@ -1091,8 +1112,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     EndpointId = endpoint.EndpointId,
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
-                    Message = $"Write action '{endpoint.EndpointId}' on controller '{peerGap.ControllerTypeName}' uses only bare [Authorize] while sibling action(s) enforce fine-grained authorization ({string.Join(", ", peerGap.DistinctSiblingGates)}); low-privilege probe did not receive HTTP 401/403 ({string.Join(", ", setupOrValidationBlockedDetails)}).",
-                    Evidence = $"TargetUri={targetUriForEvidence}, Verification=StaticMissingPolicyOnWriteAction, ProbeOutcomes=[{string.Join(", ", setupOrValidationBlockedDetails)}]{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
+                    Message = $"{actionKind} action '{endpoint.EndpointId}' on controller '{peerGap.ControllerTypeName}' uses only bare [Authorize] while sibling action(s) enforce fine-grained authorization ({string.Join(", ", peerGap.DistinctSiblingGates)}); low-privilege probe did not receive HTTP 401/403 ({string.Join(", ", setupOrValidationBlockedDetails)}).",
+                    Evidence = $"TargetUri={targetUriForEvidence}, Verification={verificationCode}, ProbeOutcomes=[{string.Join(", ", setupOrValidationBlockedDetails)}]{peerTelemetryEvidence}{testDoubleEvidence}{seedSourceEvidence}{peerGapEvidence}, Payload={payloadForEvidence}",
                     IsRuntimeFinding = anyRuntimeProbeSent
                 });
             }
@@ -5540,9 +5561,24 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                 siblingProtectedSummaries.Add($"+{totalProtectedSiblings - siblingProtectedSummaries.Count} more");
             }
 
+            int protectedGetSiblings = evaluations.Count(static item =>
+                string.Equals(item.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                && item.Eval.HasFineGrainedAuth);
+            int unprotectedNonAnonGets = evaluations.Count(static item =>
+                string.Equals(item.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                && !item.Endpoint.EndpointAuth.HasAllowAnonymous
+                && !item.Endpoint.EndpointAuth.HasPublicEndpointAttribute
+                && !item.Eval.HasAllowAnonymousReflected
+                && (item.Eval.HasAuthorize
+                    || string.Equals(item.Endpoint.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase))
+                && !item.Eval.HasFineGrainedAuth
+                && !IsSelfServiceOrAuthLifecycleRoute(item.Endpoint.Transport.RouteTemplate ?? string.Empty));
+
             foreach ((MApiSecurityEndpointNode ep, ActionAuthEvaluation eval) in evaluations)
             {
-                if (!IsMutatingOrDeleteMethod(ep.Transport.HttpMethod))
+                bool isMutating = IsMutatingOrDeleteMethod(ep.Transport.HttpMethod);
+                bool isReadGet = string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase);
+                if (!isMutating && !isReadGet)
                 {
                     continue;
                 }
@@ -5554,7 +5590,9 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     continue;
                 }
 
-                if (!eval.HasAuthorize || eval.HasFineGrainedAuth)
+                bool hasBaseAuth = eval.HasAuthorize
+                    || string.Equals(ep.EndpointAuth.RecognizedCustomAuthGateName, "GlobalAuthMiddleware", StringComparison.OrdinalIgnoreCase);
+                if (!hasBaseAuth || eval.HasFineGrainedAuth)
                 {
                     continue;
                 }
@@ -5564,10 +5602,21 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
                     continue;
                 }
 
+                // For GET read actions, require either:
+                // (a) >= 1 sibling GET on the same controller enforces fine-grained authorization, OR
+                // (b) this GET is the sole unprotected non-anonymous GET on a controller whose other action(s)
+                //     enforce fine-grained authorization (avoiding false noise on mixed CRUD controllers where
+                //     multiple user-facing GETs are intentionally open while only admin writes are role-gated).
+                if (isReadGet && protectedGetSiblings == 0 && unprotectedNonAnonGets > 1)
+                {
+                    continue;
+                }
+
                 gaps[ep.EndpointId] = new PeerActionPolicyGapInfo(
                     ControllerTypeName: controllerTypeName,
                     SiblingProtectedActions: siblingProtectedSummaries,
-                    DistinctSiblingGates: distinctSiblingGates);
+                    DistinctSiblingGates: distinctSiblingGates,
+                    IsReadOnlyAction: isReadGet);
             }
         }
 
@@ -7663,7 +7712,8 @@ public sealed class PrivilegeEscalationAndImpersonationPack : ISecurityAttackSce
     internal sealed record PeerActionPolicyGapInfo(
         string ControllerTypeName,
         IReadOnlyList<string> SiblingProtectedActions,
-        IReadOnlyList<string> DistinctSiblingGates);
+        IReadOnlyList<string> DistinctSiblingGates,
+        bool IsReadOnlyAction = false);
 
     private sealed record ActionAuthEvaluation(
         bool HasAuthorize,

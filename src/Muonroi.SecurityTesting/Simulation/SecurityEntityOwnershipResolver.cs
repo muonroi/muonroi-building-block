@@ -195,7 +195,8 @@ public sealed record MembershipJoinInfo(
     string ResourceFkColumn,
     string ResourceTableName,
     string NormalizedResourceTableName,
-    string ResourcePrimaryKeyColumn);
+    string ResourcePrimaryKeyColumn,
+    bool IsCompositeJoinPk = false);
 
 /// <summary>
 /// Structural metadata for a mapped table whose access scope is governed by a user-resource membership join table
@@ -1550,12 +1551,41 @@ public sealed class SecurityEntityOwnershipResolver
         ];
 
         int matchingSelectCount = 0;
+        bool allTargetSelectsConjunctive = true;
+        bool allTargetSelectsSingleQueryJoin = true;
+        bool hasDedicatedCallerMembershipLookup = false;
+
         foreach (SqlStatementEvidenceRecord stmt in sqlStatements)
         {
             if (!stmt.IsProbeAttributed
                 || !string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
+            }
+
+            bool referencesJoin = stmt.TablesReferenced.Any(t =>
+                string.Equals(NormalizeIdentifier(t), mTable.MembershipJoin.NormalizedJoinTableName, StringComparison.OrdinalIgnoreCase));
+            bool referencesJoinOrUser = referencesJoin
+                || stmt.TablesReferenced.Any(t => _userTableNames.Contains(NormalizeIdentifier(t)));
+
+            string? whereClause = string.IsNullOrWhiteSpace(stmt.CommandText)
+                ? null
+                : ExtractTopLevelWhereClause(stmt.CommandText);
+            bool hasConjunctiveWhere = !string.IsNullOrWhiteSpace(whereClause)
+                && SplitTopLevelBooleanOperator(whereClause, "OR").Count <= 1;
+
+            bool hasCallerBoundPredicate = stmt.WherePredicates.Any(p =>
+                !p.IsEmptyOrNull
+                && !string.IsNullOrWhiteSpace(p.Value)
+                && effectiveCallerTokens.Contains(p.Value.Trim())
+                && allowedFilterCols.Any(c => string.Equals(NormalizeIdentifier(c), NormalizeIdentifier(p.ColumnName), StringComparison.OrdinalIgnoreCase)));
+
+            // Pattern 2 (materialized membership lookup, e.g. `GetUserLibraries(userId).ToListAsync()` followed by
+            // `Where(s => allowedLibraries.Contains(s.LibraryId))`): a dedicated SELECT against the membership join
+            // table bound conjunctively to the caller's identity.
+            if (referencesJoin && hasConjunctiveWhere && hasCallerBoundPredicate)
+            {
+                hasDedicatedCallerMembershipLookup = true;
             }
 
             bool referencesTable = string.Equals(NormalizeIdentifier(stmt.TableName), mTable.TableInfo.NormalizedTableName, StringComparison.OrdinalIgnoreCase)
@@ -1567,37 +1597,25 @@ public sealed class SecurityEntityOwnershipResolver
 
             matchingSelectCount++;
 
-            if (string.IsNullOrWhiteSpace(stmt.CommandText))
+            if (!hasConjunctiveWhere)
             {
-                return false;
+                allTargetSelectsConjunctive = false;
+                allTargetSelectsSingleQueryJoin = false;
+                continue;
             }
 
-            string? whereClause = ExtractTopLevelWhereClause(stmt.CommandText);
-            if (string.IsNullOrWhiteSpace(whereClause) || SplitTopLevelBooleanOperator(whereClause, "OR").Count > 1)
+            if (!referencesJoinOrUser || !hasCallerBoundPredicate)
             {
-                return false;
-            }
-
-            bool referencesJoinOrUser = stmt.TablesReferenced.Any(t =>
-                string.Equals(NormalizeIdentifier(t), mTable.MembershipJoin.NormalizedJoinTableName, StringComparison.OrdinalIgnoreCase)
-                || _userTableNames.Contains(NormalizeIdentifier(t)));
-            if (!referencesJoinOrUser)
-            {
-                return false;
-            }
-
-            bool hasCallerBoundPredicate = stmt.WherePredicates.Any(p =>
-                !p.IsEmptyOrNull
-                && !string.IsNullOrWhiteSpace(p.Value)
-                && effectiveCallerTokens.Contains(p.Value.Trim())
-                && allowedFilterCols.Any(c => string.Equals(NormalizeIdentifier(c), NormalizeIdentifier(p.ColumnName), StringComparison.OrdinalIgnoreCase)));
-            if (!hasCallerBoundPredicate)
-            {
-                return false;
+                allTargetSelectsSingleQueryJoin = false;
             }
         }
 
-        return matchingSelectCount > 0;
+        if (matchingSelectCount > 0 && allTargetSelectsSingleQueryJoin)
+        {
+            return true;
+        }
+
+        return hasDedicatedCallerMembershipLookup && allTargetSelectsConjunctive;
     }
 
     private static async Task<string?> ResolveMembershipRootKeyWithinOpenConnectionAsync(
@@ -1855,12 +1873,18 @@ public sealed class SecurityEntityOwnershipResolver
             candidateOwnerFkCols.Add(col);
         }
 
+        string? requiredOwnerAncestorTable = null;
         if (candidateOwnerFkCols.Count == 0 && tableInfo.OwnershipChainToUser.Count > 0)
         {
             EntityOwnershipFkHop lastHop = tableInfo.OwnershipChainToUser[^1];
             if (!string.IsNullOrWhiteSpace(lastHop.ForeignKeyColumn))
             {
                 candidateOwnerFkCols.Add(lastHop.ForeignKeyColumn);
+            }
+
+            if (!string.IsNullOrWhiteSpace(lastHop.TableName))
+            {
+                requiredOwnerAncestorTable = NormalizeIdentifier(lastHop.TableName);
             }
         }
 
@@ -1931,6 +1955,15 @@ public sealed class SecurityEntityOwnershipResolver
 
             // A top-level OR weakens caller exclusivity (e.g. WHERE AppUserId = @caller OR IsGlobal = 1).
             if (SplitTopLevelBooleanOperator(whereClause, "OR").Count > 1)
+            {
+                return false;
+            }
+
+            // For hop-2..4 tables (e.g. ReadingListItem -> ReadingList -> AppUser), an AppUserId predicate in
+            // an unrelated joined/projected table (e.g. AppUserProgress) does NOT prove ownership filtering on
+            // the actual hop-1 owner ancestor table (ReadingList) unless that ancestor table is referenced!
+            if (!string.IsNullOrWhiteSpace(requiredOwnerAncestorTable)
+                && !stmt.TablesReferenced.Any(t => string.Equals(NormalizeIdentifier(t), requiredOwnerAncestorTable, StringComparison.OrdinalIgnoreCase)))
             {
                 return false;
             }
@@ -4108,7 +4141,8 @@ public sealed class SecurityEntityOwnershipResolver
                     ResourceFkColumn: resourceFkCol,
                     ResourceTableName: resourceTable,
                     NormalizedResourceTableName: normResourceTable,
-                    ResourcePrimaryKeyColumn: resourceInfo.PrimaryKeyColumns[0]);
+                    ResourcePrimaryKeyColumn: resourceInfo.PrimaryKeyColumns[0],
+                    IsCompositeJoinPk: compositeCoversPair);
 
                 _membershipJoinsByNormalizedJoinTable[normJoinTable] = joinInfo;
                 discoveredRoots.Add((resourceEntity, joinInfo));
@@ -4291,7 +4325,22 @@ public sealed class SecurityEntityOwnershipResolver
     private void RegisterMembershipTableIfBetter(MembershipTableOwnershipInfo candidate)
     {
         string normTable = candidate.TableInfo.NormalizedTableName;
-        if (!_membershipTablesByNormalizedName.TryGetValue(normTable, out MembershipTableOwnershipInfo? existing)
+        if (!_membershipTablesByNormalizedName.TryGetValue(normTable, out MembershipTableOwnershipInfo? existing))
+        {
+            _membershipTablesByNormalizedName[normTable] = candidate;
+            _membershipTablesByEntityTypeName[NormalizeIdentifier(candidate.TableInfo.EntityClrTypeName)] = candidate;
+            return;
+        }
+
+        // Structural priority: a true composite-PK (UserFk, ResourceFk) M:N membership join table
+        // (e.g. AppUserLibrary -> Library -> Series -> Volume -> Chapter) strictly takes precedence over a
+        // single-PK auxiliary link table (e.g. ScrobbleHold -> Series) regardless of depth.
+        if (existing.MembershipJoin.IsCompositeJoinPk && !candidate.MembershipJoin.IsCompositeJoinPk)
+        {
+            return;
+        }
+
+        if ((candidate.MembershipJoin.IsCompositeJoinPk && !existing.MembershipJoin.IsCompositeJoinPk)
             || candidate.DepthFromMembershipRoot < existing.DepthFromMembershipRoot)
         {
             _membershipTablesByNormalizedName[normTable] = candidate;
@@ -4495,7 +4544,7 @@ public sealed class SecurityEntityOwnershipResolver
         return false;
     }
 
-    internal async Task<(List<string> ForeignUserIds, HashSet<string> ForeignUserTokens, List<string> RbacEntityIds)>
+    internal async Task<(List<string> ForeignUserIds, HashSet<string> ForeignUserTokens, List<string> RbacEntityIds, Dictionary<string, string> RbacCandidateSources)>
         ReadForeignUserAndRbacSamplesAsync(
             IServiceProvider? services,
             IReadOnlySet<string> callerIdentityTokens,
@@ -4504,16 +4553,17 @@ public sealed class SecurityEntityOwnershipResolver
         List<string> foreignUserIds = [];
         HashSet<string> foreignUserTokens = new(StringComparer.OrdinalIgnoreCase);
         List<string> rbacEntityIds = [];
+        Dictionary<string, string> rbacCandidateSources = new(StringComparer.OrdinalIgnoreCase);
 
         if (services is null)
         {
-            return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+            return (foreignUserIds, foreignUserTokens, rbacEntityIds, rbacCandidateSources);
         }
 
         IServiceScopeFactory? scopeFactory = services.GetService<IServiceScopeFactory>();
         if (scopeFactory is null)
         {
-            return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+            return (foreignUserIds, foreignUserTokens, rbacEntityIds, rbacCandidateSources);
         }
 
         List<TableUserOwnershipInfo> targetTables;
@@ -4525,8 +4575,10 @@ public sealed class SecurityEntityOwnershipResolver
         }
 
         using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+        Dictionary<string, int> userRoleJoinCounts = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> rbacReferenceCounts = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> userReferenceCounts = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> roleTableIds = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (IGrouping<Type, TableUserOwnershipInfo> group in targetTables.GroupBy(static t => t.DbContextType))
         {
@@ -4555,12 +4607,43 @@ public sealed class SecurityEntityOwnershipResolver
                                 dialect,
                                 table.SchemaName,
                                 table.TableName,
-                                maxRows: 25,
+                                maxRows: 50,
                                 cancellationToken)
                             .ConfigureAwait(false);
 
+                        bool tableLooksLikePermissionOnly =
+                            table.NormalizedTableName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                            && !table.NormalizedTableName.Contains("role", StringComparison.OrdinalIgnoreCase);
+                        bool tableLooksLikeRoleEntity =
+                            table.NormalizedTableName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                            && !table.NormalizedTableName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                            && !table.NormalizedTableName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                            && !table.NormalizedTableName.Contains("claim", StringComparison.OrdinalIgnoreCase);
+
                         foreach (Dictionary<string, object?> row in rows)
                         {
+                            // Skip soft-deleted identity/RBAC rows so deleted assignments are not selected as active targets.
+                            bool isSoftDeleted = false;
+                            foreach (KeyValuePair<string, object?> kvp in row)
+                            {
+                                string normCol = NormalizeIdentifier(kvp.Key);
+                                if (string.Equals(normCol, "IsDeleted", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string? delVal = ConvertToKeyString(kvp.Value);
+                                    if (string.Equals(delVal, "1", StringComparison.OrdinalIgnoreCase)
+                                        || string.Equals(delVal, "true", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        isSoftDeleted = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (isSoftDeleted)
+                            {
+                                continue;
+                            }
+
                             if (table.IsUserTable)
                             {
                                 List<string> rowTokens = [];
@@ -4573,15 +4656,15 @@ public sealed class SecurityEntityOwnershipResolver
                                         continue;
                                     }
 
-                                    string col = kvp.Key;
-                                    bool isIdCol = table.PrimaryKeyColumns.Any(pk => string.Equals(pk, col, StringComparison.OrdinalIgnoreCase))
-                                        || col.Equals("EntityId", StringComparison.OrdinalIgnoreCase)
-                                        || col.Equals("UserGuid", StringComparison.OrdinalIgnoreCase);
+                                    string normCol = NormalizeIdentifier(kvp.Key);
+                                    bool isIdCol = table.PrimaryKeyColumns.Any(pk => string.Equals(NormalizeIdentifier(pk), normCol, StringComparison.OrdinalIgnoreCase))
+                                        || normCol.Equals("EntityId", StringComparison.OrdinalIgnoreCase)
+                                        || normCol.Equals("UserGuid", StringComparison.OrdinalIgnoreCase);
                                     bool isIdentityCol = isIdCol
-                                        || col.Equals("UserName", StringComparison.OrdinalIgnoreCase)
-                                        || col.Equals("Email", StringComparison.OrdinalIgnoreCase)
-                                        || col.Equals("EmailAddress", StringComparison.OrdinalIgnoreCase)
-                                        || col.Equals("AccountHandle", StringComparison.OrdinalIgnoreCase);
+                                        || normCol.Equals("UserName", StringComparison.OrdinalIgnoreCase)
+                                        || normCol.Equals("Email", StringComparison.OrdinalIgnoreCase)
+                                        || normCol.Equals("EmailAddress", StringComparison.OrdinalIgnoreCase)
+                                        || normCol.Equals("AccountHandle", StringComparison.OrdinalIgnoreCase);
 
                                     if (isIdCol && (preferredId is null || Guid.TryParse(val, out _)))
                                     {
@@ -4615,6 +4698,9 @@ public sealed class SecurityEntityOwnershipResolver
                             else if (table.IsRbacTable)
                             {
                                 string? preferredId = null;
+                                string? rowRoleFkVal = null;
+                                string? rowUserFkVal = null;
+
                                 foreach (KeyValuePair<string, object?> kvp in row)
                                 {
                                     string? val = ConvertToKeyString(kvp.Value);
@@ -4623,43 +4709,69 @@ public sealed class SecurityEntityOwnershipResolver
                                         continue;
                                     }
 
-                                    if (table.PrimaryKeyColumns.Any(pk => string.Equals(pk, kvp.Key, StringComparison.OrdinalIgnoreCase))
-                                        || kvp.Key.Equals("EntityId", StringComparison.OrdinalIgnoreCase))
+                                    string normCol = NormalizeIdentifier(kvp.Key);
+                                    if (table.PrimaryKeyColumns.Any(pk => string.Equals(NormalizeIdentifier(pk), normCol, StringComparison.OrdinalIgnoreCase))
+                                        || normCol.Equals("EntityId", StringComparison.OrdinalIgnoreCase))
                                     {
                                         if (preferredId is null || Guid.TryParse(val, out _))
                                         {
                                             preferredId = val;
                                         }
                                     }
+
+                                    if (normCol.Contains("Role", StringComparison.OrdinalIgnoreCase)
+                                        && (normCol.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                                            || normCol.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        rowRoleFkVal ??= val;
+                                        rbacReferenceCounts[val] = rbacReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
+                                    }
+                                    else if (normCol.Contains("User", StringComparison.OrdinalIgnoreCase)
+                                             && (normCol.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                                                 || normCol.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        rowUserFkVal ??= val;
+                                        userReferenceCounts[val] = userReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
+                                    }
                                 }
 
-                                if (!string.IsNullOrWhiteSpace(preferredId)
+                                // Structural user-role join table row (carries BOTH Role*Id and User*Id, e.g. MUserRole,
+                                // AspNetUserRoles): directly add the referenced RoleId at highest priority so endpoints
+                                // like GET role-users/{roleId} ALWAYS try roles that actually have active users first!
+                                if (!string.IsNullOrWhiteSpace(rowRoleFkVal) && !string.IsNullOrWhiteSpace(rowUserFkVal))
+                                {
+                                    userRoleJoinCounts[rowRoleFkVal] = userRoleJoinCounts.TryGetValue(rowRoleFkVal, out int urc) ? urc + 1 : 1;
+                                    rbacCandidateSources[rowRoleFkVal] = "UserRoleJoinTable";
+                                    if (!rbacEntityIds.Any(id => string.Equals(id, rowRoleFkVal, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        rbacEntityIds.Add(rowRoleFkVal);
+                                    }
+                                }
+                                else if (!string.IsNullOrWhiteSpace(rowRoleFkVal))
+                                {
+                                    roleTableIds.Add(rowRoleFkVal);
+                                    rbacCandidateSources.TryAdd(rowRoleFkVal, "RbacRoleJoinTable");
+                                    if (!rbacEntityIds.Any(id => string.Equals(id, rowRoleFkVal, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        rbacEntityIds.Add(rowRoleFkVal);
+                                    }
+                                }
+
+                                // Only add table PK to rbacEntityIds when it is a role entity or non-permission RBAC entity
+                                // (never flood roleId probes with pure permission-definition row PKs).
+                                if (!tableLooksLikePermissionOnly
+                                    && !string.IsNullOrWhiteSpace(preferredId)
                                     && !rbacEntityIds.Any(id => string.Equals(id, preferredId, StringComparison.OrdinalIgnoreCase)))
                                 {
                                     rbacEntityIds.Add(preferredId);
-                                }
-
-                                // Track FK references in RBAC join tables (e.g. MRolePermissions, MUserRoles, AspNetUserRoles)
-                                // so roles/users that actually have child assignments are prioritized first when probing.
-                                foreach (KeyValuePair<string, object?> kvp in row)
-                                {
-                                    string? val = ConvertToKeyString(kvp.Value);
-                                    if (string.IsNullOrWhiteSpace(val))
+                                    if (tableLooksLikeRoleEntity)
                                     {
-                                        continue;
+                                        roleTableIds.Add(preferredId);
+                                        rbacCandidateSources.TryAdd(preferredId, "RbacRoleTable");
                                     }
-
-                                    if (kvp.Key.Contains("Role", StringComparison.OrdinalIgnoreCase)
-                                        && (kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
-                                            || kvp.Key.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
+                                    else
                                     {
-                                        rbacReferenceCounts[val] = rbacReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
-                                    }
-                                    else if (kvp.Key.Contains("User", StringComparison.OrdinalIgnoreCase)
-                                             && (kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
-                                                 || kvp.Key.EndsWith("Guid", StringComparison.OrdinalIgnoreCase)))
-                                    {
-                                        userReferenceCounts[val] = userReferenceCounts.TryGetValue(val, out int c) ? c + 1 : 1;
+                                        rbacCandidateSources.TryAdd(preferredId, "RbacTable");
                                     }
                                 }
                             }
@@ -4684,10 +4796,12 @@ public sealed class SecurityEntityOwnershipResolver
             }
         }
 
-        if (rbacReferenceCounts.Count > 0 && rbacEntityIds.Count > 1)
+        if (rbacEntityIds.Count > 1)
         {
             rbacEntityIds = rbacEntityIds
-                .OrderByDescending(id => rbacReferenceCounts.TryGetValue(id, out int count) ? count : 0)
+                .OrderByDescending(id => userRoleJoinCounts.TryGetValue(id, out int urCount) ? urCount : 0)
+                .ThenByDescending(id => roleTableIds.Contains(id) ? 1 : 0)
+                .ThenByDescending(id => rbacReferenceCounts.TryGetValue(id, out int count) ? count : 0)
                 .ToList();
         }
 
@@ -4698,7 +4812,7 @@ public sealed class SecurityEntityOwnershipResolver
                 .ToList();
         }
 
-        return (foreignUserIds, foreignUserTokens, rbacEntityIds);
+        return (foreignUserIds, foreignUserTokens, rbacEntityIds, rbacCandidateSources);
     }
 
     private static bool InheritsIdentityType(Type clrType, string identityTypeName)

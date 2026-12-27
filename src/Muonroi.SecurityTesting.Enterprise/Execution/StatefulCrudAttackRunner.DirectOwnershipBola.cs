@@ -911,9 +911,13 @@ public sealed partial class StatefulCrudAttackRunner
                 }
             }
 
-            MSecuritySeverity severity = disclosedDistinctiveVictimValue
-                ? MSecuritySeverity.Critical
-                : MSecuritySeverity.High;
+            bool isSingleBoolean = IsSingleBooleanResponse(attackerOutcome.ResponseBody);
+            MSecuritySeverity severity = isSingleBoolean
+                ? MSecuritySeverity.Medium
+                : disclosedDistinctiveVictimValue
+                    ? MSecuritySeverity.Critical
+                    : MSecuritySeverity.High;
+            string singleBoolSegment = isSingleBoolean ? "; SingleBooleanResponseCap=Medium" : string.Empty;
             string headersSegment = !string.IsNullOrWhiteSpace(attackerOutcome.AppliedHeaders)
                 ? $"; AppliedHeaders={attackerOutcome.AppliedHeaders}"
                 : string.Empty;
@@ -931,7 +935,7 @@ public sealed partial class StatefulCrudAttackRunner
                 Message =
                     $"Direct-Ownership Intra-Tenant BOLA (User-Scoped Read) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read user-owned '{victimQueriedTable.TableName}' data belonging to user '{primaryVictimUserId}' via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}).",
                 Evidence =
-                    $"{auditDetails}; QueriedTable={victimQueriedTable.TableName}; DisclosureProof={disclosureProof}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
+                    $"{auditDetails}; QueriedTable={victimQueriedTable.TableName}; DisclosureProof={disclosureProof}{singleBoolSegment}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
                 IsRuntimeFinding = true
             });
 
@@ -1249,9 +1253,14 @@ public sealed partial class StatefulCrudAttackRunner
                                                 ? $"; AppliedHeaders={optInRetryOutcome.AppliedHeaders}"
                                                 : string.Empty;
 
-                                            MSecuritySeverity optInSeverity = IsMetadataOrAggregateOnlyResponse(optInRetryOutcome.ResponseBody)
-                                                ? MSecuritySeverity.High
-                                                : MSecuritySeverity.Critical;
+                                            bool optInSingleBool = IsSingleBooleanResponse(optInRetryOutcome.ResponseBody);
+                                            // Counterfactual findings (requiring the scanner to switch an opt-in sharing
+                                            // setting before the leak occurs) are capped at High (Medium for single-boolean
+                                            // responses) and explicitly name the switched settings in Message and Evidence.
+                                            MSecuritySeverity optInSeverity = optInSingleBool
+                                                ? MSecuritySeverity.Medium
+                                                : MSecuritySeverity.High;
+                                            string optInSingleBoolSegment = optInSingleBool ? "; SingleBooleanResponseCap=Medium" : string.Empty;
 
                                             findings.Add(new MSecurityFinding
                                             {
@@ -1264,9 +1273,9 @@ public sealed partial class StatefulCrudAttackRunner
                                                 LocationType = target.Endpoint.Transport.ControllerTypeName,
                                                 LocationMember = target.Endpoint.Transport.ActionMethodName,
                                                 Message =
-                                                    $"Direct-Ownership Membership Boundary Bypass (Read) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' without membership access to '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' (owner '{victimRow.OwnerUserId}') read restricted-container data via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' once opt-in sharing was enabled ({overrideSummary}, HTTP {retryStatus.ToString(CultureInfo.InvariantCulture)}).",
+                                                    $"Direct-Ownership Membership Boundary Bypass (Read) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' without membership access to '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' (owner '{victimRow.OwnerUserId}') read restricted-container data via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' [Counterfactual: switched {overrideSummary}] (HTTP {retryStatus.ToString(CultureInfo.InvariantCulture)}).",
                                                 Evidence =
-                                                    $"{auditDetails}; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}; {sameTenantGate.GateEvidence}{optInHeadersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(optInRetryOutcome.ResponseBody)}",
+                                                    $"{auditDetails}; Counterfactual=True; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}{optInSingleBoolSegment}; {sameTenantGate.GateEvidence}{optInHeadersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(optInRetryOutcome.ResponseBody)}",
                                                 IsRuntimeFinding = true
                                             });
 
@@ -1277,7 +1286,7 @@ public sealed partial class StatefulCrudAttackRunner
                                                 Outcome: "Fail",
                                                 StatusCode: retryStatus,
                                                 Reason: "DirectOwnershipMembershipBoundaryBypassViaOptInSharing",
-                                                Details: $"{auditDetails}; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}; {sameTenantGate.GateEvidence}",
+                                                Details: $"{auditDetails}; Counterfactual=True; MembershipBoundaryCounterfactual=True; OptInSharingOverrides=[{overrideSummary}]; RetryStatus={retryStatus}; DisclosureProof={optInProofLabel}{optInSingleBoolSegment}; {sameTenantGate.GateEvidence}",
                                                 OwnerStatusCode: ownerStatus,
                                                 OwnerDataState: ownerDataState.ToString()));
 
@@ -1372,7 +1381,8 @@ public sealed partial class StatefulCrudAttackRunner
                 }
             }
 
-            bool matchesOwnerResponse = AreNonEmptyJsonResponsesSubstantivelyEqual(ownerBody, attackerOutcome.ResponseBody);
+            bool matchesOwnerResponse = AreNonEmptyJsonResponsesSubstantivelyEqual(ownerBody, attackerOutcome.ResponseBody)
+                || SharesDistinctiveValuesWithOwnerResponse(ownerBody, attackerOutcome.ResponseBody, attackerOwnDistinctiveValues);
 
             if (!victimDataDisclosed && !(sqlTouchedOwnershipChain && !exclusiveCallerFilter && matchesOwnerResponse))
             {
@@ -1430,17 +1440,19 @@ public sealed partial class StatefulCrudAttackRunner
             bool rejectedOnSibling = siblingRejectedTableRows.Contains(rowKey);
             List<string> truthyBoolCols = GetTruthyEfBooleanColumns(liveBeforeRow, victimRow.TableInfo);
 
-            // Step 3b Item 1 & Item 2 severity calibration:
+            // Step 3b + Step 5 severity calibration:
+            // - Single-boolean responses (e.g. `true`/`false` setting flags) disclose no row values and no user PII -> cap at Medium.
             // - If the target row carries any truthy EF boolean column (e.g. IsPromoted=true, IsGlobal=true) AND we have
-            //   neither list-exclusion nor sibling-rejection privacy corroboration, code-level visibility sharing cannot
-            //   be ruled out -> cap at Medium ("ownership/visibility to be confirmed"), NEVER Critical or High!
-            // - Otherwise: Victim row value in response -> Critical; UnfilteredSqlSelectMatchingOwnerResponse (counts/dates) -> High!
+            //   neither list-exclusion nor sibling-rejection privacy corroboration -> cap at Medium.
+            // - Otherwise: Victim row value in response -> Critical; aggregate counts/dates -> High!
+            bool isSingleBooleanRead = IsSingleBooleanResponse(attackerOutcome.ResponseBody);
             bool requiresVisibilityConfirmation = truthyBoolCols.Count > 0 && !excludedFromAttackerList && !rejectedOnSibling;
-            MSecuritySeverity severity = requiresVisibilityConfirmation
+            MSecuritySeverity severity = (requiresVisibilityConfirmation || isSingleBooleanRead)
                 ? MSecuritySeverity.Medium
                 : victimDataDisclosed
                     ? MSecuritySeverity.Critical
                     : MSecuritySeverity.High;
+            string singleBoolReadSegment = isSingleBooleanRead ? "; SingleBooleanResponseCap=Medium" : string.Empty;
 
             string proofLabel = victimDataDisclosed
                 ? disclosureProof
@@ -1470,7 +1482,7 @@ public sealed partial class StatefulCrudAttackRunner
                     ? $"Direct-Ownership Intra-Tenant Read (Ownership/Visibility To Confirm) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' owned by '{victimRow.OwnerUserId}' via {target.Binding.Transport} parameter '{target.Binding.ParameterName}', but row has active boolean flag(s) [{string.Join(", ", truthyBoolCols)}] without list/sibling privacy corroboration (HTTP {status.ToString(CultureInfo.InvariantCulture)})."
                     : $"Direct-Ownership Intra-Tenant BOLA (Read) on '{target.Endpoint.EndpointId}': user '{primaryAttackerUserId}' read user-owned '{victimRow.TableInfo.TableName}' row '{victimRow.PrimaryKeyValue}' belonging to user '{victimRow.OwnerUserId}' via {target.Binding.Transport} parameter '{target.Binding.ParameterName}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}).",
                 Evidence =
-                    $"{auditDetails}; DisclosureProof={proofLabel}{privacySegment}; {sameTenantGate.GateEvidence}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
+                    $"{auditDetails}; DisclosureProof={proofLabel}{privacySegment}{singleBoolReadSegment}; {sameTenantGate.GateEvidence}{headersSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(attackerOutcome.ResponseBody)}",
                 IsRuntimeFinding = true
             };
             findings.Add(finding);
@@ -1906,8 +1918,11 @@ public sealed partial class StatefulCrudAttackRunner
                 preResolvedModelOwner: preResolvedOwner);
 
             string dbObservation = ResolveDbObservationLabel(attackerOutcome.Scope, target.Endpoint);
+            string containerSubSegment = substitutedContainerIds is { Count: > 0 }
+                ? $"; ContainerSubstitution=[{string.Join(",", substitutedContainerIds.Select(static kv => $"{kv.Key}={kv.Value}"))}]"
+                : string.Empty;
             string auditDetails =
-                $"DirectOwnershipBola=True; Transport={target.Binding.Transport}; Parameter={target.Binding.ParameterName}; Table={victimRow.TableInfo.TableName}; TargetEntityId={victimRow.PrimaryKeyValue}; VictimUserId={victimRow.OwnerUserId}; AttackerUserId={primaryAttackerUserId}; Status={status}; AttributedWrites={writeSummary.TotalAttributedWriteStatements}; CallerOwnWrites={writeSummary.CallerOwnSelfServiceWrites}; NonSelfServiceWrites={writeSummary.NonSelfServiceWrites}; DbObservation={dbObservation}; ResolvedRoute={attackerOutcome.ResolvedRoute}; ProbeCorrelationId={attackerOutcome.ProbeCorrelationId}";
+                $"DirectOwnershipBola=True; Transport={target.Binding.Transport}; Parameter={target.Binding.ParameterName}; Table={victimRow.TableInfo.TableName}; TargetEntityId={victimRow.PrimaryKeyValue}; VictimUserId={victimRow.OwnerUserId}; AttackerUserId={primaryAttackerUserId}; Status={status}; AttributedWrites={writeSummary.TotalAttributedWriteStatements}; CallerOwnWrites={writeSummary.CallerOwnSelfServiceWrites}; NonSelfServiceWrites={writeSummary.NonSelfServiceWrites}; DbObservation={dbObservation}; ResolvedRoute={attackerOutcome.ResolvedRoute}; ProbeCorrelationId={attackerOutcome.ProbeCorrelationId}{containerSubSegment}";
 
             if (!sameTenantGate.HasOwnershipOrAuthProof)
             {
@@ -2273,8 +2288,9 @@ public sealed partial class StatefulCrudAttackRunner
                             string rowKey = $"{victimRow.TableInfo.NormalizedTableName}:{victimRow.PrimaryKeyValue}";
                             bool rejectedOnSibling = siblingRejectedTableRows.Contains(rowKey);
                             List<string> truthyBoolCols = GetTruthyEfBooleanColumns(liveBeforeRow, victimRow.TableInfo);
+                            bool isSingleBoolPostRead = !isBinaryDownload && IsSingleBooleanResponse(attackerOutcome.ResponseBody);
                             bool requiresVisConfirm = truthyBoolCols.Count > 0 && !excludedFromList && !rejectedOnSibling;
-                            MSecuritySeverity postReadSeverity = requiresVisConfirm
+                            MSecuritySeverity postReadSeverity = (requiresVisConfirm || isSingleBoolPostRead)
                                 ? MSecuritySeverity.Medium
                                 : victimDataDisclosed
                                     ? MSecuritySeverity.Critical
@@ -3777,6 +3793,13 @@ public sealed partial class StatefulCrudAttackRunner
                         bodyObj[jsonKey] = new JsonArray { CreateTypedJsonValue(relatedPk, elemType) };
                         continue;
                     }
+
+                    if (bodyObj[jsonKey] is not JsonArray)
+                    {
+                        bodyObj[jsonKey] = new JsonArray();
+                    }
+
+                    continue;
                 }
 
                 if (TryFindColumnValueInSnapshot(liveBeforeRow, prop.Name, out string? dbVal))
@@ -3996,6 +4019,10 @@ public sealed partial class StatefulCrudAttackRunner
                     // [Required] validation (e.g. AppUserCollectionDto.Title) does not reject with HTTP 400.
                     nestedObj[jsonKey] = JsonValue.Create("probe");
                 }
+                else if (TryGetCollectionElementType(prop.PropertyType, out _))
+                {
+                    nestedObj[jsonKey] = new JsonArray();
+                }
             }
         }
 
@@ -4020,29 +4047,129 @@ public sealed partial class StatefulCrudAttackRunner
     private static JsonNode CreateTypedJsonValue(string rawValue, Type? clrType)
     {
         Type? underlying = clrType is null ? null : Nullable.GetUnderlyingType(clrType) ?? clrType;
-        if (underlying == typeof(int) && int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i32))
+        string trimmed = rawValue?.Trim() ?? string.Empty;
+
+        if (underlying is not null && underlying.IsEnum)
         {
-            return JsonValue.Create(i32);
+            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long enumNum))
+            {
+                return JsonValue.Create(enumNum);
+            }
+
+            if (!string.IsNullOrEmpty(trimmed) && Enum.TryParse(underlying, trimmed, ignoreCase: true, out object? parsedEnum))
+            {
+                return JsonValue.Create(Convert.ToInt64(parsedEnum, CultureInfo.InvariantCulture));
+            }
+
+            return JsonValue.Create(0);
         }
 
-        if (underlying == typeof(long) && long.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long i64))
+        if (underlying == typeof(int))
         {
-            return JsonValue.Create(i64);
+            return int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i32)
+                ? JsonValue.Create(i32)
+                : JsonValue.Create(0);
+        }
+
+        if (underlying == typeof(long))
+        {
+            return long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long i64)
+                ? JsonValue.Create(i64)
+                : JsonValue.Create(0L);
+        }
+
+        if (underlying == typeof(short))
+        {
+            return short.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out short i16)
+                ? JsonValue.Create(i16)
+                : JsonValue.Create((short)0);
+        }
+
+        if (underlying == typeof(byte))
+        {
+            return byte.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte u8)
+                ? JsonValue.Create(u8)
+                : JsonValue.Create((byte)0);
+        }
+
+        if (underlying == typeof(uint))
+        {
+            return uint.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint u32)
+                ? JsonValue.Create(u32)
+                : JsonValue.Create(0U);
+        }
+
+        if (underlying == typeof(ulong))
+        {
+            return ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong u64)
+                ? JsonValue.Create(u64)
+                : JsonValue.Create(0UL);
+        }
+
+        if (underlying == typeof(decimal))
+        {
+            return decimal.TryParse(trimmed, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out decimal dec)
+                ? JsonValue.Create(dec)
+                : JsonValue.Create(0m);
+        }
+
+        if (underlying == typeof(double))
+        {
+            return double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out double dbl)
+                ? JsonValue.Create(dbl)
+                : JsonValue.Create(0d);
+        }
+
+        if (underlying == typeof(float))
+        {
+            return float.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out float flt)
+                ? JsonValue.Create(flt)
+                : JsonValue.Create(0f);
         }
 
         if (underlying == typeof(bool))
         {
-            bool b = string.Equals(rawValue, "1", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(rawValue, "true", StringComparison.OrdinalIgnoreCase);
+            bool b = string.Equals(trimmed, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase);
             return JsonValue.Create(b);
         }
 
-        if (underlying is null && long.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out long inferredInt))
+        if (underlying == typeof(DateTime))
+        {
+            // SQLite stores DateTime as "YYYY-MM-DD HH:MM:SS" (space separator), which System.Text.Json
+            // rejects with HTTP 400. Always normalize to strict ISO-8601 UTC.
+            return DateTime.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime dt)
+                ? JsonValue.Create(dt.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture))
+                : JsonValue.Create("2026-01-01T00:00:00Z");
+        }
+
+        if (underlying == typeof(DateTimeOffset))
+        {
+            return DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset dto)
+                ? JsonValue.Create(dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture))
+                : JsonValue.Create("2026-01-01T00:00:00Z");
+        }
+
+        if (underlying == typeof(DateOnly))
+        {
+            return DateOnly.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly dOnly)
+                ? JsonValue.Create(dOnly.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
+                : JsonValue.Create("2026-01-01");
+        }
+
+        if (underlying == typeof(Guid))
+        {
+            return Guid.TryParse(trimmed, out Guid g)
+                ? JsonValue.Create(g.ToString("D"))
+                : JsonValue.Create(Guid.Empty.ToString("D"));
+        }
+
+        if (underlying is null && long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long inferredInt))
         {
             return JsonValue.Create(inferredInt);
         }
 
-        return JsonValue.Create(rawValue);
+        return JsonValue.Create(rawValue ?? string.Empty);
     }
 
     private static string BuildDistinctMutatedString(string original)
@@ -4213,6 +4340,61 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> is solely a single boolean value
+    /// (bare <c>true</c>/<c>false</c> or wrapped in a single-level standard result envelope such as
+    /// <c>{"result": true}</c> with no other substantive fields). Single-boolean flags disclose no victim row values
+    /// or user PII and are therefore capped at <see cref="MSecuritySeverity.Medium"/> (while user counts/dates remain <see cref="MSecuritySeverity.High"/>).
+    /// </summary>
+    private bool IsSingleBooleanResponse(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("false", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement current = doc.RootElement;
+            if (current.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                return true;
+            }
+
+            if (current.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string key in new[] { "result", "data", "value", "payload" })
+                {
+                    foreach (JsonProperty prop in current.EnumerateObject())
+                    {
+                        if (prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase)
+                            && prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Non-JSON body in IsSingleBooleanResponse: {Message}",
+                ex.Message);
+            return false;
+        }
     }
 
     /// <summary>

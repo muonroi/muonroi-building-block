@@ -2295,7 +2295,7 @@ public sealed class SecurityAuditOrchestrator
             .ExpandCallerIdentityTokensAsync(hostContext.Services, seedCallerTokens, cancellationToken)
             .ConfigureAwait(false);
 
-        (List<string> foreignUserIds, HashSet<string> foreignUserTokens, List<string> rbacEntityIds) = await ownershipResolver
+        (List<string> foreignUserIds, HashSet<string> foreignUserTokens, List<string> rbacEntityIds, Dictionary<string, string> rbacCandidateSources) = await ownershipResolver
             .ReadForeignUserAndRbacSamplesAsync(hostContext.Services, callerTokens, cancellationToken)
             .ConfigureAwait(false);
 
@@ -2379,10 +2379,11 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
-            List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> candidateProbes = BuildPrivilegeReadProbeUrls(
+            List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> candidateProbes = BuildPrivilegeReadProbeUrls(
                 endpoint,
                 foreignUserIds,
                 rbacEntityIds,
+                rbacCandidateSources,
                 maxCandidates: 20);
 
             bool resolvedFinding = false;
@@ -2392,11 +2393,13 @@ public sealed class SecurityAuditOrchestrator
             int lastItemCount = 0;
             bool lastAppendNotVerified = true;
             int attemptsMade = 0;
+            Dictionary<string, int> triedSourceCounts = new(StringComparer.OrdinalIgnoreCase);
 
-            foreach ((string probeUrl, bool targetedForeignUserId, bool targetedVerifiedForeignId) in candidateProbes)
+            foreach ((string probeUrl, bool targetedForeignUserId, bool targetedVerifiedForeignId, string candidateSource) in candidateProbes)
             {
                 attemptsMade++;
                 lastProbeUrl = probeUrl;
+                triedSourceCounts[candidateSource] = triedSourceCounts.TryGetValue(candidateSource, out int sc) ? sc + 1 : 1;
 
                 try
                 {
@@ -2538,7 +2541,8 @@ public sealed class SecurityAuditOrchestrator
                             foreignUserIds,
                             foreignUserTokens,
                             rbacEntityIds,
-                            rbacGuidTokens);
+                            rbacGuidTokens,
+                            rbacCandidateSources);
 
                         string? matchedForeignToken = FindForeignTokenInPayload(unwrappedText, foreignUserTokens);
                         string? matchedRbacGuid = FindForeignTokenInPayload(unwrappedText, rbacGuidTokens);
@@ -2568,14 +2572,15 @@ public sealed class SecurityAuditOrchestrator
                                             : $"RbacDirectoryRead(GuidMatch,Items={itemCount})"
                                         : $"ForeignUserScopedRead(Tables=[{string.Join(",", userTablesRead.Concat(rbacTablesRead))}],Items={itemCount})";
 
+                            string sourcesSummary = FormatCandidateSourcesSummary(triedSourceCounts);
                             finding.Severity = MSecuritySeverity.High;
                             finding.IsBehavioralVerified = true;
                             finding.IsRuntimeFinding = true;
                             finding.Message =
                                 $"{endpoint.EndpointId} returned sensitive identity/RBAC data to unprivileged persona '{lowPrivPersona.Value}' ({proofReason}).";
                             finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
-                                ? $"BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}"
-                                : $"{finding.Evidence}; BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}";
+                                ? $"BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]"
+                                : $"{finding.Evidence}; BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]";
                             oracleVerifications.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC202,
                                 Persona: lowPrivPersona.Value.ToString(),
@@ -2583,7 +2588,7 @@ public sealed class SecurityAuditOrchestrator
                                 Outcome: "Fail",
                                 StatusCode: statusCode,
                                 Reason: "RuntimeProvenPrivilegeRead",
-                                Details: $"Proof={proofReason}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; AuthAdapter={authAdapter.SchemeName}"));
+                                Details: $"Proof={proofReason}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]; AuthAdapter={authAdapter.SchemeName}"));
                             resolvedFinding = true;
                             break;
                         }
@@ -2617,12 +2622,13 @@ public sealed class SecurityAuditOrchestrator
 
             if (!resolvedFinding)
             {
+                string sourcesSummary = FormatCandidateSourcesSummary(triedSourceCounts);
                 MarkStaticPrivilegeReadNotVerified(
                     finding,
                     personaName: lowPrivPersona.Value.ToString(),
                     statusCode: lastStatusCode,
                     reason: lastReason,
-                    details: $"ProbeUrl={lastProbeUrl}; Status={lastStatusCode}; ItemCount={lastItemCount}; Attempts={attemptsMade}; AuthAdapter={authAdapter.SchemeName}",
+                    details: $"ProbeUrl={lastProbeUrl}; Status={lastStatusCode}; ItemCount={lastItemCount}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]; AuthAdapter={authAdapter.SchemeName}",
                     oracleVerifications,
                     appendNotVerifiedToMessage: lastAppendNotVerified);
             }
@@ -2749,7 +2755,8 @@ public sealed class SecurityAuditOrchestrator
         List<string> foreignUserIds,
         HashSet<string> foreignUserTokens,
         List<string> rbacEntityIds,
-        HashSet<string> rbacGuidTokens)
+        HashSet<string> rbacGuidTokens,
+        Dictionary<string, string> rbacCandidateSources)
     {
         int distinctUserRecords = 0;
         int foreignUserRecords = 0;
@@ -2780,9 +2787,11 @@ public sealed class SecurityAuditOrchestrator
             }
 
             string route = endpoint.Transport.RouteTemplate ?? string.Empty;
-            bool routeLooksLikeRoles = readRbacTable
-                || route.Contains("role", StringComparison.OrdinalIgnoreCase)
-                || route.Contains("permission", StringComparison.OrdinalIgnoreCase);
+            // Never harvest permission-item IDs (e.g. GET /permissions, GET /role-permissions/{roleId}) into role IDs;
+            // otherwise 20+ permission GUIDs would push real user-role join roleIds past the probe cap!
+            bool routeReturnsPermissions = route.Contains("permission", StringComparison.OrdinalIgnoreCase);
+            bool routeLooksLikeRoles = !routeReturnsPermissions
+                && (readRbacTable || route.Contains("role", StringComparison.OrdinalIgnoreCase));
             bool routeLooksLikeUsers = readUserTable
                 || route.Contains("user", StringComparison.OrdinalIgnoreCase);
 
@@ -2870,9 +2879,9 @@ public sealed class SecurityAuditOrchestrator
                     }
                 }
 
-                if (routeLooksLikeRoles && !hasUserIdentityFields && !string.IsNullOrWhiteSpace(entityIdVal))
+                if ((routeLooksLikeRoles || routeReturnsPermissions) && !hasUserIdentityFields && !string.IsNullOrWhiteSpace(entityIdVal))
                 {
-                    if (!newlyHarvestedRoleIds.Contains(entityIdVal, StringComparer.OrdinalIgnoreCase))
+                    if (routeLooksLikeRoles && !newlyHarvestedRoleIds.Contains(entityIdVal, StringComparer.OrdinalIgnoreCase))
                     {
                         newlyHarvestedRoleIds.Add(entityIdVal);
                     }
@@ -2892,11 +2901,28 @@ public sealed class SecurityAuditOrchestrator
                 foreignUserIds.Insert(0, uid);
             }
 
+            // Insert API-harvested role IDs AFTER UserRoleJoinTable IDs (so roles with active user assignments in
+            // the DB join table always run first), while still ahead of unlinked/synthetic fallback IDs.
+            int userRolePrefixCount = 0;
+            while (userRolePrefixCount < rbacEntityIds.Count
+                && rbacCandidateSources.TryGetValue(rbacEntityIds[userRolePrefixCount], out string? existingSrc)
+                && string.Equals(existingSrc, "UserRoleJoinTable", StringComparison.OrdinalIgnoreCase))
+            {
+                userRolePrefixCount++;
+            }
+
             for (int i = newlyHarvestedRoleIds.Count - 1; i >= 0; i--)
             {
                 string rid = newlyHarvestedRoleIds[i];
+                if (rbacCandidateSources.TryGetValue(rid, out string? existingSrc)
+                    && string.Equals(existingSrc, "UserRoleJoinTable", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 rbacEntityIds.RemoveAll(existing => string.Equals(existing, rid, StringComparison.OrdinalIgnoreCase));
-                rbacEntityIds.Insert(0, rid);
+                rbacEntityIds.Insert(Math.Min(userRolePrefixCount, rbacEntityIds.Count), rid);
+                rbacCandidateSources.TryAdd(rid, "HarvestedRoleList");
             }
         }
         catch (JsonException ex)
@@ -2946,10 +2972,26 @@ public sealed class SecurityAuditOrchestrator
         return current;
     }
 
-    private static List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> BuildPrivilegeReadProbeUrls(
+    private static string FormatCandidateSourcesSummary(Dictionary<string, int> sourceCounts)
+    {
+        if (sourceCounts.Count == 0)
+        {
+            return "None";
+        }
+
+        return string.Join(
+            ",",
+            sourceCounts
+                .OrderByDescending(static kv => kv.Value)
+                .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(static kv => $"{kv.Key}:{kv.Value}"));
+    }
+
+    private static List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> BuildPrivilegeReadProbeUrls(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyList<string> foreignUserIds,
         IReadOnlyList<string> rbacEntityIds,
+        IReadOnlyDictionary<string, string> rbacCandidateSources,
         int maxCandidates)
     {
         string route = endpoint.Transport.RouteTemplate ?? "/";
@@ -2960,29 +3002,40 @@ public sealed class SecurityAuditOrchestrator
 
         if (!HasNonVersionRoutePlaceholder(route))
         {
-            (string singleUrl, bool targeted, bool verified) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: 0);
-            return [(singleUrl, targeted, verified)];
+            (string singleUrl, bool targeted, bool verified, string src) = BuildPrivilegeReadProbeUrl(
+                endpoint,
+                foreignUserIds,
+                rbacEntityIds,
+                rbacCandidateSources,
+                candidateIndex: 0);
+            return [(singleUrl, targeted, verified, src)];
         }
 
-        List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId)> urls = [];
+        List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> urls = [];
         HashSet<string> seenUrls = new(StringComparer.OrdinalIgnoreCase);
 
         for (int idx = 0; idx < maxCandidates; idx++)
         {
-            (string url, bool targeted, bool verified) = BuildPrivilegeReadProbeUrl(endpoint, foreignUserIds, rbacEntityIds, candidateIndex: idx);
+            (string url, bool targeted, bool verified, string src) = BuildPrivilegeReadProbeUrl(
+                endpoint,
+                foreignUserIds,
+                rbacEntityIds,
+                rbacCandidateSources,
+                candidateIndex: idx);
             if (seenUrls.Add(url))
             {
-                urls.Add((url, targeted, verified));
+                urls.Add((url, targeted, verified, src));
             }
         }
 
         return urls;
     }
 
-    private static (string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId) BuildPrivilegeReadProbeUrl(
+    private static (string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource) BuildPrivilegeReadProbeUrl(
         MApiSecurityEndpointNode endpoint,
         IReadOnlyList<string> foreignUserIds,
         IReadOnlyList<string> rbacEntityIds,
+        IReadOnlyDictionary<string, string> rbacCandidateSources,
         int candidateIndex = 0)
     {
         string route = endpoint.Transport.RouteTemplate ?? "/";
@@ -2993,6 +3046,7 @@ public sealed class SecurityAuditOrchestrator
 
         bool targetedForeignUserId = false;
         bool targetedVerifiedForeignId = false;
+        string candidateSource = "NoRouteParam";
         string resolved = Regex.Replace(
             route,
             @"\{([^}]+)\}",
@@ -3025,6 +3079,7 @@ public sealed class SecurityAuditOrchestrator
                     {
                         targetedForeignUserId = true;
                         targetedVerifiedForeignId = !IsSyntheticFallbackCandidateId(pickedUser);
+                        candidateSource = targetedVerifiedForeignId ? "ForeignUserTable" : "Synthetic";
                         return Uri.EscapeDataString(pickedUser);
                     }
                 }
@@ -3040,30 +3095,74 @@ public sealed class SecurityAuditOrchestrator
                     string? pickedRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid, requiresInt);
                     if (!string.IsNullOrWhiteSpace(pickedRbac))
                     {
+                        candidateSource = rbacCandidateSources.TryGetValue(pickedRbac, out string? src)
+                            ? src
+                            : IsSyntheticFallbackCandidateId(pickedRbac)
+                                ? "Synthetic"
+                                : "RbacTable";
                         return Uri.EscapeDataString(pickedRbac);
                     }
                 }
 
                 if (requiresGuid)
                 {
-                    return PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: true, requiresInt: false)
-                        ?? PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: true, requiresInt: false)
-                        ?? "11111111-1111-1111-1111-111111111111";
+                    string? fromUser = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: true, requiresInt: false);
+                    if (!string.IsNullOrWhiteSpace(fromUser))
+                    {
+                        candidateSource = IsSyntheticFallbackCandidateId(fromUser) ? "Synthetic" : "ForeignUserTable";
+                        return Uri.EscapeDataString(fromUser);
+                    }
+
+                    string? fromRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: true, requiresInt: false);
+                    if (!string.IsNullOrWhiteSpace(fromRbac))
+                    {
+                        candidateSource = rbacCandidateSources.TryGetValue(fromRbac, out string? src) ? src : "RbacTable";
+                        return Uri.EscapeDataString(fromRbac);
+                    }
+
+                    candidateSource = "Synthetic";
+                    return "11111111-1111-1111-1111-111111111111";
                 }
 
                 if (requiresInt)
                 {
-                    return PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: true)
-                        ?? PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: true)
-                        ?? "1";
+                    string? fromUser = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: true);
+                    if (!string.IsNullOrWhiteSpace(fromUser))
+                    {
+                        candidateSource = IsSyntheticFallbackCandidateId(fromUser) ? "Synthetic" : "ForeignUserTable";
+                        return Uri.EscapeDataString(fromUser);
+                    }
+
+                    string? fromRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: true);
+                    if (!string.IsNullOrWhiteSpace(fromRbac))
+                    {
+                        candidateSource = rbacCandidateSources.TryGetValue(fromRbac, out string? src) ? src : "RbacTable";
+                        return Uri.EscapeDataString(fromRbac);
+                    }
+
+                    candidateSource = "Synthetic";
+                    return "1";
                 }
 
-                string? fallback = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: false)
-                    ?? PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: false);
-                return !string.IsNullOrWhiteSpace(fallback) ? Uri.EscapeDataString(fallback) : "1";
+                string? fallback = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: false);
+                if (!string.IsNullOrWhiteSpace(fallback))
+                {
+                    candidateSource = IsSyntheticFallbackCandidateId(fallback) ? "Synthetic" : "ForeignUserTable";
+                    return Uri.EscapeDataString(fallback);
+                }
+
+                string? rbacFallback = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: false);
+                if (!string.IsNullOrWhiteSpace(rbacFallback))
+                {
+                    candidateSource = rbacCandidateSources.TryGetValue(rbacFallback, out string? src) ? src : "RbacTable";
+                    return Uri.EscapeDataString(rbacFallback);
+                }
+
+                candidateSource = "Synthetic";
+                return "1";
             });
 
-        return (resolved, targetedForeignUserId, targetedVerifiedForeignId);
+        return (resolved, targetedForeignUserId, targetedVerifiedForeignId, candidateSource);
     }
 
     private static bool IsSyntheticFallbackCandidateId(string candidateId)

@@ -57,10 +57,12 @@ public sealed partial class StatefulCrudAttackRunner
 
         using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
 
-        // Track known Victim A primary keys across both membership-scoped and direct user-owned tables
-        // so child entities (e.g. ReadingListItem, AppUserBookmark) link cleanly to Victim A's live rows.
+        // Track known Victim A, Attacker B, and shared (Victim A + Attacker B) primary keys across both
+        // membership-scoped and direct user-owned tables so child entities (e.g. ReadingListItem, AppUserBookmark)
+        // link cleanly to live rows in both exclusive and shared membership hierarchies.
         Dictionary<string, object> victimPkByTable = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, object> attackerPkByTable = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, object> sharedPkByTable = new(StringComparer.OrdinalIgnoreCase);
 
         IReadOnlyList<UserOwnedTargetRowSample> existingVictimDirectRows = await ownershipResolver.ReadUserOwnedVictimRowsAsync(
             hostServices,
@@ -295,6 +297,98 @@ public sealed partial class StatefulCrudAttackRunner
                             }
                         }
                     }
+
+                    // Step 5 (Shared membership hierarchy for private user-owned containers):
+                    // Ensure ONE shared membership root (linked to BOTH Victim A and Attacker B in the join table)
+                    // plus its depth 1..3 descendants exist. Because ReadVictimOnlyMembershipRowsAsync strictly
+                    // computes (victimRoots - attackerRoots), this shared hierarchy NEVER becomes a victim-only
+                    // membership target; instead, it lets hop-2+ private user-owned child tables (e.g. ReadingListItem)
+                    // also carry an item inside a library/workspace both users can access, exposing missing access
+                    // checks on private containers (e.g. GET /api/ReadingList/items).
+                    object? sharedRootPk = await TryFindExistingSharedMembershipRootAsync(
+                        db,
+                        join,
+                        primaryVictimUserId,
+                        primaryAttackerUserId,
+                        cancellationToken);
+                    if (sharedRootPk is null)
+                    {
+                        IEntityType? sharedRootEntityType = FindEntityTypeByNormalizedTableName(db.Model, join.NormalizedResourceTableName);
+                        if (sharedRootEntityType is not null)
+                        {
+                            object? seededSharedRoot = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                sharedRootEntityType,
+                                tenantAId,
+                                ownerUserPk: null,
+                                explicitFkColumnValues: null,
+                                knownVictimPksByTable: sharedPkByTable,
+                                cancellationToken: cancellationToken);
+                            if (seededSharedRoot is not null)
+                            {
+                                bool linkedVictim = await TryInsertMembershipJoinRowAsync(db, join, primaryVictimUserId, seededSharedRoot, cancellationToken);
+                                bool linkedAttacker = linkedVictim && await TryInsertMembershipJoinRowAsync(db, join, primaryAttackerUserId, seededSharedRoot, cancellationToken);
+                                if (linkedVictim && linkedAttacker)
+                                {
+                                    sharedRootPk = seededSharedRoot;
+                                }
+                            }
+                        }
+                    }
+
+                    if (sharedRootPk is not null)
+                    {
+                        sharedPkByTable[join.NormalizedResourceTableName] = sharedRootPk;
+                        foreach (MembershipTableOwnershipInfo desc in tablesForJoin.Where(static m => m.DepthFromMembershipRoot is >= 1 and <= 3))
+                        {
+                            if (sharedPkByTable.ContainsKey(desc.TableInfo.NormalizedTableName) || desc.ChainToMembershipRoot.Count == 0)
+                            {
+                                continue;
+                            }
+
+                            EntityOwnershipFkHop parentHop = desc.ChainToMembershipRoot[0];
+                            string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(parentHop.PrincipalTableName);
+                            if (!sharedPkByTable.TryGetValue(normParent, out object? sharedParentPk))
+                            {
+                                continue;
+                            }
+
+                            IEntityType? descEntityType = FindEntityTypeByNormalizedTableName(db.Model, desc.TableInfo.NormalizedTableName);
+                            if (descEntityType is null)
+                            {
+                                continue;
+                            }
+
+                            object? existingSharedChildPk = await TryReadExistingChildPkByFkAsync(
+                                db,
+                                descEntityType,
+                                parentHop.ForeignKeyColumn,
+                                sharedParentPk,
+                                cancellationToken);
+                            if (existingSharedChildPk is not null)
+                            {
+                                sharedPkByTable[desc.TableInfo.NormalizedTableName] = existingSharedChildPk;
+                                continue;
+                            }
+
+                            Dictionary<string, object> sharedExplicitFks = new(StringComparer.OrdinalIgnoreCase)
+                            {
+                                [parentHop.ForeignKeyColumn] = sharedParentPk
+                            };
+                            object? seededSharedChildPk = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                descEntityType,
+                                tenantAId,
+                                ownerUserPk: null,
+                                explicitFkColumnValues: sharedExplicitFks,
+                                knownVictimPksByTable: sharedPkByTable,
+                                cancellationToken: cancellationToken);
+                            if (seededSharedChildPk is not null)
+                            {
+                                sharedPkByTable[desc.TableInfo.NormalizedTableName] = seededSharedChildPk;
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -328,55 +422,111 @@ public sealed partial class StatefulCrudAttackRunner
                     .OrderBy(static t => t.UserOwnershipHopCount)
                     .ThenBy(static t => t.TableName, StringComparer.OrdinalIgnoreCase))
                 {
-                    if (victimPkByTable.ContainsKey(table.NormalizedTableName))
-                    {
-                        continue;
-                    }
-
                     IEntityType? entityType = FindEntityTypeByNormalizedTableName(db.Model, table.NormalizedTableName);
                     if (entityType is null)
                     {
                         continue;
                     }
 
-                    Dictionary<string, object> explicitFks = new(StringComparer.OrdinalIgnoreCase);
-                    if (table.UserOwnershipHopCount == 1 && table.DirectUserFkColumns.Count > 0)
+                    if (!victimPkByTable.ContainsKey(table.NormalizedTableName))
                     {
-                        explicitFks[table.DirectUserFkColumns[0]] = primaryVictimUserId;
-                    }
-                    else if (table.UserOwnershipHopCount >= 2 && table.OwnershipChainToUser.Count > 0)
-                    {
-                        EntityOwnershipFkHop firstHop = table.OwnershipChainToUser[0];
-                        string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(firstHop.PrincipalTableName);
-                        if (!victimPkByTable.TryGetValue(normParent, out object? parentPk))
+                        Dictionary<string, object> explicitFks = new(StringComparer.OrdinalIgnoreCase);
+                        bool hasRequiredOwnerLink = false;
+                        if (table.UserOwnershipHopCount == 1 && table.DirectUserFkColumns.Count > 0)
                         {
-                            continue;
+                            explicitFks[table.DirectUserFkColumns[0]] = primaryVictimUserId;
+                            hasRequiredOwnerLink = true;
+                        }
+                        else if (table.UserOwnershipHopCount >= 2 && table.OwnershipChainToUser.Count > 0)
+                        {
+                            EntityOwnershipFkHop firstHop = table.OwnershipChainToUser[0];
+                            string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(firstHop.PrincipalTableName);
+                            if (victimPkByTable.TryGetValue(normParent, out object? parentPk))
+                            {
+                                explicitFks[firstHop.ForeignKeyColumn] = parentPk;
+                                hasRequiredOwnerLink = true;
+                            }
                         }
 
-                        explicitFks[firstHop.ForeignKeyColumn] = parentPk;
-                    }
-                    else
-                    {
-                        continue;
+                        if (hasRequiredOwnerLink)
+                        {
+                            object? seededPk = await TrySeedPrivateModelEntityAsync(
+                                db,
+                                entityType,
+                                tenantAId,
+                                ownerUserPk: primaryVictimUserId,
+                                explicitFkColumnValues: explicitFks,
+                                knownVictimPksByTable: victimPkByTable,
+                                cancellationToken: cancellationToken);
+
+                            if (seededPk is not null)
+                            {
+                                victimPkByTable[table.NormalizedTableName] = seededPk;
+                                _logger?.Info(
+                                    "[StatefulCrudAttackRunner] Step 4 SeedWithDifference created private victim row in '{Table}' (Pk={Pk}, Owner={Victim}).",
+                                    table.TableName,
+                                    seededPk,
+                                    primaryVictimUserId);
+                            }
+                        }
                     }
 
-                    object? seededPk = await TrySeedPrivateModelEntityAsync(
-                        db,
-                        entityType,
-                        tenantAId,
-                        ownerUserPk: primaryVictimUserId,
-                        explicitFkColumnValues: explicitFks,
-                        knownVictimPksByTable: victimPkByTable,
-                        cancellationToken: cancellationToken);
-
-                    if (seededPk is not null)
+                    // Step 5 (Shared-membership item inside Victim A's private hop-1 container):
+                    // For any hop-2+ user-owned table (e.g. ReadingListItem) that links both to Victim A's private
+                    // parent container (e.g. ReadingList) AND to one or more membership-scoped tables (e.g. Series,
+                    // Volume, Chapter), ensure Victim A's primary private parent ALSO carries a child row pointing to
+                    // the shared membership hierarchy so endpoints that filter by caller's library access still expose
+                    // missing private-container authorization checks.
+                    if (sharedPkByTable.Count > 0
+                        && table.UserOwnershipHopCount >= 2
+                        && table.OwnershipChainToUser.Count > 0)
                     {
-                        victimPkByTable[table.NormalizedTableName] = seededPk;
-                        _logger?.Info(
-                            "[StatefulCrudAttackRunner] Step 4 SeedWithDifference created private victim row in '{Table}' (Pk={Pk}, Owner={Victim}).",
-                            table.TableName,
-                            seededPk,
-                            primaryVictimUserId);
+                        EntityOwnershipFkHop parentHop = table.OwnershipChainToUser[0];
+                        string normParent = SecurityEntityOwnershipResolver.NormalizeIdentifier(parentHop.PrincipalTableName);
+                        if (victimPkByTable.TryGetValue(normParent, out object? victimParentPk)
+                            && TryFindFirstSharedMembershipFkForEntity(entityType, parentHop.ForeignKeyColumn, sharedPkByTable, out string? sharedFkCol, out object? sharedFkPk)
+                            && !string.IsNullOrWhiteSpace(sharedFkCol)
+                            && sharedFkPk is not null)
+                        {
+                            bool alreadyHasSharedChild = await DoesParentHaveChildWithFkValueAsync(
+                                db,
+                                entityType,
+                                parentHop.ForeignKeyColumn,
+                                victimParentPk,
+                                sharedFkCol,
+                                sharedFkPk,
+                                cancellationToken);
+                            if (!alreadyHasSharedChild)
+                            {
+                                Dictionary<string, object> sharedMergedPks = new(victimPkByTable, StringComparer.OrdinalIgnoreCase);
+                                foreach (KeyValuePair<string, object> kv in sharedPkByTable)
+                                {
+                                    sharedMergedPks[kv.Key] = kv.Value;
+                                }
+
+                                Dictionary<string, object> sharedChildFks = new(StringComparer.OrdinalIgnoreCase)
+                                {
+                                    [parentHop.ForeignKeyColumn] = victimParentPk
+                                };
+                                object? seededSharedItemPk = await TrySeedPrivateModelEntityAsync(
+                                    db,
+                                    entityType,
+                                    tenantAId,
+                                    ownerUserPk: primaryVictimUserId,
+                                    explicitFkColumnValues: sharedChildFks,
+                                    knownVictimPksByTable: sharedMergedPks,
+                                    cancellationToken: cancellationToken);
+                                if (seededSharedItemPk is not null)
+                                {
+                                    victimPkByTable.TryAdd(table.NormalizedTableName, seededSharedItemPk);
+                                    _logger?.Info(
+                                        "[StatefulCrudAttackRunner] Step 5 seeded shared-membership child row in '{Table}' (Pk={Pk}, ParentPk={ParentPk}) for private container probe.",
+                                        table.TableName,
+                                        seededSharedItemPk,
+                                        victimParentPk);
+                                }
+                            }
+                        }
                     }
 
                     // Also seed 1 private row for Attacker B on hop-1 user-owned tables when Attacker B has 0 rows
@@ -755,6 +905,294 @@ public sealed partial class StatefulCrudAttackRunner
             _logger?.Debug(
                 "[StatefulCrudAttackRunner] Step 4 could not insert membership join row into '{JoinTable}': {Message}",
                 join.JoinTableName,
+                ex.Message);
+            return false;
+        }
+    }
+
+    private async Task<object?> TryFindExistingSharedMembershipRootAsync(
+        DbContext db,
+        MembershipJoinInfo join,
+        string victimUserPk,
+        string attackerUserPk,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string qualifiedJoin = string.IsNullOrWhiteSpace(join.JoinSchemaName)
+                    ? Quote(join.JoinTableName)
+                    : $"{Quote(join.JoinSchemaName)}.{Quote(join.JoinTableName)}";
+                string uCol = Quote(join.UserFkColumn);
+                string rCol = Quote(join.ResourceFkColumn);
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = isSqlServer
+                    ? $"SELECT TOP 1 a.{rCol} FROM {qualifiedJoin} a INNER JOIN {qualifiedJoin} b ON a.{rCol} = b.{rCol} WHERE a.{uCol} = @v AND b.{uCol} = @a"
+                    : $"SELECT a.{rCol} FROM {qualifiedJoin} a INNER JOIN {qualifiedJoin} b ON a.{rCol} = b.{rCol} WHERE a.{uCol} = @v AND b.{uCol} = @a LIMIT 1";
+
+                DbParameter pV = cmd.CreateParameter();
+                pV.ParameterName = "@v";
+                pV.Value = CoerceRawScalarParameter(victimUserPk);
+                cmd.Parameters.Add(pV);
+
+                DbParameter pA = cmd.CreateParameter();
+                pA.ParameterName = "@a";
+                pA.Value = CoerceRawScalarParameter(attackerUserPk);
+                cmd.Parameters.Add(pA);
+
+                object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return scalar is null || scalar == DBNull.Value ? null : scalar;
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Step 5 could not query shared membership root in '{JoinTable}': {Message}",
+                join.JoinTableName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private async Task<object?> TryReadExistingChildPkByFkAsync(
+        DbContext db,
+        IEntityType entityType,
+        string fkColumnName,
+        object fkValue,
+        CancellationToken cancellationToken)
+    {
+        string? tableName = entityType.GetTableName();
+        IKey? pk = entityType.FindPrimaryKey();
+        if (string.IsNullOrWhiteSpace(tableName) || pk is null || pk.Properties.Count != 1)
+        {
+            return null;
+        }
+
+        string? schemaName = entityType.GetSchema();
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, schemaName);
+        string pkCol = pk.Properties[0].GetColumnName(storeId) ?? pk.Properties[0].Name;
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string qualified = string.IsNullOrWhiteSpace(schemaName)
+                    ? Quote(tableName)
+                    : $"{Quote(schemaName)}.{Quote(tableName)}";
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = isSqlServer
+                    ? $"SELECT TOP 1 {Quote(pkCol)} FROM {qualified} WHERE {Quote(fkColumnName)} = @fk"
+                    : $"SELECT {Quote(pkCol)} FROM {qualified} WHERE {Quote(fkColumnName)} = @fk LIMIT 1";
+                DbParameter pFk = cmd.CreateParameter();
+                pFk.ParameterName = "@fk";
+                pFk.Value = fkValue is string s ? CoerceRawScalarParameter(s) : fkValue;
+                cmd.Parameters.Add(pFk);
+
+                object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return scalar is null || scalar == DBNull.Value ? null : scalar;
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Step 5 could not query existing child PK in '{Table}' by '{FkCol}': {Message}",
+                tableName,
+                fkColumnName,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static bool TryFindFirstSharedMembershipFkForEntity(
+        IEntityType entityType,
+        string parentFkColumnName,
+        Dictionary<string, object> sharedPkByTable,
+        out string? sharedFkColumnName,
+        out object? sharedFkValue)
+    {
+        sharedFkColumnName = null;
+        sharedFkValue = null;
+
+        string? tableName = entityType.GetTableName();
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return false;
+        }
+
+        StoreObjectIdentifier storeId = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.Properties.Count != 1 || fk.PrincipalEntityType == entityType)
+            {
+                continue;
+            }
+
+            string fkCol = fk.Properties[0].GetColumnName(storeId) ?? fk.Properties[0].Name;
+            if (string.Equals(fkCol, parentFkColumnName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string? principalTable = fk.PrincipalEntityType.GetTableName();
+            if (string.IsNullOrWhiteSpace(principalTable))
+            {
+                continue;
+            }
+
+            string normPrincipal = SecurityEntityOwnershipResolver.NormalizeIdentifier(principalTable);
+            if (sharedPkByTable.TryGetValue(normPrincipal, out object? pkVal))
+            {
+                sharedFkColumnName = fkCol;
+                sharedFkValue = pkVal;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> DoesParentHaveChildWithFkValueAsync(
+        DbContext db,
+        IEntityType entityType,
+        string parentFkColumnName,
+        object parentFkValue,
+        string secondaryFkColumnName,
+        object secondaryFkValue,
+        CancellationToken cancellationToken)
+    {
+        string? tableName = entityType.GetTableName();
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return false;
+        }
+
+        string? schemaName = entityType.GetSchema();
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool openedHere = conn.State != ConnectionState.Open;
+            if (openedHere)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                string connType = conn.GetType().Name;
+                bool isSqlServer = connType.Contains("SqlConnection", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)
+                    && !connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+                bool isMySql = connType.Contains("MySql", StringComparison.OrdinalIgnoreCase);
+
+                string Quote(string ident) => isSqlServer
+                    ? $"[{ident.Replace("]", "]]", StringComparison.Ordinal)}]"
+                    : isMySql
+                        ? $"`{ident.Replace("`", "``", StringComparison.Ordinal)}`"
+                        : $"\"{ident.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+
+                string qualified = string.IsNullOrWhiteSpace(schemaName)
+                    ? Quote(tableName)
+                    : $"{Quote(schemaName)}.{Quote(tableName)}";
+
+                using DbCommand cmd = conn.CreateCommand();
+                cmd.CommandText = isSqlServer
+                    ? $"SELECT TOP 1 1 FROM {qualified} WHERE {Quote(parentFkColumnName)} = @p AND {Quote(secondaryFkColumnName)} = @s"
+                    : $"SELECT 1 FROM {qualified} WHERE {Quote(parentFkColumnName)} = @p AND {Quote(secondaryFkColumnName)} = @s LIMIT 1";
+
+                DbParameter pParent = cmd.CreateParameter();
+                pParent.ParameterName = "@p";
+                pParent.Value = parentFkValue is string ps ? CoerceRawScalarParameter(ps) : parentFkValue;
+                cmd.Parameters.Add(pParent);
+
+                DbParameter pSec = cmd.CreateParameter();
+                pSec.ParameterName = "@s";
+                pSec.Value = secondaryFkValue is string ss ? CoerceRawScalarParameter(ss) : secondaryFkValue;
+                cmd.Parameters.Add(pSec);
+
+                object? scalar = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                return scalar is not null && scalar != DBNull.Value;
+            }
+            finally
+            {
+                if (openedHere && conn.State == ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Step 5 could not check existing shared child row in '{Table}': {Message}",
+                tableName,
                 ex.Message);
             return false;
         }
