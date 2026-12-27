@@ -1727,6 +1727,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         ILogger<ApiAnatomyScanner> logger)
     {
         bool hasAllowAnonymous = routeEndpoint.Metadata.GetMetadata<IAllowAnonymous>() is not null
+            || routeEndpoint.Metadata.GetMetadata<Microsoft.AspNetCore.Mvc.Authorization.IAllowAnonymousFilter>() is not null
+            || cad?.FilterDescriptors.Any(static f => f.Filter is Microsoft.AspNetCore.Mvc.Authorization.IAllowAnonymousFilter) == true
             || methodInfo?.GetCustomAttributes(inherit: true).OfType<IAllowAnonymous>().Any() == true
             || controllerType?.GetCustomAttributes(inherit: true).OfType<IAllowAnonymous>().Any() == true;
         MPublicEndpointAttribute? publicAttr = routeEndpoint.Metadata.GetMetadata<MPublicEndpointAttribute>()
@@ -2164,6 +2166,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 && (delegateNs.StartsWith("Microsoft.AspNetCore.OpenApi", StringComparison.Ordinal)
                     || delegateNs.StartsWith("Swashbuckle.AspNetCore", StringComparison.Ordinal)
                     || delegateNs.StartsWith("NSwag.AspNetCore", StringComparison.Ordinal)))
+            || DelegateClosureReferencesNamespace(
+                routeEndpoint.RequestDelegate?.Target,
+                "Microsoft.AspNetCore.OpenApi",
+                "Swashbuckle.AspNetCore",
+                "NSwag.AspNetCore")
             || routeEndpoint.Metadata.Any(static m =>
             {
                 string? ns = m.GetType().Namespace;
@@ -2172,7 +2179,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                         && (ns.StartsWith("Microsoft.AspNetCore.OpenApi", StringComparison.Ordinal)
                             || ns.StartsWith("Swashbuckle.AspNetCore", StringComparison.Ordinal)
                             || ns.StartsWith("NSwag.AspNetCore", StringComparison.Ordinal)))
-                    || string.Equals(name, "OpenApiDocumentMetadata", StringComparison.Ordinal);
+                    || string.Equals(name, "OpenApiDocumentMetadata", StringComparison.Ordinal)
+                    || name.Contains("OpenApiDocument", StringComparison.Ordinal)
+                    || name.Contains("SwaggerDocument", StringComparison.Ordinal);
             }))
         {
             reason = "MiddlewareMetadata:OpenApiDocument";
@@ -2201,6 +2210,62 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         reason = string.Empty;
+        return false;
+    }
+
+    private static bool DelegateClosureReferencesNamespace(object? closureTarget, params string[] namespacePrefixes)
+    {
+        if (closureTarget is null)
+        {
+            return false;
+        }
+
+        Type targetType = closureTarget.GetType();
+        foreach (FieldInfo field in targetType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            string? fieldTypeNs = field.FieldType.Namespace;
+            if (MatchesAnyPrefix(fieldTypeNs, namespacePrefixes))
+            {
+                return true;
+            }
+
+            try
+            {
+                object? val = field.GetValue(closureTarget);
+                if (val is not null && MatchesAnyPrefix(val.GetType().Namespace, namespacePrefixes))
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[ApiAnatomyScanner] Could not inspect delegate closure field '{Field}' on '{Type}': {Message}",
+                    field.Name,
+                    targetType.Name,
+                    ex.Message);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesAnyPrefix(string? value, string[] prefixes)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        foreach (string prefix in prefixes)
+        {
+            if (value.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -2434,9 +2499,23 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                         && (calleeNs.StartsWith("Microsoft.AspNetCore.Authentication", StringComparison.Ordinal)
                             || calleeNs.StartsWith("Microsoft.AspNetCore.Identity", StringComparison.Ordinal)
                             || calleeTypeName.StartsWith("SignInManager", StringComparison.Ordinal)
+                            || calleeTypeName.EndsWith("SignInManager", StringComparison.Ordinal)
                             || calleeTypeName.Contains("AuthenticationService", StringComparison.Ordinal)))
                     {
                         directAuthCallee ??= calleeName;
+                        continue;
+                    }
+
+                    if ((string.Equals(calleeName, "SignOut", StringComparison.Ordinal)
+                            || string.Equals(calleeName, "SignIn", StringComparison.Ordinal)
+                            || string.Equals(calleeName, "Challenge", StringComparison.Ordinal))
+                        && (string.Equals(calleeTypeName, "ControllerBase", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "Results", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "TypedResults", StringComparison.Ordinal))
+                        && (calleeNs.StartsWith("Microsoft.AspNetCore.Mvc", StringComparison.Ordinal)
+                            || calleeNs.StartsWith("Microsoft.AspNetCore.Http", StringComparison.Ordinal)))
+                    {
+                        directAuthCallee ??= $"{calleeTypeName}.{calleeName}";
                         continue;
                     }
 

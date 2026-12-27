@@ -677,6 +677,205 @@ public sealed class RuntimeRoleMatrixTests
             && f.EndpointId == "GET /api/broken-authorize");
     }
 
+    [Fact]
+    public async Task VerticalSlice_SingleActionControllers_MergeByRoutePrefixAndDetectOutlier_AndNullTargetNotBlocked()
+    {
+        string dbPath = CreateTempSqlitePath("vertical_slice");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) = CreateRunner(options);
+
+            ServiceCollection services = new();
+            services.AddDbContext<RoleMatrixDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+            await SeedBaseDbAsync(sp);
+
+            // Vertical-slice architecture: every action is in its own controller class!
+            // Read group (/umbraco/management/api/v1/indexer): 2 refusing + 1 accepting -> MSEC102 High
+            // Write group (/umbraco/management/api/v1/template): 2 refusing + 1 accepting with route {id} & no seeded ID -> MSEC102 High (and ZERO RoleMatrixProtectedPersonaTarget!)
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCaller(req, out int callerId, out bool isAdmin))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope scope = sp.CreateScope();
+                RoleMatrixDbContext db = scope.ServiceProvider.GetRequiredService<RoleMatrixDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+                if (path.Equals("/umbraco/management/api/v1/indexer", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("/umbraco/management/api/v1/indexer/details/", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/umbraco/management/api/v1/template", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/copy", StringComparison.OrdinalIgnoreCase))
+                {
+                    return isAdmin
+                        ? OkJson(new { ok = true })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+
+                if (path.Equals("/umbraco/management/api/v1/indexer/status", StringComparison.OrdinalIgnoreCase))
+                {
+                    List<SystemSetting> settings = await db.SystemSettings.ToListAsync(ct);
+                    return OkJson(settings);
+                }
+
+                if (path.StartsWith("/umbraco/management/api/v1/template/", StringComparison.OrdinalIgnoreCase))
+                {
+                    SystemSetting? setting = await db.SystemSettings.FirstOrDefaultAsync(s => s.Id == 1, ct);
+                    if (setting is not null)
+                    {
+                        setting.Value = $"template-updated-by-{callerId}";
+                        await db.SaveChangesAsync(ct);
+                    }
+
+                    return OkJson(new { updated = true });
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "VerticalSliceCmsApp",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/umbraco/management/api/v1/indexer", "Cms.Controllers.Indexer.AllIndexerController", "All", policies: ["SectionSettings"]),
+                    MakeEndpoint("GET", "/umbraco/management/api/v1/indexer/details/{name}", "Cms.Controllers.Indexer.DetailsIndexerController", "Details", policies: ["SectionSettings"]),
+                    MakeEndpoint("GET", "/umbraco/management/api/v1/indexer/status", "Cms.Controllers.Indexer.StatusIndexerController", "Status", policies: ["BackOfficeAccess"]),
+
+                    MakeEndpoint("POST", "/umbraco/management/api/v1/template", "Cms.Controllers.Template.CreateTemplateController", "Create", policies: ["SectionSettings"]),
+                    MakeEndpoint("POST", "/umbraco/management/api/v1/template/{id}/copy", "Cms.Controllers.Template.CopyTemplateController", "Copy", policies: ["SectionSettings"]),
+                    MakeEndpoint("PUT", "/umbraco/management/api/v1/template/{id}", "Cms.Controllers.Template.UpdateTemplateController", "Update", policies: ["BackOfficeAccess"])
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // 1. Single-action read controllers merged by route prefix -> detected!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "GET /umbraco/management/api/v1/indexer/status"
+                && f.Evidence!.Contains("GroupKey=route:umbraco/management/api/indexer", StringComparison.Ordinal));
+
+            // 2. Single-action write controllers with route {id} and null targetId NOT blocked as ProtectedPersonaTarget -> detected!
+            summary.Findings.Should().Contain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.Severity == MSecuritySeverity.High
+                && f.EndpointId == "PUT /umbraco/management/api/v1/template/{id}"
+                && f.Evidence!.Contains("GroupKey=route:umbraco/management/api/template", StringComparison.Ordinal));
+            summary.OracleVerifications.Should().NotContain(v =>
+                v.Reason == "RoleMatrixProtectedPersonaTarget",
+                "null/unresolved targetId must never be blocked as RoleMatrixProtectedPersonaTarget");
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task ReadOutlier_AggregateCountsOnlyResponse_DowngradedToMedium_AndPolicyAllowingAnonymousSkipsMsec101()
+    {
+        string dbPath = CreateTempSqlitePath("agg_and_policy_anon");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) = CreateRunner(options);
+
+            ServiceCollection services = new();
+            services.AddDbContext<RoleMatrixDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            services.AddAuthorization(auth =>
+            {
+                // Custom policy that intentionally does NOT add DenyAnonymousAuthorizationRequirement.
+                auth.AddPolicy("PublicConfigPolicy", p => p.AddRequirements(new AllowAnyCallerRequirement()));
+            });
+            await using ServiceProvider sp = services.BuildServiceProvider();
+            await SeedBaseDbAsync(sp);
+
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler((req, ct) =>
+            {
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+                if (path.Equals("/api/security/configuration", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(OkJson(new { allowPasswordReset = true, minLength = 10 }));
+                }
+
+                if (!TryGetCaller(req, out int _, out bool isAdmin))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+                }
+
+                if (path.Equals("/api/stats/admin-1", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/stats/admin-2", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(isAdmin
+                        ? OkJson(new { totalUsers = 5 })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden));
+                }
+
+                if (path.Equals("/api/stats/files-added-over-time", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Task.FromResult(OkJson(new[]
+                    {
+                        new { value = 12, name = "2026-12-27" },
+                        new { value = 4, name = "2026-12-28" }
+                    }));
+                }
+
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "AggCountsAndPublicPolicyApp",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/api/security/configuration", "SecurityController", "GetConfiguration", policies: ["PublicConfigPolicy"]),
+                    MakeEndpoint("GET", "/api/stats/admin-1", "StatsController", "Admin1", policies: ["Admin"]),
+                    MakeEndpoint("GET", "/api/stats/admin-2", "StatsController", "Admin2", policies: ["Admin"]),
+                    MakeEndpoint("GET", "/api/stats/files-added-over-time", "StatsController", "FilesAddedOverTime", policies: ["BackOffice"])
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            // 1. Custom policy without DenyAnonymousAuthorizationRequirement accepting Anonymous 200 -> 0 MSEC101, NotEvaluated: PolicyAllowsAnonymous!
+            summary.Findings.Should().NotContain(f =>
+                f.RuleId == MSecurityRuleIds.MSEC101
+                && f.EndpointId == "GET /api/security/configuration");
+            summary.OracleVerifications.Should().Contain(v =>
+                v.RuleId == MSecurityRuleIds.MSEC101
+                && v.EndpointId == "GET /api/security/configuration"
+                && v.Outcome == "NotEvaluated"
+                && v.Reason == "PolicyAllowsAnonymous");
+
+            // 2. Aggregate counts only GET outlier -> Medium (NOT High)!
+            MSecurityFinding? statsFinding = summary.Findings.FirstOrDefault(f =>
+                f.RuleId == MSecurityRuleIds.MSEC102
+                && f.EndpointId == "GET /api/stats/files-added-over-time");
+            statsFinding.Should().NotBeNull();
+            statsFinding!.Severity.Should().Be(MSecuritySeverity.Medium);
+            statsFinding.Evidence.Should().Contain("ReadPayloadClass=AggregateCountsOnly");
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    private sealed class AllowAnyCallerRequirement : Microsoft.AspNetCore.Authorization.IAuthorizationRequirement
+    {
+    }
+
     private static async Task SeedBaseDbAsync(ServiceProvider sp)
     {
         await using AsyncServiceScope scope = sp.CreateAsyncScope();

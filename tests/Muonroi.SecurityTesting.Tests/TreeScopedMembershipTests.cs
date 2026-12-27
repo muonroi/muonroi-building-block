@@ -278,6 +278,23 @@ public sealed class TreeScopedMembershipTests
         result.RecommendedSeverity.Should().Be(Muonroi.Core.Abstractions.SecurityTesting.MSecuritySeverity.Info);
     }
 
+    [Fact]
+    public void Msec001_OpenApiSpecificationDocument_RecognizedAndNotTreatedAsSubstantiveBusinessData()
+    {
+        const string openApi3 = """{"openapi":"3.0.1","info":{"title":"Management API","version":"1.0"},"paths":{"/api/v1/ping":{"get":{}}}}""";
+        const string swagger2 = """{"swagger":"2.0","info":{"title":"Legacy API","version":"1.0"},"paths":{"/api/ping":{"get":{}}}}""";
+        const string realBusinessData = """{"employees":[{"name":"Alice","salary":180000}]}""";
+
+        SecurityAuditOrchestrator.IsOpenApiSpecificationDocument(openApi3).Should().BeTrue();
+        SecurityAuditOrchestrator.IsOpenApiSpecificationDocument(swagger2).Should().BeTrue();
+        SecurityAuditOrchestrator.IsOpenApiSpecificationDocument(realBusinessData).Should().BeFalse();
+
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData("application/json", openApi3).Should().BeFalse();
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(null, openApi3).Should().BeFalse();
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData("application/json", swagger2).Should().BeFalse();
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData("application/json", realBusinessData).Should().BeTrue();
+    }
+
     private sealed class CmsUser
     {
         public int Id { get; set; }

@@ -150,7 +150,77 @@ public sealed partial class StatefulCrudAttackRunner
         if (hostServices is not null)
         {
             AuthorizationOptions? authOptions = hostServices.GetService<IOptions<AuthorizationOptions>>()?.Value;
-            if (authOptions?.FallbackPolicy is not null)
+            if (authOptions?.FallbackPolicy is { Requirements.Count: > 0 })
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when an endpoint carries ONLY custom policy names (no explicit roles/permissions)
+    /// and EVERY resolved policy in live <see cref="AuthorizationOptions"/> lacks standard authentication requirements
+    /// (<see cref="DenyAnonymousAuthorizationRequirement"/>, <see cref="RolesAuthorizationRequirement"/>,
+    /// <see cref="ClaimsAuthorizationRequirement"/>, <see cref="NameAuthorizationRequirement"/>) — indicating the
+    /// custom policy intentionally permits anonymous callers when the endpoint returns HTTP 2xx to Anonymous.
+    /// </summary>
+    private static bool IsPolicyExplicitlyAllowingAnonymous(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider? hostServices)
+    {
+        if (hostServices is null
+            || endpoint.EndpointAuth.Roles.Count > 0
+            || endpoint.EndpointAuth.Permissions.Count > 0
+            || endpoint.EndpointAuth.Policies.Count == 0)
+        {
+            return false;
+        }
+
+        AuthorizationOptions? authOptions = hostServices.GetService<IOptions<AuthorizationOptions>>()?.Value;
+        if (authOptions is null)
+        {
+            return false;
+        }
+
+        int resolvedCount = 0;
+        foreach (string policyName in endpoint.EndpointAuth.Policies)
+        {
+            if (string.IsNullOrWhiteSpace(policyName))
+            {
+                continue;
+            }
+
+            AuthorizationPolicy? policy = authOptions.GetPolicy(policyName);
+            if (policy is null)
+            {
+                return false;
+            }
+
+            resolvedCount++;
+            foreach (IAuthorizationRequirement req in policy.Requirements)
+            {
+                if (req is DenyAnonymousAuthorizationRequirement
+                    or RolesAuthorizationRequirement
+                    or ClaimsAuthorizationRequirement
+                    or NameAuthorizationRequirement)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return resolvedCount > 0;
+    }
+
+    private static bool HasAnonymousOwnerBaseline(string endpointId, RunTrackingState runState)
+    {
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.Equals(capture.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)
+                && capture.Envelope?.Persona == SecurityPersonaDescriptor.Anonymous
+                && (int)capture.StatusCode is >= 200 and < 300)
             {
                 return true;
             }
@@ -535,7 +605,9 @@ public sealed partial class StatefulCrudAttackRunner
 
                 if (isMutating && EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
                 {
-                    if (string.IsNullOrWhiteSpace(targetId) || IsProtectedPersonaIdentifier(targetId, cfg, runState))
+                    // Guard applies ONLY when targetId IS a protected persona ID (never when targetId is null/absent
+                    // on non-destructive mutations — SendProbeAsync synthesizes/resolves the route param cleanly).
+                    if (!string.IsNullOrWhiteSpace(targetId) && IsProtectedPersonaIdentifier(targetId, cfg, runState))
                     {
                         oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
@@ -543,10 +615,21 @@ public sealed partial class StatefulCrudAttackRunner
                             EndpointId: endpoint.EndpointId,
                             Outcome: "NotEvaluated",
                             StatusCode: 0,
-                            Reason: destructivePhase
-                                ? "RoleMatrixNoDisposableDestructiveTarget"
-                                : "RoleMatrixProtectedPersonaTarget",
-                            Details: $"TargetEntityId={targetId ?? "<none>"}; DetectionSource=RuntimeRoleMatrix"));
+                            Reason: "RoleMatrixProtectedPersonaTarget",
+                            Details: $"TargetEntityId={targetId}; DetectionSource=RuntimeRoleMatrix"));
+                        continue;
+                    }
+
+                    if (destructivePhase && string.IsNullOrWhiteSpace(targetId))
+                    {
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC102,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: 0,
+                            Reason: "RoleMatrixNoDisposableDestructiveTarget",
+                            Details: "TargetEntityId=<none>; DetectionSource=RuntimeRoleMatrix"));
                         continue;
                     }
                 }
@@ -856,143 +939,139 @@ public sealed partial class StatefulCrudAttackRunner
                 continue;
             }
 
-            Dictionary<string, List<CachedRoleMatrixCell>> groups = new(StringComparer.OrdinalIgnoreCase);
+            // Step 1: Classify every cell into Read/Write Refusing vs Accepting and record non-evaluated/refused outcomes.
+            List<(CachedRoleMatrixCell Cell, bool IsRefusal)> classifiedReads = [];
+            List<(CachedRoleMatrixCell Cell, bool IsRefusal)> classifiedWrites = [];
+
             foreach (CachedRoleMatrixCell cell in personaCells)
             {
-                string groupKey = ResolveRoleMatrixSiblingGroupKey(cell.Endpoint);
-                if (!groups.TryGetValue(groupKey, out List<CachedRoleMatrixCell>? list))
+                cancellationToken.ThrowIfCancellationRequested();
+
+                bool isRead = IsReadOnlyHttpMethod(cell.Endpoint.Transport.HttpMethod);
+                bool isWrite = IsMutatingHttpMethod(cell.Endpoint.Transport.HttpMethod);
+                if (!isRead && !isWrite)
                 {
-                    list = [];
-                    groups[groupKey] = list;
+                    continue;
                 }
 
-                list.Add(cell);
+                string initialGroupKey = ResolveRoleMatrixSiblingGroupKey(cell.Endpoint);
+
+                if (EndpointPayloadSynthesizer.IsPublicEndpoint(cell.Endpoint)
+                    || runState.AnonymousAccepted2xxEndpoints.Contains(cell.Endpoint.EndpointId))
+                {
+                    oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC102,
+                        Persona: persona.ToString(),
+                        EndpointId: cell.Endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)cell.StatusCode,
+                        Reason: "PublicEndpointAcceptsAnonymous",
+                        Details: $"GroupKey={initialGroupKey}; DetectionSource=RuntimeRoleMatrix"));
+                    continue;
+                }
+
+                bool isAuthRefusal = cell.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                    && !cell.HasSideEffectLeak;
+                if (isAuthRefusal)
+                {
+                    bool brokenSession401 = cell.StatusCode == HttpStatusCode.Unauthorized
+                        && runState.OwnerSessionInvalidatedUnrecovered;
+                    if (brokenSession401)
+                    {
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC102,
+                            Persona: persona.ToString(),
+                            EndpointId: cell.Endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)cell.StatusCode,
+                            Reason: "OwnerSessionInvalidatedUnrecovered",
+                            Details: $"GroupKey={initialGroupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; DetectionSource=RuntimeRoleMatrix"));
+                        continue;
+                    }
+
+                    if (isRead)
+                    {
+                        classifiedReads.Add((cell, IsRefusal: true));
+                    }
+                    else
+                    {
+                        classifiedWrites.Add((cell, IsRefusal: true));
+                    }
+
+                    // Oracle honesty invariant (Wave 23 I1a/I1.5 & Y6): never emit Outcome="Pass" for a 401/403
+                    // without a confirmed 2xx AuthorizedOwner baseline on the same endpoint.
+                    bool hasConfirmed2xxOwner = TryHasConfirmed2xxOwnerBaseline(cell.Endpoint.EndpointId, runState);
+                    oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC102,
+                        Persona: persona.ToString(),
+                        EndpointId: cell.Endpoint.EndpointId,
+                        Outcome: hasConfirmed2xxOwner ? "Pass" : "NotEvaluated",
+                        StatusCode: (int)cell.StatusCode,
+                        Reason: hasConfirmed2xxOwner ? "RoleMatrixRefused" : "RoleMatrixRefusedUnconfirmedOwner",
+                        Details: $"GroupKey={initialGroupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; ConfirmedOwner2xx={hasConfirmed2xxOwner}; DetectionSource=RuntimeRoleMatrix"));
+                    continue;
+                }
+
+                if (cell.Accepted2xx)
+                {
+                    if (TryDetectStructuredErrorEnvelope(cell.ResponseBody, out string? envErrSummary, _logger))
+                    {
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC102,
+                            Persona: persona.ToString(),
+                            EndpointId: cell.Endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)cell.StatusCode,
+                            Reason: "RoleMatrixStructuredErrorEnvelope",
+                            Details: $"GroupKey={initialGroupKey}; EnvelopeError={envErrSummary ?? "false"}; DetectionSource=RuntimeRoleMatrix"));
+                        continue;
+                    }
+
+                    if (isRead)
+                    {
+                        classifiedReads.Add((cell, IsRefusal: false));
+                    }
+                    else
+                    {
+                        classifiedWrites.Add((cell, IsRefusal: false));
+                    }
+                }
+                else
+                {
+                    oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC102,
+                        Persona: persona.ToString(),
+                        EndpointId: cell.Endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)cell.StatusCode,
+                        Reason: $"RoleMatrixNonAuthStatus:{(int)cell.StatusCode}",
+                        Details: $"GroupKey={initialGroupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; DetectionSource=RuntimeRoleMatrix"));
+                }
             }
+
+            // Step 2: Build adaptive sibling groups per verb class:
+            // Keep concrete controller groups with >= 3 evaluated same-verb cells;
+            // merge smaller controller groups (< 3, e.g. vertical-slice / one-action-per-controller)
+            // into their canonical route-resource prefix group (and feature sub-namespace if still < 3).
+            Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)> readGroups =
+                BuildAdaptiveRoleMatrixVerbGroups(classifiedReads);
+            Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)> writeGroups =
+                BuildAdaptiveRoleMatrixVerbGroups(classifiedWrites);
 
             HashSet<string>? expandedCallerTokens = null;
             string? resolvedCallerUserId = null;
 
-            foreach ((string groupKey, List<CachedRoleMatrixCell> groupCells) in groups.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            // -----------------------------------------------------------------
+            // Read Rule:
+            // >= 2 refusing GET siblings AND >= 2/3 of evaluated GET siblings;
+            // accepted GET is NOT caller-scoped AND carries substantive non-empty data
+            // differing from caller's own data. Severity: High (Medium if aggregate counts only).
+            // -----------------------------------------------------------------
+            foreach ((string groupKey, (List<CachedRoleMatrixCell> refusingReads, List<CachedRoleMatrixCell> acceptingReads))
+                in readGroups.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-
-                List<CachedRoleMatrixCell> refusingReads = [];
-                List<CachedRoleMatrixCell> acceptingReads = [];
-                List<CachedRoleMatrixCell> refusingWrites = [];
-                List<CachedRoleMatrixCell> acceptingWrites = [];
-
-                foreach (CachedRoleMatrixCell cell in groupCells)
-                {
-                    bool isRead = IsReadOnlyHttpMethod(cell.Endpoint.Transport.HttpMethod);
-                    bool isWrite = IsMutatingHttpMethod(cell.Endpoint.Transport.HttpMethod);
-                    if (!isRead && !isWrite)
-                    {
-                        continue;
-                    }
-
-                    if (EndpointPayloadSynthesizer.IsPublicEndpoint(cell.Endpoint)
-                        || runState.AnonymousAccepted2xxEndpoints.Contains(cell.Endpoint.EndpointId))
-                    {
-                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
-                            RuleId: MSecurityRuleIds.MSEC102,
-                            Persona: persona.ToString(),
-                            EndpointId: cell.Endpoint.EndpointId,
-                            Outcome: "NotEvaluated",
-                            StatusCode: (int)cell.StatusCode,
-                            Reason: "PublicEndpointAcceptsAnonymous",
-                            Details: $"GroupKey={groupKey}; DetectionSource=RuntimeRoleMatrix"));
-                        continue;
-                    }
-
-                    bool isAuthRefusal = cell.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                        && !cell.HasSideEffectLeak;
-                    if (isAuthRefusal)
-                    {
-                        bool brokenSession401 = cell.StatusCode == HttpStatusCode.Unauthorized
-                            && runState.OwnerSessionInvalidatedUnrecovered;
-                        if (brokenSession401)
-                        {
-                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC102,
-                                Persona: persona.ToString(),
-                                EndpointId: cell.Endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: (int)cell.StatusCode,
-                                Reason: "OwnerSessionInvalidatedUnrecovered",
-                                Details: $"GroupKey={groupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; DetectionSource=RuntimeRoleMatrix"));
-                            continue;
-                        }
-
-                        if (isRead)
-                        {
-                            refusingReads.Add(cell);
-                        }
-                        else
-                        {
-                            refusingWrites.Add(cell);
-                        }
-
-                        // Oracle honesty invariant (Wave 23 I1a/I1.5 & Y6): never emit Outcome="Pass" for a 401/403
-                        // without a confirmed 2xx AuthorizedOwner baseline on the same endpoint.
-                        bool hasConfirmed2xxOwner = TryHasConfirmed2xxOwnerBaseline(cell.Endpoint.EndpointId, runState);
-                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
-                            RuleId: MSecurityRuleIds.MSEC102,
-                            Persona: persona.ToString(),
-                            EndpointId: cell.Endpoint.EndpointId,
-                            Outcome: hasConfirmed2xxOwner ? "Pass" : "NotEvaluated",
-                            StatusCode: (int)cell.StatusCode,
-                            Reason: hasConfirmed2xxOwner ? "RoleMatrixRefused" : "RoleMatrixRefusedUnconfirmedOwner",
-                            Details: $"GroupKey={groupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; ConfirmedOwner2xx={hasConfirmed2xxOwner}; DetectionSource=RuntimeRoleMatrix"));
-                        continue;
-                    }
-
-                    if (cell.Accepted2xx)
-                    {
-                        if (TryDetectStructuredErrorEnvelope(cell.ResponseBody, out string? envErrSummary, _logger))
-                        {
-                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC102,
-                                Persona: persona.ToString(),
-                                EndpointId: cell.Endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: (int)cell.StatusCode,
-                                Reason: "RoleMatrixStructuredErrorEnvelope",
-                                Details: $"GroupKey={groupKey}; EnvelopeError={envErrSummary ?? "false"}; DetectionSource=RuntimeRoleMatrix"));
-                            continue;
-                        }
-
-                        if (isRead)
-                        {
-                            acceptingReads.Add(cell);
-                        }
-                        else
-                        {
-                            acceptingWrites.Add(cell);
-                        }
-                    }
-                    else
-                    {
-                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
-                            RuleId: MSecurityRuleIds.MSEC102,
-                            Persona: persona.ToString(),
-                            EndpointId: cell.Endpoint.EndpointId,
-                            Outcome: "NotEvaluated",
-                            StatusCode: (int)cell.StatusCode,
-                            Reason: $"RoleMatrixNonAuthStatus:{(int)cell.StatusCode}",
-                            Details: $"GroupKey={groupKey}; VerbClass={(isRead ? "Read" : "Write")}; Status={(int)cell.StatusCode}; DetectionSource=RuntimeRoleMatrix"));
-                    }
-                }
-
                 int evaluatedReadCount = refusingReads.Count + acceptingReads.Count;
-                int evaluatedWriteCount = refusingWrites.Count + acceptingWrites.Count;
-
-                // -----------------------------------------------------------------
-                // Read Rule:
-                // >= 2 refusing GET siblings AND >= 2/3 of evaluated GET siblings;
-                // accepted GET is NOT caller-scoped (no HasExclusiveCallerOwnerFilterWithoutOr /
-                // IsSelectStatementCallerScoped / HasExclusiveCallerMembershipFilter) AND carries
-                // substantive non-empty data differing from caller's own data. Severity: High.
-                // -----------------------------------------------------------------
                 bool readOutlierThresholdMet = refusingReads.Count >= 2
                     && evaluatedReadCount > 0
                     && refusingReads.Count * 3 >= evaluatedReadCount * 2;
@@ -1106,11 +1185,16 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
+                        bool isAggregateCountsOnly = IsAggregateCountsOnlyRead(cell.Scope, cell.ResponseBody, _logger);
+                        MSecuritySeverity readSeverity = isAggregateCountsOnly
+                            ? MSecuritySeverity.Medium
+                            : MSecuritySeverity.High;
+
                         // Cross-rule duplicate suppression: if a stronger/equal rule (e.g. MSEC103 BOLA or MSEC202)
                         // already proves this endpoint, report the stronger rule once and record Corroborates=<RuleId>.
                         MSecurityFinding? strongerPrior = TryFindStrongerOrEqualPriorAuthFinding(
                             cell.Endpoint.EndpointId,
-                            MSecuritySeverity.High,
+                            readSeverity,
                             priorFindings,
                             findingsOutput);
                         if (strongerPrior is not null)
@@ -1128,10 +1212,11 @@ public sealed partial class StatefulCrudAttackRunner
                         }
 
                         string dbObs = FormatEvidenceWithDbObservation(cell.DiagnosticEvidence, cell.Scope, cell.Endpoint);
+                        string payloadClassSegment = isAggregateCountsOnly ? "; ReadPayloadClass=AggregateCountsOnly" : string.Empty;
                         string evidence =
                             $"DetectionSource=RuntimeRoleMatrix; GroupKey={groupKey}; VerbClass=Read; Persona={persona}; " +
                             $"Status={(int)cell.StatusCode}; EvaluatedSiblings={evaluatedReadCount}; RefusingCount={refusingReads.Count}; " +
-                            $"RefusingSiblings=[{refusingReadList}]; {dbObs}";
+                            $"RefusingSiblings=[{refusingReadList}]{payloadClassSegment}; {dbObs}";
                         if (!string.IsNullOrWhiteSpace(cell.AppliedHeaders))
                         {
                             evidence = $"{evidence}; AppliedHeaders={cell.AppliedHeaders}";
@@ -1140,7 +1225,7 @@ public sealed partial class StatefulCrudAttackRunner
                         findingsOutput.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC102,
-                            Severity = MSecuritySeverity.High,
+                            Severity = readSeverity,
                             OwaspApiCategory = "API5:2023",
                             OwaspTop10Category = "A01:2025",
                             CweId = "CWE-285",
@@ -1179,14 +1264,20 @@ public sealed partial class StatefulCrudAttackRunner
                             Details: $"GroupKey={groupKey}; EvaluatedReads={evaluatedReadCount}; RefusingReads={refusingReads.Count}; DetectionSource=RuntimeRoleMatrix"));
                     }
                 }
+            }
 
-                // -----------------------------------------------------------------
-                // Stricter Write Rule (mirrors Read Rule):
-                // >= 2 refusing mutating siblings AND >= 2/3 of evaluated mutating siblings;
-                // excludes Anonymous-2xx and CallerOwnSelfService writes.
-                // Confirmed substantive DB write: Critical for RBAC/OtherUserOwnedRow, High for system/tree/peer write;
-                // 2xx with NO observable DB write: Medium.
-                // -----------------------------------------------------------------
+            // -----------------------------------------------------------------
+            // Stricter Write Rule (mirrors Read Rule):
+            // >= 2 refusing mutating siblings AND >= 2/3 of evaluated mutating siblings;
+            // excludes Anonymous-2xx and CallerOwnSelfService writes.
+            // Confirmed substantive DB write: Critical for RBAC/OtherUserOwnedRow, High for system/tree/peer write;
+            // 2xx with NO observable DB write: Medium.
+            // -----------------------------------------------------------------
+            foreach ((string groupKey, (List<CachedRoleMatrixCell> refusingWrites, List<CachedRoleMatrixCell> acceptingWrites))
+                in writeGroups.OrderBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int evaluatedWriteCount = refusingWrites.Count + acceptingWrites.Count;
                 bool writeOutlierThresholdMet = refusingWrites.Count >= 2
                     && evaluatedWriteCount > 0
                     && refusingWrites.Count * 3 >= evaluatedWriteCount * 2;
@@ -1367,6 +1458,271 @@ public sealed partial class StatefulCrudAttackRunner
         }
     }
 
+    /// <summary>
+    /// Builds adaptive same-verb sibling groups for the Runtime Role Matrix:
+    /// <list type="number">
+    /// <item>Keep concrete controller groups (<c>ctrl:&lt;type&gt;</c>) that already have <c>&gt;= 3</c> evaluated same-verb cells.</item>
+    /// <item>Merge smaller controller groups (<c>&lt; 3</c>, e.g. vertical-slice / one-action-per-controller classes)
+    /// into their canonical route-resource prefix group (first static segment after the API base, e.g. <c>/indexer</c>, <c>/template</c>, <c>/document</c>).</item>
+    /// <item>If a route-resource group STILL has <c>&lt; 3</c> evaluated cells and its controllers share a dedicated feature
+    /// sub-namespace (e.g. <c>*.Controllers.Template</c>), merge by feature sub-namespace.</item>
+    /// </list>
+    /// </summary>
+    private static Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)>
+        BuildAdaptiveRoleMatrixVerbGroups(List<(CachedRoleMatrixCell Cell, bool IsRefusal)> classifiedCells)
+    {
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> initialGroups = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in classifiedCells)
+        {
+            string key = ResolveRoleMatrixSiblingGroupKey(item.Cell.Endpoint);
+            if (!initialGroups.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? list))
+            {
+                list = [];
+                initialGroups[key] = list;
+            }
+
+            list.Add(item);
+        }
+
+        // Step 1: Keep ctrl: groups with >= 3 evaluated cells; merge smaller ctrl: groups into route-resource prefix groups.
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> mergedByRoute = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in initialGroups)
+        {
+            if (key.StartsWith("ctrl:", StringComparison.OrdinalIgnoreCase) && items.Count < 3)
+            {
+                foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in items)
+                {
+                    string routeKey = ResolveCanonicalRouteResourceGroupKey(item.Cell.Endpoint);
+                    if (!mergedByRoute.TryGetValue(routeKey, out List<(CachedRoleMatrixCell, bool)>? routeList))
+                    {
+                        routeList = [];
+                        mergedByRoute[routeKey] = routeList;
+                    }
+
+                    routeList.Add(item);
+                }
+            }
+            else
+            {
+                if (!mergedByRoute.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
+                {
+                    existing = [];
+                    mergedByRoute[key] = existing;
+                }
+
+                existing.AddRange(items);
+            }
+        }
+
+        // Step 2: For any route: group still < 3 evaluated cells whose controllers live in a dedicated feature
+        // sub-namespace (e.g. *.Controllers.Template.* or *.Features.Indexer.*), merge by that feature sub-namespace.
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> finalRaw = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in mergedByRoute)
+        {
+            if (key.StartsWith("route:", StringComparison.OrdinalIgnoreCase) && items.Count < 3)
+            {
+                foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in items)
+                {
+                    string targetKey = TryExtractFeatureSubNamespace(item.Cell.Endpoint.Transport.ControllerTypeName, out string featureNs)
+                        ? $"ns:{featureNs}"
+                        : key;
+                    if (!finalRaw.TryGetValue(targetKey, out List<(CachedRoleMatrixCell, bool)>? targetList))
+                    {
+                        targetList = [];
+                        finalRaw[targetKey] = targetList;
+                    }
+
+                    targetList.Add(item);
+                }
+            }
+            else
+            {
+                if (!finalRaw.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
+                {
+                    existing = [];
+                    finalRaw[key] = existing;
+                }
+
+                existing.AddRange(items);
+            }
+        }
+
+        Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)> result =
+            new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in finalRaw)
+        {
+            List<CachedRoleMatrixCell> refusing = [];
+            List<CachedRoleMatrixCell> accepting = [];
+            foreach ((CachedRoleMatrixCell cell, bool isRefusal) in items)
+            {
+                if (isRefusal)
+                {
+                    refusing.Add(cell);
+                }
+                else
+                {
+                    accepting.Add(cell);
+                }
+            }
+
+            result[key] = (refusing, accepting);
+        }
+
+        return result;
+    }
+
+    private static bool TryExtractFeatureSubNamespace(string? controllerTypeName, out string featureNamespace)
+    {
+        featureNamespace = string.Empty;
+        if (string.IsNullOrWhiteSpace(controllerTypeName))
+        {
+            return false;
+        }
+
+        int lastDot = controllerTypeName.LastIndexOf('.');
+        if (lastDot <= 0)
+        {
+            return false;
+        }
+
+        string ns = controllerTypeName[..lastDot];
+        string[] parts = ns.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            if (string.Equals(parts[i], "Controllers", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(parts[i], "Features", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(parts[i], "Endpoints", StringComparison.OrdinalIgnoreCase))
+            {
+                featureNamespace = string.Join(".", parts.Take(i + 2));
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAggregateCountsOnlyRead(
+        SecurityProbeCaptureScope scope,
+        string? responseBody,
+        IMLog? logger)
+    {
+        List<SqlStatementEvidenceRecord> probeSelects =
+        [
+            .. scope.ExecutedSqlStatements.Where(static s =>
+                s.IsProbeAttributed
+                && string.Equals(s.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+        ];
+
+        if (probeSelects.Count > 0
+            && probeSelects.All(static s =>
+                s.IsScalarAggregateQuery
+                || (!string.IsNullOrWhiteSpace(s.CommandText)
+                    && s.CommandText.Contains("GROUP BY", StringComparison.OrdinalIgnoreCase)
+                    && s.CommandText.Contains("COUNT(", StringComparison.OrdinalIgnoreCase))))
+        {
+            return true;
+        }
+
+        return IsAggregateCountsOnlyJsonPayload(responseBody, logger);
+    }
+
+    private static bool IsAggregateCountsOnlyJsonPayload(string? responseBody, IMLog? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('[') && !trimmed.StartsWith('{'))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement root = doc.RootElement;
+
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                int count = 0;
+                foreach (JsonElement item in root.EnumerateArray())
+                {
+                    if (!IsAggregateCountBucketObject(item))
+                    {
+                        return false;
+                    }
+
+                    count++;
+                }
+
+                return count > 0;
+            }
+
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                return IsAggregateCountBucketObject(root);
+            }
+
+            return false;
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Non-JSON body skipped in aggregate count check: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool IsAggregateCountBucketObject(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        bool hasNumericMetric = false;
+        int propCount = 0;
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            propCount++;
+            if (propCount > 8)
+            {
+                return false;
+            }
+
+            switch (prop.Value.ValueKind)
+            {
+                case JsonValueKind.Number:
+                    hasNumericMetric = true;
+                    break;
+                case JsonValueKind.String:
+                    string? s = prop.Value.GetString()?.Trim();
+                    if (string.IsNullOrWhiteSpace(s))
+                    {
+                        continue;
+                    }
+
+                    // Accept ONLY ISO date / year / year-month bucket labels (never user names, secrets, or paths).
+                    if (!DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+                        && !int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                    {
+                        return false;
+                    }
+
+                    break;
+                case JsonValueKind.Null:
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return hasNumericMetric;
+    }
+
     private static MSecurityFinding? TryFindStrongerOrEqualPriorAuthFinding(
         string endpointId,
         MSecuritySeverity candidateSeverity,
@@ -1433,9 +1789,9 @@ public sealed partial class StatefulCrudAttackRunner
     }
 
     /// <summary>
-    /// Computes the sibling group key for the Runtime Role Matrix:
-    /// primary = concrete <see cref="MApiTransportMetadata.ControllerTypeName"/>;
-    /// fallback = canonical route-group prefix (first 2 static non-version segments).
+    /// Computes the primary sibling group key for the Runtime Role Matrix:
+    /// concrete <see cref="MApiTransportMetadata.ControllerTypeName"/> when present;
+    /// otherwise <see cref="ResolveCanonicalRouteResourceGroupKey"/>.
     /// </summary>
     internal static string ResolveRoleMatrixSiblingGroupKey(MApiSecurityEndpointNode endpoint)
     {
@@ -1449,6 +1805,19 @@ public sealed partial class StatefulCrudAttackRunner
             return $"ctrl:{controller}";
         }
 
+        return ResolveCanonicalRouteResourceGroupKey(endpoint);
+    }
+
+    /// <summary>
+    /// Computes the canonical route-resource prefix group key (used for minimal APIs and for merging
+    /// vertical-slice / one-action-per-controller classes with fewer than 3 evaluated same-verb cells).
+    /// Takes the API base prefix plus the first static non-version resource segment after the last <c>api</c>
+    /// segment (e.g. <c>/umbraco/management/api/v1/indexer/{name}</c> -&gt; <c>route:umbraco/management/api/indexer</c>,
+    /// <c>/api/v1/template/{id}</c> -&gt; <c>route:api/template</c>), or the first static segment when no <c>api</c>
+    /// segment is present.
+    /// </summary>
+    internal static string ResolveCanonicalRouteResourceGroupKey(MApiSecurityEndpointNode endpoint)
+    {
         string template = endpoint.Transport.RouteTemplate ?? string.Empty;
         List<string> staticSegments = [];
         foreach (string rawSeg in template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
@@ -1471,16 +1840,22 @@ public sealed partial class StatefulCrudAttackRunner
             return "route:/";
         }
 
-        if (string.Equals(staticSegments[0], "api", StringComparison.OrdinalIgnoreCase))
+        int lastApiIdx = -1;
+        for (int i = 0; i < staticSegments.Count; i++)
         {
-            return staticSegments.Count >= 2
-                ? $"route:{staticSegments[0]}/{staticSegments[1]}"
-                : $"route:{staticSegments[0]}";
+            if (string.Equals(staticSegments[i], "api", StringComparison.OrdinalIgnoreCase))
+            {
+                lastApiIdx = i;
+            }
         }
 
-        return staticSegments.Count >= 3
-            ? $"route:{staticSegments[0]}/{staticSegments[1]}"
-            : $"route:{staticSegments[0]}";
+        if (lastApiIdx >= 0)
+        {
+            int takeCount = Math.Min(staticSegments.Count, lastApiIdx + 2);
+            return $"route:{string.Join("/", staticSegments.Take(takeCount))}";
+        }
+
+        return $"route:{staticSegments[0]}";
     }
 
     private static string FormatRefusingSiblingsList(IReadOnlyList<CachedRoleMatrixCell> refusingCells)

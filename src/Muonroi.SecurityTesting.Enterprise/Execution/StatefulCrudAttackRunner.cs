@@ -4004,6 +4004,11 @@ public sealed partial class StatefulCrudAttackRunner
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
+        if (endpoint.EndpointAuth.HasAllowAnonymous || endpoint.EndpointAuth.HasPublicEndpointAttribute)
+        {
+            return 0;
+        }
+
         int executed = 0;
         string? effectiveTargetEntityId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
             ? targetEntityId
@@ -4220,12 +4225,13 @@ public sealed partial class StatefulCrudAttackRunner
                 // MSEC101 rule (Holdout Class 2 exact form): MSEC101 runs ONLY on endpoints that require
                 // authentication — a declared [Authorize]/policy/role/permission/custom gate, an active
                 // FallbackPolicy covering the route, or runtime proof that Anonymous is refused (401/403).
-                // Without any authentication requirement, anonymous access is MSEC001's scope, NEVER MSEC101.
-                if (persona == SecurityPersonaKind.Anonymous && !hasDeclaredAuthRequirement)
+                // Without any authentication requirement (or when a custom policy explicitly permits anonymous
+                // access / owner baseline is anonymous), anonymous access is MSEC001's scope, NEVER MSEC101.
+                if (persona == SecurityPersonaKind.Anonymous)
                 {
                     bool refusedAnonymousWithoutCredentials =
                         verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
-                    if (!refusedAnonymousWithoutCredentials)
+                    if (!hasDeclaredAuthRequirement && !refusedAnonymousWithoutCredentials)
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC101,
@@ -4235,6 +4241,34 @@ public sealed partial class StatefulCrudAttackRunner
                             StatusCode: (int)verdict.StatusCode,
                             Reason: "NoAuthenticationRequirement",
                             Details: $"HasAuthorize=False; FallbackPolicy=None; AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
+
+                    if (verdict.Accepted2xx
+                        && IsPolicyExplicitlyAllowingAnonymous(endpoint, hostServices))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "PolicyAllowsAnonymous",
+                            Details: $"Policies=[{string.Join(",", endpoint.EndpointAuth.Policies)}]; AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
+
+                    if (verdict.Accepted2xx
+                        && HasAnonymousOwnerBaseline(endpoint.EndpointId, runState))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "AnonymousOwnerBaseline",
+                            Details: $"AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
                         return executed;
                     }
                 }

@@ -1972,9 +1972,26 @@ public sealed class SecurityAuditOrchestrator
                     string? mediaType = response.Content.Headers.ContentType?.MediaType;
                     string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
+                    // OpenAPI 3.x / Swagger 2.0 specification document returned by API doc middleware:
+                    // API specification exposure belongs to MSEC004 posture, not leaked business data (MSEC001 High).
+                    if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && IsOpenApiSpecificationDocument(responseBody, _logger))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.Message =
+                            $"{finding.EndpointId}: Endpoint serves an OpenAPI/Swagger specification document; downgraded static MSEC001 to Info (OpenApiSpecificationDocument).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=OpenApiSpecificationDocument; AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=OpenApiSpecificationDocument; AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (OpenApiSpecificationDocument).",
+                            finding.EndpointId);
+                    }
                     // Aspect 2 Step 2b: Public static HTML SPA shell matches the real anonymous GET /
                     // or nonexistent fallback path response verbatim (zero HTML marker heuristics).
-                    if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                    else if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                         && string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
                         && await IsPublicHtmlShellMatchingAnonymousBaselineAsync(
                             client,
@@ -2095,6 +2112,11 @@ public sealed class SecurityAuditOrchestrator
 
                 if (root.ValueKind == JsonValueKind.Object)
                 {
+                    if (IsOpenApiSpecificationObject(root))
+                    {
+                        return false;
+                    }
+
                     int substantiveProps = 0;
                     foreach (JsonProperty prop in root.EnumerateObject())
                     {
@@ -2148,6 +2170,67 @@ public sealed class SecurityAuditOrchestrator
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> is a valid OpenAPI 3.x or Swagger 2.0
+    /// JSON specification document (<c>openapi</c>/<c>swagger</c> version string + <c>info</c> object + <c>paths</c> object).
+    /// </summary>
+    internal static bool IsOpenApiSpecificationDocument(string? responseBody, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{'))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && IsOpenApiSpecificationObject(doc.RootElement);
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not parse response body while checking OpenAPI document shape: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool IsOpenApiSpecificationObject(JsonElement root)
+    {
+        bool hasVersionString = false;
+        if (root.TryGetProperty("openapi", out JsonElement openapiProp)
+            && openapiProp.ValueKind == JsonValueKind.String
+            && openapiProp.GetString()?.StartsWith("3.", StringComparison.Ordinal) == true)
+        {
+            hasVersionString = true;
+        }
+        else if (root.TryGetProperty("swagger", out JsonElement swaggerProp)
+            && swaggerProp.ValueKind == JsonValueKind.String
+            && swaggerProp.GetString()?.StartsWith("2.", StringComparison.Ordinal) == true)
+        {
+            hasVersionString = true;
+        }
+
+        if (!hasVersionString)
+        {
+            return false;
+        }
+
+        bool hasInfo = root.TryGetProperty("info", out JsonElement infoProp)
+            && infoProp.ValueKind == JsonValueKind.Object;
+        bool hasPaths = root.TryGetProperty("paths", out JsonElement pathsProp)
+            && pathsProp.ValueKind == JsonValueKind.Object;
+        return hasInfo && hasPaths;
     }
 
     private const string PublicRootHtmlPropertyKey = "Muonroi.SecurityTesting.PublicRootHtml";
