@@ -1943,18 +1943,20 @@ public sealed class SecurityAuditOrchestrator
                         finding.EndpointId,
                         statusCode);
                 }
-                else if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-                    && (int)response.StatusCode is >= 200 and < 300
-                    && string.Equals(response.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                else if ((int)response.StatusCode is >= 200 and < 300)
                 {
+                    string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                    string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
                     // Aspect 2 Step 2b: Public static HTML SPA shell matches the real anonymous GET /
                     // or nonexistent fallback path response verbatim (zero HTML marker heuristics).
-                    string htmlBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                    if (await IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+                    if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+                        && await IsPublicHtmlShellMatchingAnonymousBaselineAsync(
                             client,
                             hostContext,
-                            response.Content.Headers.ContentType?.MediaType,
-                            htmlBody,
+                            mediaType,
+                            responseBody,
                             _logger,
                             cancellationToken).ConfigureAwait(false))
                     {
@@ -1969,6 +1971,27 @@ public sealed class SecurityAuditOrchestrator
                         _logger.LogInformation(
                             "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (PublicHtmlFallbackShell).",
                             finding.EndpointId);
+                    }
+                    else if (HasRuntimeAnonymousSubstantiveData(mediaType, responseBody, _logger))
+                    {
+                        // RO46 + Precision Class 1: Static absence of [Authorize] stays Medium without runtime proof,
+                        // but an anonymous 2xx response carrying real non-shell, non-login data IS runtime proof -> High.
+                        if (finding.Severity < MSecuritySeverity.High)
+                        {
+                            finding.Severity = MSecuritySeverity.High;
+                        }
+
+                        finding.IsRuntimeFinding = true;
+                        finding.Message =
+                            $"{finding.EndpointId}: Unauthenticated anonymous request returned HTTP {(int)response.StatusCode} with substantive data payload ({mediaType ?? "unknown"}) while lacking [Authorize] and [MPublicEndpoint(\"reason\")].";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification promoted MSEC001 on {EndpointId} to High (RuntimeAnonymousDataExposed, HTTP {StatusCode}).",
+                            finding.EndpointId,
+                            (int)response.StatusCode);
                     }
                 }
             }
@@ -1986,6 +2009,121 @@ public sealed class SecurityAuditOrchestrator
                     ex.Message);
             }
         }
+    }
+
+    private static readonly Regex HtmlNonVisibleBlockRegex = new(
+        @"<(head|script|style|noscript)\b[^>]*>[\s\S]*?</\1>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HtmlTagRegex = new(
+        @"<[^>]+>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HtmlPasswordInputRegex = new(
+        @"<input\b[^>]*\btype\s*=\s*[""']?password[""']?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Determines whether an anonymous HTTP 2xx response carries concrete runtime data (not an empty shell,
+    /// not a password login form, not an error envelope, and not a trivial status/empty payload) suitable for
+    /// promoting static <c>MSEC001</c> from <c>Medium</c> to <c>High</c>.
+    /// </summary>
+    internal static bool HasRuntimeAnonymousSubstantiveData(string? mediaType, string? responseBody, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            // Login / password-entry HTML pages are authentication UI, not leaked application data.
+            if (HtmlPasswordInputRegex.IsMatch(trimmed))
+            {
+                return false;
+            }
+
+            string withoutNonVisible = HtmlNonVisibleBlockRegex.Replace(trimmed, " ");
+            string visibleText = WebUtility.HtmlDecode(HtmlTagRegex.Replace(withoutNonVisible, " ")).Trim();
+            return visibleText.Length >= 8;
+        }
+
+        if (mediaType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true
+            || trimmed.StartsWith('{')
+            || trimmed.StartsWith('['))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Array)
+                {
+                    return root.GetArrayLength() > 0;
+                }
+
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    int substantiveProps = 0;
+                    foreach (JsonProperty prop in root.EnumerateObject())
+                    {
+                        if ((string.Equals(prop.Name, "isSuccess", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(prop.Name, "succeeded", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(prop.Name, "success", StringComparison.OrdinalIgnoreCase))
+                            && prop.Value.ValueKind == JsonValueKind.False)
+                        {
+                            return false;
+                        }
+
+                        if (string.Equals(prop.Name, "ok", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(prop.Name, "status", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(prop.Name, "healthy", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind == JsonValueKind.String
+                            && string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() == 0)
+                        {
+                            continue;
+                        }
+
+                        substantiveProps++;
+                    }
+
+                    return substantiveProps > 0;
+                }
+
+                return false;
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse anonymous JSON body for MSEC001 runtime proof check: {Message}",
+                    ex.Message);
+                return false;
+            }
+        }
+
+        return false;
     }
 
     private const string PublicRootHtmlPropertyKey = "Muonroi.SecurityTesting.PublicRootHtml";

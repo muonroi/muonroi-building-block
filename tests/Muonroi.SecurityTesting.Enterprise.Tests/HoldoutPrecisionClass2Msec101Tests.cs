@@ -41,6 +41,10 @@ public sealed class HoldoutPrecisionClass2Msec101Tests
 
         builder.Services
             .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddCookie("AppCookie", cookie =>
+            {
+                cookie.LoginPath = "/account/login";
+            })
             .AddJwtBearer(jwt =>
             {
                 jwt.MapInboundClaims = false;
@@ -58,6 +62,7 @@ public sealed class HoldoutPrecisionClass2Msec101Tests
                 };
             });
         builder.Services.AddAuthorization();
+        builder.Services.AddHealthChecks();
         builder.Services.AddHttpClient();
         builder.Services.AddSingleton<ITokenRevocationStore, SimpleRevocationStore>();
         builder.Services.AddSingleton<ILicenseGuard>(new SecurityEnterpriseLicenseGateTests.FakeLicenseGuard(
@@ -75,9 +80,8 @@ public sealed class HoldoutPrecisionClass2Msec101Tests
         app.UseAuthorization();
 
         app.MapGet("/account/login", () => Results.Ok(new { page = "login" }));
-        app.MapPost("/account/register", () => Results.Ok(new { page = "register" }));
-        app.MapGet("/swagger/v1/swagger.json", () => Results.Ok(new { openapi = "3.0.1" }));
-        app.MapGet("/{*slug}", (string? slug) => Results.Ok(new { page = slug ?? "home" }));
+        app.MapHealthChecks("/custom-healthz");
+        app.MapFallback(() => Results.Ok(new { page = "home" }));
         app.MapGet("/cms/public-feed", () => Results.Ok(new { items = new[] { "hello" } }));
         app.MapGet("/api/protected/secrets", (HttpContext http) =>
             http.User.Identity?.IsAuthenticated == true
@@ -98,13 +102,12 @@ public sealed class HoldoutPrecisionClass2Msec101Tests
 
         await app.StopAsync();
 
-        // 1. Auth-flow, OpenAPI document, and front-end catch-all routes -> 0 MSEC101 findings across all personas.
+        // 1. Evidence-verified public endpoints (configured LoginPath, framework HealthChecks, MapFallback) -> 0 MSEC101 findings.
         result.Findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC101
             && (f.EndpointId.Contains("/account/login", StringComparison.OrdinalIgnoreCase)
-                || f.EndpointId.Contains("/account/register", StringComparison.OrdinalIgnoreCase)
-                || f.EndpointId.Contains("/swagger/v1/swagger.json", StringComparison.OrdinalIgnoreCase)
-                || f.EndpointId.Contains("{*slug}", StringComparison.OrdinalIgnoreCase)));
+                || f.EndpointId.Contains("/custom-healthz", StringComparison.OrdinalIgnoreCase)
+                || f.EndpointId.Contains("{*path:nonfile}", StringComparison.OrdinalIgnoreCase)));
 
         // 2. Unrecognized custom public route GET /cms/public-feed (accepts Anonymous 200 AND bad tokens 200):
         // ExpiredToken, TamperedAlgorithm, and RevokedToken MUST NOT emit MSEC101 Critical, and MUST record

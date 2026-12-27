@@ -303,6 +303,20 @@ public sealed class MEndpointAuthMetadata
     /// <summary>Gets or sets the recorded <see cref="MPublicEndpointAttribute.Reason"/> when public.</summary>
     public string? PublicEndpointReason { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether live application authentication configuration,
+    /// framework middleware endpoint metadata, or action IL inspection proved this endpoint is a
+    /// public-by-design authentication flow, framework health/discovery probe, or OpenAPI document middleware endpoint.
+    /// </summary>
+    public bool HasEvidenceVerifiedPublicFlow { get; set; }
+
+    /// <summary>
+    /// Gets or sets the auditable evidence reason when <see cref="HasEvidenceVerifiedPublicFlow"/> is <see langword="true"/>
+    /// (for example <c>ConfiguredAuthPath:LoginPath</c>, <c>ActionIl:SignInAsync</c>, <c>MiddlewareMetadata:HealthCheck</c>,
+    /// <c>MiddlewareMetadata:OpenApiDocument</c>, or <c>MiddlewareMetadata:OidcDiscovery</c>).
+    /// </summary>
+    public string? PublicFlowEvidenceReason { get; set; }
+
     /// <summary>Gets or sets a value indicating whether <c>IAuthorizeData</c> (for example <c>[Authorize]</c>) is present.</summary>
     public bool HasAuthorizeAttribute { get; set; }
 

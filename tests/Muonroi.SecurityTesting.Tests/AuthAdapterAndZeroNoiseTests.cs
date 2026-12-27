@@ -70,7 +70,8 @@ public sealed class AuthAdapterAndZeroNoiseTests
         MSecurityFinding openFinding = report.Findings.Single(static f =>
             f.RuleId == MSecurityRuleIds.MSEC001
             && f.EndpointId == "GET /api/open/leak");
-        openFinding.Severity.Should().Be(MSecuritySeverity.Medium);
+        openFinding.Severity.Should().Be(MSecuritySeverity.High);
+        openFinding.IsRuntimeFinding.Should().BeTrue();
         openFinding.IsBehavioralVerified.Should().BeFalse();
 
         MSecurityFinding protectedGetFinding = report.Findings.Single(static f =>

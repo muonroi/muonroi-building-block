@@ -348,14 +348,15 @@ public sealed class Aspect2Step2OwnerResolverAndPrecisionTests
                      || f.EndpointId.Contains("/Oidc/logout", StringComparison.OrdinalIgnoreCase)),
             "SPA fallback and redirect-to-start-page HTML endpoints matching anonymous GET / must never emit MSEC001 Critical");
 
-        // Precision Class 1 + Aspect 2 Step 2b: Open HTML page containing sensitive data + `id="app"` marker that
-        // does NOT match anonymous GET / or nonexistent fallback path stays static MSEC001 Medium (capped at Medium
-        // without runtime proof of sensitive action/data, never downgraded to Info like the public SPA shell).
+        // RO46 + Precision Class 1 + Aspect 2 Step 2b: Open HTML page containing sensitive data + `id="app"` marker
+        // that does NOT match anonymous GET / or nonexistent fallback path has runtime proof of anonymous data exposure
+        // and MUST be promoted to MSEC001 High (not downgraded to Info, and never capped at Medium once runtime-proven).
         report.Findings.Should().Contain(
             f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
-                 && f.Severity == MSecuritySeverity.Medium
+                 && f.Severity >= MSecuritySeverity.High
+                 && f.IsRuntimeFinding
                  && f.EndpointId.Contains("/reports/salaries", StringComparison.OrdinalIgnoreCase),
-            "HTML page with sensitive data and id=\"app\" that differs from anonymous GET / must remain MSEC001 Medium (not downgraded to Info, and never Critical statically)");
+            "HTML page with real data that differs from anonymous GET / has runtime proof and must be at least MSEC001 High");
     }
 
     [Fact]

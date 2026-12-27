@@ -1,8 +1,11 @@
 using System.Diagnostics;
+using System.Security.Claims;
 using FluentAssertions;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -30,40 +33,67 @@ namespace Muonroi.SecurityTesting.Tests;
 public sealed class HoldoutPrecisionClasses1To4Tests
 {
     // =========================================================================
-    // Class 1: MSEC001 Static Cap (Medium) + Silent on Public-By-Design Routes
+    // Class 1: Evidence-Based Public Classifier (Zero Route-Name Lists) + RO46 Runtime Promotion
     // =========================================================================
 
     [Fact]
-    public void Class1_Msec001_IsSilentOnAuthFlowOpenApiAndCatchAll_AndCappedAtMediumOnUnprotectedApi()
+    public async Task Class1_EvidenceBasedPublicClassifier_SilencesConfiguredLoginPathAndSignInIl_NeverSilencesRegisterAdmin()
     {
-        MApiSecurityGraph graph = new()
-        {
-            ApplicationName = "PrecisionClass1App",
-            Endpoints =
-            [
-                // Auth-flow endpoints (must be completely silent for MSEC001)
-                MakeEndpoint("GET", "/account/login", "AccountController", "Login"),
-                MakeEndpoint("POST", "/account/login", "AccountController", "Login"),
-                MakeEndpoint("POST", "/account/login-with-2fa", "AccountController", "LoginWith2fa"),
-                MakeEndpoint("POST", "/account/register", "AccountController", "Register"),
-                MakeEndpoint("POST", "/account/sign-out", "AccountController", "SignOut"),
-                MakeEndpoint("GET", "/account/external-login", "AccountController", "ExternalLogin"),
-                MakeEndpoint("GET", "/signin-oidc", "OidcController", "Callback"),
-                MakeEndpoint("POST", "/connect/token", "TokenController", "Exchange"),
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
 
-                // OpenAPI documents (must be completely silent for MSEC001)
-                MakeEndpoint("GET", "/swagger/v1/swagger.json", "SwaggerDocumentController", "GetDocument"),
-                MakeEndpoint("GET", "/openapi/v1.json", "OpenApiEndpoint", "Get"),
+        builder.Services
+            .AddAuthentication("AppCookie")
+            .AddCookie("AppCookie", opts =>
+            {
+                opts.LoginPath = "/custom-gate/door";
+                opts.LogoutPath = "/custom-gate/exit";
+                opts.AccessDeniedPath = "/custom-gate/denied";
+            });
+        builder.Services.AddAuthorization();
+        builder.Services.AddHealthChecks();
+        builder.Services.AddControllers()
+            .ConfigureApplicationPartManager(apm =>
+            {
+                apm.ApplicationParts.Clear();
+                apm.FeatureProviders.Add(new ExplicitControllerFeatureProvider(typeof(EvidencePublicClassifierTestController)));
+            });
 
-                // Public front-end catch-all routes (with and without :nonfile; must be silent for MSEC001)
-                MakeEndpoint("GET", "/{*slug}", "FrontEndController", "Render"),
-                MakeEndpoint("GET", "/{**path}", "CmsRenderController", "Index"),
+        await using WebApplication app = builder.Build();
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.MapControllers();
+        app.MapHealthChecks("/custom-alive");
+        app.MapFallback(() => Results.Content("<html><body></body></html>", "text/html"));
+        await app.StartAsync();
 
-                // Ordinary unprotected API endpoint -> MUST emit MSEC001 at Medium (NEVER Critical)
-                MakeEndpoint("GET", "/api/reports/export", "ReportsController", "Export"),
-                MakeEndpoint("POST", "/api/documents/publish", "DocumentsController", "Publish")
-            ]
-        };
+        ApiAnatomyScanner scanner = new();
+        MApiSecurityGraph graph = scanner.Scan(
+            app.Services,
+            new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.SingleTenant });
+        await app.StopAsync();
+
+        // Verify live evidence metadata directly on scanned nodes:
+        graph.Endpoints.Should().Contain(e =>
+            e.EndpointId == "GET /custom-gate/door"
+            && e.EndpointAuth.HasEvidenceVerifiedPublicFlow
+            && e.EndpointAuth.PublicFlowEvidenceReason == "ConfiguredAuthPath:AppCookie.LoginPath");
+
+        graph.Endpoints.Should().Contain(e =>
+            e.EndpointId == "POST /v9/portal/enter"
+            && e.EndpointAuth.HasEvidenceVerifiedPublicFlow
+            && e.EndpointAuth.PublicFlowEvidenceReason == "ActionIl:SignInAsync");
+
+        graph.Endpoints.Should().Contain(e =>
+            e.EndpointId == "GET /v9/portal/enter"
+            && e.EndpointAuth.HasEvidenceVerifiedPublicFlow
+            && e.EndpointAuth.PublicFlowEvidenceReason == "PairedForm:ActionIl:SignInAsync");
+
+        graph.Endpoints.Should().Contain(e =>
+            e.EndpointId == "GET /custom-alive"
+            && e.EndpointAuth.HasEvidenceVerifiedPublicFlow
+            && e.EndpointAuth.PublicFlowEvidenceReason == "MiddlewareMetadata:HealthCheck");
 
         StaticPolicyAuditor auditor = new();
         IReadOnlyList<MSecurityFinding> findings = auditor.Audit(
@@ -71,15 +101,29 @@ public sealed class HoldoutPrecisionClasses1To4Tests
             new MuonroiSecurityTestOptions { Profile = SecurityAuditProfile.SingleTenant });
         List<MSecurityFinding> msec001 = findings.Where(static f => f.RuleId == MSecurityRuleIds.MSEC001).ToList();
 
-        msec001.Should().HaveCount(2);
-        msec001.Should().OnlyContain(static f => f.Severity == MSecuritySeverity.Medium);
-        msec001.Should().NotContain(static f => f.Severity >= MSecuritySeverity.High);
-        msec001.Select(static f => f.EndpointId).Should().BeEquivalentTo(
-            ["GET /api/reports/export", "POST /api/documents/publish"]);
+        // 1. Configured LoginPath / LogoutPath / AccessDeniedPath -> silent
+        msec001.Should().NotContain(f => f.EndpointId.Contains("/custom-gate/", StringComparison.OrdinalIgnoreCase));
+
+        // 2. Unusual-route action calling SignInAsync (+ paired GET form) -> silent
+        msec001.Should().NotContain(f => f.EndpointId.Contains("/v9/portal/enter", StringComparison.OrdinalIgnoreCase));
+
+        // 3. Framework HealthChecks and MapFallback -> silent
+        msec001.Should().NotContain(f => f.EndpointId.Contains("/custom-alive", StringComparison.OrdinalIgnoreCase));
+        msec001.Should().NotContain(f => f.EndpointId.Contains("{*path:nonfile}", StringComparison.OrdinalIgnoreCase));
+
+        // 4. Privileged action at POST /api/register-admin (even with "register" in route!) -> REPORTED at Medium!
+        MSecurityFinding registerAdmin = msec001.Should().ContainSingle(f =>
+            f.EndpointId == "POST /api/register-admin").Subject;
+        registerAdmin.Severity.Should().Be(MSecuritySeverity.Medium);
+
+        // 5. Ordinary unprotected endpoint -> REPORTED at Medium (never Critical statically)!
+        MSecurityFinding exportFinding = msec001.Should().ContainSingle(f =>
+            f.EndpointId == "GET /api/reports/export").Subject;
+        exportFinding.Severity.Should().Be(MSecuritySeverity.Medium);
     }
 
     [Fact]
-    public void Class1_AuthenticatedLogoutAndAdminRoutes_AreNotTreatedAsPublicByDesign()
+    public void Class1_AuthenticatedEndpointEvenWithConfiguredPathOrIl_RemainsUnderAuthTesting()
     {
         MApiSecurityEndpointNode protectedLogout = MakeEndpoint(
             "POST",
@@ -87,6 +131,9 @@ public sealed class HoldoutPrecisionClasses1To4Tests
             "AuthController",
             "Logout",
             hasAuthorize: true);
+        protectedLogout.EndpointAuth.HasEvidenceVerifiedPublicFlow = true;
+        protectedLogout.EndpointAuth.PublicFlowEvidenceReason = "ActionIl:SignOutAsync";
+
         MApiSecurityEndpointNode unprotectedAdmin = MakeEndpoint(
             "DELETE",
             "/api/auth/sessions/{id}",
@@ -96,6 +143,35 @@ public sealed class HoldoutPrecisionClasses1To4Tests
 
         PublicEndpointRouteClassifier.IsPublicByDesignForMissingAuth(protectedLogout).Should().BeFalse();
         PublicEndpointRouteClassifier.IsPublicByDesignForMissingAuth(unprotectedAdmin).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Class1_Ro46_RuntimeAnonymousDataHelper_PromotesRealDataHtmlAndJson_NeverLoginFormsOrEmptyShells()
+    {
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(
+            "text/html",
+            "<!doctype html><html><head><base href=\"/\"></head><body><div id=\"app\"><td>salary of user 1: 91234</td></div></body></html>")
+            .Should().BeTrue();
+
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(
+            "text/html",
+            "<!doctype html><html><head><title>Sign in</title></head><body><form><input name=\"user\" /><input type=\"password\" name=\"pw\" /></form></body></html>")
+            .Should().BeFalse();
+
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(
+            "text/html",
+            "<!doctype html><html><head><base href=\"/\"></head><body></body></html>")
+            .Should().BeFalse();
+
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(
+            "application/json",
+            """{"isSuccess":false,"error":"unauthorized"}""")
+            .Should().BeFalse();
+
+        SecurityAuditOrchestrator.HasRuntimeAnonymousSubstantiveData(
+            "application/json",
+            """{"users":[{"id":1,"email":"alice@corp.local"}]}""")
+            .Should().BeTrue();
     }
 
     // =========================================================================
@@ -430,6 +506,51 @@ public sealed class HoldoutPrecisionClasses1To4Tests
             app.UseRouting();
             app.UseEndpoints(endpoints =>
                 endpoints.MapGet("/health", () => Results.Ok("ok")).WithMetadata(new AllowAnonymousAttribute()));
+        }
+    }
+
+    [ApiController]
+    public sealed class EvidencePublicClassifierTestController : ControllerBase
+    {
+        [HttpGet("/custom-gate/door")]
+        public IActionResult ConfiguredLoginPage() => Ok(new { form = true });
+
+        [HttpPost("/custom-gate/exit")]
+        public IActionResult ConfiguredLogout() => Ok();
+
+        [HttpGet("/custom-gate/denied")]
+        public IActionResult ConfiguredAccessDenied() => Ok();
+
+        [HttpGet("/v9/portal/enter")]
+        public IActionResult UnusualSignInForm() => Ok(new { prompt = "credentials" });
+
+        [HttpPost("/v9/portal/enter")]
+        public async Task<IActionResult> UnusualSignInPost()
+        {
+            ClaimsPrincipal principal = new(new ClaimsIdentity([new Claim(ClaimTypes.Name, "demo")], "AppCookie"));
+            await HttpContext.SignInAsync("AppCookie", principal);
+            return Ok();
+        }
+
+        [HttpPost("/api/register-admin")]
+        public IActionResult RegisterAdmin() => Ok(new { created = true, role = "Admin" });
+
+        [HttpGet("/api/reports/export")]
+        public IActionResult ExportReports() => Ok(new { rows = 10 });
+    }
+
+    private sealed class ExplicitControllerFeatureProvider(params Type[] controllerTypes)
+        : Microsoft.AspNetCore.Mvc.ApplicationParts.IApplicationFeatureProvider<Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature>
+    {
+        public void PopulateFeature(
+            IEnumerable<Microsoft.AspNetCore.Mvc.ApplicationParts.ApplicationPart> parts,
+            Microsoft.AspNetCore.Mvc.Controllers.ControllerFeature feature)
+        {
+            feature.Controllers.Clear();
+            foreach (Type type in controllerTypes)
+            {
+                feature.Controllers.Add(System.Reflection.IntrospectionExtensions.GetTypeInfo(type));
+            }
         }
     }
 }
