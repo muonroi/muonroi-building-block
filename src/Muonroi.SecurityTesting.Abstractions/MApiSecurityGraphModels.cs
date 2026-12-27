@@ -1230,6 +1230,23 @@ public interface ISecuritySuiteEnterprisePlugin
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Optional post-simulation hook invoked by the orchestrator AFTER all OSS, Enterprise, business-logic,
+    /// IAST, and deep-simulation phases have completed so the Runtime Role Matrix runs last without altering
+    /// state needed by any earlier phase and deduplicates against all prior findings.
+    /// </summary>
+    /// <param name="hostContext">The active in-process security test host context.</param>
+    /// <param name="graph">The scanned five-layer API security graph.</param>
+    /// <param name="priorFindings">All findings already produced by prior audit phases.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The post-simulation role-matrix findings and oracle records, or <see langword="null"/> if not applicable.</returns>
+    Task<MSecurityEnterpriseRunResult?> ExecutePostSimulationRoleMatrixAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<MSecurityEnterpriseRunResult?>(null);
+
+    /// <summary>
     /// Optional post-consolidation hook invoked by the orchestrator after all OSS, Enterprise, IAST, and deep-simulation
     /// stages finish so the compliance evidence pack seals the complete consolidated findings and exact total probe counts.
     /// </summary>

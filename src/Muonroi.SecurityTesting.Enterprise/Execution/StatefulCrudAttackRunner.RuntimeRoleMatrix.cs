@@ -11,6 +11,12 @@ namespace Muonroi.SecurityTesting.Enterprise.Execution;
 
 public sealed partial class StatefulCrudAttackRunner
 {
+    internal const string DeferRuntimeRoleMatrixPropertyKey =
+        "Muonroi.EnterpriseSecurity.DeferRuntimeRoleMatrixToPostSimulation";
+
+    private const string DeferredRoleMatrixStatePropertyKey =
+        "Muonroi.EnterpriseSecurity.DeferredRoleMatrixState";
+
     private static readonly Regex RouteVersionSegmentRegex = new(
         @"^v\d+(?:\.\d+)?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -20,6 +26,94 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityPersonaKind.InsufficientPermissionOrRole,
         SecurityPersonaKind.IntraTenantNonOwner
     ];
+
+    private sealed record DeferredRoleMatrixState(
+        RunTrackingState RunState,
+        IReadOnlyList<MApiSecurityEndpointNode> NonDestructiveEndpoints,
+        IReadOnlyList<MApiSecurityEndpointNode> DestructiveEndpoints,
+        Dictionary<string, string> SeededIds,
+        ISecurityAuthAdapter AuthAdapter,
+        SecurityAuditProfile EffectiveProfile,
+        EnterpriseSecurityAuditOptions Config);
+
+    private sealed record CachedRoleMatrixCell(
+        MApiSecurityEndpointNode Endpoint,
+        SecurityPersonaKind Persona,
+        HttpStatusCode StatusCode,
+        bool Accepted2xx,
+        bool HasSideEffectLeak,
+        string? ResponseBody,
+        SecurityProbeCaptureScope Scope,
+        SecurityAuthEnvelope? Envelope,
+        string? ResolvedRoute,
+        string? ProbeCorrelationId,
+        string? AppliedHeaders,
+        string? TargetEntityId,
+        bool HitVirtualGrpcDownstream,
+        string DiagnosticEvidence,
+        PreProbeOwnershipSnapshot? PreProbeSnapshot,
+        string? ResponseContentType = null);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when Phase 2A/2B should run a direct <c>ExecuteBflaProbeAsync</c> check:
+    /// either the endpoint declares explicit roles/permissions, OR one of its policies declares a live
+    /// <see cref="RolesAuthorizationRequirement"/> in <see cref="AuthorizationOptions"/>.
+    /// Custom policies without explicit role requirements are probed exclusively in the post-simulation
+    /// Runtime Role Matrix so Phase 2A/2B never alters state needed by BOLA, <c>MSEC202</c>, or deep simulation.
+    /// </summary>
+    private static bool ShouldRunDirectBflaProbe(
+        MApiSecurityEndpointNode endpoint,
+        IServiceProvider hostServices)
+    {
+        if (EndpointPayloadSynthesizer.HasExplicitRoleOrPermissionRequirements(endpoint))
+        {
+            return true;
+        }
+
+        if (endpoint.EndpointAuth.Policies.Count == 0)
+        {
+            return false;
+        }
+
+        return HasPolicyWithExplicitRoleRequirement(hostServices, endpoint.EndpointAuth.Policies);
+    }
+
+    private static bool HasPolicyWithExplicitRoleRequirement(
+        IServiceProvider hostServices,
+        IReadOnlyList<string> policyNames)
+    {
+        AuthorizationOptions? authOptions = hostServices.GetService<IOptions<AuthorizationOptions>>()?.Value;
+        if (authOptions is null)
+        {
+            return false;
+        }
+
+        foreach (string policyName in policyNames)
+        {
+            if (string.IsNullOrWhiteSpace(policyName))
+            {
+                continue;
+            }
+
+            AuthorizationPolicy? policy = authOptions.GetPolicy(policyName);
+            if (policy is null)
+            {
+                continue;
+            }
+
+            foreach (IAuthorizationRequirement requirement in policy.Requirements)
+            {
+                if (requirement is RolesAuthorizationRequirement roleReq
+                    && roleReq.AllowedRoles is not null
+                    && roleReq.AllowedRoles.Any(static r => !string.IsNullOrWhiteSpace(r)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="endpoint"/> declares an authentication requirement
@@ -65,23 +159,123 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    private sealed record CachedRoleMatrixCell(
-        MApiSecurityEndpointNode Endpoint,
-        SecurityPersonaKind Persona,
-        HttpStatusCode StatusCode,
-        bool Accepted2xx,
-        bool HasSideEffectLeak,
-        string? ResponseBody,
-        SecurityProbeCaptureScope Scope,
-        SecurityAuthEnvelope? Envelope,
-        string? ResolvedRoute,
-        string? ProbeCorrelationId,
-        string? AppliedHeaders,
-        string? TargetEntityId,
-        bool HitVirtualGrpcDownstream,
-        string DiagnosticEvidence,
-        PreProbeOwnershipSnapshot? PreProbeSnapshot,
-        string? ResponseContentType = null);
+    /// <summary>
+    /// Executes the deferred Runtime Role Matrix AFTER all OSS, Enterprise, business-logic, IAST,
+    /// and deep-simulation phases have completed, guaranteeing zero state corruption for all earlier rules
+    /// and full cross-rule corroboration/deduplication against <paramref name="priorFindings"/>.
+    /// </summary>
+    internal async Task<StatefulCrudAttackRunSummary?> ExecuteDeferredRuntimeRoleMatrixAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        CancellationToken cancellationToken = default)
+    {
+        if (!hostContext.Properties.TryGetValue(DeferredRoleMatrixStatePropertyKey, out object? rawState)
+            || rawState is not DeferredRoleMatrixState deferredState)
+        {
+            return null;
+        }
+
+        hostContext.Properties.Remove(DeferredRoleMatrixStatePropertyKey);
+
+        if (!deferredState.Config.EnableRuntimeRoleMatrix)
+        {
+            return null;
+        }
+
+        List<MSecurityFinding> matrixFindings = [];
+        List<SecurityOracleVerificationRecord> matrixOracles = [];
+
+        using HttpClient client = hostContext.CreateClient();
+        int probesExecuted = await ExecuteRuntimeRoleMatrixWithStateAsync(
+                client,
+                hostContext.Services,
+                graph,
+                deferredState,
+                priorFindings,
+                matrixFindings,
+                matrixOracles,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return new StatefulCrudAttackRunSummary(
+            Findings: DeduplicateFindings(matrixFindings),
+            PersonaProbesExecuted: probesExecuted,
+            IastProbesExecuted: 0,
+            OracleVerifications: matrixOracles.AsReadOnly());
+    }
+
+    private async Task<int> ExecuteRuntimeRoleMatrixWithStateAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        DeferredRoleMatrixState state,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        List<MSecurityFinding> matrixFindingsOutput,
+        List<SecurityOracleVerificationRecord> matrixOraclesOutput,
+        CancellationToken cancellationToken)
+    {
+        // Register all endpoints that already have a confirmed MSEC102 finding from earlier phases.
+        foreach (MSecurityFinding prior in priorFindings)
+        {
+            if (string.Equals(prior.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(prior.EndpointId))
+            {
+                state.RunState.EmittedMsec102Endpoints.Add(prior.EndpointId);
+            }
+        }
+
+        // Order: (1) GET / non-destructive mutations, (2) destructive mutations LAST on disposable targets only,
+        // (3) unified Read-vs-Read and Write-vs-Write sibling evaluation with cross-rule corroboration.
+        int probes = 0;
+        probes += await CollectRuntimeRoleMatrixCellsAsync(
+                client,
+                hostServices,
+                graph,
+                state.NonDestructiveEndpoints,
+                state.SeededIds,
+                state.AuthAdapter,
+                state.EffectiveProfile,
+                state.Config,
+                state.RunState,
+                matrixFindingsOutput,
+                matrixOraclesOutput,
+                destructivePhase: false,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        probes += await CollectRuntimeRoleMatrixCellsAsync(
+                client,
+                hostServices,
+                graph,
+                state.DestructiveEndpoints,
+                state.SeededIds,
+                state.AuthAdapter,
+                state.EffectiveProfile,
+                state.Config,
+                state.RunState,
+                matrixFindingsOutput,
+                matrixOraclesOutput,
+                destructivePhase: true,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        await EvaluateRuntimeRoleMatrixFindingsAsync(
+                client,
+                hostServices,
+                graph,
+                state.AuthAdapter,
+                state.EffectiveProfile,
+                state.Config,
+                state.RunState,
+                priorFindings,
+                matrixFindingsOutput,
+                matrixOraclesOutput,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return probes;
+    }
 
     /// <summary>
     /// Inspects live <see cref="AuthorizationOptions"/> for policy-only endpoints (<c>Roles.Count == 0 &amp;&amp; Permissions.Count == 0</c>)
@@ -181,9 +375,8 @@ public sealed partial class StatefulCrudAttackRunner
     /// Collects Runtime Role Matrix probe cells for non-public endpoints across each supported lower-privileged
     /// persona independently (<see cref="SecurityPersonaKind.InsufficientPermissionOrRole"/> and
     /// <see cref="SecurityPersonaKind.IntraTenantNonOwner"/>). Reuses cells already cached during Phase 2A/2B BFLA
-    /// with zero duplicate HTTP calls. Non-destructive GET cells run first, non-destructive mutations second,
-    /// and destructive endpoints (<paramref name="destructivePhase"/> = <see langword="true"/>) run LAST on
-    /// disposable/seeded targets only.
+    /// with zero duplicate HTTP calls. Mutating cells never target protected owner/persona accounts, never replay
+    /// owner payloads targeting protected accounts, and restore owner session health after every write.
     /// </summary>
     private async Task<int> CollectRuntimeRoleMatrixCellsAsync(
         HttpClient client,
@@ -196,6 +389,7 @@ public sealed partial class StatefulCrudAttackRunner
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
         List<MSecurityFinding> findings,
+        List<SecurityOracleVerificationRecord> oraclesOutput,
         bool destructivePhase,
         CancellationToken cancellationToken)
     {
@@ -251,7 +445,7 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
             {
-                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                oraclesOutput.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC102,
                     Persona: "RuntimeRoleMatrix",
                     EndpointId: endpoint.EndpointId,
@@ -268,10 +462,26 @@ public sealed partial class StatefulCrudAttackRunner
                 continue;
             }
 
+            bool isMutating = IsMutatingHttpMethod(endpoint.Transport.HttpMethod);
+
+            // Never replay session-invalidating endpoints (logout/end-session/revoke) inside the matrix.
+            if (isMutating && runState.SessionInvalidatingEndpoints.Contains(endpoint.EndpointId))
+            {
+                oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC102,
+                    Persona: "RuntimeRoleMatrix",
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: 0,
+                    Reason: "RoleMatrixSessionInvalidatingEndpoint",
+                    Details: $"EndpointId={endpoint.EndpointId}; DetectionSource=RuntimeRoleMatrix"));
+                continue;
+            }
+
             bool alreadyCounted = runState.RoleMatrixProbedEndpoints.Contains(endpoint.EndpointId);
             if (!alreadyCounted && runState.RoleMatrixProbedEndpoints.Count >= maxEndpoints)
             {
-                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                oraclesOutput.Add(new SecurityOracleVerificationRecord(
                     RuleId: MSecurityRuleIds.MSEC102,
                     Persona: "RuntimeRoleMatrix",
                     EndpointId: endpoint.EndpointId,
@@ -306,43 +516,60 @@ public sealed partial class StatefulCrudAttackRunner
                 }
 
                 string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
-                    ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostServices, cfg, cancellationToken)
+                    ? await ResolveSafeMatrixTargetIdAsync(
+                            client,
+                            hostServices,
+                            graph,
+                            endpoint,
+                            seededIds,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            findings,
+                            isMutating,
+                            destructivePhase,
+                            cancellationToken)
                         .ConfigureAwait(false)
                     : null;
 
-                if (destructivePhase)
+                if (isMutating && EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
                 {
-                    // Never destroy protected persona IDs or unseeded targets in destructive matrix cells.
-                    if (EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+                    if (string.IsNullOrWhiteSpace(targetId) || IsProtectedPersonaIdentifier(targetId, cfg, runState))
                     {
-                        if (string.IsNullOrWhiteSpace(targetId) || runState.ProtectedPersonaIds.Contains(targetId))
-                        {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC102,
-                                Persona: persona.ToString(),
-                                EndpointId: endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: 0,
-                                Reason: "RoleMatrixNoDisposableDestructiveTarget",
-                                Details: $"TargetEntityId={targetId ?? "<none>"}; DetectionSource=RuntimeRoleMatrix"));
-                            continue;
-                        }
-
-                        targetId = await EnsureAliveEntityForProbeAsync(
-                                client,
-                                hostServices,
-                                graph,
-                                endpoint,
-                                targetId,
-                                seededIds,
-                                authAdapter,
-                                effectiveProfile,
-                                cfg,
-                                runState,
-                                findings,
-                                cancellationToken)
-                            .ConfigureAwait(false);
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC102,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: 0,
+                            Reason: destructivePhase
+                                ? "RoleMatrixNoDisposableDestructiveTarget"
+                                : "RoleMatrixProtectedPersonaTarget",
+                            Details: $"TargetEntityId={targetId ?? "<none>"}; DetectionSource=RuntimeRoleMatrix"));
+                        continue;
                     }
+                }
+
+                // Guard mutating body payloads: NEVER replay an owner payload override or cached owner body
+                // that embeds a protected persona/owner account ID (lock-user, renew-password, role/user mutation).
+                bool bypassOwnerPayloadOverride = false;
+                if (isMutating && CachedPayloadContainsProtectedPersonaId(endpoint.EndpointId, cfg, runState))
+                {
+                    if (destructivePhase)
+                    {
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC102,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: 0,
+                            Reason: "RoleMatrixProtectedAccountMutation",
+                            Details: $"EndpointId={endpoint.EndpointId}; CachedPayloadTargetsProtectedPersona=True; DetectionSource=RuntimeRoleMatrix"));
+                        continue;
+                    }
+
+                    bypassOwnerPayloadOverride = true;
                 }
 
                 IReadOnlyDictionary<string, string>? concurrencyQueryOverrides = IsMutatingResourceMethod(endpoint.Transport.HttpMethod)
@@ -360,7 +587,7 @@ public sealed partial class StatefulCrudAttackRunner
                     : null;
 
                 PreProbeOwnershipSnapshot? preProbeSnapshot = null;
-                if (IsMutatingHttpMethod(endpoint.Transport.HttpMethod) && ownershipResolver.HasDiscoveredUserTables)
+                if (isMutating && ownershipResolver.HasDiscoveredUserTables)
                 {
                     preProbeSnapshot = await ownershipResolver
                         .CapturePreProbeSnapshotAsync(hostServices, cancellationToken)
@@ -380,7 +607,10 @@ public sealed partial class StatefulCrudAttackRunner
                         tenantRouteOverride: cfg.TenantAId,
                         parameterOverrides: concurrencyQueryOverrides,
                         propertyOverrides: null,
-                        cancellationToken: cancellationToken)
+                        cancellationToken: cancellationToken,
+                        allowCacheSuccessfulOwnerBody: false,
+                        bypassPayloadOverride: bypassOwnerPayloadOverride,
+                        skipAutoOwnerBaselineCache: true)
                     .ConfigureAwait(false);
 
                 if (outcome.WasSkipped)
@@ -389,7 +619,6 @@ public sealed partial class StatefulCrudAttackRunner
                 }
 
                 executed++;
-                findings.AddRange(outcome.CapturedFindings);
                 if (outcome.Response is null || outcome.Scope is null)
                 {
                     continue;
@@ -430,7 +659,8 @@ public sealed partial class StatefulCrudAttackRunner
                         ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType);
                 }
 
-                if (destructivePhase)
+                // Restore owner session after EVERY mutating matrix cell so one write cell cannot degrade later cells.
+                if (isMutating)
                 {
                     await VerifyAndRecoverPersonaHealthAsync(
                             client,
@@ -449,10 +679,149 @@ public sealed partial class StatefulCrudAttackRunner
         return executed;
     }
 
+    private async Task<string?> ResolveSafeMatrixTargetIdAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        MApiSecurityEndpointNode endpoint,
+        Dictionary<string, string> seededIds,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        bool isMutating,
+        bool destructivePhase,
+        CancellationToken cancellationToken)
+    {
+        string? targetId = await ResolveTargetEntityIdAsync(
+                endpoint,
+                seededIds,
+                runState,
+                hostServices,
+                cfg,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (isMutating && !string.IsNullOrWhiteSpace(targetId) && IsProtectedPersonaIdentifier(targetId, cfg, runState))
+        {
+            // Never pass a protected persona ID (owner/victim/attacker account) to a mutating matrix cell.
+            string resourceBase = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
+            if (runState.DisposableTargetEntityIds.TryGetValue(resourceBase, out string? disposableId)
+                && !string.IsNullOrWhiteSpace(disposableId)
+                && !IsProtectedPersonaIdentifier(disposableId, cfg, runState))
+            {
+                targetId = disposableId;
+            }
+            else
+            {
+                targetId = null;
+            }
+        }
+
+        if (destructivePhase && !string.IsNullOrWhiteSpace(targetId))
+        {
+            targetId = await EnsureAliveEntityForProbeAsync(
+                    client,
+                    hostServices,
+                    graph,
+                    endpoint,
+                    targetId,
+                    seededIds,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    findings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return targetId;
+    }
+
+    private static bool IsProtectedPersonaIdentifier(
+        string? candidateId,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState)
+    {
+        if (string.IsNullOrWhiteSpace(candidateId))
+        {
+            return false;
+        }
+
+        string trimmed = candidateId.Trim();
+        if (runState.ProtectedPersonaIds.Contains(trimmed))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(cfg.UserAId)
+            && string.Equals(trimmed, cfg.UserAId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(runState.ActiveOwnerEnvelope?.SubjectUserId)
+            && string.Equals(trimmed, runState.ActiveOwnerEnvelope.SubjectUserId.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool CachedPayloadContainsProtectedPersonaId(
+        string endpointId,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState)
+    {
+        string? payload = null;
+        if (runState.OwnerBaselinePayloadOverrides.TryGetValue(endpointId, out string? overrideJson)
+            && !string.IsNullOrWhiteSpace(overrideJson))
+        {
+            payload = overrideJson;
+        }
+        else if (runState.SuccessfulOwnerBodiesByEndpoint.TryGetValue(endpointId, out string? ownerBodyJson)
+            && !string.IsNullOrWhiteSpace(ownerBodyJson))
+        {
+            payload = ownerBodyJson;
+        }
+
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            return false;
+        }
+
+        HashSet<string> protectedTokens = new(runState.ProtectedPersonaIds, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(cfg.UserAId))
+        {
+            protectedTokens.Add(cfg.UserAId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(runState.ActiveOwnerEnvelope?.SubjectUserId))
+        {
+            protectedTokens.Add(runState.ActiveOwnerEnvelope.SubjectUserId.Trim());
+        }
+
+        foreach (string token in protectedTokens)
+        {
+            // Only match non-trivial identifiers (length >= 3 or GUID/UUID) to avoid false matches on small ints like "1".
+            if (token.Length >= 3 && payload.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// Evaluates all collected Runtime Role Matrix cells independently per persona and per sibling group
-    /// (controller primary, canonical route-group prefix fallback; Read vs Read, Write vs Write) and emits
-    /// <c>MSEC102</c> findings tagged with <c>DetectionSource=RuntimeRoleMatrix</c> and <c>RefusingSiblings=[...]</c>.
+    /// (controller primary, canonical route-group prefix fallback; Read vs Read, Write vs Write; both requiring
+    /// <c>&gt;= 2</c> refusing same-verb siblings AND <c>&gt;= 2/3</c> of evaluated same-verb siblings) and emits
+    /// <c>MSEC102</c> findings tagged with <c>DetectionSource=RuntimeRoleMatrix</c> and <c>RefusingSiblings=[...]</c>,
+    /// while suppressing duplicates on endpoints already proven by a stronger rule (<c>Corroborates=MSEC103</c>).
     /// </summary>
     private async Task EvaluateRuntimeRoleMatrixFindingsAsync(
         HttpClient client,
@@ -462,7 +831,9 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        List<MSecurityFinding> findings,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        List<MSecurityFinding> findingsOutput,
+        List<SecurityOracleVerificationRecord> oraclesOutput,
         CancellationToken cancellationToken)
     {
         if (!cfg.EnableRuntimeRoleMatrix || runState.CachedRoleMatrixCells.Count == 0)
@@ -522,7 +893,7 @@ public sealed partial class StatefulCrudAttackRunner
                     if (EndpointPayloadSynthesizer.IsPublicEndpoint(cell.Endpoint)
                         || runState.AnonymousAccepted2xxEndpoints.Contains(cell.Endpoint.EndpointId))
                     {
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -541,7 +912,7 @@ public sealed partial class StatefulCrudAttackRunner
                             && runState.OwnerSessionInvalidatedUnrecovered;
                         if (brokenSession401)
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -564,7 +935,7 @@ public sealed partial class StatefulCrudAttackRunner
                         // Oracle honesty invariant (Wave 23 I1a/I1.5 & Y6): never emit Outcome="Pass" for a 401/403
                         // without a confirmed 2xx AuthorizedOwner baseline on the same endpoint.
                         bool hasConfirmed2xxOwner = TryHasConfirmed2xxOwnerBaseline(cell.Endpoint.EndpointId, runState);
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -579,7 +950,7 @@ public sealed partial class StatefulCrudAttackRunner
                     {
                         if (TryDetectStructuredErrorEnvelope(cell.ResponseBody, out string? envErrSummary, _logger))
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -601,7 +972,7 @@ public sealed partial class StatefulCrudAttackRunner
                     }
                     else
                     {
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -616,7 +987,7 @@ public sealed partial class StatefulCrudAttackRunner
                 int evaluatedWriteCount = refusingWrites.Count + acceptingWrites.Count;
 
                 // -----------------------------------------------------------------
-                // Stricter Read Rule:
+                // Read Rule:
                 // >= 2 refusing GET siblings AND >= 2/3 of evaluated GET siblings;
                 // accepted GET is NOT caller-scoped (no HasExclusiveCallerOwnerFilterWithoutOr /
                 // IsSelectStatementCallerScoped / HasExclusiveCallerMembershipFilter) AND carries
@@ -662,7 +1033,7 @@ public sealed partial class StatefulCrudAttackRunner
                                     cancellationToken)
                                 .ConfigureAwait(false))
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -676,7 +1047,7 @@ public sealed partial class StatefulCrudAttackRunner
                         // Must carry substantive non-empty data (not empty [], {}, null, or total: 0).
                         if (ClassifyResponseDataState(cell.ResponseBody) != ResponseDataState.NonEmptyData)
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -690,7 +1061,7 @@ public sealed partial class StatefulCrudAttackRunner
                         // Must NOT be caller-scoped in SQL.
                         if (IsReadCellCallerScopedBySql(ownershipResolver, cell.Scope, resolvedCallerUserId, expandedCallerTokens))
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -724,7 +1095,7 @@ public sealed partial class StatefulCrudAttackRunner
                                 expandedCallerTokens,
                                 _logger))
                         {
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
                                 Persona: persona.ToString(),
                                 EndpointId: cell.Endpoint.EndpointId,
@@ -732,6 +1103,27 @@ public sealed partial class StatefulCrudAttackRunner
                                 StatusCode: (int)cell.StatusCode,
                                 Reason: "RoleMatrixCallerOwnReadData",
                                 Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingReadList}]; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
+                        // Cross-rule duplicate suppression: if a stronger/equal rule (e.g. MSEC103 BOLA or MSEC202)
+                        // already proves this endpoint, report the stronger rule once and record Corroborates=<RuleId>.
+                        MSecurityFinding? strongerPrior = TryFindStrongerOrEqualPriorAuthFinding(
+                            cell.Endpoint.EndpointId,
+                            MSecuritySeverity.High,
+                            priorFindings,
+                            findingsOutput);
+                        if (strongerPrior is not null)
+                        {
+                            AnnotateStrongerFindingWithRoleMatrixCorroboration(strongerPrior);
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: $"Corroborates={strongerPrior.RuleId}",
+                                Details: $"Corroborates={strongerPrior.RuleId}; GroupKey={groupKey}; VerbClass=Read; EvaluatedSiblings={evaluatedReadCount}; RefusingCount={refusingReads.Count}; RefusingSiblings=[{refusingReadList}]; DetectionSource=RuntimeRoleMatrix"));
                             continue;
                         }
 
@@ -745,7 +1137,7 @@ public sealed partial class StatefulCrudAttackRunner
                             evidence = $"{evidence}; AppliedHeaders={cell.AppliedHeaders}";
                         }
 
-                        findings.Add(new MSecurityFinding
+                        findingsOutput.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC102,
                             Severity = MSecuritySeverity.High,
@@ -763,7 +1155,7 @@ public sealed partial class StatefulCrudAttackRunner
                             IsRuntimeFinding = true
                         });
                         runState.EmittedMsec102Endpoints.Add(cell.Endpoint.EndpointId);
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -777,7 +1169,7 @@ public sealed partial class StatefulCrudAttackRunner
                 {
                     foreach (CachedRoleMatrixCell cell in acceptingReads)
                     {
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -789,15 +1181,15 @@ public sealed partial class StatefulCrudAttackRunner
                 }
 
                 // -----------------------------------------------------------------
-                // Stricter Write Rule:
-                // >= 2 refusing mutating siblings OR ALL >= 2 evaluated GET siblings refused;
+                // Stricter Write Rule (mirrors Read Rule):
+                // >= 2 refusing mutating siblings AND >= 2/3 of evaluated mutating siblings;
                 // excludes Anonymous-2xx and CallerOwnSelfService writes.
                 // Confirmed substantive DB write: Critical for RBAC/OtherUserOwnedRow, High for system/tree/peer write;
                 // 2xx with NO observable DB write: Medium.
                 // -----------------------------------------------------------------
-                bool writeTriggeredByMutatingSiblings = refusingWrites.Count >= 2;
-                bool writeTriggeredByAllRefusingReads = evaluatedReadCount >= 2 && refusingReads.Count == evaluatedReadCount;
-                bool writeOutlierThresholdMet = writeTriggeredByMutatingSiblings || writeTriggeredByAllRefusingReads;
+                bool writeOutlierThresholdMet = refusingWrites.Count >= 2
+                    && evaluatedWriteCount > 0
+                    && refusingWrites.Count * 3 >= evaluatedWriteCount * 2;
 
                 if (writeOutlierThresholdMet && acceptingWrites.Count > 0)
                 {
@@ -812,13 +1204,7 @@ public sealed partial class StatefulCrudAttackRunner
                             cancellationToken)
                         .ConfigureAwait(false);
 
-                    List<CachedRoleMatrixCell> refusingEvidenceCells = writeTriggeredByMutatingSiblings
-                        ? refusingWrites
-                        : refusingReads;
-                    string refusingWriteList = FormatRefusingSiblingsList(refusingEvidenceCells);
-                    int refusingBasisEvaluated = writeTriggeredByMutatingSiblings ? evaluatedWriteCount : evaluatedReadCount;
-                    int refusingBasisCount = refusingEvidenceCells.Count;
-                    string triggerBasis = writeTriggeredByMutatingSiblings ? "MutatingSiblings" : "AllReadSiblingsRefused";
+                    string refusingWriteList = FormatRefusingSiblingsList(refusingWrites);
 
                     foreach (CachedRoleMatrixCell cell in acceptingWrites)
                     {
@@ -849,7 +1235,7 @@ public sealed partial class StatefulCrudAttackRunner
 
                             if (writeSummary.AllWritesAreCallerOwnSelfService)
                             {
-                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                     RuleId: MSecurityRuleIds.MSEC102,
                                     Persona: persona.ToString(),
                                     EndpointId: cell.Endpoint.EndpointId,
@@ -888,7 +1274,7 @@ public sealed partial class StatefulCrudAttackRunner
                             // If a POST query endpoint executed zero DB writes AND only caller-scoped SELECTs, stay silent.
                             if (IsReadCellCallerScopedBySql(ownershipResolver, cell.Scope, resolvedCallerUserId, expandedCallerTokens))
                             {
-                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                     RuleId: MSecurityRuleIds.MSEC102,
                                     Persona: persona.ToString(),
                                     EndpointId: cell.Endpoint.EndpointId,
@@ -904,17 +1290,38 @@ public sealed partial class StatefulCrudAttackRunner
                             writeProofSegment = "LocalDbWrites=0; PeerSqlWrites=0; WriteClassification=NoObservableDbWrite";
                         }
 
+                        // Cross-rule duplicate suppression: if a stronger/equal rule (e.g. MSEC103 BOLA or MSEC202)
+                        // already proves this endpoint, report the stronger rule once and record Corroborates=<RuleId>.
+                        MSecurityFinding? strongerPrior = TryFindStrongerOrEqualPriorAuthFinding(
+                            cell.Endpoint.EndpointId,
+                            severity,
+                            priorFindings,
+                            findingsOutput);
+                        if (strongerPrior is not null)
+                        {
+                            AnnotateStrongerFindingWithRoleMatrixCorroboration(strongerPrior);
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: $"Corroborates={strongerPrior.RuleId}",
+                                Details: $"Corroborates={strongerPrior.RuleId}; GroupKey={groupKey}; VerbClass=Write; EvaluatedSiblings={evaluatedWriteCount}; RefusingCount={refusingWrites.Count}; RefusingSiblings=[{refusingWriteList}]; {writeProofSegment}; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
                         string dbObs = FormatEvidenceWithDbObservation(cell.DiagnosticEvidence, cell.Scope, cell.Endpoint);
                         string evidence =
-                            $"DetectionSource=RuntimeRoleMatrix; GroupKey={groupKey}; VerbClass=Write; TriggerBasis={triggerBasis}; " +
-                            $"Persona={persona}; Status={(int)cell.StatusCode}; EvaluatedSiblings={refusingBasisEvaluated}; " +
-                            $"RefusingCount={refusingBasisCount}; RefusingSiblings=[{refusingWriteList}]; {writeProofSegment}; {dbObs}";
+                            $"DetectionSource=RuntimeRoleMatrix; GroupKey={groupKey}; VerbClass=Write; TriggerBasis=MutatingSiblings; " +
+                            $"Persona={persona}; Status={(int)cell.StatusCode}; EvaluatedSiblings={evaluatedWriteCount}; " +
+                            $"RefusingCount={refusingWrites.Count}; RefusingSiblings=[{refusingWriteList}]; {writeProofSegment}; {dbObs}";
                         if (!string.IsNullOrWhiteSpace(cell.AppliedHeaders))
                         {
                             evidence = $"{evidence}; AppliedHeaders={cell.AppliedHeaders}";
                         }
 
-                        findings.Add(new MSecurityFinding
+                        findingsOutput.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC102,
                             Severity = severity,
@@ -927,12 +1334,12 @@ public sealed partial class StatefulCrudAttackRunner
                             Message =
                                 $"Broken Function Level Authorization (BFLA) via Runtime Role Matrix on '{cell.Endpoint.EndpointId}': " +
                                 $"mutating endpoint accepted lower-privileged persona '{persona}' with HTTP {(int)cell.StatusCode} ({writeProofSegment}) " +
-                                $"while {refusingBasisCount}/{refusingBasisEvaluated} siblings in '{groupKey}' refused access.",
+                                $"while {refusingWrites.Count}/{evaluatedWriteCount} same-verb siblings in '{groupKey}' refused access.",
                             Evidence = evidence,
                             IsRuntimeFinding = true
                         });
                         runState.EmittedMsec102Endpoints.Add(cell.Endpoint.EndpointId);
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
@@ -946,17 +1353,82 @@ public sealed partial class StatefulCrudAttackRunner
                 {
                     foreach (CachedRoleMatrixCell cell in acceptingWrites)
                     {
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        oraclesOutput.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC102,
                             Persona: persona.ToString(),
                             EndpointId: cell.Endpoint.EndpointId,
                             Outcome: "NotEvaluated",
                             StatusCode: (int)cell.StatusCode,
                             Reason: "RoleMatrixWriteThresholdNotMet",
-                            Details: $"GroupKey={groupKey}; EvaluatedWrites={evaluatedWriteCount}; RefusingWrites={refusingWrites.Count}; EvaluatedReads={evaluatedReadCount}; RefusingReads={refusingReads.Count}; DetectionSource=RuntimeRoleMatrix"));
+                            Details: $"GroupKey={groupKey}; EvaluatedWrites={evaluatedWriteCount}; RefusingWrites={refusingWrites.Count}; DetectionSource=RuntimeRoleMatrix"));
                     }
                 }
             }
+        }
+    }
+
+    private static MSecurityFinding? TryFindStrongerOrEqualPriorAuthFinding(
+        string endpointId,
+        MSecuritySeverity candidateSeverity,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        IReadOnlyList<MSecurityFinding> matrixFindings)
+    {
+        MSecurityFinding? best = null;
+        int bestPriority = -1;
+
+        IEnumerable<MSecurityFinding> combined = ReferenceEquals(priorFindings, matrixFindings)
+            ? priorFindings
+            : priorFindings.Concat(matrixFindings);
+
+        foreach (MSecurityFinding finding in combined)
+        {
+            if (!string.Equals(finding.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (finding.Severity < candidateSeverity)
+            {
+                continue;
+            }
+
+            int priority = finding.RuleId switch
+            {
+                MSecurityRuleIds.MSEC103 => 3,
+                MSecurityRuleIds.MSEC202 => 2,
+                MSecurityRuleIds.MSEC102 => 1,
+                _ => 0
+            };
+
+            if (priority == 0)
+            {
+                continue;
+            }
+
+            if (best is null
+                || finding.Severity > best.Severity
+                || (finding.Severity == best.Severity && priority > bestPriority))
+            {
+                best = finding;
+                bestPriority = priority;
+            }
+        }
+
+        return best;
+    }
+
+    private static void AnnotateStrongerFindingWithRoleMatrixCorroboration(MSecurityFinding strongerFinding)
+    {
+        const string marker = "Corroborates=MSEC102(RuntimeRoleMatrix)";
+        if (string.IsNullOrWhiteSpace(strongerFinding.Evidence))
+        {
+            strongerFinding.Evidence = marker;
+            return;
+        }
+
+        if (!strongerFinding.Evidence.Contains(marker, StringComparison.Ordinal))
+        {
+            strongerFinding.Evidence = $"{strongerFinding.Evidence}; {marker}";
         }
     }
 

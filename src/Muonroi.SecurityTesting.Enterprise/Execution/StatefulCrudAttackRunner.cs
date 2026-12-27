@@ -840,7 +840,7 @@ public sealed partial class StatefulCrudAttackRunner
                 findings,
                 cancellationToken);
 
-            if (EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements(endpoint))
+            if (ShouldRunDirectBflaProbe(endpoint, hostContext.Services))
             {
                 personaProbes += await ExecuteBflaProbeAsync(
                     client,
@@ -976,22 +976,6 @@ public sealed partial class StatefulCrudAttackRunner
             findings,
             cancellationToken);
 
-        // Phase 3D (Aspect 2 — Step 3, Non-Destructive): Runtime Role Matrix cell collection
-        // (GET first, then non-destructive mutations) while seeded entities are still alive.
-        personaProbes += await CollectRuntimeRoleMatrixCellsAsync(
-            client,
-            hostContext.Services,
-            graph,
-            nonDestructiveEndpoints,
-            seededIds,
-            authAdapter,
-            effectiveProfile,
-            cfg,
-            runState,
-            findings,
-            destructivePhase: false,
-            cancellationToken);
-
         // Phase 2B: Destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA) after Phase 3 BOLA completes.
         foreach (MApiSecurityEndpointNode endpoint in destructiveEndpoints)
         {
@@ -1035,7 +1019,7 @@ public sealed partial class StatefulCrudAttackRunner
                 findings,
                 cancellationToken);
 
-            if (EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements(endpoint))
+            if (ShouldRunDirectBflaProbe(endpoint, hostContext.Services))
             {
                 personaProbes += await ExecuteBflaProbeAsync(
                     client,
@@ -1061,34 +1045,6 @@ public sealed partial class StatefulCrudAttackRunner
                 runState,
                 cancellationToken);
         }
-
-        // Phase 3D (Aspect 2 — Step 3, Destructive LAST + Unified Matrix Evaluation):
-        // Collect destructive Runtime Role Matrix cells last on disposable/seeded targets only,
-        // then evaluate all Read-vs-Read and Write-vs-Write sibling groups across every persona.
-        personaProbes += await CollectRuntimeRoleMatrixCellsAsync(
-            client,
-            hostContext.Services,
-            graph,
-            destructiveEndpoints,
-            seededIds,
-            authAdapter,
-            effectiveProfile,
-            cfg,
-            runState,
-            findings,
-            destructivePhase: true,
-            cancellationToken);
-
-        await EvaluateRuntimeRoleMatrixFindingsAsync(
-            client,
-            hostContext.Services,
-            graph,
-            authAdapter,
-            effectiveProfile,
-            cfg,
-            runState,
-            findings,
-            cancellationToken);
 
         // Phase 4: MSEC104 (Mass Assignment / Over-Posting on POST/PUT/PATCH).
         foreach (MApiSecurityEndpointNode endpoint in graph.Endpoints)
@@ -1161,6 +1117,46 @@ public sealed partial class StatefulCrudAttackRunner
 
         EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings);
         ReconcileDeferredPerRequestPipelineFindings(runState, findings);
+
+        // Runtime Role Matrix execution ordering:
+        // When invoked via SecurityAuditOrchestrator (DeferRuntimeRoleMatrixToPostSimulation = true),
+        // stash state so Phase 7b runs AFTER MSEC201/MSEC202/MSEC204, extended IAST, and deep simulation
+        // (guaranteeing 0 state corruption for every other rule). When invoked standalone (unit tests),
+        // execute right here AFTER Phase 5 IAST so all other StatefulCrudAttackRunner phases finish untouched.
+        if (cfg.EnableRuntimeRoleMatrix)
+        {
+            DeferredRoleMatrixState deferredState = new(
+                runState,
+                nonDestructiveEndpoints,
+                destructiveEndpoints,
+                seededIds,
+                authAdapter,
+                effectiveProfile,
+                cfg);
+
+            bool deferToPostSimulation =
+                hostContext.Properties.TryGetValue(DeferRuntimeRoleMatrixPropertyKey, out object? rawDefer)
+                && rawDefer is true;
+
+            if (deferToPostSimulation)
+            {
+                hostContext.Properties[DeferredRoleMatrixStatePropertyKey] = deferredState;
+            }
+            else
+            {
+                int matrixProbes = await ExecuteRuntimeRoleMatrixWithStateAsync(
+                        client,
+                        hostContext.Services,
+                        graph,
+                        deferredState,
+                        priorFindings: findings,
+                        matrixFindingsOutput: findings,
+                        matrixOraclesOutput: runState.OracleVerifications,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                personaProbes += matrixProbes;
+            }
+        }
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
         IReadOnlyList<string> unsupportedPersonas = [.. runState.UnsupportedPersonas.OrderBy(static p => p, StringComparer.Ordinal)];

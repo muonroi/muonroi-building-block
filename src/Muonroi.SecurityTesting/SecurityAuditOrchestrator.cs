@@ -352,6 +352,7 @@ public sealed class SecurityAuditOrchestrator
                 }
 
                 enterpriseActive = true;
+                hostContext.Properties["Muonroi.EnterpriseSecurity.DeferRuntimeRoleMatrixToPostSimulation"] = true;
                 _logger.LogInformation(
                     "[SecurityAuditOrchestrator] Executing Enterprise security plugin {PluginType}.",
                     enterprisePlugin.GetType().FullName);
@@ -551,6 +552,29 @@ public sealed class SecurityAuditOrchestrator
                     _logger,
                     cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // 7b. Execute deferred Enterprise Runtime Role Matrix LAST (after every other OSS, Enterprise,
+        // business-logic, IAST, and deep-simulation phase has finished) so matrix write cells can NEVER
+        // alter state needed by any other rule and findings corroborate/deduplicate cleanly against prior rules.
+        if (enterprisePlugin is not null)
+        {
+            MSecurityEnterpriseRunResult? roleMatrixResult = await enterprisePlugin
+                .ExecutePostSimulationRoleMatrixAsync(hostContext, graph, allFindings, cancellationToken)
+                .ConfigureAwait(false);
+            if (roleMatrixResult is not null)
+            {
+                if (roleMatrixResult.Findings.Count > 0)
+                {
+                    allFindings.AddRange(roleMatrixResult.Findings);
+                }
+
+                personaProbesExecuted += roleMatrixResult.PersonaProbesExecuted;
+                if (roleMatrixResult.OracleVerifications.Count > 0)
+                {
+                    oracleVerifications.AddRange(roleMatrixResult.OracleVerifications);
+                }
+            }
         }
 
         // Merge PersonaLost fallback records emitted by SecurityPersonaProtectionGuard.

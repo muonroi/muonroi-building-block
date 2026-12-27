@@ -14,8 +14,10 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Enterprise.Tests;
 
 /// <summary>
-/// Aspect 2 — Step 3 tests for the Runtime Role Matrix (<c>MSEC102</c>, <c>DetectionSource=RuntimeRoleMatrix</c>)
-/// and policy-only <see cref="EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements"/> precision guards.
+/// Aspect 2 — Step 3 tests for the Runtime Role Matrix (<c>MSEC102</c>, <c>DetectionSource=RuntimeRoleMatrix</c>),
+/// stricter <c>&gt;= 2/3</c> Read &amp; Write sibling-outlier rules, deferred post-simulation state isolation,
+/// cross-rule duplicate corroboration (<c>Corroborates=MSEC103</c>), and policy-only
+/// <see cref="EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements"/> precision guards.
 /// </summary>
 public sealed class RuntimeRoleMatrixTests
 {
@@ -45,7 +47,7 @@ public sealed class RuntimeRoleMatrixTests
         return (runner, dbInterceptor);
     }
 
-    private static EnterpriseSecurityAuditOptions CreateOptions(ISecurityAuthAdapter adapter) => new()
+    private static EnterpriseSecurityAuditOptions CreateOptions(ISecurityAuthAdapter adapter, bool enableRoleMatrix = true) => new()
     {
         AuthAdapter = adapter,
         AuditProfile = SecurityAuditProfile.SingleTenant,
@@ -54,7 +56,7 @@ public sealed class RuntimeRoleMatrixTests
         UserAId = "1",
         UserBId = "2",
         ExportComplianceEvidencePack = false,
-        EnableRuntimeRoleMatrix = true
+        EnableRuntimeRoleMatrix = enableRoleMatrix
     };
 
     private static string CreateTempSqlitePath(string prefix)
@@ -108,34 +110,33 @@ public sealed class RuntimeRoleMatrixTests
             // Mixed controller (Kavita LibraryController shape):
             // 1 admin-only GET (403 for user) + 1 legitimate user GET (200 for user) -> refusingCount=1 (< 2 and 50% < 2/3) -> SILENT!
             // Plus a controller where ALL endpoints allow a custom policy (e.g. RequireNonDemoUser) -> SILENT (0 false Criticals)!
-            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler((req, _) =>
             {
                 if (!TryGetCaller(req, out int callerId, out bool isAdmin))
                 {
-                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
                 }
 
                 string path = req.RequestUri?.AbsolutePath ?? string.Empty;
                 if (path.Equals("/api/library/admin-list", StringComparison.OrdinalIgnoreCase))
                 {
-                    return isAdmin
+                    return Task.FromResult(isAdmin
                         ? OkJson(new[] { new { id = 1, name = "Manga", path = "/data/manga" } })
-                        : new HttpResponseMessage(HttpStatusCode.Forbidden);
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden));
                 }
 
                 if (path.Equals("/api/library/list", StringComparison.OrdinalIgnoreCase))
                 {
-                    return OkJson(new[] { new { id = 1, name = "Manga" } });
+                    return Task.FromResult(OkJson(new[] { new { id = 1, name = "Manga" } }));
                 }
 
                 if (path.Equals("/api/demo-safe/profile", StringComparison.OrdinalIgnoreCase)
                     || path.Equals("/api/demo-safe/theme", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Custom policy "RequireNonDemoUser" satisfied by both admin and low-priv user.
-                    return OkJson(new { status = "allowed", callerId });
+                    return Task.FromResult(OkJson(new { status = "allowed", callerId }));
                 }
 
-                return new HttpResponseMessage(HttpStatusCode.NotFound);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             }))
             { BaseAddress = new Uri("http://localhost") });
 
@@ -164,7 +165,7 @@ public sealed class RuntimeRoleMatrixTests
     }
 
     [Fact]
-    public async Task WriteOutlier_ThreeRefusingAdminWrites_ReportsDbProvenHighOrCritical_MediumWithoutWrite_AndSkipsSelfService()
+    public async Task WriteOutlier_TwoThirdsRefusingWrites_ReportsDbProvenHighOrCritical_MediumWithoutWrite_AndSkipsSelfService()
     {
         string dbPath = CreateTempSqlitePath("write_outlier");
         string connStr = $"Data Source={dbPath};Pooling=False";
@@ -179,6 +180,11 @@ public sealed class RuntimeRoleMatrixTests
             await using ServiceProvider sp = services.BuildServiceProvider();
             await SeedBaseDbAsync(sp);
 
+            // Four controllers, each with 3 refusing admin writes + 1 accepting write (3/4 = 75% >= 2/3):
+            // 1. BrandingController -> unowned SystemSettings write -> High
+            // 2. RoleGrantController -> RBAC AspNetUserRoles write -> Critical
+            // 3. CacheAdminController -> 200 with NO observable DB write -> Medium
+            // 4. SelfServiceAdminController -> writes ONLY caller's own UserNote row -> NotEvaluated: CallerOwnSelfService
             MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
             {
                 if (!TryGetCaller(req, out int callerId, out bool isAdmin))
@@ -190,18 +196,16 @@ public sealed class RuntimeRoleMatrixTests
                 RoleMatrixDbContext db = scope.ServiceProvider.GetRequiredService<RoleMatrixDbContext>();
                 string path = req.RequestUri?.AbsolutePath ?? string.Empty;
 
-                // 3 properly enforced admin write siblings (return 403 for low-priv user):
-                if (path.Equals("/api/admin/settings/smtp", StringComparison.OrdinalIgnoreCase)
-                    || path.Equals("/api/admin/settings/backup", StringComparison.OrdinalIgnoreCase)
-                    || path.Equals("/api/admin/settings/purge", StringComparison.OrdinalIgnoreCase))
+                if (path.EndsWith("/locked-1", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/locked-2", StringComparison.OrdinalIgnoreCase)
+                    || path.EndsWith("/locked-3", StringComparison.OrdinalIgnoreCase))
                 {
                     return isAdmin
                         ? OkJson(new { ok = true })
                         : new HttpResponseMessage(HttpStatusCode.Forbidden);
                 }
 
-                // Outlier 1: Missing policy check -> writes unowned system setting table -> High!
-                if (path.Equals("/api/admin/settings/branding", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/api/branding/update", StringComparison.OrdinalIgnoreCase))
                 {
                     SystemSetting? setting = await db.SystemSettings.FirstOrDefaultAsync(s => s.Id == 1, ct);
                     if (setting is not null)
@@ -213,22 +217,19 @@ public sealed class RuntimeRoleMatrixTests
                     return OkJson(new { updated = true });
                 }
 
-                // Outlier 2: Missing policy check -> writes RBAC role assignment table -> Critical!
-                if (path.Equals("/api/admin/settings/grant-role", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/api/roles/grant", StringComparison.OrdinalIgnoreCase))
                 {
                     db.UserRoles.Add(new MatrixUserRole { UserId = callerId, RoleId = 1 });
                     await db.SaveChangesAsync(ct);
                     return OkJson(new { granted = true });
                 }
 
-                // Outlier 3: Missing policy check -> returns 200 with NO DB write -> Medium (never High/Critical)!
-                if (path.Equals("/api/admin/settings/clear-cache", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/api/cache/clear", StringComparison.OrdinalIgnoreCase))
                 {
                     return OkJson(new { cacheCleared = true });
                 }
 
-                // Legitimate self-service write on same controller -> writes ONLY caller's own UserNote row -> NotEvaluated: CallerOwnSelfService!
-                if (path.Equals("/api/admin/settings/my-note", StringComparison.OrdinalIgnoreCase))
+                if (path.Equals("/api/notes/my-note", StringComparison.OrdinalIgnoreCase))
                 {
                     UserNote? ownNote = await db.UserNotes.FirstOrDefaultAsync(n => n.AppUserId == callerId, ct);
                     if (ownNote is not null)
@@ -249,13 +250,29 @@ public sealed class RuntimeRoleMatrixTests
                 ApplicationName = "WriteOutlierApp",
                 Endpoints =
                 [
-                    MakeEndpoint("POST", "/api/admin/settings/smtp", "AdminSettingsController", "UpdateSmtp", policies: ["SectionSettings"]),
-                    MakeEndpoint("PUT", "/api/admin/settings/backup", "AdminSettingsController", "RunBackup", policies: ["SectionSettings"]),
-                    MakeEndpoint("DELETE", "/api/admin/settings/purge", "AdminSettingsController", "PurgeLogs", policies: ["SectionSettings"]),
-                    MakeEndpoint("POST", "/api/admin/settings/branding", "AdminSettingsController", "UpdateBranding", policies: ["BackOfficeAccess"]),
-                    MakeEndpoint("POST", "/api/admin/settings/grant-role", "AdminSettingsController", "GrantRole", policies: ["BackOfficeAccess"]),
-                    MakeEndpoint("POST", "/api/admin/settings/clear-cache", "AdminSettingsController", "ClearCache", policies: ["BackOfficeAccess"]),
-                    MakeEndpoint("POST", "/api/admin/settings/my-note", "AdminSettingsController", "UpdateMyNote", policies: ["BackOfficeAccess"])
+                    // Controller 1: 3/4 refusing -> SystemSettings write -> High
+                    MakeEndpoint("POST", "/api/branding/locked-1", "BrandingController", "Locked1", policies: ["SectionSettings"]),
+                    MakeEndpoint("PUT", "/api/branding/locked-2", "BrandingController", "Locked2", policies: ["SectionSettings"]),
+                    MakeEndpoint("DELETE", "/api/branding/locked-3", "BrandingController", "Locked3", policies: ["SectionSettings"]),
+                    MakeEndpoint("POST", "/api/branding/update", "BrandingController", "UpdateBranding", policies: ["BackOfficeAccess"]),
+
+                    // Controller 2: 3/4 refusing -> RBAC write -> Critical
+                    MakeEndpoint("POST", "/api/roles/locked-1", "RoleGrantController", "Locked1", policies: ["SectionUsers"]),
+                    MakeEndpoint("PUT", "/api/roles/locked-2", "RoleGrantController", "Locked2", policies: ["SectionUsers"]),
+                    MakeEndpoint("DELETE", "/api/roles/locked-3", "RoleGrantController", "Locked3", policies: ["SectionUsers"]),
+                    MakeEndpoint("POST", "/api/roles/grant", "RoleGrantController", "GrantRole", policies: ["BackOfficeAccess"]),
+
+                    // Controller 3: 3/4 refusing -> 200 with NO DB write -> Medium
+                    MakeEndpoint("POST", "/api/cache/locked-1", "CacheAdminController", "Locked1", policies: ["SectionSettings"]),
+                    MakeEndpoint("PUT", "/api/cache/locked-2", "CacheAdminController", "Locked2", policies: ["SectionSettings"]),
+                    MakeEndpoint("DELETE", "/api/cache/locked-3", "CacheAdminController", "Locked3", policies: ["SectionSettings"]),
+                    MakeEndpoint("POST", "/api/cache/clear", "CacheAdminController", "ClearCache", policies: ["BackOfficeAccess"]),
+
+                    // Controller 4: 3/4 refusing -> caller-own self-service write -> NotEvaluated: CallerOwnSelfService
+                    MakeEndpoint("POST", "/api/notes/locked-1", "SelfServiceAdminController", "Locked1", policies: ["SectionSettings"]),
+                    MakeEndpoint("PUT", "/api/notes/locked-2", "SelfServiceAdminController", "Locked2", policies: ["SectionSettings"]),
+                    MakeEndpoint("DELETE", "/api/notes/locked-3", "SelfServiceAdminController", "Locked3", policies: ["SectionSettings"]),
+                    MakeEndpoint("POST", "/api/notes/my-note", "SelfServiceAdminController", "UpdateMyNote", policies: ["BackOfficeAccess"])
                 ]
             };
 
@@ -264,7 +281,7 @@ public sealed class RuntimeRoleMatrixTests
             // 1. System table write -> High with DetectionSource=RuntimeRoleMatrix + RefusingSiblings
             MSecurityFinding? brandingFinding = summary.Findings.FirstOrDefault(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
-                && f.EndpointId == "POST /api/admin/settings/branding");
+                && f.EndpointId == "POST /api/branding/update");
             brandingFinding.Should().NotBeNull();
             brandingFinding!.Severity.Should().Be(MSecuritySeverity.High);
             brandingFinding.Evidence.Should().Contain("DetectionSource=RuntimeRoleMatrix");
@@ -273,7 +290,7 @@ public sealed class RuntimeRoleMatrixTests
             // 2. RBAC table write -> Critical
             MSecurityFinding? rbacFinding = summary.Findings.FirstOrDefault(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
-                && f.EndpointId == "POST /api/admin/settings/grant-role");
+                && f.EndpointId == "POST /api/roles/grant");
             rbacFinding.Should().NotBeNull();
             rbacFinding!.Severity.Should().Be(MSecuritySeverity.Critical);
             rbacFinding.Evidence.Should().Contain("DetectionSource=RuntimeRoleMatrix");
@@ -281,7 +298,7 @@ public sealed class RuntimeRoleMatrixTests
             // 3. No observable DB write -> Medium (NEVER High/Critical!)
             MSecurityFinding? cacheFinding = summary.Findings.FirstOrDefault(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
-                && f.EndpointId == "POST /api/admin/settings/clear-cache");
+                && f.EndpointId == "POST /api/cache/clear");
             cacheFinding.Should().NotBeNull();
             cacheFinding!.Severity.Should().Be(MSecuritySeverity.Medium);
             cacheFinding.Evidence.Should().Contain("DetectionSource=RuntimeRoleMatrix");
@@ -289,12 +306,105 @@ public sealed class RuntimeRoleMatrixTests
             // 4. Caller-own self-service write -> NO MSEC102 finding, recorded as NotEvaluated: CallerOwnSelfService!
             summary.Findings.Should().NotContain(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
-                && f.EndpointId == "POST /api/admin/settings/my-note");
+                && f.EndpointId == "POST /api/notes/my-note");
             summary.OracleVerifications.Should().Contain(v =>
                 v.RuleId == MSecurityRuleIds.MSEC102
-                && v.EndpointId == "POST /api/admin/settings/my-note"
+                && v.EndpointId == "POST /api/notes/my-note"
                 && v.Outcome == "NotEvaluated"
                 && v.Reason == "CallerOwnSelfService");
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task WriteOutlier_ThreeRefusingOutOfNineEvaluated_EBerthPlanningShape_StaysSilent()
+    {
+        string dbPath = CreateTempSqlitePath("planning_shape");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            EnterpriseSecurityAuditOptions options = CreateOptions(adapter);
+            (StatefulCrudAttackRunner runner, DbCommandTaintInterceptor dbInterceptor) = CreateRunner(options);
+
+            ServiceCollection services = new();
+            services.AddDbContext<RoleMatrixDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(dbInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+            await SeedBaseDbAsync(sp);
+
+            // Reproduces eBerth planning controller: 3 supervisor-only actions (approve/reject/unpublish -> 403)
+            // alongside 6 normal member writes (3/9 = 33% < 2/3) -> MUST stay 100% silent!
+            // Also reproduces Kavita Scrobbling: 2 admin GETs (403) + 2 user writes (200) -> MUST NOT trigger writes from GETs!
+            MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCaller(req, out int callerId, out bool isAdmin))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope scope = sp.CreateScope();
+                RoleMatrixDbContext db = scope.ServiceProvider.GetRequiredService<RoleMatrixDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+                if (path.Equals("/api/workspaces/approve", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/workspaces/reject", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/workspaces/unpublish", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/scrobbling/errors", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/scrobbling/events", StringComparison.OrdinalIgnoreCase))
+                {
+                    return isAdmin
+                        ? OkJson(new { ok = true })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+
+                if (path.StartsWith("/api/workspaces/", StringComparison.OrdinalIgnoreCase)
+                    || path.StartsWith("/api/scrobbling/", StringComparison.OrdinalIgnoreCase))
+                {
+                    SystemSetting? setting = await db.SystemSettings.FirstOrDefaultAsync(s => s.Id == 1, ct);
+                    if (setting is not null)
+                    {
+                        setting.Value = $"member-write-{callerId}-{path}";
+                        await db.SaveChangesAsync(ct);
+                    }
+
+                    return OkJson(new { ok = true });
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "PlanningAndScrobblingShapeApp",
+                Endpoints =
+                [
+                    MakeEndpoint("POST", "/api/workspaces/approve", "WorkspacesController", "Approve", policies: ["Supervisor"]),
+                    MakeEndpoint("POST", "/api/workspaces/reject", "WorkspacesController", "Reject", policies: ["Supervisor"]),
+                    MakeEndpoint("POST", "/api/workspaces/unpublish", "WorkspacesController", "Unpublish", policies: ["Supervisor"]),
+                    MakeEndpoint("POST", "/api/workspaces/create", "WorkspacesController", "Create"),
+                    MakeEndpoint("PUT", "/api/workspaces/edit", "WorkspacesController", "Edit"),
+                    MakeEndpoint("POST", "/api/workspaces/restore", "WorkspacesController", "Restore"),
+                    MakeEndpoint("PATCH", "/api/workspaces/draft", "WorkspacesController", "Draft"),
+                    MakeEndpoint("POST", "/api/workspaces/clone", "WorkspacesController", "Clone"),
+                    MakeEndpoint("DELETE", "/api/workspaces/pending", "WorkspacesController", "DiscardPending"),
+
+                    // Scrobbling shape: 2 admin GETs refused + 2 member writes accepted -> 0 refusing writes -> silent!
+                    MakeEndpoint("GET", "/api/scrobbling/errors", "ScrobblingController", "GetErrors", policies: ["Admin"]),
+                    MakeEndpoint("GET", "/api/scrobbling/events", "ScrobblingController", "GetEvents", policies: ["Admin"]),
+                    MakeEndpoint("POST", "/api/scrobbling/add-hold", "ScrobblingController", "AddHold"),
+                    MakeEndpoint("DELETE", "/api/scrobbling/remove-hold", "ScrobblingController", "RemoveHold")
+                ]
+            };
+
+            StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
+
+            summary.Findings.Should().NotContain(
+                f => f.RuleId == MSecurityRuleIds.MSEC102,
+                "3/9 refusing writes (< 2/3) and cross-verb refused GETs must emit zero MSEC102 findings");
         }
         finally
         {
@@ -320,7 +430,7 @@ public sealed class RuntimeRoleMatrixTests
 
             // Controller has 4 refusing admin GETs + 2 accepting GETs (4/6 = 2/3 refusing!):
             // - GET /api/audit/system-secrets: returns unowned SystemSettings (NOT caller-scoped) -> MSEC102 High!
-            // - GET /api/audit/my-notes: filters UserNote WHERE AppUserId = @caller (HasExclusiveCallerOwnerFilterWithoutOr) -> SILENT!
+            // - GET /api/audit/my-notes: filters UserNote WHERE AppUserId = @caller -> SILENT!
             MatrixHostContext host = new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
             {
                 if (!TryGetCaller(req, out int callerId, out bool isAdmin))
@@ -376,7 +486,6 @@ public sealed class RuntimeRoleMatrixTests
 
             StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
 
-            // Non-caller-scoped read outlier -> MSEC102 High with DetectionSource=RuntimeRoleMatrix!
             MSecurityFinding? secretReadFinding = summary.Findings.FirstOrDefault(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
                 && f.EndpointId == "GET /api/audit/system-secrets");
@@ -385,7 +494,6 @@ public sealed class RuntimeRoleMatrixTests
             secretReadFinding.Evidence.Should().Contain("DetectionSource=RuntimeRoleMatrix");
             secretReadFinding.Evidence.Should().Contain("RefusingSiblings=[");
 
-            // Caller-scoped read (WHERE AppUserId = @caller) -> stays silent!
             summary.Findings.Should().NotContain(f =>
                 f.RuleId == MSecurityRuleIds.MSEC102
                 && f.EndpointId == "GET /api/audit/my-notes");
@@ -394,6 +502,111 @@ public sealed class RuntimeRoleMatrixTests
                 && v.EndpointId == "GET /api/audit/my-notes"
                 && v.Outcome == "NotEvaluated"
                 && v.Reason == "RoleMatrixCallerScopedRead");
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
+    [Fact]
+    public async Task DeferredPostSimulation_CorroboratesStrongerMsec103_AndLeavesEarlierRuleFindingsIdentical()
+    {
+        string dbPath = CreateTempSqlitePath("deferred_corroborate");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            RoleHeaderAuthAdapter adapter = new(adminUserId: "1", lowPrivUserId: "2");
+            ServiceCollection services = new();
+            SecurityProbeCaptureContext sharedCapture = new();
+            DbCommandTaintInterceptor sharedInterceptor = new(sharedCapture);
+            services.AddDbContext<RoleMatrixDbContext>(opt => opt.UseSqlite(connStr).AddInterceptors(sharedInterceptor));
+            await using ServiceProvider sp = services.BuildServiceProvider();
+            await SeedBaseDbAsync(sp);
+
+            MatrixHostContext MakeHost() => new(sp, () => new HttpClient(new MatrixDelegateHandler(async (req, ct) =>
+            {
+                if (!TryGetCaller(req, out _, out bool isAdmin))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                }
+
+                using IServiceScope scope = sp.CreateScope();
+                RoleMatrixDbContext db = scope.ServiceProvider.GetRequiredService<RoleMatrixDbContext>();
+                string path = req.RequestUri?.AbsolutePath ?? string.Empty;
+
+                if (path.Equals("/api/stats/a", StringComparison.OrdinalIgnoreCase)
+                    || path.Equals("/api/stats/b", StringComparison.OrdinalIgnoreCase))
+                {
+                    return isAdmin
+                        ? OkJson(new[] { new { metric = "admin-only" } })
+                        : new HttpResponseMessage(HttpStatusCode.Forbidden);
+                }
+
+                if (path.Equals("/api/stats/activity", StringComparison.OrdinalIgnoreCase))
+                {
+                    List<SystemSetting> allSettings = await db.SystemSettings.ToListAsync(ct);
+                    return OkJson(allSettings);
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }))
+            { BaseAddress = new Uri("http://localhost") });
+
+            MApiSecurityGraph graph = new()
+            {
+                ApplicationName = "DeferredCorroborationApp",
+                Endpoints =
+                [
+                    MakeEndpoint("GET", "/api/stats/a", "StatsController", "GetA", policies: ["Admin"]),
+                    MakeEndpoint("GET", "/api/stats/b", "StatsController", "GetB", policies: ["Admin"]),
+                    MakeEndpoint("GET", "/api/stats/activity", "StatsController", "GetActivity", policies: ["BackOffice"])
+                ]
+            };
+
+            // 1. Run with matrix OFF -> baseline of all non-matrix rules.
+            EnterpriseSecurityAuditOptions offOptions = CreateOptions(adapter, enableRoleMatrix: false);
+            (StatefulCrudAttackRunner offRunner, _) = CreateRunner(offOptions);
+            StatefulCrudAttackRunSummary offSummary = await offRunner.RunAsync(MakeHost(), graph, CancellationToken.None);
+
+            // 2. Run with matrix ON + deferred (orchestrator mode) -> RunAsync MUST emit identical non-matrix findings!
+            EnterpriseSecurityAuditOptions onOptions = CreateOptions(adapter, enableRoleMatrix: true);
+            (StatefulCrudAttackRunner onRunner, _) = CreateRunner(onOptions);
+            MatrixHostContext deferredHost = MakeHost();
+            deferredHost.Properties[StatefulCrudAttackRunner.DeferRuntimeRoleMatrixPropertyKey] = true;
+            StatefulCrudAttackRunSummary onInitialSummary = await onRunner.RunAsync(deferredHost, graph, CancellationToken.None);
+
+            onInitialSummary.Findings.Select(static f => $"{f.RuleId}|{f.Severity}|{f.EndpointId}")
+                .Should().BeEquivalentTo(offSummary.Findings.Select(static f => $"{f.RuleId}|{f.Severity}|{f.EndpointId}"));
+
+            // 3. Simulate a stronger MSEC103 High finding already proven on GET /api/stats/activity before Phase 7b runs:
+            MSecurityFinding priorMsec103 = new()
+            {
+                RuleId = MSecurityRuleIds.MSEC103,
+                Severity = MSecuritySeverity.High,
+                EndpointId = "GET /api/stats/activity",
+                Message = "Direct BOLA proven on GET /api/stats/activity",
+                Evidence = "VictimRowDisclosed=True",
+                IsRuntimeFinding = true
+            };
+
+            StatefulCrudAttackRunSummary? postMatrixSummary = await onRunner.ExecuteDeferredRuntimeRoleMatrixAsync(
+                deferredHost,
+                graph,
+                priorFindings: [priorMsec103],
+                CancellationToken.None);
+
+            postMatrixSummary.Should().NotBeNull();
+            postMatrixSummary!.Findings.Should().NotContain(
+                f => f.RuleId == MSecurityRuleIds.MSEC102 && f.EndpointId == "GET /api/stats/activity",
+                "duplicate MSEC102 must be suppressed when MSEC103 already proves the same endpoint");
+            priorMsec103.Evidence.Should().Contain("Corroborates=MSEC102(RuntimeRoleMatrix)");
+            postMatrixSummary.OracleVerifications.Should().Contain(v =>
+                v.RuleId == MSecurityRuleIds.MSEC102
+                && v.EndpointId == "GET /api/stats/activity"
+                && v.Outcome == "NotEvaluated"
+                && v.Reason == "Corroborates=MSEC103"
+                && v.Details!.Contains("Corroborates=MSEC103", StringComparison.Ordinal));
         }
         finally
         {
@@ -422,7 +635,6 @@ public sealed class RuntimeRoleMatrixTests
 
             if (path.Equals("/api/broken-authorize", StringComparison.OrdinalIgnoreCase))
             {
-                // Declares [Authorize] yet returns 200 to Anonymous -> MUST still emit MSEC101 Critical!
                 return Task.FromResult(OkJson(new { secret = "leaked-despite-authorize" }));
             }
 
@@ -445,7 +657,6 @@ public sealed class RuntimeRoleMatrixTests
 
         StatefulCrudAttackRunSummary summary = await runner.RunAsync(host, graph, CancellationToken.None);
 
-        // Endpoints without any auth requirement produce ZERO MSEC101 and record NotEvaluated: NoAuthenticationRequirement.
         summary.Findings.Should().NotContain(f =>
             f.RuleId == MSecurityRuleIds.MSEC101
             && (f.EndpointId == "GET /grpc/live" || f.EndpointId == "GET /grpc/ready"));
@@ -460,7 +671,6 @@ public sealed class RuntimeRoleMatrixTests
             && v.Outcome == "NotEvaluated"
             && v.Reason == "NoAuthenticationRequirement");
 
-        // Endpoint WITH [Authorize] that accepts Anonymous STILL emits MSEC101 Critical.
         summary.Findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC101
             && f.Severity == MSecuritySeverity.Critical

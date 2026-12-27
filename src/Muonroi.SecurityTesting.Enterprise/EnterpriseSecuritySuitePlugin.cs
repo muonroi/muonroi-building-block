@@ -293,6 +293,42 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     }
 
     /// <inheritdoc />
+    public async Task<MSecurityEnterpriseRunResult?> ExecutePostSimulationRoleMatrixAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        CancellationToken cancellationToken = default)
+    {
+        MGuard.NotNull(hostContext);
+        MGuard.NotNull(graph);
+
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (!cfg.EnableRuntimeRoleMatrix)
+        {
+            return null;
+        }
+
+        using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
+        using IDisposable outboundHttpGuard = ProcessOutboundHttpGuard.Acquire(hostContext);
+
+        StatefulCrudAttackRunSummary? matrixSummary = await _attackRunner
+            .ExecuteDeferredRuntimeRoleMatrixAsync(hostContext, graph, priorFindings, cancellationToken)
+            .ConfigureAwait(false);
+        if (matrixSummary is null)
+        {
+            return null;
+        }
+
+        List<MSecurityFinding> deduplicated = DeduplicateFindings(matrixSummary.Findings);
+        return new MSecurityEnterpriseRunResult
+        {
+            Findings = deduplicated,
+            PersonaProbesExecuted = matrixSummary.PersonaProbesExecuted,
+            OracleVerifications = matrixSummary.OracleVerifications ?? []
+        };
+    }
+
+    /// <inheritdoc />
     public async Task<(string? EvidencePackFilePath, string? EvidencePackSha256)> FinalizeEvidencePackAsync(
         MSecurityAuditReport report,
         CancellationToken cancellationToken = default)
