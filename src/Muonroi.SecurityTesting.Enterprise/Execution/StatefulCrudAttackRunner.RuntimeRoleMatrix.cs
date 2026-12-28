@@ -1344,12 +1344,35 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
+                        // GAP 112-3: Always include the persona's granted roles/permissions in MSEC102 evidence,
+                        // and suppress BFLA when the persona explicitly holds the endpoint's required right.
+                        (IReadOnlyList<string> readPersonaRoles, IReadOnlyList<string> readPersonaPerms) =
+                            await ResolvePersonaGrantedRightsAsync(
+                                cell.Envelope,
+                                hostServices,
+                                runState,
+                                _logger,
+                                cancellationToken).ConfigureAwait(false);
+                        string readRightsEvidence = FormatPersonaGrantedRightsEvidence(readPersonaRoles, readPersonaPerms);
+                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, readPersonaRoles, readPersonaPerms, out string readMatchedRight))
+                        {
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: "PersonaHoldsRequiredRight",
+                                Details: $"MatchedGrantedRight={readMatchedRight}; {readRightsEvidence}; GroupKey={groupKey}; VerbClass=Read; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
                         string dbObs = FormatEvidenceWithDbObservation(cell.DiagnosticEvidence, cell.Scope, cell.Endpoint);
                         string payloadClassSegment = isAggregateCountsOnly ? "; ReadPayloadClass=AggregateCountsOnly" : string.Empty;
                         string evidence =
                             $"DetectionSource=RuntimeRoleMatrix; GroupKey={groupKey}; VerbClass=Read; Persona={persona}; " +
                             $"Status={(int)cell.StatusCode}; EvaluatedSiblings={evaluatedReadCount}; RefusingCount={refusingReads.Count}; " +
-                            $"RefusingSiblings=[{refusingReadList}]{payloadClassSegment}; {dbObs}";
+                            $"RefusingSiblings=[{refusingReadList}]{payloadClassSegment}; {readRightsEvidence}; {dbObs}";
                         if (!string.IsNullOrWhiteSpace(cell.AppliedHeaders))
                         {
                             evidence = $"{evidence}; AppliedHeaders={cell.AppliedHeaders}";
@@ -1600,11 +1623,34 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
+                        // GAP 112-3: Always include the persona's granted roles/permissions in MSEC102 evidence,
+                        // and suppress BFLA when the persona explicitly holds the endpoint's required right.
+                        (IReadOnlyList<string> writePersonaRoles, IReadOnlyList<string> writePersonaPerms) =
+                            await ResolvePersonaGrantedRightsAsync(
+                                cell.Envelope,
+                                hostServices,
+                                runState,
+                                _logger,
+                                cancellationToken).ConfigureAwait(false);
+                        string writeRightsEvidence = FormatPersonaGrantedRightsEvidence(writePersonaRoles, writePersonaPerms);
+                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, writePersonaRoles, writePersonaPerms, out string writeMatchedRight))
+                        {
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: "PersonaHoldsRequiredRight",
+                                Details: $"MatchedGrantedRight={writeMatchedRight}; {writeRightsEvidence}; GroupKey={groupKey}; VerbClass=Write; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
                         string dbObs = FormatEvidenceWithDbObservation(cell.DiagnosticEvidence, cell.Scope, cell.Endpoint);
                         string evidence =
                             $"DetectionSource=RuntimeRoleMatrix; GroupKey={groupKey}; VerbClass=Write; TriggerBasis=MutatingSiblings; " +
                             $"Persona={persona}; Status={(int)cell.StatusCode}; EvaluatedSiblings={evaluatedWriteCount}; " +
-                            $"RefusingCount={refusingWrites.Count}; RefusingSiblings=[{refusingWriteList}]; {writeProofSegment}; {dbObs}";
+                            $"RefusingCount={refusingWrites.Count}; RefusingSiblings=[{refusingWriteList}]; {writeProofSegment}; {writeRightsEvidence}; {dbObs}";
                         if (!string.IsNullOrWhiteSpace(cell.AppliedHeaders))
                         {
                             evidence = $"{evidence}; AppliedHeaders={cell.AppliedHeaders}";

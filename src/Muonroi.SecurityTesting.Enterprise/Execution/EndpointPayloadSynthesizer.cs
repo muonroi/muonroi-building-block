@@ -330,6 +330,9 @@ internal static class EndpointPayloadSynthesizer
             template = "/" + template;
         }
 
+        int totalNonInfraRouteParams = CountNonInfrastructureRouteParams(template);
+        int seenNonInfraRouteParams = 0;
+
         StringBuilder pathBuilder = new();
         int index = 0;
         while (index < template.Length)
@@ -353,6 +356,14 @@ internal static class EndpointPayloadSynthesizer
             bool isCatchAll = rawToken.StartsWith('*');
             string paramName = ExtractTokenName(rawToken);
             string? constraint = ExtractTokenConstraint(rawToken);
+            bool isInfraParam = IsInfrastructureRouteParam(paramName, constraint);
+            if (!isInfraParam)
+            {
+                seenNonInfraRouteParams++;
+            }
+
+            bool isTerminalEntityParam = !isInfraParam && seenNonInfraRouteParams == totalNonInfraRouteParams;
+            string routePrefixUpToParam = template[..(closeBrace + 1)];
 
             string replacement = ResolveRouteSegmentValue(
                 endpoint,
@@ -365,7 +376,10 @@ internal static class EndpointPayloadSynthesizer
                 disposableTargetEntityIds,
                 protectedPersonaIds,
                 harvestedFieldValues,
-                discoveredResourceIds);
+                discoveredResourceIds,
+                isTerminalEntityParam,
+                totalNonInfraRouteParams,
+                routePrefixUpToParam);
 
             if (isCatchAll && replacement.Contains('/', StringComparison.Ordinal))
             {
@@ -3593,7 +3607,10 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
         IReadOnlySet<string>? protectedPersonaIds = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
-        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null)
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        bool isTerminalEntityParam = true,
+        int totalNonInfraRouteParams = 1,
+        string? routePrefixUpToParam = null)
     {
         if (TryGetParameterOverrideCaseInsensitive(parameterOverrides, paramName, out string customVal))
         {
@@ -3614,65 +3631,148 @@ internal static class EndpointPayloadSynthesizer
             return "1";
         }
 
-        bool paramExpectsGuid =
-            (!string.IsNullOrWhiteSpace(constraint) && constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)) ||
-            IsGuidLikeStringParameterName(paramName);
+        MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
+            .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
+        string? effectiveTypeHint = !string.IsNullOrWhiteSpace(constraint) ? constraint : descriptor?.TypeName;
+
+        bool explicitGuidType = !string.IsNullOrWhiteSpace(effectiveTypeHint)
+            && effectiveTypeHint.Contains("guid", StringComparison.OrdinalIgnoreCase);
+        bool explicitIntegerType = !string.IsNullOrWhiteSpace(effectiveTypeHint)
+            && (effectiveTypeHint.Contains("int", StringComparison.OrdinalIgnoreCase)
+                || effectiveTypeHint.Contains("long", StringComparison.OrdinalIgnoreCase)
+                || effectiveTypeHint.Contains("short", StringComparison.OrdinalIgnoreCase)
+                || effectiveTypeHint.Contains("byte", StringComparison.OrdinalIgnoreCase));
+        bool paramExpectsGuid = explicitGuidType
+            || (!explicitIntegerType && IsGuidLikeStringParameterName(paramName));
+
+        string effectiveRouteContext = !string.IsNullOrWhiteSpace(routePrefixUpToParam)
+            ? routePrefixUpToParam
+            : endpoint.Transport.RouteTemplate;
+
+        bool MatchesExpectedFormat(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return false;
+            }
+
+            if (explicitGuidType)
+            {
+                return Guid.TryParse(candidate, out Guid g) && g != Guid.Empty;
+            }
+
+            if (explicitIntegerType)
+            {
+                return long.TryParse(candidate, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0;
+            }
+
+            return true;
+        }
+
+        bool isExplicitOwnerParam = !string.IsNullOrWhiteSpace(endpoint.EndpointAuth.OwnerRouteParameterName)
+            && string.Equals(paramName, endpoint.EndpointAuth.OwnerRouteParameterName, StringComparison.OrdinalIgnoreCase);
+
+        // Workstream A (parent-child multi-segment binding): for a non-terminal parent route parameter
+        // (e.g. {workspaceId} in /workspaces/{workspaceId}/versions/{versionId}), resolve against the parent
+        // segment's own typed resource ID / harvested field FIRST so child targetEntityId never overwrites parentId.
+        if (totalNonInfraRouteParams > 1 && !isTerminalEntityParam && !isExplicitOwnerParam)
+        {
+            if (TryResolveTypedResourceId(
+                    paramName,
+                    effectiveRouteContext,
+                    options,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    out string parentSeededId,
+                    discoveredResourceIds)
+                && MatchesExpectedFormat(parentSeededId))
+            {
+                return parentSeededId;
+            }
+
+            if (TryResolveHarvestedFieldValue(
+                    paramName,
+                    effectiveRouteContext,
+                    harvestedFieldValues,
+                    protectedPersonaIds,
+                    out string parentHarvestedVal)
+                && MatchesExpectedFormat(parentHarvestedVal))
+            {
+                return parentHarvestedVal;
+            }
+        }
 
         // For non-GUID natural-key route parameters (e.g. {code}, {listKey}, {linerCode}, {vesCd}, {topicName}, {username}),
         // prefer a real harvested natural key matching the parameter name before falling back to a surrogate GUID targetEntityId.
         if (!paramExpectsGuid &&
             TryResolveHarvestedFieldValue(
                 paramName,
-                endpoint.Transport.RouteTemplate,
+                effectiveRouteContext,
                 harvestedFieldValues,
                 protectedPersonaIds,
-                out string harvestedNaturalKey))
+                out string harvestedNaturalKey) &&
+            MatchesExpectedFormat(harvestedNaturalKey))
         {
             return harvestedNaturalKey;
         }
 
         if (!string.IsNullOrWhiteSpace(targetEntityId))
         {
-            string ownerParam = endpoint.EndpointAuth.OwnerRouteParameterName ?? "id";
-            bool isSingleNonInfraRouteParam = CountNonInfrastructureRouteParams(endpoint.Transport.RouteTemplate) == 1;
-            bool targetMatchesParamFormat = paramExpectsGuid || !Guid.TryParse(targetEntityId, out _);
-            if (string.Equals(paramName, ownerParam, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(paramName, "id", StringComparison.OrdinalIgnoreCase) ||
-                paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(paramName, "userIdentifier", StringComparison.OrdinalIgnoreCase) ||
-                (isSingleNonInfraRouteParam && targetMatchesParamFormat))
+            if (isExplicitOwnerParam && (!explicitIntegerType || MatchesExpectedFormat(targetEntityId)))
             {
                 return targetEntityId;
+            }
+
+            if (MatchesExpectedFormat(targetEntityId))
+            {
+                string ownerParam = endpoint.EndpointAuth.OwnerRouteParameterName ?? "id";
+                bool isSingleNonInfraRouteParam = totalNonInfraRouteParams == 1;
+                bool targetMatchesParamFormat = paramExpectsGuid || !Guid.TryParse(targetEntityId, out _);
+                if (string.Equals(paramName, ownerParam, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(paramName, "id", StringComparison.OrdinalIgnoreCase) ||
+                    paramName.EndsWith("Id", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(paramName, "userIdentifier", StringComparison.OrdinalIgnoreCase) ||
+                    (isSingleNonInfraRouteParam && targetMatchesParamFormat))
+                {
+                    return targetEntityId;
+                }
             }
         }
 
         if (TryResolveTypedResourceId(
                 paramName,
-                endpoint.Transport.RouteTemplate,
+                effectiveRouteContext,
                 options,
                 disposableTargetEntityIds,
                 protectedPersonaIds,
                 out string seededRouteId,
-                discoveredResourceIds))
+                discoveredResourceIds) &&
+            MatchesExpectedFormat(seededRouteId))
         {
             return seededRouteId;
         }
 
         if (TryResolveHarvestedFieldValue(
                 paramName,
-                endpoint.Transport.RouteTemplate,
+                effectiveRouteContext,
                 harvestedFieldValues,
                 protectedPersonaIds,
-                out string harvestedRouteVal))
+                out string harvestedRouteVal) &&
+            MatchesExpectedFormat(harvestedRouteVal))
         {
             return harvestedRouteVal;
         }
 
-        MApiParameterDescriptor? descriptor = endpoint.Transport.Parameters
-            .FirstOrDefault(p => string.Equals(p.Name, paramName, StringComparison.OrdinalIgnoreCase));
-
         return SynthesizeScalarString(paramName, constraint ?? descriptor?.TypeName);
     }
+
+    private static bool IsInfrastructureRouteParam(string paramName, string? constraint)
+        => string.Equals(paramName, "tenantId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(paramName, "tenant", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(paramName, "version", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(paramName, "apiVersion", StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(constraint)
+                && constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase));
 
     private static int CountNonInfrastructureRouteParams(string? routeTemplate)
     {

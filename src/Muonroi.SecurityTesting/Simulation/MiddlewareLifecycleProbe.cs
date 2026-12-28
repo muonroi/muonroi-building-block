@@ -1288,7 +1288,12 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         int inspected = 0;
-        Dictionary<string, (MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary)> selectedByEndpoint =
+        // Map concrete observed paths (e.g. GET /api/HtmlText/-1, GET /api/HtmlText/0) back to their matching
+        // route template from context.Graph.Endpoints so AffectedEndpointsCount counts distinct route templates
+        // rather than concrete URLs, and representative selection prefers a real API route over fallback paths like /404.
+        List<(string EndpointId, string Method, Regex TemplateRegex)> graphRouteMatchers = BuildGraphRouteMatchers(context.Graph);
+
+        Dictionary<string, (MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, bool IsMatchedGraphEndpoint)> selectedByEndpoint =
             new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MiddlewareLifecycleObservation observation in observations.ToList())
@@ -1300,17 +1305,20 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                 continue;
             }
 
-            string endpointId = $"{observation.Method} {observation.Path}";
+            (string normalizedEndpointId, bool isMatchedGraphEndpoint) = ResolveNormalizedObservedEndpointId(
+                observation.Method,
+                observation.Path,
+                graphRouteMatchers);
             bool isEnvelope = TryDetectStructuredErrorEnvelope(observation.ResponseBodySnippet, out string? envelopeSummary);
 
-            if (!selectedByEndpoint.TryGetValue(endpointId, out var existing))
+            if (!selectedByEndpoint.TryGetValue(normalizedEndpointId, out var existing))
             {
-                selectedByEndpoint[endpointId] = (observation, isEnvelope, envelopeSummary);
+                selectedByEndpoint[normalizedEndpointId] = (observation, isEnvelope, envelopeSummary, isMatchedGraphEndpoint);
             }
             else if (existing.IsStructuredEnvelope && !isEnvelope)
             {
                 // Prefer reporting a true fail-open (High) over a structured error envelope (Low) if both occurred.
-                selectedByEndpoint[endpointId] = (observation, false, null);
+                selectedByEndpoint[normalizedEndpointId] = (observation, false, null, isMatchedGraphEndpoint || existing.IsMatchedGraphEndpoint);
             }
         }
 
@@ -1319,10 +1327,10 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         // split only by structured-error-envelope (Low) vs true fail-open (High), so one catch-all exception
         // middleware swallowing N different throwing actions produces ONE finding with AffectedEndpointsCount=N,
         // while two separate swallow sites produce two findings.
-        Dictionary<(string SwallowSite, bool IsStructuredEnvelope), List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite)>> groupedBySwallowSite =
+        Dictionary<(string SwallowSite, bool IsStructuredEnvelope), List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite, bool IsMatchedGraphEndpoint)>> groupedBySwallowSite =
             new(SwallowSiteGroupKeyComparer.Instance);
 
-        foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary)) in selectedByEndpoint)
+        foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary, bool isMatchedGraphEndpoint)) in selectedByEndpoint)
         {
             string throwingFrame = ResolveRootCauseThrowingFrame(observation);
             string swallowSite = ResolveSwallowSite(observation, throwingFrame);
@@ -1334,7 +1342,7 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                 groupedBySwallowSite[groupKey] = groupEntries;
             }
 
-            groupEntries.Add((endpointId, observation, isStructuredEnvelope, envelopeSummary, throwingFrame, swallowSite));
+            groupEntries.Add((endpointId, observation, isStructuredEnvelope, envelopeSummary, throwingFrame, swallowSite, isMatchedGraphEndpoint));
         }
 
         foreach (((string swallowSite, bool isStructuredEnvelopeGroup), var groupEntries) in groupedBySwallowSite
@@ -1347,9 +1355,13 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
             .ThenBy(static g => g.Key.SwallowSite, StringComparer.OrdinalIgnoreCase)
             .ThenBy(static g => g.Key.IsStructuredEnvelope))
         {
-            List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite)> sortedEntries =
+            // Prefer real matched API endpoints (not synthetic/fallback routes like GET /404) as the representative
+            // endpoint and first in AffectedEndpoints.
+            List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite, bool IsMatchedGraphEndpoint)> sortedEntries =
                 groupEntries
-                    .OrderBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+                    .OrderByDescending(static e => e.IsMatchedGraphEndpoint)
+                    .ThenBy(static e => IsSyntheticFallbackPath(e.Observation.Path) ? 1 : 0)
+                    .ThenBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
             var representative = sortedEntries[0];
@@ -1458,6 +1470,123 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         return inspected > 0 ? 1 : 0;
+    }
+
+    private static List<(string EndpointId, string Method, Regex TemplateRegex)> BuildGraphRouteMatchers(MApiSecurityGraph? graph)
+    {
+        List<(string EndpointId, string Method, Regex TemplateRegex)> matchers = [];
+        if (graph?.Endpoints is null || graph.Endpoints.Count == 0)
+        {
+            return matchers;
+        }
+
+        // Order more specific templates first (more literal segments before catch-alls/wildcards).
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints
+            .OrderByDescending(static e => CountLiteralSegments(e.Transport.RouteTemplate))
+            .ThenBy(static e => e.Transport.RouteTemplate?.Length ?? 0))
+        {
+            if (string.IsNullOrWhiteSpace(ep.EndpointId)
+                || string.IsNullOrWhiteSpace(ep.Transport.HttpMethod)
+                || string.IsNullOrWhiteSpace(ep.Transport.RouteTemplate))
+            {
+                continue;
+            }
+
+            string normalizedTemplate = "/" + ep.Transport.RouteTemplate.Trim().Trim('/');
+            StringBuilder pattern = new("^");
+            int idx = 0;
+            while (idx < normalizedTemplate.Length)
+            {
+                int open = normalizedTemplate.IndexOf('{', idx);
+                if (open < 0)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[idx..]));
+                    break;
+                }
+
+                if (open > idx)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[idx..open]));
+                }
+
+                int close = normalizedTemplate.IndexOf('}', open + 1);
+                if (close < 0)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[open..]));
+                    break;
+                }
+
+                string token = normalizedTemplate[(open + 1)..close];
+                bool isCatchAll = token.StartsWith('*');
+                pattern.Append(isCatchAll ? ".+" : "[^/]+");
+                idx = close + 1;
+            }
+
+            pattern.Append("/?$");
+            matchers.Add((
+                ep.EndpointId,
+                ep.Transport.HttpMethod.Trim(),
+                new Regex(pattern.ToString(), RegexOptions.IgnoreCase | RegexOptions.Compiled)));
+        }
+
+        return matchers;
+    }
+
+    private static int CountLiteralSegments(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (string seg in routeTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!seg.Contains('{', StringComparison.Ordinal))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static (string EndpointId, bool IsMatchedGraphEndpoint) ResolveNormalizedObservedEndpointId(
+        string method,
+        string path,
+        List<(string EndpointId, string Method, Regex TemplateRegex)> matchers)
+    {
+        string cleanMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
+        string cleanPath = string.IsNullOrWhiteSpace(path) ? "/" : path.Split('?', 2)[0];
+        if (!cleanPath.StartsWith('/'))
+        {
+            cleanPath = "/" + cleanPath;
+        }
+
+        foreach ((string endpointId, string candidateMethod, Regex regex) in matchers)
+        {
+            if (string.Equals(candidateMethod, cleanMethod, StringComparison.OrdinalIgnoreCase)
+                && regex.IsMatch(cleanPath))
+            {
+                return (endpointId, true);
+            }
+        }
+
+        return ($"{cleanMethod} {cleanPath}", false);
+    }
+
+    private static bool IsSyntheticFallbackPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return true;
+        }
+
+        string trimmed = path.Trim().TrimEnd('/');
+        return string.IsNullOrEmpty(trimmed)
+            || string.Equals(trimmed, "/404", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "/error", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("/__msec_", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ResolveSwallowSite(MiddlewareLifecycleObservation observation, string fallbackThrowingFrame)

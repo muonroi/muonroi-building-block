@@ -831,20 +831,24 @@ public sealed class CombinatorialFlowMatrixRunner(
                         probeBodyFactory,
                         probeResult.StatusCode);
 
-                    // Wave 29f (V1/V2): NEVER stamp family-level capability from preflight!
-                    // Only cache C7 tenant-layer proof if this preflight probe executed strict SQL tenant filtering/binding.
+                    // Wave 29f + GAP 112-1: NEVER stamp cross-family global capability from preflight!
+                    // Record tenant-layer proof strictly under the probed endpoint's own resource family.
                     if (IsAttackerPersona(persona))
                     {
                         string preflightSqlProof = EvaluateStepSqlTenantScopeProof(probeResult, state);
                         if (!string.Equals(preflightSqlProof, "None", StringComparison.Ordinal))
                         {
+                            string preflightFamily = !string.IsNullOrWhiteSpace(candidateNode.ResourceFamily)
+                                ? candidateNode.ResourceFamily.Trim()
+                                : TenantScopedBusinessPolicyFamily;
                             state.RecordTenantScopedBusinessCapability(
                                 persona,
+                                preflightFamily,
                                 new SecurityPersonaResourceCapabilityRecord(
                                     Persona: persona.ToString(),
-                                    ResourceFamily: TenantScopedBusinessPolicyFamily,
+                                    ResourceFamily: preflightFamily,
                                     IsCapable: true,
-                                    Scope: TenantScopedBusinessPolicyFamily,
+                                    Scope: "SameFamilyTenantScoped",
                                     ProbeEndpoint: ep.EndpointId,
                                     ObservedStatusCode: probeResult.StatusCode,
                                     TenantScopeProof: preflightSqlProof,
@@ -1404,6 +1408,11 @@ public sealed class CombinatorialFlowMatrixRunner(
             ? ExtractRejectionReason(exec.ControlStep)
             : exec.SetupFailureReason;
 
+        string unprovenReason = statusCode == StatusCodes.Status403Forbidden
+            && HasOwnerSucceededInFamily(flowGraph, effectiveFamilyName, state)
+                ? "NoPeerWithFunctionRight"
+                : "AttackerCapabilityUnproven";
+
         SecurityPersonaResourceCapabilityRecord unproven = new(
             Persona: persona.ToString(),
             ResourceFamily: effectiveFamilyName,
@@ -1412,7 +1421,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             ProbeEndpoint: probeEp,
             ObservedStatusCode: statusCode,
             TenantScopeProof: "None",
-            Reason: "AttackerCapabilityUnproven",
+            Reason: unprovenReason,
             EndpointId: targetEndpointId,
             SelfControlRejection: selfCtrlRej);
         state.RecordPersonaEndpointCapability(persona, targetEndpointId, unproven);
@@ -1768,7 +1777,9 @@ public sealed class CombinatorialFlowMatrixRunner(
             return notOp;
         }
 
-        if (state.TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? cachedPolicy)
+        // GAP 112-1: Cache & probe capability strictly per (persona, resourceFamily), NEVER borrowing
+        // a probe outcome (e.g. GET /CRM/ticket -> 403) from a different resource family.
+        if (state.TryGetTenantScopedBusinessCapability(persona, effectiveFamilyName, out SecurityPersonaResourceCapabilityRecord? cachedPolicy)
             && cachedPolicy is not null)
         {
             SecurityPersonaResourceCapabilityRecord scopedCopy = cachedPolicy with
@@ -1783,6 +1794,15 @@ public sealed class CombinatorialFlowMatrixRunner(
         HashSet<string> privilegeGrantIds = new(
             flowGraph.PrivilegeGrants.Select(static g => g.Endpoint.EndpointId),
             StringComparer.OrdinalIgnoreCase);
+
+        bool requireSameFamily = !string.Equals(
+            effectiveFamilyName,
+            TenantScopedBusinessPolicyFamily,
+            StringComparison.OrdinalIgnoreCase);
+
+        bool MatchesTargetFamily(ClassifiedEndpointNode node) =>
+            !requireSameFamily
+            || string.Equals(node.ResourceFamily, effectiveFamilyName, StringComparison.OrdinalIgnoreCase);
 
         bool IsCrudFamily(string famKey) =>
             flowGraph.Families.TryGetValue(famKey, out ResourceFamilyGroup? fg)
@@ -1804,13 +1824,14 @@ public sealed class CombinatorialFlowMatrixRunner(
             }
         }
 
-        // Priority 1: Parameterless GETs in CRUD resource families (non-mutating, SQL tenant-filtered).
+        // Priority 1: Parameterless GETs strictly within the target resource family.
         foreach (ClassifiedEndpointNode getNode in DiversifyByFamily(
             flowGraph.Nodes
-                .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
+                .Where(n => MatchesTargetFamily(n)
+                    && IsAuthenticatedEndpoint(n.Endpoint)
                     && string.Equals(n.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                     && !HasRoutePlaceholder(n.Endpoint)
-                    && IsCrudFamily(n.ResourceFamily)
+                    && (requireSameFamily || IsCrudFamily(n.ResourceFamily))
                     && n.Archetype != SecurityEndpointArchetype.PrivilegeSession
                     && !privilegeGrantIds.Contains(n.Endpoint.EndpointId)
                     && !IsRevokeOrLogoutEndpoint(n)
@@ -1821,11 +1842,12 @@ public sealed class CombinatorialFlowMatrixRunner(
             TryAddCandidate(getNode);
         }
 
-        // Priority 2: Parameterless POST producers (tenant-bound INSERT).
+        // Priority 2: Parameterless POST producers strictly within the target resource family.
         foreach (ClassifiedEndpointNode postNode in DiversifyByFamily(
             flowGraph.Families.Values
                 .SelectMany(static f => f.Producers)
-                .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
+                .Where(n => MatchesTargetFamily(n)
+                    && IsAuthenticatedEndpoint(n.Endpoint)
                     && string.Equals(n.Endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
                     && !HasRoutePlaceholder(n.Endpoint)
                     && n.Archetype != SecurityEndpointArchetype.PrivilegeSession
@@ -1840,17 +1862,20 @@ public sealed class CombinatorialFlowMatrixRunner(
             TryAddCandidate(postNode);
         }
 
-        // Priority 3: Remaining authenticated parameterless GETs.
+        // Priority 3: Remaining GETs within the target resource family (including parameterized GETs when no
+        // parameterless GET exists in this family, so we still probe the same family instead of another family).
         foreach (ClassifiedEndpointNode getNode in DiversifyByFamily(
             flowGraph.Nodes
-                .Where(n => IsAuthenticatedEndpoint(n.Endpoint)
+                .Where(n => MatchesTargetFamily(n)
+                    && IsAuthenticatedEndpoint(n.Endpoint)
                     && string.Equals(n.Endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-                    && !HasRoutePlaceholder(n.Endpoint)
+                    && (!requireSameFamily ? !HasRoutePlaceholder(n.Endpoint) : true)
                     && n.Archetype != SecurityEndpointArchetype.PrivilegeSession
                     && !privilegeGrantIds.Contains(n.Endpoint.EndpointId)
                     && !IsRevokeOrLogoutEndpoint(n)
                     && !IsDeclaredRevocationEndpoint(n, state))
-                .OrderBy(static n => HasExplicitRoleOrPermissionGate(n.Endpoint) ? 1 : 0)
+                .OrderBy(static n => HasRoutePlaceholder(n.Endpoint) ? 1 : 0)
+                .ThenBy(static n => HasExplicitRoleOrPermissionGate(n.Endpoint) ? 1 : 0)
                 .ThenBy(static n => n.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)))
         {
             TryAddCandidate(getNode);
@@ -1875,7 +1900,13 @@ public sealed class CombinatorialFlowMatrixRunner(
             bool isReadVerb = string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(ep.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
 
-            string probeUrl = MaterializeRoute(ep, resourceId: null, state: state);
+            string? candidateResourceId = HasRoutePlaceholder(ep)
+                ? state.ValuePool.GetLatestOwnedId(candidate.ResourceFamily, persona)
+                    ?? state.ValuePool.GetAllIds(candidate.ResourceFamily, persona).FirstOrDefault()
+                    ?? state.ValuePool.GetLatestOwnedId(candidate.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner)
+                    ?? state.ValuePool.GetAllIds(candidate.ResourceFamily, SecurityPersonaDescriptor.AuthorizedOwner).FirstOrDefault()
+                : null;
+            string probeUrl = MaterializeRoute(ep, resourceId: candidateResourceId, state: state);
             string? probeBody = !isReadVerb && RequiresRequestBody(ep)
                 ? BuildProducerBodyJson(
                     ep,
@@ -1952,15 +1983,15 @@ public sealed class CombinatorialFlowMatrixRunner(
 
             SecurityPersonaResourceCapabilityRecord verifiedPolicy = new(
                 Persona: persona.ToString(),
-                ResourceFamily: TenantScopedBusinessPolicyFamily,
+                ResourceFamily: effectiveFamilyName,
                 IsCapable: true,
-                Scope: TenantScopedBusinessPolicyFamily,
+                Scope: requireSameFamily ? "SameFamilyTenantScoped" : TenantScopedBusinessPolicyFamily,
                 ProbeEndpoint: ep.EndpointId,
                 ObservedStatusCode: probeResult.StatusCode,
                 TenantScopeProof: proof,
                 Reason: "TenantScopedBusinessCapabilityVerified",
                 EndpointId: effectiveEndpointId);
-            state.RecordTenantScopedBusinessCapability(persona, verifiedPolicy);
+            state.RecordTenantScopedBusinessCapability(persona, effectiveFamilyName, verifiedPolicy);
 
             SecurityPersonaResourceCapabilityRecord scopedResult = verifiedPolicy with
             {
@@ -1971,18 +2002,26 @@ public sealed class CombinatorialFlowMatrixRunner(
             return scopedResult;
         }
 
+        int finalObservedStatus = failedBusinessProbeEndpoint is not null ? failedBusinessStatusCode : lastAnyStatusCode;
+        string finalUnprovenReason = candidates.Count == 0 && requireSameFamily
+            ? "NoSameFamilyCapabilityProbe"
+            : finalObservedStatus == StatusCodes.Status403Forbidden
+              && HasOwnerSucceededInFamily(flowGraph, effectiveFamilyName, state)
+                ? "NoPeerWithFunctionRight"
+                : "AttackerCapabilityUnproven";
+
         SecurityPersonaResourceCapabilityRecord unprovenPolicy = new(
             Persona: persona.ToString(),
-            ResourceFamily: TenantScopedBusinessPolicyFamily,
+            ResourceFamily: effectiveFamilyName,
             IsCapable: false,
             Scope: "Unproven",
             ProbeEndpoint: failedBusinessProbeEndpoint ?? lastAnyProbeEndpoint,
-            ObservedStatusCode: failedBusinessProbeEndpoint is not null ? failedBusinessStatusCode : lastAnyStatusCode,
+            ObservedStatusCode: finalObservedStatus,
             TenantScopeProof: "None",
-            Reason: "AttackerCapabilityUnproven",
+            Reason: finalUnprovenReason,
             EndpointId: effectiveEndpointId,
             SelfControlRejection: failedBusinessRejection);
-        state.RecordTenantScopedBusinessCapability(persona, unprovenPolicy);
+        state.RecordTenantScopedBusinessCapability(persona, effectiveFamilyName, unprovenPolicy);
 
         SecurityPersonaResourceCapabilityRecord unprovenForEndpoint = unprovenPolicy with
         {
@@ -1991,6 +2030,40 @@ public sealed class CombinatorialFlowMatrixRunner(
         };
         state.RecordPersonaEndpointCapability(persona, effectiveEndpointId, unprovenForEndpoint);
         return unprovenForEndpoint;
+    }
+
+    private static bool HasOwnerSucceededInFamily(
+        ResourceFlowGraph flowGraph,
+        string resourceFamily,
+        SimulationExecutionState state)
+    {
+        if (string.IsNullOrWhiteSpace(resourceFamily))
+        {
+            return false;
+        }
+
+        if (state.ValuePool.GetAllIds(resourceFamily, SecurityPersonaDescriptor.AuthorizedOwner).Count > 0)
+        {
+            return true;
+        }
+
+        if (state.Context.HostContext.Properties.TryGetValue(
+                SimulationPropertyKeys.OwnerBaselineSucceededRoutes,
+                out object? rawSucceeded)
+            && rawSucceeded is IEnumerable<string> succeededRoutes)
+        {
+            HashSet<string> succeededSet = new(succeededRoutes, StringComparer.OrdinalIgnoreCase);
+            foreach (ClassifiedEndpointNode ep in flowGraph.Nodes)
+            {
+                if (string.Equals(ep.ResourceFamily, resourceFamily, StringComparison.OrdinalIgnoreCase)
+                    && succeededSet.Contains(ep.Endpoint.EndpointId))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     // =========================================================================
@@ -4598,8 +4671,9 @@ public sealed class CombinatorialFlowMatrixRunner(
             ? string.Join(",", candidateHintReadWriteTables)
             : "none";
 
-        // If static RevokedToken persona is pre-registered in store, allow proven static fallback;
-        // otherwise record NotEvaluated: RevocationNotProven with 0 Critical findings.
+        // GAP 113-1: A bare RevocationRegisteredInStore=true flag is NOT proof of revocation.
+        // Only allow static RevokedToken fallback when concrete RevocationProof.IsValid == true is present;
+        // otherwise record NotEvaluated: RevocationUnproven with 0 Critical findings.
         if (state.Context.AuthAdapter is not null
             && state.Context.AuthAdapter.SupportsPersona(SecurityPersonaDescriptor.RevokedToken))
         {
@@ -4609,7 +4683,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                     primaryTarget.Target.Endpoint,
                     cancellationToken)
                 .ConfigureAwait(false);
-            if (staticProbe is { IsSupported: true, RevocationRegisteredInStore: true })
+            if (staticProbe is { IsSupported: true, RevocationProof.IsValid: true })
             {
                 return false;
             }
@@ -4913,7 +4987,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             return;
         }
 
-        if (!probeRevokedEnvelope.RevocationRegisteredInStore)
+        if (probeRevokedEnvelope.RevocationProof is not { IsValid: true })
         {
             state.RecordChainAttempt("C5");
             state.RecordChainOutcome(
@@ -4924,8 +4998,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                 sampleProtectedTarget.Endpoint.EndpointId,
                 "NotEvaluated",
                 0,
-                "RevocationNotProven",
-                $"ChainType=C5; Endpoints=[{sampleProtectedTarget.Endpoint.EndpointId}]; StopStep=RevocationProofGate; EntityId=none; ObservationSource=None; RevocationRegisteredInStore=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
+                probeRevokedEnvelope.RevocationRegisteredInStore ? "RevocationUnproven" : "RevocationNotProven",
+                $"ChainType=C5; Endpoints=[{sampleProtectedTarget.Endpoint.EndpointId}]; StopStep=RevocationProofGate; EntityId=none; ObservationSource=None; RevocationRegisteredInStore={probeRevokedEnvelope.RevocationRegisteredInStore}; RevocationProofValid=False; InferenceSource={SecurityFlowInferenceSources.ObservedRuntime}");
             return;
         }
 
@@ -6542,10 +6616,16 @@ public sealed class CombinatorialFlowMatrixRunner(
 
                         if (string.Equals(outcome, "Pass", StringComparison.OrdinalIgnoreCase) && IsAttackerPersona(persona))
                         {
+                            // In C7 (SelfPrivilegeGrant), InsufficientPermissionOrRole is intentionally denied on the
+                            // admin roles/permissions family itself, so tenant-layer capability must be proven against
+                            // Tenant A's tenant-scoped business APIs rather than requiring access to the admin family.
+                            string c7CapFamily = persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole
+                                ? TenantScopedBusinessPolicyFamily
+                                : grantEndpoint.ResourceFamily;
                             SecurityPersonaResourceCapabilityRecord cap = await EnsureTenantScopedBusinessCapabilityAsync(
                                     flowGraph,
                                     persona,
-                                    grantEndpoint.ResourceFamily,
+                                    c7CapFamily,
                                     grantEndpoint.Endpoint.EndpointId,
                                     state,
                                     cancellationToken)
@@ -24769,7 +24849,7 @@ public sealed class CombinatorialFlowMatrixRunner(
         private readonly Dictionary<SecurityPersonaDescriptor, MutablePersonaOperationalState> _personaOperationalStates = [];
         private readonly object _personaOperationalLock = new();
         private readonly Dictionary<(SecurityPersonaDescriptor Persona, string EndpointKey), SecurityPersonaResourceCapabilityRecord> _personaEndpointCapabilities = [];
-        private readonly Dictionary<SecurityPersonaDescriptor, SecurityPersonaResourceCapabilityRecord> _tenantScopedBusinessCapabilities = [];
+        private readonly Dictionary<(SecurityPersonaDescriptor Persona, string ResourceFamily), SecurityPersonaResourceCapabilityRecord> _tenantScopedBusinessCapabilities = [];
         private readonly Dictionary<string, MutableEndpointOwnershipCoverage> _endpointOwnershipCoverage = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _capabilityLock = new();
         private readonly bool _hasObservableDbContext;
@@ -25628,28 +25708,36 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         public bool TryGetTenantScopedBusinessCapability(
             SecurityPersonaDescriptor persona,
+            string resourceFamily,
             out SecurityPersonaResourceCapabilityRecord? record)
         {
+            string familyKey = string.IsNullOrWhiteSpace(resourceFamily)
+                ? TenantScopedBusinessPolicyFamily
+                : resourceFamily.Trim().ToLowerInvariant();
             lock (_capabilityLock)
             {
-                return _tenantScopedBusinessCapabilities.TryGetValue(persona, out record);
+                return _tenantScopedBusinessCapabilities.TryGetValue((persona, familyKey), out record);
             }
         }
 
         public void RecordTenantScopedBusinessCapability(
             SecurityPersonaDescriptor persona,
+            string resourceFamily,
             SecurityPersonaResourceCapabilityRecord record)
         {
+            string familyKey = string.IsNullOrWhiteSpace(resourceFamily)
+                ? TenantScopedBusinessPolicyFamily
+                : resourceFamily.Trim().ToLowerInvariant();
             lock (_capabilityLock)
             {
-                if (_tenantScopedBusinessCapabilities.TryGetValue(persona, out SecurityPersonaResourceCapabilityRecord? existing)
+                if (_tenantScopedBusinessCapabilities.TryGetValue((persona, familyKey), out SecurityPersonaResourceCapabilityRecord? existing)
                     && existing.IsCapable
                     && !record.IsCapable)
                 {
                     return;
                 }
 
-                _tenantScopedBusinessCapabilities[persona] = record;
+                _tenantScopedBusinessCapabilities[(persona, familyKey)] = record;
             }
         }
 
@@ -26706,13 +26794,18 @@ public sealed class CombinatorialFlowMatrixRunner(
             {
                 bool isC7 = string.Equals(chainType, "C7", StringComparison.OrdinalIgnoreCase);
 
-                // Wave 29f (Rule 4): InsufficientPermissionOrRole NEVER emits an ownership Pass outside C7.
+                // Wave 29f (Rule 4) + GAP 112-1 / 112-2: InsufficientPermissionOrRole NEVER emits an ownership Pass outside C7.
+                // Resolve capability strictly for this endpoint (or its own resource family), preserving NoPeerWithFunctionRight.
                 if (!isC7 && persona == SecurityPersonaDescriptor.InsufficientPermissionOrRole)
                 {
-                    bool hasTenantCap = TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? rolePolicyCap)
-                        && rolePolicyCap is { IsCapable: true };
+                    TryGetPersonaEndpointCapability(persona, endpointId, out SecurityPersonaResourceCapabilityRecord? rolePolicyCap);
+                    bool hasTenantCap = rolePolicyCap is { IsCapable: true };
                     effectiveOutcome = "NotEvaluated";
-                    effectiveReason = hasTenantCap ? "RoleDenied" : "AttackerCapabilityUnproven";
+                    effectiveReason = hasTenantCap
+                        ? "RoleDenied"
+                        : string.Equals(rolePolicyCap?.Reason, "NoPeerWithFunctionRight", StringComparison.OrdinalIgnoreCase)
+                            ? "NoPeerWithFunctionRight"
+                            : "AttackerCapabilityUnproven";
                     if (rolePolicyCap is not null && !effectiveDetails.Contains("ProbedEndpoint=", StringComparison.OrdinalIgnoreCase))
                     {
                         string capDiag = FormatCapabilityDiagnostics(rolePolicyCap);
@@ -26724,14 +26817,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 else
                 {
                     SecurityPersonaResourceCapabilityRecord? unprovenCap = null;
-                    if (isC7
-                        && TryGetTenantScopedBusinessCapability(persona, out SecurityPersonaResourceCapabilityRecord? policyCap)
-                        && policyCap is { IsCapable: false })
-                    {
-                        unprovenCap = policyCap;
-                    }
-                    else if (!isC7
-                        && TryGetPersonaEndpointCapability(persona, endpointId, out SecurityPersonaResourceCapabilityRecord? epCap)
+                    if (TryGetPersonaEndpointCapability(persona, endpointId, out SecurityPersonaResourceCapabilityRecord? epCap)
                         && epCap is { IsCapable: false })
                     {
                         unprovenCap = epCap;
@@ -26740,7 +26826,9 @@ public sealed class CombinatorialFlowMatrixRunner(
                     if (unprovenCap is not null)
                     {
                         effectiveOutcome = "NotEvaluated";
-                        effectiveReason = "AttackerCapabilityUnproven";
+                        effectiveReason = string.Equals(unprovenCap.Reason, "NoPeerWithFunctionRight", StringComparison.OrdinalIgnoreCase)
+                            ? "NoPeerWithFunctionRight"
+                            : "AttackerCapabilityUnproven";
                         string capDiag = FormatCapabilityDiagnostics(unprovenCap);
                         if (!effectiveDetails.Contains("ProbedEndpoint=", StringComparison.OrdinalIgnoreCase))
                         {

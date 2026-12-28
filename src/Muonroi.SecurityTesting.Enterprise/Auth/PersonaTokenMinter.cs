@@ -88,6 +88,11 @@ public sealed class PersonaAuthMaterial
     public bool RevocationRegisteredInStore { get; init; }
 
     /// <summary>
+    /// Gets concrete store evidence when <see cref="RevocationRegisteredInStore"/> was verified against a live <see cref="ITokenRevocationStore"/>.
+    /// </summary>
+    public string? RevocationStoreEvidence { get; init; }
+
+    /// <summary>
     /// Applies the persona's authentication and tenancy headers to an <see cref="HttpRequestMessage"/>.
     /// </summary>
     /// <param name="request">The target HTTP request message.</param>
@@ -195,7 +200,15 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             TokenIdentifier = material.Jti,
             SubjectUserId = material.SubjectUserId,
             ClaimTenantId = material.ClaimTenantId,
-            RevocationRegisteredInStore = material.RevocationRegisteredInStore
+            RevocationRegisteredInStore = material.RevocationRegisteredInStore,
+            RevocationProof = material.RevocationRegisteredInStore && !string.IsNullOrWhiteSpace(material.RevocationStoreEvidence)
+                ? new SecurityTokenRevocationProof(
+                    ProofKind: "HostTokenRevocationStore",
+                    PreRevocationEndpointId: null,
+                    PreRevocationStatusCode: 0,
+                    StoreEvidence: material.RevocationStoreEvidence,
+                    TokenIdentifier: material.Jti)
+                : null
         };
 
         return Task.FromResult(envelope);
@@ -303,6 +316,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
 
         string serializedJwt = handler.WriteToken(jwt);
         bool revocationRegistered = false;
+        string? revocationStoreEvidence = null;
 
         if (persona == SecurityPersonaKind.RevokedToken)
         {
@@ -310,7 +324,11 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             if (revocationStore is not null)
             {
                 revocationStore.Revoke(jti, expiresUtc);
-                revocationRegistered = true;
+                if (revocationStore.IsRevoked(jti))
+                {
+                    revocationRegistered = true;
+                    revocationStoreEvidence = $"{revocationStore.GetType().Name}.IsRevoked({jti})=True";
+                }
             }
         }
 
@@ -323,7 +341,8 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             Jti = jti,
             SubjectUserId = subjectUserId,
             ClaimTenantId = claimTenantId,
-            RevocationRegisteredInStore = revocationRegistered
+            RevocationRegisteredInStore = revocationRegistered,
+            RevocationStoreEvidence = revocationStoreEvidence
         };
     }
 

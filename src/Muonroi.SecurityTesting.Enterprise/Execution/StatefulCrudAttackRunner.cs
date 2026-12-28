@@ -1491,6 +1491,17 @@ public sealed partial class StatefulCrudAttackRunner
                                     runState.EntityResourceFamilies.TryAdd(harvestedId, family);
                                 }
                             }
+
+                            // Workstream A: Harvest ALL real IDs (up to 5), nested child IDs, and non-sensitive scalar
+                            // reference fields (codes, keys, slugs, FKs) from 2xx GET collection/object responses.
+                            HarvestCollectionAndObjectFieldsFromResponse(
+                                outcome.ResponseBody,
+                                primarySegment,
+                                EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(primarySegment),
+                                seededIds,
+                                runState,
+                                _logger);
                         }
                     }
                 }
@@ -1557,6 +1568,15 @@ public sealed partial class StatefulCrudAttackRunner
                                     runState.EntityResourceFamilies.TryAdd(harvestedId, family);
                                 }
                             }
+
+                            HarvestCollectionAndObjectFieldsFromResponse(
+                                outcome.ResponseBody,
+                                trailingChildSegment,
+                                EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(trailingChildSegment),
+                                seededIds,
+                                runState,
+                                _logger);
                         }
                     }
                 }
@@ -2569,10 +2589,26 @@ public sealed partial class StatefulCrudAttackRunner
                 // Populate runState.SeededResourceIds (pure PKs only — never mixed with non-GUID alternate keys!)
                 // without prematurely clobbering route-level seededIds so Phase 1 ProducerPost & nested GETs preserve parent-child pairs.
                 RegisterCatalogResourceId(runState, seededIds: null, family, pk, seedSource);
+                runState.RecordHarvestedFieldValue(family, $"{family}Id", pk);
                 if (!string.IsNullOrWhiteSpace(tableFamily) &&
                     !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
                 {
                     RegisterCatalogResourceId(runState, seededIds: null, tableFamily, pk, seedSource);
+                    runState.RecordHarvestedFieldValue(tableFamily, $"{tableFamily}Id", pk);
+                }
+            }
+
+            // Workstream A: Always index alternate/natural keys (e.g. IsoCode, VehicleTypeCode, SiteCode, PackageCode)
+            // into HarvestedFieldValues so reference-table lookups hydrate query/route/body fields automatically.
+            foreach (string altKey in catalog.AlternateKeys)
+            {
+                runState.RecordHarvestedFieldValue(family, "code", altKey);
+                runState.RecordHarvestedFieldValue(family, $"{family}Code", altKey);
+                if (!string.IsNullOrWhiteSpace(tableFamily) &&
+                    !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
+                {
+                    runState.RecordHarvestedFieldValue(tableFamily, "code", altKey);
+                    runState.RecordHarvestedFieldValue(tableFamily, $"{tableFamily}Code", altKey);
                 }
             }
 
@@ -4355,6 +4391,7 @@ public sealed partial class StatefulCrudAttackRunner
                     continue;
                 }
 
+                SecurityTokenRevocationProof? verifiedRevocationProof = null;
                 if (IsTokenLifecyclePersona(persona))
                 {
                     ownerBaseline = await EnsureOwnerBaselineAsync(
@@ -4382,6 +4419,42 @@ public sealed partial class StatefulCrudAttackRunner
                             runState);
                     }
 
+                    // GAP 113-1 (P0 proof gate): A RevokedToken MSEC101 Critical requires verifiable proof that
+                    // revocation actually happened (a 2xx revocation HTTP response or a verified entry in the
+                    // app's own revocation store) AND that the same token/credential was accepted prior to
+                    // revocation. A bare RevocationRegisteredInStore=true flag from an adapter is NEVER proof.
+                    if (persona == SecurityPersonaKind.RevokedToken && (verdict.Accepted2xx || verdict.HasSideEffectLeak))
+                    {
+                        verifiedRevocationProof = await EnsureVerifiedRevocationProofAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            effectiveTargetEntityId,
+                            outcome,
+                            ownerBaseline,
+                            cfg,
+                            runState,
+                            cancellationToken).ConfigureAwait(false);
+
+                        if (verifiedRevocationProof is not { IsValid: true })
+                        {
+                            int status = (int)verdict.StatusCode;
+                            int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                            string ownerDataState = ResolveOwnerDataState(ownerBaseline);
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.RevokedToken),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: status,
+                                Reason: "RevocationUnproven",
+                                Details: $"Status={status}; RevocationRegisteredInStore={outcome.Envelope?.RevocationRegisteredInStore ?? false}; RevocationProofValid=False; No verified 2xx revocation response or host revocation store entry proved revocation occurred; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            continue;
+                        }
+                    }
+
                     RecordTokenLifecycleOracleVerification(
                         persona,
                         endpoint,
@@ -4389,7 +4462,8 @@ public sealed partial class StatefulCrudAttackRunner
                         outcome,
                         verdict,
                         dbObservation,
-                        runState.OracleVerifications);
+                        runState.OracleVerifications,
+                        verifiedRevocationProof);
                 }
 
                 if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
@@ -4399,6 +4473,11 @@ public sealed partial class StatefulCrudAttackRunner
                         : $"returned HTTP {(int)verdict.StatusCode} for persona '{persona}' but leaked server-side mutations/events";
 
                     StringBuilder evidenceBuilder = new(baseEvidence);
+                    if (verifiedRevocationProof is { IsValid: true })
+                    {
+                        evidenceBuilder.Append($"; RevocationProof={verifiedRevocationProof.FormatEvidence()}");
+                    }
+
                     if (!string.IsNullOrWhiteSpace(outcome.AppliedHeaders))
                     {
                         evidenceBuilder.Append($"; AppliedHeaders={outcome.AppliedHeaders}");
@@ -4449,6 +4528,232 @@ public sealed partial class StatefulCrudAttackRunner
             or SecurityPersonaKind.RevokedToken
             or SecurityPersonaKind.TamperedAlgorithm;
 
+    private async Task<SecurityTokenRevocationProof?> EnsureVerifiedRevocationProofAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode currentEndpoint,
+        string? currentTargetEntityId,
+        ProbeExecutionOutcome revokedOutcome,
+        OwnerBaselineCapture? ownerBaseline,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        SecurityAuthEnvelope? env = revokedOutcome.Envelope;
+        if (env is null)
+        {
+            return null;
+        }
+
+        // 1. Adapter supplied a complete, valid SecurityTokenRevocationProof (both pre-revocation 2xx AND
+        //    concrete 2xx revocation HTTP response or verified app store entry).
+        if (env.RevocationProof is { IsValid: true } directProof)
+        {
+            return directProof;
+        }
+
+        // 2. Host has a live ITokenRevocationStore (e.g. Muonroi built-in revocation store) AND confirms this
+        //    exact TokenIdentifier is revoked in the store, AND we have a 2xx pre-revocation owner acceptance.
+        string? tokenId = env.TokenIdentifier;
+        int ownerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : 0;
+        if (!string.IsNullOrWhiteSpace(tokenId))
+        {
+            ITokenRevocationStore? liveStore = hostServices.GetService<ITokenRevocationStore>();
+            if (liveStore is not null && liveStore.IsRevoked(tokenId))
+            {
+                (string? preEp, int preStatus) = ResolvePreRevocationAcceptance(currentEndpoint, ownerBaseline, runState);
+                if (preStatus is >= 200 and < 300)
+                {
+                    return new SecurityTokenRevocationProof(
+                        ProofKind: "HostTokenRevocationStore",
+                        PreRevocationEndpointId: preEp,
+                        PreRevocationStatusCode: preStatus,
+                        StoreEvidence: $"{liveStore.GetType().Name}.IsRevoked({tokenId})=True",
+                        TokenIdentifier: tokenId);
+                }
+            }
+        }
+
+        // 3. Cached live revocation proof from an earlier probe in this run (using the same token identifier/bearer).
+        if (runState.RevocationProofEvaluated)
+        {
+            return runState.VerifiedRevocationProof;
+        }
+
+        runState.RevocationProofEvaluated = true;
+
+        // 4. Live revocation endpoint proof: if TokenRevocationEndpointId is declared on the audit options or
+        //    host properties, verify (a) the token is accepted BEFORE revocation (already observed as 2xx on
+        //    currentEndpoint!) and (b) calling the revocation endpoint with that EXACT token returns 2xx,
+        //    and (c) replaying currentEndpoint with that EXACT token still succeeds (or fails 401).
+        string? declaredRevokeEndpointId = ResolveDeclaredTokenRevocationEndpointId(cfg, runState.HostContext);
+        MApiSecurityEndpointNode? revokeEndpoint = !string.IsNullOrWhiteSpace(declaredRevokeEndpointId)
+            ? runState.Graph?.Endpoints.FirstOrDefault(e =>
+                string.Equals(e.EndpointId, declaredRevokeEndpointId, StringComparison.OrdinalIgnoreCase))
+            : null;
+
+        if (revokeEndpoint is not null && !string.IsNullOrWhiteSpace(env.BearerToken))
+        {
+            int preStatus = revokedOutcome.Response is not null ? (int)revokedOutcome.Response.StatusCode : ownerStatus;
+            if (preStatus is >= 200 and < 300)
+            {
+                string revokeUri = EndpointPayloadSynthesizer.BuildRequestUri(
+                    revokeEndpoint,
+                    cfg,
+                    targetEntityId: null,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: null,
+                    disposableTargetEntityIds: null,
+                    protectedPersonaIds: runState.ProtectedPersonaIds,
+                    harvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues(),
+                    discoveredResourceIds: runState.GetReadOnlySeededResourceIds(),
+                    effectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+                using HttpRequestMessage revokeReq = new(
+                    new HttpMethod(revokeEndpoint.Transport.HttpMethod.ToUpperInvariant()),
+                    revokeUri);
+                env.ApplyTo(revokeReq);
+                if (EndpointPayloadSynthesizer.MethodSupportsBody(revokeEndpoint.Transport.HttpMethod))
+                {
+                    string revokeBody = BuildEffectiveRequestJsonBody(
+                        revokeEndpoint,
+                        cfg,
+                        runState,
+                        propertyOverrides: null,
+                        rawJsonBodyOverride: null,
+                        out _,
+                        bypassPayloadOverride: false,
+                        resolvedRouteParameters: null) ?? "{}";
+                    revokeReq.Content = new StringContent(revokeBody, Encoding.UTF8, "application/json");
+                }
+
+                (HttpResponseMessage? maybeRevokeResp, bool revokeTimedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        revokeReq,
+                        runState.HostContext,
+                        revokeEndpoint.EndpointId,
+                        MSecurityRuleIds.MSEC101,
+                        nameof(SecurityPersonaKind.RevokedToken),
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!revokeTimedOut && maybeRevokeResp is not null)
+                {
+                    using (maybeRevokeResp)
+                    {
+                        int revokeStatus = (int)maybeRevokeResp.StatusCode;
+                        string revokeRespBody = await maybeRevokeResp.Content
+                            .ReadAsStringAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                        bool revoke2xx = revokeStatus is >= 200 and < 300
+                            && !TryDetectStructuredErrorEnvelope(revokeRespBody, out _, _logger);
+
+                        if (revoke2xx)
+                        {
+                            // Now replay the SAME currentEndpoint with the SAME token AFTER revocation to confirm
+                            // whether the app actually rejected or ignored the revocation!
+                            string replayUri = !string.IsNullOrWhiteSpace(revokedOutcome.SentRequestUri)
+                                ? revokedOutcome.SentRequestUri
+                                : EndpointPayloadSynthesizer.BuildRequestUri(
+                                    currentEndpoint,
+                                    cfg,
+                                    targetEntityId: currentTargetEntityId,
+                                    tenantRouteOverride: cfg.TenantAId);
+                            using HttpRequestMessage replayReq = new(
+                                new HttpMethod(currentEndpoint.Transport.HttpMethod.ToUpperInvariant()),
+                                replayUri);
+                            env.ApplyTo(replayReq);
+                            if (!string.IsNullOrWhiteSpace(revokedOutcome.SentRequestBody))
+                            {
+                                replayReq.Content = new StringContent(revokedOutcome.SentRequestBody, Encoding.UTF8, "application/json");
+                            }
+
+                            (HttpResponseMessage? maybeReplayResp, bool replayTimedOut) = await SecurityEndpointTimeoutGuard
+                                .SendAsync(
+                                    client,
+                                    replayReq,
+                                    runState.HostContext,
+                                    currentEndpoint.EndpointId,
+                                    MSecurityRuleIds.MSEC101,
+                                    nameof(SecurityPersonaKind.RevokedToken),
+                                    timeoutOverride: cfg.PerRequestTimeout,
+                                    outerCancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (!replayTimedOut && maybeReplayResp is not null)
+                            {
+                                using (maybeReplayResp)
+                                {
+                                    int replayStatus = (int)maybeReplayResp.StatusCode;
+                                    if (replayStatus is >= 200 and < 300)
+                                    {
+                                        SecurityTokenRevocationProof liveProof = new(
+                                            ProofKind: "LiveRevocationEndpoint",
+                                            PreRevocationEndpointId: currentEndpoint.EndpointId,
+                                            PreRevocationStatusCode: preStatus,
+                                            RevocationEndpointId: revokeEndpoint.EndpointId,
+                                            RevocationStatusCode: revokeStatus,
+                                            TokenIdentifier: tokenId);
+                                        runState.VerifiedRevocationProof = liveProof;
+                                        return liveProof;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static (string? EndpointId, int StatusCode) ResolvePreRevocationAcceptance(
+        MApiSecurityEndpointNode currentEndpoint,
+        OwnerBaselineCapture? ownerBaseline,
+        RunTrackingState runState)
+    {
+        if (ownerBaseline is not null && (int)ownerBaseline.StatusCode is >= 200 and < 300)
+        {
+            return (ownerBaseline.EndpointId ?? currentEndpoint.EndpointId, (int)ownerBaseline.StatusCode);
+        }
+
+        foreach (SecuritySuccessfulOwnerBaselineSample sample in runState.SuccessfulOwnerBaselines.Values)
+        {
+            if (sample.StatusCode is >= 200 and < 300)
+            {
+                return (sample.EndpointId, sample.StatusCode);
+            }
+        }
+
+        return (null, 0);
+    }
+
+    private static string? ResolveDeclaredTokenRevocationEndpointId(
+        EnterpriseSecurityAuditOptions cfg,
+        ISecurityTestHostContext? hostContext)
+    {
+        if (hostContext is not null
+            && hostContext.Properties.TryGetValue(SimulationPropertyKeys.TokenRevocationEndpointId, out object? rawProp)
+            && rawProp is string propVal
+            && !string.IsNullOrWhiteSpace(propVal))
+        {
+            return propVal.Trim();
+        }
+
+        string? simOption = hostContext?.Services
+            .GetService<IOptions<Muonroi.SecurityTesting.Options.MuonroiSecurityTestOptions>>()?.Value?.TokenRevocationEndpointId;
+        if (!string.IsNullOrWhiteSpace(simOption))
+        {
+            return simOption.Trim();
+        }
+
+        _ = cfg;
+        return null;
+    }
+
     private void RecordTokenLifecycleOracleVerification(
         SecurityPersonaKind persona,
         MApiSecurityEndpointNode endpoint,
@@ -4456,7 +4761,8 @@ public sealed partial class StatefulCrudAttackRunner
         ProbeExecutionOutcome outcome,
         LayerOracleVerdict verdict,
         string dbObservation,
-        List<SecurityOracleVerificationRecord> oracleVerifications)
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        SecurityTokenRevocationProof? verifiedRevocationProof = null)
     {
         int status = (int)verdict.StatusCode;
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -4477,6 +4783,9 @@ public sealed partial class StatefulCrudAttackRunner
             rejectionCode,
             probedEndpoint: endpoint,
             hydratedQueryParameters: outcome.HydratedQueryParameters);
+        string revProofSegment = verifiedRevocationProof is { IsValid: true }
+            ? $"; RevocationProof={verifiedRevocationProof.FormatEvidence()}"
+            : string.Empty;
 
         if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
         {
@@ -4497,7 +4806,7 @@ public sealed partial class StatefulCrudAttackRunner
                 Outcome: "Fail",
                 StatusCode: status,
                 Reason: failReason,
-                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{revProofSegment}{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -6563,11 +6872,37 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
             {
+                // GAP 112-3: Resolve the persona's granted roles & permissions (from envelope, JWT claims,
+                // headers, and DB seed catalog). A right granted on purpose is NOT BFLA; always attach
+                // PersonaRoles & PersonaPermissions to MSEC102 evidence.
+                (IReadOnlyList<string> personaRoles, IReadOnlyList<string> personaPermissions) =
+                    await ResolvePersonaGrantedRightsAsync(
+                        outcome.Envelope,
+                        hostServices,
+                        runState,
+                        _logger,
+                        cancellationToken).ConfigureAwait(false);
+
+                string rightsEvidence = FormatPersonaGrantedRightsEvidence(personaRoles, personaPermissions);
+                if (DoesPersonaHoldRequiredEndpointRight(endpoint, personaRoles, personaPermissions, out string matchedRight))
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC102,
+                        Persona: nameof(SecurityPersonaKind.InsufficientPermissionOrRole),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PersonaHoldsRequiredRight",
+                        Details: $"MatchedGrantedRight={matchedRight}; {rightsEvidence}"));
+                    return 1;
+                }
+
                 string reason = verdict.Accepted2xx
                     ? $"accepted caller missing required role/permission bit with HTTP {(int)verdict.StatusCode}"
                     : $"returned HTTP {(int)verdict.StatusCode} for caller missing required role/permission bit yet leaked a side-effect write, message, or background job";
 
                 string evidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, outcome.Scope, endpoint);
+                evidence = $"{evidence}; {rightsEvidence}";
                 if (!string.IsNullOrWhiteSpace(outcome.AppliedHeaders))
                 {
                     evidence = $"{evidence}; AppliedHeaders={outcome.AppliedHeaders}";
@@ -12490,7 +12825,26 @@ public sealed partial class StatefulCrudAttackRunner
             char.IsDigit(segment[1]);
     }
 
-    private static string? ExtractPrimaryResourceSegment(string? routeTemplate)
+    private static readonly HashSet<string> CollectionTrailingActionSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "root",
+        "list",
+        "all",
+        "items",
+        "search",
+        "filter",
+        "tree",
+        "ancestors",
+        "children",
+        "paged",
+        "summary",
+        "dropdown",
+        "options",
+        "lookup",
+        "active"
+    };
+
+    internal static string? ExtractPrimaryResourceSegment(string? routeTemplate)
     {
         if (string.IsNullOrWhiteSpace(routeTemplate))
         {
@@ -12498,7 +12852,7 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         string[] parts = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        string? lastStaticBeforeEntityParam = null;
+        List<string> staticSegmentsBeforeEntityParam = [];
 
         foreach (string part in parts)
         {
@@ -12514,11 +12868,193 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (!IsVersionOrPrefixSegment(part))
             {
-                lastStaticBeforeEntityParam = part;
+                staticSegmentsBeforeEntityParam.Add(part);
             }
         }
 
-        return lastStaticBeforeEntityParam;
+        if (staticSegmentsBeforeEntityParam.Count == 0)
+        {
+            return null;
+        }
+
+        // Workstream A: When a collection/tree route ends in a generic action segment (e.g.
+        // /umbraco/management/api/v1/tree/document-type/root or /api/v1/orders/list), step back to
+        // the preceding domain resource noun ("document-type" / "orders") rather than returning "root"/"list".
+        for (int i = staticSegmentsBeforeEntityParam.Count - 1; i >= 0; i--)
+        {
+            string seg = staticSegmentsBeforeEntityParam[i];
+            if (!CollectionTrailingActionSegments.Contains(seg) && !NonResourceActionSegments.Contains(seg))
+            {
+                return seg;
+            }
+        }
+
+        return staticSegmentsBeforeEntityParam[^1];
+    }
+
+    private static void HarvestCollectionAndObjectFieldsFromResponse(
+        string? responseBody,
+        string? primarySegment,
+        string? resourceFamily,
+        Dictionary<string, string> seededIds,
+        RunTrackingState runState,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && EndpointPayloadSynthesizer.IsStructuredErrorEnvelopeObject(root, depth: 0))
+            {
+                return;
+            }
+
+            string effectiveFamily = !string.IsNullOrWhiteSpace(resourceFamily)
+                ? resourceFamily
+                : EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(primarySegment) ?? string.Empty;
+
+            if (TryFindCollectionArray(root, depth: 0, out JsonElement arrayElement))
+            {
+                int harvested = 0;
+                foreach (JsonElement item in arrayElement.EnumerateArray())
+                {
+                    if (harvested++ >= 5)
+                    {
+                        break;
+                    }
+
+                    if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        HarvestObjectEntityIdsAndFields(item, effectiveFamily, primarySegment, seededIds, runState, depth: 0);
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                HarvestObjectEntityIdsAndFields(root, effectiveFamily, primarySegment, seededIds, runState, depth: 0);
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Unable to parse GET response JSON for Workstream A field/ID harvesting: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void HarvestObjectEntityIdsAndFields(
+        JsonElement obj,
+        string effectiveFamily,
+        string? primarySegment,
+        Dictionary<string, string> seededIds,
+        RunTrackingState runState,
+        int depth)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || depth > 2)
+        {
+            return;
+        }
+
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            string propName = prop.Name;
+            if (propName.Contains("password", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("hash", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                string childFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(propName) ?? effectiveFamily;
+                HarvestObjectEntityIdsAndFields(prop.Value, childFamily, propName, seededIds, runState, depth + 1);
+                continue;
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.Array && depth == 0)
+            {
+                string childFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(propName) ?? effectiveFamily;
+                int childCount = 0;
+                foreach (JsonElement child in prop.Value.EnumerateArray())
+                {
+                    if (childCount++ >= 3)
+                    {
+                        break;
+                    }
+
+                    if (child.ValueKind == JsonValueKind.Object)
+                    {
+                        HarvestObjectEntityIdsAndFields(child, childFamily, propName, seededIds, runState, depth + 1);
+                    }
+                }
+
+                continue;
+            }
+
+            string? scalar = prop.Value.ValueKind == JsonValueKind.String
+                ? prop.Value.GetString()?.Trim()
+                : prop.Value.ValueKind == JsonValueKind.Number
+                    ? prop.Value.GetRawText().Trim()
+                    : null;
+
+            if (string.IsNullOrWhiteSpace(scalar)
+                || scalar.Length > 128
+                || string.Equals(scalar, "0", StringComparison.Ordinal)
+                || (Guid.TryParse(scalar, out Guid g) && g == Guid.Empty)
+                || EndpointPayloadSynthesizer.IsProtectedPersonaId(scalar, runState.ProtectedPersonaIds))
+            {
+                continue;
+            }
+
+            bool isPrimaryIdProp = string.Equals(propName, "id", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propName, "key", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propName, "unique", StringComparison.OrdinalIgnoreCase);
+
+            if (isPrimaryIdProp && !string.IsNullOrWhiteSpace(effectiveFamily))
+            {
+                RegisterCatalogResourceId(runState, seededIds, effectiveFamily, scalar, "GetCollectionHarvest");
+                if (!string.IsNullOrWhiteSpace(primarySegment)
+                    && !string.Equals(primarySegment, effectiveFamily, StringComparison.OrdinalIgnoreCase))
+                {
+                    IndexResourceTokenVariants(seededIds, primarySegment, scalar);
+                }
+
+                runState.RecordHarvestedFieldValue(effectiveFamily, propName, scalar);
+                continue;
+            }
+
+            // Foreign-key properties (e.g. documentTypeId, vehicleTypeId, siteId, parentId, packageConfigId)
+            // feed both SeededResourceIds (under their referenced family) and HarvestedFieldValues.
+            if (propName.Length > 2
+                && (propName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Key", StringComparison.OrdinalIgnoreCase)))
+            {
+                string stem = propName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    ? propName[..^2]
+                    : propName[..^3];
+                string? fkFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(stem);
+                if (!string.IsNullOrWhiteSpace(fkFamily)
+                    && !string.Equals(fkFamily, "tenant", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fkFamily, "user", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fkFamily, "parent", StringComparison.OrdinalIgnoreCase))
+                {
+                    RegisterCatalogResourceId(runState, seededIds, fkFamily, scalar, "GetCollectionFkHarvest");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(effectiveFamily))
+            {
+                runState.RecordHarvestedFieldValue(effectiveFamily, propName, scalar);
+            }
+        }
     }
 
     private static string? ExtractChildResourceSegment(string? routeTemplate)
@@ -19400,6 +19936,13 @@ public sealed partial class StatefulCrudAttackRunner
 
         public HashSet<string> RecordedUnavailableDbContexts { get; } = new(StringComparer.Ordinal);
 
+        public bool RevocationProofEvaluated { get; set; }
+
+        public SecurityTokenRevocationProof? VerifiedRevocationProof { get; set; }
+
+        public Dictionary<string, (IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions)> PersonaGrantedRightsCache { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
         public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public ResolvedTenantCandidate? HostTenantCandidateA { get; set; }
@@ -19768,12 +20311,496 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static string ClassifyOwnerServerMissSubReason(int statusCode, OwnerBaselineCapture capture)
     {
-        if (statusCode is 502 or 503 or 504 || capture.WasDependencyBlockedByScan)
+        if (capture.WasDependencyBlockedByScan
+            || (!string.IsNullOrWhiteSpace(capture.ResponseBody)
+                && (capture.ResponseBody.Contains("BlockedByOutboundGuard", StringComparison.OrdinalIgnoreCase)
+                    || capture.ResponseBody.Contains("SecurityOutboundHttpGuard", StringComparison.OrdinalIgnoreCase))))
         {
-            return "DependencyFailed";
+            return "DependencyBlockedByScan";
+        }
+
+        if (statusCode is 502 or 503 or 504)
+        {
+            return "UpstreamGateway5xx";
         }
 
         return "ServerError";
+    }
+
+    private static async Task<(IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions)> ResolvePersonaGrantedRightsAsync(
+        SecurityAuthEnvelope? envelope,
+        IServiceProvider hostServices,
+        RunTrackingState runState,
+        IMLog<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        if (envelope is null)
+        {
+            return ([], []);
+        }
+
+        string cacheKey = $"{envelope.Persona}|{envelope.SubjectUserId ?? "anon"}|{envelope.ClaimTenantId ?? envelope.TenantHeaderValue ?? "default"}";
+        if (runState.PersonaGrantedRightsCache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached;
+        }
+
+        HashSet<string> roles = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> permissions = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string r in envelope.GrantedRoles)
+        {
+            if (!string.IsNullOrWhiteSpace(r))
+            {
+                roles.Add(r.Trim());
+            }
+        }
+
+        foreach (string p in envelope.GrantedPermissions)
+        {
+            if (!string.IsNullOrWhiteSpace(p))
+            {
+                permissions.Add(p.Trim());
+            }
+        }
+
+        // Parse JWT claims (role / roles / permission / permissions / scope / scp) without signature verification.
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            TryExtractJwtGrantedRights(envelope.BearerToken, roles, permissions, logger);
+        }
+
+        // Parse explicit role/permission headers if present (e.g. DevHeader adapters).
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers)
+        {
+            if (string.IsNullOrWhiteSpace(hdr.Value))
+            {
+                continue;
+            }
+
+            if (hdr.Key.Contains("role", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (string part in hdr.Value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    roles.Add(part);
+                }
+            }
+            else if (hdr.Key.Contains("perm", StringComparison.OrdinalIgnoreCase)
+                     || hdr.Key.Contains("scope", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (string part in hdr.Value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    permissions.Add(part);
+                }
+            }
+        }
+
+        // Inspect live EF Core DB user-role and role-permission/claim tables for this SubjectUserId when available.
+        if (!string.IsNullOrWhiteSpace(envelope.SubjectUserId))
+        {
+            await TryPopulateDbGrantedRightsAsync(
+                hostServices,
+                envelope.SubjectUserId.Trim(),
+                roles,
+                permissions,
+                logger,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        (IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions) resolved = (
+            [.. roles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
+            [.. permissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)]);
+
+        runState.PersonaGrantedRightsCache[cacheKey] = resolved;
+        return resolved;
+    }
+
+    internal static string FormatPersonaGrantedRightsEvidence(
+        IReadOnlyList<string> roles,
+        IReadOnlyList<string> permissions)
+    {
+        string roleText = roles.Count > 0 ? string.Join(",", roles.Take(12)) : "none";
+        string permText = permissions.Count > 0 ? string.Join(",", permissions.Take(16)) : "none";
+        return $"PersonaRoles=[{roleText}]; PersonaPermissions=[{permText}]";
+    }
+
+    internal static bool DoesPersonaHoldRequiredEndpointRight(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyList<string> personaRoles,
+        IReadOnlyList<string> personaPermissions,
+        out string matchedRight)
+    {
+        matchedRight = string.Empty;
+        if (personaRoles.Count == 0 && personaPermissions.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> roleSet = new(personaRoles, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> permSet = new(personaPermissions, StringComparer.OrdinalIgnoreCase);
+
+        if (endpoint.EndpointAuth.Roles is { Count: > 0 })
+        {
+            foreach (string reqRole in endpoint.EndpointAuth.Roles)
+            {
+                if (!string.IsNullOrWhiteSpace(reqRole) && roleSet.Contains(reqRole.Trim()))
+                {
+                    matchedRight = $"Role:{reqRole.Trim()}";
+                    return true;
+                }
+            }
+        }
+
+        if (endpoint.EndpointAuth.Policies is { Count: > 0 })
+        {
+            foreach (string reqPolicy in endpoint.EndpointAuth.Policies)
+            {
+                if (string.IsNullOrWhiteSpace(reqPolicy))
+                {
+                    continue;
+                }
+
+                string trimmedPolicy = reqPolicy.Trim();
+                if (permSet.Contains(trimmedPolicy) || roleSet.Contains(trimmedPolicy))
+                {
+                    matchedRight = $"PolicyOrPermission:{trimmedPolicy}";
+                    return true;
+                }
+
+                // Handle prefixed permission policies such as "Permission:CRM_Ticket_Assign" or "RequirePermission:..."
+                int colon = trimmedPolicy.IndexOf(':');
+                if (colon > 0 && colon + 1 < trimmedPolicy.Length)
+                {
+                    string suffix = trimmedPolicy[(colon + 1)..].Trim();
+                    if (permSet.Contains(suffix) || roleSet.Contains(suffix))
+                    {
+                        matchedRight = $"Permission:{suffix}";
+                        return true;
+                    }
+                }
+            }
+        }
+
+        foreach (string reqPerm in CollectRequiredPermissions(endpoint))
+        {
+            if (permSet.Contains(reqPerm) || roleSet.Contains(reqPerm))
+            {
+                matchedRight = $"Permission:{reqPerm}";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void TryExtractJwtGrantedRights(
+        string bearerToken,
+        HashSet<string> roles,
+        HashSet<string> permissions,
+        IMLog<StatefulCrudAttackRunner>? logger)
+    {
+        try
+        {
+            string[] parts = bearerToken.Split('.');
+            if (parts.Length < 2)
+            {
+                return;
+            }
+
+            string payloadB64 = parts[1].Replace('-', '+').Replace('_', '/');
+            int pad = payloadB64.Length % 4;
+            if (pad > 0)
+            {
+                payloadB64 += new string('=', 4 - pad);
+            }
+
+            byte[] bytes = Convert.FromBase64String(payloadB64);
+            using JsonDocument doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                bool isRoleClaim = string.Equals(prop.Name, "role", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "roles", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("/claims/role", StringComparison.OrdinalIgnoreCase);
+                bool isPermClaim = string.Equals(prop.Name, "permission", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "permissions", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "perm", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "scope", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "scp", StringComparison.OrdinalIgnoreCase);
+
+                if (!isRoleClaim && !isPermClaim)
+                {
+                    continue;
+                }
+
+                HashSet<string> target = isRoleClaim ? roles : permissions;
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? raw = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        foreach (string item in raw.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            target.Add(item);
+                        }
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement elem in prop.Value.EnumerateArray())
+                    {
+                        if (elem.ValueKind == JsonValueKind.String)
+                        {
+                            string? item = elem.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(item))
+                            {
+                                target.Add(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not decode JWT claims for MSEC102 granted-rights extraction: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static async Task TryPopulateDbGrantedRightsAsync(
+        IServiceProvider hostServices,
+        string subjectUserId,
+        HashSet<string> roles,
+        HashSet<string> permissions,
+        IMLog<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using IServiceScope scope = hostServices.CreateScope();
+            HashSet<Type> candidateDbTypes = [];
+            RegisteredDbContextRegistry? registry = scope.ServiceProvider.GetService<RegisteredDbContextRegistry>();
+            if (registry is not null)
+            {
+                foreach (Type dbType in registry.DbContextTypes)
+                {
+                    candidateDbTypes.Add(dbType);
+                }
+            }
+
+            candidateDbTypes.Add(typeof(DbContext));
+            foreach (Type dbCtxType in candidateDbTypes)
+            {
+                DbContext? db = null;
+                try
+                {
+                    db = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                }
+                catch (Exception ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Skipped DbContext '{DbContext}' during granted-rights lookup: {Message}",
+                        dbCtxType.Name,
+                        ex.Message);
+                    continue;
+                }
+
+                if (db is null)
+                {
+                    continue;
+                }
+
+                IReadOnlyList<IEntityType> entityTypes = db.Model.GetEntityTypes().ToList();
+                IEntityType? userRoleEntity = entityTypes.FirstOrDefault(static et =>
+                {
+                    string? tbl = et.GetTableName();
+                    string clr = et.ClrType.Name;
+                    return (tbl is not null && tbl.Contains("UserRole", StringComparison.OrdinalIgnoreCase))
+                        || clr.Contains("UserRole", StringComparison.OrdinalIgnoreCase);
+                });
+
+                HashSet<string> userRoleIds = new(StringComparer.OrdinalIgnoreCase);
+                if (userRoleEntity is not null && db.Database.IsRelational())
+                {
+                    string? urTable = userRoleEntity.GetTableName();
+                    IProperty? userIdProp = userRoleEntity.GetProperties()
+                        .FirstOrDefault(static p => p.Name.Contains("UserId", StringComparison.OrdinalIgnoreCase));
+                    IProperty? roleIdProp = userRoleEntity.GetProperties()
+                        .FirstOrDefault(static p => p.Name.Contains("RoleId", StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrWhiteSpace(urTable) && userIdProp is not null && roleIdProp is not null)
+                    {
+                        string userIdCol = userIdProp.GetColumnName();
+                        string roleIdCol = roleIdProp.GetColumnName();
+                        await ReadSingleColumnMatchingValuesAsync(
+                            db,
+                            urTable,
+                            roleIdCol,
+                            userIdCol,
+                            [subjectUserId],
+                            userRoleIds,
+                            logger,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (userRoleIds.Count > 0 && db.Database.IsRelational())
+                {
+                    IEntityType? roleEntity = entityTypes.FirstOrDefault(static et =>
+                    {
+                        string? tbl = et.GetTableName();
+                        string clr = et.ClrType.Name;
+                        return ((tbl is not null && (tbl.EndsWith("Roles", StringComparison.OrdinalIgnoreCase) || tbl.Equals("Role", StringComparison.OrdinalIgnoreCase)))
+                                || clr.EndsWith("Role", StringComparison.OrdinalIgnoreCase))
+                            && !clr.Contains("UserRole", StringComparison.OrdinalIgnoreCase)
+                            && !clr.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase)
+                            && !clr.Contains("RolePermission", StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (roleEntity is not null)
+                    {
+                        string? rTable = roleEntity.GetTableName();
+                        IProperty? pkProp = roleEntity.FindPrimaryKey()?.Properties.FirstOrDefault();
+                        IProperty? nameProp = roleEntity.GetProperties()
+                            .FirstOrDefault(static p => string.Equals(p.Name, "Name", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Name, "Code", StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrWhiteSpace(rTable) && pkProp is not null && nameProp is not null)
+                        {
+                            await ReadSingleColumnMatchingValuesAsync(
+                                db,
+                                rTable,
+                                nameProp.GetColumnName(),
+                                pkProp.GetColumnName(),
+                                userRoleIds,
+                                roles,
+                                logger,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    IEntityType? rolePermEntity = entityTypes.FirstOrDefault(static et =>
+                    {
+                        string? tbl = et.GetTableName();
+                        string clr = et.ClrType.Name;
+                        return (tbl is not null && (tbl.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase) || tbl.Contains("RolePermission", StringComparison.OrdinalIgnoreCase)))
+                            || clr.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase)
+                            || clr.Contains("RolePermission", StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (rolePermEntity is not null)
+                    {
+                        string? rpTable = rolePermEntity.GetTableName();
+                        IProperty? rpRoleId = rolePermEntity.GetProperties()
+                            .FirstOrDefault(static p => p.Name.Contains("RoleId", StringComparison.OrdinalIgnoreCase));
+                        IProperty? rpVal = rolePermEntity.GetProperties()
+                            .FirstOrDefault(static p => string.Equals(p.Name, "ClaimValue", StringComparison.OrdinalIgnoreCase)
+                                || p.Name.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Name, "Code", StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrWhiteSpace(rpTable) && rpRoleId is not null && rpVal is not null)
+                        {
+                            await ReadSingleColumnMatchingValuesAsync(
+                                db,
+                                rpTable,
+                                rpVal.GetColumnName(),
+                                rpRoleId.GetColumnName(),
+                                userRoleIds,
+                                permissions,
+                                logger,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Best-effort DB granted-rights lookup skipped for user '{UserId}': {Message}",
+                subjectUserId,
+                ex.Message);
+        }
+    }
+
+    private static async Task ReadSingleColumnMatchingValuesAsync(
+        DbContext db,
+        string tableName,
+        string selectColumn,
+        string filterColumn,
+        IReadOnlyCollection<string> filterValues,
+        HashSet<string> target,
+        IMLog<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        if (filterValues.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool shouldClose = conn.State != System.Data.ConnectionState.Open;
+            if (shouldClose)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                using DbCommand cmd = conn.CreateCommand();
+                List<string> paramNames = [];
+                int idx = 0;
+                foreach (string val in filterValues.Take(20))
+                {
+                    string pName = $"@p{idx++}";
+                    DbParameter p = cmd.CreateParameter();
+                    p.ParameterName = pName;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
+                    paramNames.Add(pName);
+                }
+
+                string quoteOpen = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "[" : "\"";
+                string quoteClose = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "]" : "\"";
+                cmd.CommandText =
+                    $"SELECT {quoteOpen}{selectColumn}{quoteClose} FROM {quoteOpen}{tableName}{quoteClose} " +
+                    $"WHERE {quoteOpen}{filterColumn}{quoteClose} IN ({string.Join(",", paramNames)})";
+
+                using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    if (!reader.IsDBNull(0))
+                    {
+                        string? str = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)?.Trim();
+                        if (!string.IsNullOrWhiteSpace(str))
+                        {
+                            target.Add(str);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (shouldClose && conn.State == System.Data.ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Granted-rights query failed on table '{Table}': {Message}",
+                tableName,
+                ex.Message);
+        }
     }
 
     private sealed record OwnerBaselineCapture(
