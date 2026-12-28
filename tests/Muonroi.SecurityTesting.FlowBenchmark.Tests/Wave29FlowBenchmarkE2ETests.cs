@@ -8,10 +8,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Muonroi.Governance.Abstractions.License;
-using Muonroi.Governance.License;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Enterprise.Extensions;
+using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
@@ -297,7 +296,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
             services =>
             {
                 meshRouting(services);
-                services.AddSingleton<ILicenseGuard>(new BenchmarkTestLicenseGuard());
+                services.AddSingleton<ISecurityLicenseGuard>(new BenchmarkTestLicenseGuard());
                 services.AddMuonroiSecurityTestingEnterprise(entOpts =>
                 {
                     entOpts.ExportComplianceEvidencePack = false;
@@ -4106,40 +4105,23 @@ public sealed class Wave29FlowBenchmarkE2ETests
         public string Name { get; set; } = string.Empty;
     }
 
-    private sealed class BenchmarkTestLicenseGuard : ILicenseGuard
+    private sealed class BenchmarkTestLicenseGuard : ISecurityLicenseGuard
     {
         private static readonly HashSet<string> Features = new(StringComparer.OrdinalIgnoreCase)
         {
             "security.runtime_audit"
         };
 
-        public LicenseTier Tier => LicenseTier.Enterprise;
+        public SecurityLicenseTier Tier => SecurityLicenseTier.Enterprise;
 
         public bool IsFreeMode => false;
 
-        public LicenseState Current { get; } = new()
+        public SecurityLicenseState Current { get; } = new()
         {
-            Tier = LicenseTier.Enterprise,
+            Tier = SecurityLicenseTier.Enterprise,
             IsValid = true
         };
 
-        public void EnsureValid(string actionType, string? actionName = null, string? payloadHash = null, string? correlationId = null)
-        {
-        }
-
         public bool HasFeature(string featureName) => Features.Contains(featureName);
-
-        public void EnsureFeature(string featureName)
-        {
-        }
-
-        public void RecordAction(LicenseActionContext context)
-        {
-        }
-
-        public string GetChainToken() => string.Empty;
-
-        public string DecryptSecurely(string purpose, string encryptedData, Func<string, string, string> decryptor)
-            => encryptedData;
     }
 }

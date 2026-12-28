@@ -256,12 +256,12 @@ public sealed class PackedConsumerClosureTests
                 exitCode.Should().Be(0, $"packing {relProj} failed:\n{output}");
             }
 
-            string hostNugetPackages = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-
             string nugetConfig = $"""
                 <?xml version="1.0" encoding="utf-8"?>
                 <configuration>
+                  <config>
+                    <add key="globalPackagesFolder" value="{packagesCacheDir}" />
+                  </config>
                   <packageSources>
                     <clear />
                     <add key="local-pack-feed" value="{feedDir}" />
@@ -276,7 +276,7 @@ public sealed class PackedConsumerClosureTests
                     </packageSource>
                   </packageSourceMapping>
                   <fallbackPackageFolders>
-                    <add key="HostNugetCache" value="{hostNugetPackages}" />
+                    <clear />
                   </fallbackPackageFolders>
                 </configuration>
                 """;
@@ -494,12 +494,12 @@ public sealed class PackedConsumerClosureTests
                     $"GAP 132-1: packed '{Path.GetFileName(nupkgPath)}' must declare ZERO dependencies on shared Muonroi.* packages");
             }
 
-            string hostNugetPackages = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-
             string nugetConfig = $"""
                 <?xml version="1.0" encoding="utf-8"?>
                 <configuration>
+                  <config>
+                    <add key="globalPackagesFolder" value="{packagesCacheDir}" />
+                  </config>
                   <packageSources>
                     <clear />
                     <add key="local-pack-feed" value="{feedDir}" />
@@ -514,7 +514,7 @@ public sealed class PackedConsumerClosureTests
                     </packageSource>
                   </packageSourceMapping>
                   <fallbackPackageFolders>
-                    <add key="HostNugetCache" value="{hostNugetPackages}" />
+                    <clear />
                   </fallbackPackageFolders>
                 </configuration>
                 """;
@@ -748,12 +748,12 @@ public sealed class PackedConsumerClosureTests
                 exitCode.Should().Be(0, $"packing newer scanner {relProj} failed:\n{output}");
             }
 
-            string hostNugetPackages = Environment.GetEnvironmentVariable("NUGET_PACKAGES")
-                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
-
             string nugetConfig = $"""
                 <?xml version="1.0" encoding="utf-8"?>
                 <configuration>
+                  <config>
+                    <add key="globalPackagesFolder" value="{packagesCacheDir}" />
+                  </config>
                   <packageSources>
                     <clear />
                     <add key="local-pack-feed" value="{feedDir}" />
@@ -768,7 +768,7 @@ public sealed class PackedConsumerClosureTests
                     </packageSource>
                   </packageSourceMapping>
                   <fallbackPackageFolders>
-                    <add key="HostNugetCache" value="{hostNugetPackages}" />
+                    <clear />
                   </fallbackPackageFolders>
                 </configuration>
                 """;

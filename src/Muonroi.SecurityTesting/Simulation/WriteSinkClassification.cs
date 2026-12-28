@@ -324,8 +324,11 @@ internal sealed class WriteSinkRunTracker
 
         public void MarkRefusedBeforeHandler() => Interlocked.Exchange(ref _refusedBeforeHandlerFlag, 1);
 
-        public bool IsPerRequestPipelineWrite =>
-            DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
+        public bool IsPerRequestPipelineWrite(int totalObservedDistinctEndpoints) =>
+            (DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0)
+            || (DistinctEndpoints.Count >= 5
+                && totalObservedDistinctEndpoints >= 5
+                && DistinctEndpoints.Count * 2 >= totalObservedDistinctEndpoints);
     }
 
     private sealed class MessagePipelineInsertShapeTracker
@@ -385,9 +388,13 @@ internal sealed class WriteSinkRunTracker
     private readonly SecurityEntityOwnershipResolver? _resolver;
     private readonly MuonroiSecurityTestOptions? _options;
     private readonly bool _evaluateWriteOnlySink;
+    private readonly ConcurrentDictionary<string, byte> _observedDistinctEndpoints =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _observedSelectTablesByCaller =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineInsertShapes =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineGeneralWriteShapes =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, MessagePipelineInsertShapeTracker> _messagePipelineInsertShapes =
         new(StringComparer.OrdinalIgnoreCase);
@@ -417,6 +424,14 @@ internal sealed class WriteSinkRunTracker
         return new WriteSinkRunTracker(resolver, effectiveOptions, evaluateWriteOnlySink);
     }
 
+    public void RecordEndpointProbed(string? endpointKey)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointKey))
+        {
+            _observedDistinctEndpoints.TryAdd(endpointKey.Trim(), 0);
+        }
+    }
+
     public bool RecordCommandsAndObserve(
         string endpointKey,
         string callerKey,
@@ -424,6 +439,8 @@ internal sealed class WriteSinkRunTracker
         bool refusedBeforeHandler,
         IReadOnlyList<ObservedSqlCommand> commands)
     {
+        RecordEndpointProbed(endpointKey);
+
         if (commands.Count == 0)
         {
             return false;
@@ -466,9 +483,33 @@ internal sealed class WriteSinkRunTracker
             }
         }
 
+        int totalObserved = _observedDistinctEndpoints.Count;
         bool newlyPromoted = false;
         foreach (ObservedSqlCommand cmd in commands)
         {
+            if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation) && !string.IsNullOrWhiteSpace(cmd.TableName))
+            {
+                string generalShapeKey = BuildGeneralWriteShapeKey(cmd.Operation, cmd.TableName);
+                PipelineInsertShapeTracker genTracker = _pipelineGeneralWriteShapes.GetOrAdd(
+                    generalShapeKey,
+                    static _ => new PipelineInsertShapeTracker());
+                bool wasGenPipeline = genTracker.IsPerRequestPipelineWrite(totalObserved);
+                if (!string.IsNullOrWhiteSpace(endpointKey))
+                {
+                    genTracker.DistinctEndpoints.TryAdd(endpointKey.Trim(), 0);
+                }
+
+                if (refusedBeforeHandler)
+                {
+                    genTracker.MarkRefusedBeforeHandler();
+                }
+
+                if (!wasGenPipeline && genTracker.IsPerRequestPipelineWrite(_observedDistinctEndpoints.Count))
+                {
+                    newlyPromoted = true;
+                }
+            }
+
             if (!string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
                 || WriteSinkClassifier.IsExistingRowUpsertSql(cmd.CommandText))
             {
@@ -483,7 +524,7 @@ internal sealed class WriteSinkRunTracker
             PipelineInsertShapeTracker tracker = _pipelineInsertShapes.GetOrAdd(
                 shapeKey,
                 static _ => new PipelineInsertShapeTracker());
-            bool wasPipeline = tracker.IsPerRequestPipelineWrite;
+            bool wasPipeline = tracker.IsPerRequestPipelineWrite(totalObserved);
             if (!string.IsNullOrWhiteSpace(endpointKey))
             {
                 tracker.DistinctEndpoints.TryAdd(endpointKey.Trim(), 0);
@@ -494,7 +535,7 @@ internal sealed class WriteSinkRunTracker
                 tracker.MarkRefusedBeforeHandler();
             }
 
-            if (!wasPipeline && tracker.IsPerRequestPipelineWrite)
+            if (!wasPipeline && tracker.IsPerRequestPipelineWrite(_observedDistinctEndpoints.Count))
             {
                 newlyPromoted = true;
             }
@@ -511,7 +552,45 @@ internal sealed class WriteSinkRunTracker
     public bool IsPerRequestPipelineWrite(string shapeKey) =>
         !string.IsNullOrWhiteSpace(shapeKey)
         && _pipelineInsertShapes.TryGetValue(shapeKey, out PipelineInsertShapeTracker? tracker)
-        && tracker.IsPerRequestPipelineWrite;
+        && tracker.IsPerRequestPipelineWrite(_observedDistinctEndpoints.Count);
+
+    /// <summary>
+    /// GAP 135-1(b): Returns <see langword="true"/> when the same <c>(Operation, Table)</c> write shape
+    /// executes across most distinct endpoints probed in the run (&gt;= 5 distinct endpoints and &gt;= 50% of
+    /// all probed endpoints, or &gt;= 3 distinct endpoints including a pre-handler refusal), regardless of whether
+    /// the write is an <c>INSERT</c> or an <c>UPDATE</c>/<c>MERGE</c> middleware write.
+    /// </summary>
+    public bool IsPerRequestPipelineWriteCommand(ObservedSqlCommand command)
+    {
+        if (command is null || string.IsNullOrWhiteSpace(command.TableName))
+        {
+            return false;
+        }
+
+        if (WriteSinkClassifier.IsForcedSubstantive(command.TableName, _options?.SubstantiveWriteTableNames))
+        {
+            return false;
+        }
+
+        if (string.Equals(command.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+            && !WriteSinkClassifier.IsExistingRowUpsertSql(command.CommandText)
+            && WriteSinkClassifier.TryExtractInsertStatementShape(command.CommandText, command.TableName, out string insertShape)
+            && IsPerRequestPipelineWrite(insertShape))
+        {
+            return true;
+        }
+
+        string generalShapeKey = BuildGeneralWriteShapeKey(command.Operation, command.TableName);
+        return _pipelineGeneralWriteShapes.TryGetValue(generalShapeKey, out PipelineInsertShapeTracker? genTracker)
+            && genTracker.IsPerRequestPipelineWrite(_observedDistinctEndpoints.Count);
+    }
+
+    private static string BuildGeneralWriteShapeKey(string? operation, string rawTableName)
+    {
+        string op = string.IsNullOrWhiteSpace(operation) ? "WRITE" : operation.Trim().ToUpperInvariant();
+        string normTable = SecurityEntityOwnershipResolver.NormalizeIdentifier(rawTableName);
+        return $"{op}:{normTable}";
+    }
 
     public void RecordConsumerDelivery(
         string callerKey,
