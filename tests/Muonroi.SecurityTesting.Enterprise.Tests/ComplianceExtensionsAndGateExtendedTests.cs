@@ -192,7 +192,8 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
 
         // Register OSS sandbox filters/routers to verify removal
         services.AddSingleton<IHttpMessageHandlerBuilderFilter, SandboxHttpMessageHandlerBuilderFilter>();
-        services.AddSingleton(typeof(IMessageRouter<>), typeof(SandboxMessageRouterSpy<>));
+        Muonroi.SecurityTesting.Extensions.Muonroi.MuonroiSecurityHostCustomizer ossCustomizer = new();
+        ossCustomizer.ConfigureTestServices(services, new Dictionary<string, object?>());
 
         // Pre-register IInterceptedLogWriter as ImplementationInstance
         IInterceptedLogWriter customLogWriter = Substitute.For<IInterceptedLogWriter>();

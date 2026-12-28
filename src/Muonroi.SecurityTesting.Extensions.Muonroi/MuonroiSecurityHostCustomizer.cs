@@ -1,12 +1,9 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Muonroi.BackgroundJobs.Abstractions;
 using Muonroi.Core.Abstractions.Context;
 using Muonroi.Core.Abstractions.Guards;
 using Muonroi.Core.Abstractions.SecurityTesting;
-using Muonroi.Logging;
 using Muonroi.Logging.Abstractions;
-using Muonroi.Messaging.Abstractions.Contracts;
 using Muonroi.SecurityTesting.Sandbox;
 
 namespace Muonroi.SecurityTesting.Extensions.Muonroi;
@@ -14,8 +11,10 @@ namespace Muonroi.SecurityTesting.Extensions.Muonroi;
 /// <summary>
 /// Muonroi ecosystem <see cref="ISecurityHostCustomizer"/> automatically discovered by
 /// <c>MuonroiSecurityWebAppFactory&lt;TEntryPoint&gt;</c> to enforce synchronous <see cref="IMLog{T}"/>
-/// logging and replace <see cref="IMessageRouter{TMessage}"/> and <see cref="IBackgroundJobScheduler"/>
-/// with deterministic in-memory sandbox spies.
+/// logging and replace host-loaded <c>IMessageRouter&lt;TMessage&gt;</c> and
+/// <c>IBackgroundJobScheduler</c> services with deterministic in-memory sandbox spies — without
+/// pulling any Muonroi runtime implementation packages (<c>Muonroi.Core</c>, <c>Muonroi.Logging</c>,
+/// <c>Muonroi.Mediator</c>, <c>Muonroi.Tenancy.Core</c>).
 /// </summary>
 public sealed class MuonroiSecurityHostCustomizer : ISecurityHostCustomizer
 {
@@ -70,7 +69,7 @@ public sealed class MuonroiSecurityHostCustomizer : ISecurityHostCustomizer
         bool hasMuonroiLogging = services.Any(static d => d.ServiceType == typeof(IMLog<>));
         if (!hasMuonroiLogging)
         {
-            services.AddLogging(static logging => logging.AddMuonroiLogging(useAsyncQueue: false));
+            MuonroiDynamicSandboxBridge.TryAddSynchronousMuonroiLogging(services);
         }
     }
 
@@ -89,19 +88,9 @@ public sealed class MuonroiSecurityHostCustomizer : ISecurityHostCustomizer
             hostProperties[SandboxPropertyKeys.RoutedMessages] = messageSpy.RoutedMessages;
         }
 
-        for (int i = services.Count - 1; i >= 0; i--)
-        {
-            Type st = services[i].ServiceType;
-            if ((st.IsGenericTypeDefinition && st == typeof(IMessageRouter<>))
-                || (st.IsGenericType && st.GetGenericTypeDefinition() == typeof(IMessageRouter<>)))
-            {
-                services.RemoveAt(i);
-            }
-        }
-
         services.RemoveAll<SandboxMessageRouterSpy>();
         services.AddSingleton(messageSpy);
-        services.AddSingleton(typeof(IMessageRouter<>), typeof(SandboxMessageRouterSpy<>));
+        MuonroiDynamicSandboxBridge.TryWireMessageRouterSpy(services, messageSpy);
     }
 
     private static void WireBackgroundJobSpy(IServiceCollection services, IDictionary<string, object?> hostProperties)
@@ -119,9 +108,8 @@ public sealed class MuonroiSecurityHostCustomizer : ISecurityHostCustomizer
             hostProperties[SandboxPropertyKeys.ScheduledJobs] = jobSpy.ScheduledJobs;
         }
 
-        services.RemoveAll<IBackgroundJobScheduler>();
         services.RemoveAll<SandboxBackgroundJobSpy>();
         services.AddSingleton(jobSpy);
-        services.AddSingleton<IBackgroundJobScheduler>(new MuonroiSandboxBackgroundJobScheduler(jobSpy));
+        MuonroiDynamicSandboxBridge.TryWireBackgroundJobSpy(services, jobSpy);
     }
 }

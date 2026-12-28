@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging;
 using Muonroi.Core.Abstractions.Exceptions;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.Logging.Abstractions;
+using Muonroi.Messaging.Abstractions.Contracts;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Internal;
 using Muonroi.SecurityTesting.Options;
@@ -89,9 +90,12 @@ public sealed class UnitAndComponentCoverageTests
         nextCalled.Should().BeTrue();
         builder.AdditionalHandlers.Should().ContainSingle().Which.Should().BeOfType<SandboxOutboundHttpInterceptingHandler>();
 
-        // SandboxMessageRouterSpy & SandboxMessageRouterSpy<TMessage>
+        // SandboxMessageRouterSpy & dynamically bridged IMessageRouter<TMessage>
         SandboxMessageRouterSpy msgRecorder = new();
-        SandboxMessageRouterSpy<OrderCreatedTestMessage> msgSpy = new(msgRecorder);
+        IMessageRouter<OrderCreatedTestMessage> msgSpy = (IMessageRouter<OrderCreatedTestMessage>)
+            Muonroi.SecurityTesting.Extensions.Muonroi.MuonroiDynamicSandboxBridge.CreateMessageRouterSpy(
+                typeof(IMessageRouter<OrderCreatedTestMessage>),
+                msgRecorder);
         msgSpy.Order.Should().Be(0);
         msgSpy.Code.Should().Be("Muonroi.SecurityTesting.SandboxMessageRouterSpy");
 

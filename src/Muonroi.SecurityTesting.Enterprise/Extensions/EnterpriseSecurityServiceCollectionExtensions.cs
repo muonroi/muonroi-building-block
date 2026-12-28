@@ -26,6 +26,22 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         static sp => sp.GetRequiredService<SensitiveLeakTraceStoreSpy>();
 
     /// <summary>
+    /// Registers lightweight, abstractions-only Muonroi license protection (<see cref="LicenseConfigs"/>,
+    /// <see cref="LicenseState"/>, and <see cref="ILicenseGuard"/>) without pulling <c>Muonroi.Governance</c>
+    /// or any Muonroi runtime implementation package.
+    /// </summary>
+    /// <param name="services">The target service collection.</param>
+    /// <param name="configuration">Application configuration containing the <c>License</c> section.</param>
+    /// <param name="configure">Optional callback to customize the bound <see cref="LicenseConfigs"/>.</param>
+    /// <returns>The same <see cref="IServiceCollection"/> for chaining.</returns>
+    public static IServiceCollection AddMuonroiSecurityTestingLicense(
+        this IServiceCollection services,
+        IConfiguration configuration,
+        Action<LicenseConfigs>? configure = null) =>
+        Muonroi.Governance.License.SecurityTestingLicenseServiceCollectionExtensions
+            .AddLicenseProtection(services, configuration, configure);
+
+    /// <summary>
     /// Registers the commercial <see cref="ISecuritySuiteEnterprisePlugin"/>, <see cref="SecurityEnterpriseLicenseGate"/>,
     /// <see cref="PersonaTokenMinter"/>, all IAST spies and interceptors (<see cref="DbCommandTaintInterceptor"/>,
     /// <see cref="SsrfHttpSpyHandler"/>, <see cref="SensitiveLeakLogSpy"/>, <see cref="InMemoryMessageRouterSpy"/>,
