@@ -1344,17 +1344,16 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
-                        // GAP 112-3: Always include the persona's granted roles/permissions in MSEC102 evidence,
-                        // and suppress BFLA when the persona explicitly holds the endpoint's required right.
-                        (IReadOnlyList<string> readPersonaRoles, IReadOnlyList<string> readPersonaPerms) =
-                            await ResolvePersonaGrantedRightsAsync(
+                        // GAP 112-3: Always include the persona's granted roles/permissions & sent token claims in
+                        // MSEC102 evidence, and suppress BFLA when the persona explicitly holds the required right.
+                        PersonaGrantedRights readRights = await ResolvePersonaGrantedRightsAsync(
                                 cell.Envelope,
                                 hostServices,
                                 runState,
                                 _logger,
                                 cancellationToken).ConfigureAwait(false);
-                        string readRightsEvidence = FormatPersonaGrantedRightsEvidence(readPersonaRoles, readPersonaPerms);
-                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, readPersonaRoles, readPersonaPerms, out string readMatchedRight))
+                        string readRightsEvidence = FormatPersonaGrantedRightsEvidence(cell.Endpoint, readRights);
+                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, readRights, runState, persona, out string readMatchedRight))
                         {
                             oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,
@@ -1623,17 +1622,16 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
-                        // GAP 112-3: Always include the persona's granted roles/permissions in MSEC102 evidence,
-                        // and suppress BFLA when the persona explicitly holds the endpoint's required right.
-                        (IReadOnlyList<string> writePersonaRoles, IReadOnlyList<string> writePersonaPerms) =
-                            await ResolvePersonaGrantedRightsAsync(
+                        // GAP 112-3: Always include the persona's granted roles/permissions & sent token claims in
+                        // MSEC102 evidence, and suppress BFLA when the persona explicitly holds the required right.
+                        PersonaGrantedRights writeRights = await ResolvePersonaGrantedRightsAsync(
                                 cell.Envelope,
                                 hostServices,
                                 runState,
                                 _logger,
                                 cancellationToken).ConfigureAwait(false);
-                        string writeRightsEvidence = FormatPersonaGrantedRightsEvidence(writePersonaRoles, writePersonaPerms);
-                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, writePersonaRoles, writePersonaPerms, out string writeMatchedRight))
+                        string writeRightsEvidence = FormatPersonaGrantedRightsEvidence(cell.Endpoint, writeRights);
+                        if (DoesPersonaHoldRequiredEndpointRight(cell.Endpoint, writeRights, runState, persona, out string writeMatchedRight))
                         {
                             oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                 RuleId: MSecurityRuleIds.MSEC102,

@@ -68,7 +68,7 @@ public sealed partial class StatefulCrudAttackRunner
         @"(?:must\s+be|exactly)\s+(\d+)\s+char(?!s?\s+or\s+(?:fewer|less|more))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private const int MaxValidationSelfHealingRetries = 3;
+    private const int MaxValidationSelfHealingRetries = 5;
     private const int MaxBusinessErrorSelfHealingRetries = 6;
 
     private static readonly HashSet<string> VolatileResponseKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -1274,7 +1274,19 @@ public sealed partial class StatefulCrudAttackRunner
             runState,
             cancellationToken);
 
-        // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces).
+        // Workstream B (pre-seed reference rows): harvest existing DB reference/parent rows BEFORE running
+        // Pass 1 POST producers so FK fields (e.g. siteId, vehicleTypeId, packageConfigId, planId) are already
+        // populated with real DB keys before the very first POST request is synthesized.
+        await HarvestUnseededFamiliesFromDbContextsAsync(
+            hostContext.Services,
+            graph,
+            seededIds,
+            cfg,
+            runState,
+            cancellationToken);
+
+        // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces),
+        // ordered parent-first (fewest FK/reference body fields first, then fewest route segments).
         List<MApiSecurityEndpointNode> topLevelPostProducers =
         [
             .. graph.Endpoints
@@ -1282,7 +1294,8 @@ public sealed partial class StatefulCrudAttackRunner
                     string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
                     !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
                     !IsDestructiveEndpoint(ep))
-                .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
+                .OrderBy(static ep => CountForeignKeyBodyProperties(ep))
+                .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
         ];
 
         // Prime a verified 2xx GET owner session canary before Phase 1 sends any non-public POST producer,
@@ -1439,7 +1452,7 @@ public sealed partial class StatefulCrudAttackRunner
 
                 if (!hasEntityRouteParam)
                 {
-                    string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate);
+                    string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate, graph);
                     if (string.IsNullOrWhiteSpace(primarySegment) || NonResourceActionSegments.Contains(primarySegment))
                     {
                         continue;
@@ -6438,6 +6451,18 @@ public sealed partial class StatefulCrudAttackRunner
                             runState,
                             envAttempt);
 
+                        if (envPatches is not { Count: > 0 })
+                        {
+                            envPatches = TryBuildValidationRetryOverrides(
+                                endpoint,
+                                cfg,
+                                currentEnvBody,
+                                ownerGetResource,
+                                lastSentRequestBody,
+                                runState,
+                                attemptIndex: envAttempt);
+                        }
+
                         if (envPatches is not { Count: > 0 } ||
                             !MergeValidationRetryOverrides(envelopeRetryOverrides, envPatches))
                         {
@@ -6872,19 +6897,24 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
             {
-                // GAP 112-3: Resolve the persona's granted roles & permissions (from envelope, JWT claims,
-                // headers, and DB seed catalog). A right granted on purpose is NOT BFLA; always attach
-                // PersonaRoles & PersonaPermissions to MSEC102 evidence.
-                (IReadOnlyList<string> personaRoles, IReadOnlyList<string> personaPermissions) =
-                    await ResolvePersonaGrantedRightsAsync(
+                // GAP 112-3: Resolve the persona's granted roles & permissions from the ACTUAL token sent
+                // (envelope, JWT claims including numeric bitmasks, headers, and DB seed catalog).
+                // Record TokenPermissionClaims next to RequiredEndpointRights; suppress when the persona
+                // holds the required right or the app's own active permission gate passed.
+                PersonaGrantedRights personaRights = await ResolvePersonaGrantedRightsAsync(
                         outcome.Envelope,
                         hostServices,
                         runState,
                         _logger,
                         cancellationToken).ConfigureAwait(false);
 
-                string rightsEvidence = FormatPersonaGrantedRightsEvidence(personaRoles, personaPermissions);
-                if (DoesPersonaHoldRequiredEndpointRight(endpoint, personaRoles, personaPermissions, out string matchedRight))
+                string rightsEvidence = FormatPersonaGrantedRightsEvidence(endpoint, personaRights);
+                if (DoesPersonaHoldRequiredEndpointRight(
+                        endpoint,
+                        personaRights,
+                        runState,
+                        SecurityPersonaKind.InsufficientPermissionOrRole,
+                        out string matchedRight))
                 {
                     runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                         RuleId: MSecurityRuleIds.MSEC102,
@@ -12845,6 +12875,9 @@ public sealed partial class StatefulCrudAttackRunner
     };
 
     internal static string? ExtractPrimaryResourceSegment(string? routeTemplate)
+        => ExtractPrimaryResourceSegment(routeTemplate, graph: null);
+
+    internal static string? ExtractPrimaryResourceSegment(string? routeTemplate, MApiSecurityGraph? graph)
     {
         if (string.IsNullOrWhiteSpace(routeTemplate))
         {
@@ -12853,6 +12886,8 @@ public sealed partial class StatefulCrudAttackRunner
 
         string[] parts = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
         List<string> staticSegmentsBeforeEntityParam = [];
+        List<string> staticPrefixesBeforeEntityParam = [];
+        List<string> rawPrefixAccum = [];
 
         foreach (string part in parts)
         {
@@ -12863,12 +12898,15 @@ public sealed partial class StatefulCrudAttackRunner
                     break;
                 }
 
+                rawPrefixAccum.Add(part);
                 continue;
             }
 
+            rawPrefixAccum.Add(part);
             if (!IsVersionOrPrefixSegment(part))
             {
                 staticSegmentsBeforeEntityParam.Add(part);
+                staticPrefixesBeforeEntityParam.Add(string.Join('/', rawPrefixAccum));
             }
         }
 
@@ -12877,9 +12915,71 @@ public sealed partial class StatefulCrudAttackRunner
             return null;
         }
 
-        // Workstream A: When a collection/tree route ends in a generic action segment (e.g.
-        // /umbraco/management/api/v1/tree/document-type/root or /api/v1/orders/list), step back to
-        // the preceding domain resource noun ("document-type" / "orders") rather than returning "root"/"list".
+        // Route-graph topology first (no word list): if the trailing segment is a leaf with no parameterized
+        // entity route (.../leaf/{id}) and no child sub-routes, while its parent prefix has a parameterized
+        // sibling (.../parent/{id}) or >= 2 sibling child routes sharing that prefix, step back to parent.
+        if (graph is not null && staticSegmentsBeforeEntityParam.Count >= 2)
+        {
+            HashSet<string> parameterizedPrefixes = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, HashSet<string>> childSegmentsByPrefix = new(StringComparer.OrdinalIgnoreCase);
+
+            foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+            {
+                if (string.IsNullOrWhiteSpace(ep.Transport.RouteTemplate))
+                {
+                    continue;
+                }
+
+                string[] epParts = ep.Transport.RouteTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+                for (int idx = 0; idx < epParts.Length; idx++)
+                {
+                    string seg = epParts[idx];
+                    if (seg.StartsWith('{') && seg.EndsWith('}'))
+                    {
+                        if (idx > 0 && IsEntityRouteSegment(seg))
+                        {
+                            parameterizedPrefixes.Add(string.Join('/', epParts[..idx]));
+                        }
+
+                        continue;
+                    }
+
+                    if (idx > 0)
+                    {
+                        string parentPrefix = string.Join('/', epParts[..idx]);
+                        if (!childSegmentsByPrefix.TryGetValue(parentPrefix, out HashSet<string>? kids))
+                        {
+                            kids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            childSegmentsByPrefix[parentPrefix] = kids;
+                        }
+
+                        kids.Add(seg);
+                    }
+                }
+            }
+
+            int lastIdx = staticSegmentsBeforeEntityParam.Count - 1;
+            string leafPrefix = staticPrefixesBeforeEntityParam[lastIdx];
+            bool leafHasEntityRoute = parameterizedPrefixes.Contains(leafPrefix);
+            bool leafHasChildren = childSegmentsByPrefix.TryGetValue(leafPrefix, out HashSet<string>? leafKids) && leafKids.Count > 0;
+
+            if (!leafHasEntityRoute && !leafHasChildren)
+            {
+                for (int i = lastIdx - 1; i >= 0; i--)
+                {
+                    string candidatePrefix = staticPrefixesBeforeEntityParam[i];
+                    bool hasEntityRoute = parameterizedPrefixes.Contains(candidatePrefix);
+                    bool hasSiblingFanout = childSegmentsByPrefix.TryGetValue(candidatePrefix, out HashSet<string>? kids) && kids.Count >= 2;
+                    if (hasEntityRoute || hasSiblingFanout)
+                    {
+                        return staticSegmentsBeforeEntityParam[i];
+                    }
+                }
+            }
+        }
+
+        // Fallback when graph is absent or route is isolated without siblings:
+        // step back over generic collection/action leaf segments.
         for (int i = staticSegmentsBeforeEntityParam.Count - 1; i >= 0; i--)
         {
             string seg = staticSegmentsBeforeEntityParam[i];
@@ -14219,6 +14319,7 @@ public sealed partial class StatefulCrudAttackRunner
                 overrides,
                 effectiveDisposableTargets,
                 runState?.ProtectedPersonaIds,
+                runState,
                 attemptIndex);
 
             if (healedNode is not null)
@@ -14240,8 +14341,84 @@ public sealed partial class StatefulCrudAttackRunner
         Dictionary<string, JsonNode?> currentOverrides,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
+        RunTrackingState? runState,
         int attemptIndex)
     {
+        // Workstream B (1): Explicit date format tokens in validation hints (e.g. dd/MM/yyyy, yyyy-MM-dd, MM/dd/yyyy)
+        // must be evaluated before allowed-value list extraction so '/' in dd/MM/yyyy is never parsed as an enum list.
+        if (TryFormatDateFromValidationHints(combinedHints, attemptIndex, out string formattedDate)
+            && !string.Equals(formattedDate, previousStringValue, StringComparison.Ordinal))
+        {
+            return JsonValue.Create(formattedDate);
+        }
+
+        // Workstream B (2): Explicit allowed/enum values from validator/attribute metadata or 400 error text.
+        List<string> candidateAllowedValues = [];
+        if (constraint?.AllowedValues is { Count: > 0 })
+        {
+            candidateAllowedValues.AddRange(constraint.AllowedValues);
+        }
+
+        foreach (string hintAllowed in ExtractAllowedValuesFromValidationHints(combinedHints))
+        {
+            if (!candidateAllowedValues.Contains(hintAllowed, StringComparer.OrdinalIgnoreCase))
+            {
+                candidateAllowedValues.Add(hintAllowed);
+            }
+        }
+
+        if (candidateAllowedValues.Count > 0)
+        {
+            string? pickedAllowed = candidateAllowedValues
+                .Skip(attemptIndex % candidateAllowedValues.Count)
+                .Concat(candidateAllowedValues)
+                .FirstOrDefault(v => !string.Equals(v, previousStringValue, StringComparison.OrdinalIgnoreCase))
+                ?? candidateAllowedValues[attemptIndex % candidateAllowedValues.Count];
+            if (!string.IsNullOrWhiteSpace(pickedAllowed))
+            {
+                if (kind == ValidationFieldKind.Numeric
+                    && long.TryParse(pickedAllowed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long enumLong))
+                {
+                    return JsonValue.Create(enumLong);
+                }
+
+                return JsonValue.Create(pickedAllowed);
+            }
+        }
+
+        // Workstream B (3): Exact or bounded digit-count hints (e.g. "12 digits", "9 or 12 digits", "between 10 and 12 digits").
+        if (TryBuildDigitsFromValidationHints(combinedHints, previousStringValue, attemptIndex, out string digitSample))
+        {
+            return JsonValue.Create(digitSample);
+        }
+
+        // Workstream B (4): Reference / lookup entity not-found or invalid hints -> hydrate from harvested DB reference rows.
+        bool mentionsReferenceNotFound = combinedHints.Contains("not found", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("not valid", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("invalid", StringComparison.OrdinalIgnoreCase);
+        if (mentionsReferenceNotFound
+            && runState is not null
+            && TryResolveAlternativeHarvestedReferenceValue(fieldName, previousStringValue, runState, attemptIndex, out string refVal))
+        {
+            if (kind == ValidationFieldKind.Numeric
+                && long.TryParse(refVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out long refLong))
+            {
+                return JsonValue.Create(refLong);
+            }
+
+            return JsonValue.Create(refVal);
+        }
+
+        // Workstream B (5): Numeric range bounds from error text or validator metadata (e.g. taxRate 0..100, durationDays 1..365).
+        if (kind == ValidationFieldKind.Numeric
+            && TryResolveNumericValueFromHintsOrConstraint(combinedHints, constraint, previousStringValue, attemptIndex, out decimal boundedNum))
+        {
+            return boundedNum == Math.Truncate(boundedNum)
+                ? JsonValue.Create((long)boundedNum)
+                : JsonValue.Create(boundedNum);
+        }
+
         bool mentionsGuid = combinedHints.Contains("guid", StringComparison.OrdinalIgnoreCase)
             || combinedHints.Contains("uuid", StringComparison.OrdinalIgnoreCase)
             || kind == ValidationFieldKind.Guid
@@ -14581,6 +14758,346 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return minLength.HasValue || maxLength.HasValue;
+    }
+
+    private static int CountForeignKeyBodyProperties(MApiSecurityEndpointNode endpoint)
+    {
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is null)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (prop.CanWrite
+                && prop.Name.Length > 2
+                && prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(prop.Name, "TenantId", StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static IReadOnlyList<string> ExtractAllowedValuesFromValidationHints(string hints)
+    {
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return [];
+        }
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddToken(string raw)
+        {
+            string cleaned = raw.Trim().Trim('\'', '"', '`', '[', ']', '(', ')', '.', ';', ':');
+            if (cleaned.Length is >= 1 and <= 48
+                && !cleaned.Contains(' ')
+                && !string.Equals(cleaned, "or", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cleaned, "and", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cleaned, "null", StringComparison.OrdinalIgnoreCase)
+                && seen.Add(cleaned))
+            {
+                results.Add(cleaned);
+            }
+        }
+
+        // Patterns such as "must be one of: A, B, C", "allowed values: [Male, Female]", "valid values are 'In', 'Out'"
+        Match listMatch = Regex.Match(
+            hints,
+            @"(?:(?:must\s+be\s+)?(?:one\s+of|allowed\s+values|valid\s+values|expected(?:\s+one\s+of)?))\s*(?:are|is|:)?\s*[\[\(]?([A-Za-z0-9_'\""\-,\s|/]+)[\]\)]?",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (listMatch.Success)
+        {
+            string captured = listMatch.Groups[1].Value;
+            if (captured.Contains(',') || captured.Contains('|') || captured.Contains('/'))
+            {
+                foreach (string part in captured.Split([',', '|', '/'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    AddToken(part);
+                }
+            }
+        }
+
+        // Explicit pipe-delimited enum hints such as "(Male|Female|Other)"
+        Match pipeMatch = Regex.Match(
+            hints,
+            @"\(([A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)+)\)",
+            RegexOptions.None,
+            TimeSpan.FromMilliseconds(100));
+        if (pipeMatch.Success)
+        {
+            foreach (string part in pipeMatch.Groups[1].Value.Split('|', StringSplitOptions.RemoveEmptyEntries))
+            {
+                AddToken(part);
+            }
+        }
+
+        return results;
+    }
+
+    private static bool TryFormatDateFromValidationHints(string hints, int attemptIndex, out string formattedDate)
+    {
+        formattedDate = string.Empty;
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return false;
+        }
+
+        DateTimeOffset sampleDate = DateTimeOffset.UtcNow.AddDays(attemptIndex);
+        (string Token, string Format)[] dateFormats =
+        [
+            ("dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm:ss"),
+            ("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss"),
+            ("dd/MM/yyyy", "dd/MM/yyyy"),
+            ("MM/dd/yyyy", "MM/dd/yyyy"),
+            ("yyyy-MM-dd", "yyyy-MM-dd"),
+            ("yyyy/MM/dd", "yyyy/MM/dd"),
+            ("dd-MM-yyyy", "dd-MM-yyyy"),
+            ("MM-dd-yyyy", "MM-dd-yyyy"),
+            ("yyyyMMdd", "yyyyMMdd")
+        ];
+
+        foreach ((string token, string fmt) in dateFormats)
+        {
+            if (hints.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                formattedDate = sampleDate.ToString(fmt, CultureInfo.InvariantCulture);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryBuildDigitsFromValidationHints(
+        string hints,
+        string? previousValue,
+        int attemptIndex,
+        out string digitSample)
+    {
+        digitSample = string.Empty;
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return false;
+        }
+
+        // e.g. "must be 12 digits", "12-digit", "9 or 12 digits", "between 10 and 12 digits"
+        MatchCollection matches = Regex.Matches(
+            hints,
+            @"\b(\d{1,2})\s*(?:-\s*)?(?:digits?|numeric\s+characters?)\b|\b(?:between|from)\s+(\d{1,2})\s+(?:and|to)\s+(\d{1,2})\s+digits?\b|\b(\d{1,2})\s+or\s+(\d{1,2})\s+digits?\b",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+
+        List<int> targetLengths = [];
+        foreach (Match m in matches)
+        {
+            if (m.Groups[4].Success && m.Groups[5].Success
+                && int.TryParse(m.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int lenA)
+                && int.TryParse(m.Groups[5].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int lenB))
+            {
+                if (lenB is >= 1 and <= 32)
+                {
+                    targetLengths.Add(lenB);
+                }
+
+                if (lenA is >= 1 and <= 32)
+                {
+                    targetLengths.Add(lenA);
+                }
+            }
+            else if (m.Groups[2].Success && m.Groups[3].Success
+                && int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minD)
+                && int.TryParse(m.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxD)
+                && maxD >= minD && maxD <= 32)
+            {
+                targetLengths.Add(maxD);
+                targetLengths.Add(minD);
+            }
+            else if (m.Groups[1].Success
+                && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactD)
+                && exactD is >= 1 and <= 32)
+            {
+                targetLengths.Add(exactD);
+            }
+        }
+
+        if (targetLengths.Count == 0)
+        {
+            return false;
+        }
+
+        int chosenLen = targetLengths[attemptIndex % targetLengths.Count];
+        StringBuilder sb = new(chosenLen);
+        for (int i = 0; i < chosenLen; i++)
+        {
+            sb.Append((char)('0' + ((i + attemptIndex + 1) % 10)));
+        }
+
+        string candidate = sb.ToString();
+        if (string.Equals(candidate, previousValue, StringComparison.Ordinal))
+        {
+            sb[chosenLen - 1] = (char)('0' + ((sb[chosenLen - 1] - '0' + 1) % 10));
+            candidate = sb.ToString();
+        }
+
+        digitSample = candidate;
+        return true;
+    }
+
+    private static bool TryResolveAlternativeHarvestedReferenceValue(
+        string fieldName,
+        string? previousValue,
+        RunTrackingState runState,
+        int attemptIndex,
+        out string referenceValue)
+    {
+        referenceValue = string.Empty;
+        List<string> candidates = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void CollectFrom(IReadOnlyDictionary<string, List<string>> map, string key)
+        {
+            if (map.TryGetValue(key, out List<string>? vals))
+            {
+                foreach (string v in vals)
+                {
+                    if (!string.IsNullOrWhiteSpace(v) && seen.Add(v))
+                    {
+                        candidates.Add(v);
+                    }
+                }
+            }
+        }
+
+        CollectFrom(runState.HarvestedFieldValues, fieldName);
+        string trimmedBase = fieldName;
+        if (trimmedBase.EndsWith("Id", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 2)
+        {
+            trimmedBase = trimmedBase[..^2];
+        }
+        else if (trimmedBase.EndsWith("Code", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 4)
+        {
+            trimmedBase = trimmedBase[..^4];
+        }
+        else if (trimmedBase.EndsWith("Key", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 3)
+        {
+            trimmedBase = trimmedBase[..^3];
+        }
+
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Id");
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Code");
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Key");
+        CollectFrom(runState.SeededResourceIds, trimmedBase);
+        CollectFrom(runState.SeededResourceIds, $"{trimmedBase}s");
+
+        if (candidates.Count == 0)
+        {
+            return false;
+        }
+
+        string? picked = candidates
+            .Skip(attemptIndex % candidates.Count)
+            .Concat(candidates)
+            .FirstOrDefault(c => !string.Equals(c, previousValue, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(picked))
+        {
+            return false;
+        }
+
+        referenceValue = picked;
+        return true;
+    }
+
+    private static bool TryResolveNumericValueFromHintsOrConstraint(
+        string hints,
+        MFieldConstraintDescriptor? constraint,
+        string? previousValue,
+        int attemptIndex,
+        out decimal value)
+    {
+        value = 0m;
+        decimal? min = constraint?.GreaterThanOrEqual
+            ?? (constraint?.GreaterThan is decimal gt ? gt + 1m : null);
+        decimal? max = constraint?.LessThanOrEqual
+            ?? (constraint?.LessThan is decimal lt ? lt - 1m : null);
+
+        Match between = Regex.Match(
+            hints,
+            @"(?:between|from)\s+(-?\d+(?:\.\d+)?)\s+(?:and|to)\s+(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (between.Success
+            && decimal.TryParse(between.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal bMin)
+            && decimal.TryParse(between.Groups[2].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal bMax)
+            && bMax >= bMin)
+        {
+            min = min.HasValue ? Math.Max(min.Value, bMin) : bMin;
+            max = max.HasValue ? Math.Min(max.Value, bMax) : bMax;
+        }
+
+        Match maxMatch = Regex.Match(
+            hints,
+            @"(?:less\s+than\s+or\s+equal\s+to|at\s+most|<=|maximum(?:\s+of)?)\s*(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (maxMatch.Success
+            && decimal.TryParse(maxMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal hMax))
+        {
+            max = max.HasValue ? Math.Min(max.Value, hMax) : hMax;
+        }
+
+        Match minMatch = Regex.Match(
+            hints,
+            @"(?:greater\s+than\s+or\s+equal\s+to|at\s+least|>=|minimum(?:\s+of)?)\s*(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (minMatch.Success
+            && decimal.TryParse(minMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal hMin))
+        {
+            min = min.HasValue ? Math.Max(min.Value, hMin) : hMin;
+        }
+
+        if (!min.HasValue && !max.HasValue)
+        {
+            return false;
+        }
+
+        decimal low = min ?? Math.Min(0m, max.GetValueOrDefault());
+        decimal high = max ?? (low + 100m);
+        if (high < low)
+        {
+            high = low;
+        }
+
+        decimal[] candidates =
+        [
+            low == 0m && high <= 1m ? 0.1m : Math.Clamp(low + 1m, low, high),
+            Math.Clamp(Math.Round((low + high) / 2m, 2), low, high),
+            low,
+            high
+        ];
+
+        decimal? prevDec = decimal.TryParse(previousValue, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal p)
+            ? p
+            : null;
+        foreach (decimal cand in candidates.Skip(attemptIndex % candidates.Length).Concat(candidates))
+        {
+            if (prevDec != cand)
+            {
+                value = cand;
+                return true;
+            }
+        }
+
+        value = candidates[0];
+        return true;
     }
 
     private static string BuildCleanAlphanumericOfLength(int targetLength, int attemptIndex)
@@ -19940,7 +20457,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         public SecurityTokenRevocationProof? VerifiedRevocationProof { get; set; }
 
-        public Dictionary<string, (IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions)> PersonaGrantedRightsCache { get; } =
+        public Dictionary<string, PersonaGrantedRights> PersonaGrantedRightsCache { get; } =
             new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -20327,7 +20844,77 @@ public sealed partial class StatefulCrudAttackRunner
         return "ServerError";
     }
 
-    private static async Task<(IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions)> ResolvePersonaGrantedRightsAsync(
+    private sealed record PersonaGrantedRights(
+        IReadOnlyList<string> Roles,
+        IReadOnlyList<string> Permissions,
+        IReadOnlyList<string> TokenPermissionClaims,
+        IReadOnlyList<long> NumericPermissionBitmasks);
+
+    private static string ComputeTokenRightsFingerprint(SecurityAuthEnvelope envelope)
+    {
+        StringBuilder sb = new();
+        sb.Append(envelope.Persona).Append('|');
+        sb.Append(envelope.SubjectUserId ?? "anon").Append('|');
+        sb.Append(envelope.ClaimTenantId ?? envelope.TenantHeaderValue ?? "default").Append('|');
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            sb.Append("B:").Append(envelope.BearerToken).Append('|');
+        }
+
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers.OrderBy(static k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("role", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("perm", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("scope", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.Append(hdr.Key).Append('=').Append(hdr.Value).Append('|');
+            }
+        }
+
+        if (envelope.GrantedRoles.Count > 0)
+        {
+            sb.Append("GR:").Append(string.Join(',', envelope.GrantedRoles)).Append('|');
+        }
+
+        if (envelope.GrantedPermissions.Count > 0)
+        {
+            sb.Append("GP:").Append(string.Join(',', envelope.GrantedPermissions)).Append('|');
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(hash)[..24];
+    }
+
+    private static string? ResolveSentBearerToken(SecurityAuthEnvelope envelope)
+    {
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            return envelope.BearerToken.Trim();
+        }
+
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers)
+        {
+            if (string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(hdr.Value))
+            {
+                string val = hdr.Value.Trim();
+                if (val.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    return val["Bearer ".Length..].Trim();
+                }
+
+                if (val.Count(static c => c == '.') >= 2)
+                {
+                    return val;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<PersonaGrantedRights> ResolvePersonaGrantedRightsAsync(
         SecurityAuthEnvelope? envelope,
         IServiceProvider hostServices,
         RunTrackingState runState,
@@ -20336,17 +20923,21 @@ public sealed partial class StatefulCrudAttackRunner
     {
         if (envelope is null)
         {
-            return ([], []);
+            return new PersonaGrantedRights([], [], [], []);
         }
 
-        string cacheKey = $"{envelope.Persona}|{envelope.SubjectUserId ?? "anon"}|{envelope.ClaimTenantId ?? envelope.TenantHeaderValue ?? "default"}";
-        if (runState.PersonaGrantedRightsCache.TryGetValue(cacheKey, out var cached))
+        // GAP 112-3: Key cache by actual sent token/header fingerprint so per-endpoint minted tokens
+        // (e.g. Auth_GetRoles=8 on /auth/roles vs CRM_Ticket_Assign=16 on /CRM/.../assign) never collide!
+        string cacheKey = ComputeTokenRightsFingerprint(envelope);
+        if (runState.PersonaGrantedRightsCache.TryGetValue(cacheKey, out PersonaGrantedRights? cached))
         {
             return cached;
         }
 
         HashSet<string> roles = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> permissions = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> tokenPermissionClaims = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<long> numericBitmasks = [];
 
         foreach (string r in envelope.GrantedRoles)
         {
@@ -20360,20 +20951,27 @@ public sealed partial class StatefulCrudAttackRunner
         {
             if (!string.IsNullOrWhiteSpace(p))
             {
-                permissions.Add(p.Trim());
+                string trimmed = p.Trim();
+                permissions.Add(trimmed);
+                if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                {
+                    numericBitmasks.Add(bm);
+                }
             }
         }
 
-        // Parse JWT claims (role / roles / permission / permissions / scope / scp) without signature verification.
-        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        // Decode claims directly from the ACTUAL JWT sent (BearerToken or Authorization header).
+        string? sentBearer = ResolveSentBearerToken(envelope);
+        if (!string.IsNullOrWhiteSpace(sentBearer))
         {
-            TryExtractJwtGrantedRights(envelope.BearerToken, roles, permissions, logger);
+            TryExtractJwtGrantedRights(sentBearer, roles, permissions, tokenPermissionClaims, numericBitmasks, logger);
         }
 
         // Parse explicit role/permission headers if present (e.g. DevHeader adapters).
         foreach (KeyValuePair<string, string> hdr in envelope.Headers)
         {
-            if (string.IsNullOrWhiteSpace(hdr.Value))
+            if (string.IsNullOrWhiteSpace(hdr.Value)
+                || string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -20388,9 +20986,14 @@ public sealed partial class StatefulCrudAttackRunner
             else if (hdr.Key.Contains("perm", StringComparison.OrdinalIgnoreCase)
                      || hdr.Key.Contains("scope", StringComparison.OrdinalIgnoreCase))
             {
+                tokenPermissionClaims.Add($"{hdr.Key}={hdr.Value.Trim()}");
                 foreach (string part in hdr.Value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
                     permissions.Add(part);
+                    if (long.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                    {
+                        numericBitmasks.Add(bm);
+                    }
                 }
             }
         }
@@ -20405,39 +21008,80 @@ public sealed partial class StatefulCrudAttackRunner
                 permissions,
                 logger,
                 cancellationToken).ConfigureAwait(false);
+            foreach (string p in permissions)
+            {
+                if (long.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                {
+                    numericBitmasks.Add(bm);
+                }
+            }
         }
 
-        (IReadOnlyList<string> Roles, IReadOnlyList<string> Permissions) resolved = (
-            [.. roles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
-            [.. permissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)]);
+        PersonaGrantedRights resolved = new(
+            Roles: [.. roles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
+            Permissions: [.. permissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)],
+            TokenPermissionClaims: [.. tokenPermissionClaims.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase)],
+            NumericPermissionBitmasks: [.. numericBitmasks.OrderBy(static b => b)]);
 
         runState.PersonaGrantedRightsCache[cacheKey] = resolved;
         return resolved;
     }
 
-    internal static string FormatPersonaGrantedRightsEvidence(
-        IReadOnlyList<string> roles,
-        IReadOnlyList<string> permissions)
+    private static string FormatPersonaGrantedRightsEvidence(
+        MApiSecurityEndpointNode endpoint,
+        PersonaGrantedRights rights)
     {
-        string roleText = roles.Count > 0 ? string.Join(",", roles.Take(12)) : "none";
-        string permText = permissions.Count > 0 ? string.Join(",", permissions.Take(16)) : "none";
-        return $"PersonaRoles=[{roleText}]; PersonaPermissions=[{permText}]";
+        string roleText = rights.Roles.Count > 0 ? string.Join(",", rights.Roles.Take(12)) : "none";
+        string permText = rights.Permissions.Count > 0 ? string.Join(",", rights.Permissions.Take(16)) : "none";
+        string tokenClaimText = rights.TokenPermissionClaims.Count > 0
+            ? string.Join(",", rights.TokenPermissionClaims.Take(12))
+            : "none";
+
+        List<string> requiredRights = [];
+        foreach (string r in endpoint.EndpointAuth.Roles)
+        {
+            if (!string.IsNullOrWhiteSpace(r))
+            {
+                requiredRights.Add($"Role:{r.Trim()}");
+            }
+        }
+
+        foreach (MPermissionRequirementDescriptor p in endpoint.EndpointAuth.Permissions)
+        {
+            if (!string.IsNullOrWhiteSpace(p.PermissionName))
+            {
+                requiredRights.Add(p.BitmaskValue != 0
+                    ? $"{p.PermissionName.Trim()}(bit={p.BitmaskValue})"
+                    : p.PermissionName.Trim());
+            }
+            else if (p.BitmaskValue != 0)
+            {
+                requiredRights.Add($"bit={p.BitmaskValue}");
+            }
+        }
+
+        foreach (string pol in endpoint.EndpointAuth.Policies)
+        {
+            if (!string.IsNullOrWhiteSpace(pol))
+            {
+                requiredRights.Add($"Policy:{pol.Trim()}");
+            }
+        }
+
+        string requiredText = requiredRights.Count > 0 ? string.Join(",", requiredRights.Take(12)) : "none";
+        return $"PersonaRoles=[{roleText}]; PersonaPermissions=[{permText}]; TokenPermissionClaims=[{tokenClaimText}]; RequiredEndpointRights=[{requiredText}]";
     }
 
-    internal static bool DoesPersonaHoldRequiredEndpointRight(
+    private static bool DoesPersonaHoldRequiredEndpointRight(
         MApiSecurityEndpointNode endpoint,
-        IReadOnlyList<string> personaRoles,
-        IReadOnlyList<string> personaPermissions,
+        PersonaGrantedRights rights,
+        RunTrackingState runState,
+        SecurityPersonaKind persona,
         out string matchedRight)
     {
         matchedRight = string.Empty;
-        if (personaRoles.Count == 0 && personaPermissions.Count == 0)
-        {
-            return false;
-        }
-
-        HashSet<string> roleSet = new(personaRoles, StringComparer.OrdinalIgnoreCase);
-        HashSet<string> permSet = new(personaPermissions, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> roleSet = new(rights.Roles, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> permSet = new(rights.Permissions, StringComparer.OrdinalIgnoreCase);
 
         if (endpoint.EndpointAuth.Roles is { Count: > 0 })
         {
@@ -20467,7 +21111,6 @@ public sealed partial class StatefulCrudAttackRunner
                     return true;
                 }
 
-                // Handle prefixed permission policies such as "Permission:CRM_Ticket_Assign" or "RequirePermission:..."
                 int colon = trimmedPolicy.IndexOf(':');
                 if (colon > 0 && colon + 1 < trimmedPolicy.Length)
                 {
@@ -20476,6 +21119,68 @@ public sealed partial class StatefulCrudAttackRunner
                     {
                         matchedRight = $"Permission:{suffix}";
                         return true;
+                    }
+                }
+            }
+        }
+
+        // Check declared MPermissionRequirementDescriptor entries by BOTH name AND bitmask value.
+        if (endpoint.EndpointAuth.Permissions is { Count: > 0 })
+        {
+            foreach (MPermissionRequirementDescriptor req in endpoint.EndpointAuth.Permissions)
+            {
+                if (req.BitmaskValue != 0)
+                {
+                    foreach (long mask in rights.NumericPermissionBitmasks)
+                    {
+                        if ((mask & req.BitmaskValue) == req.BitmaskValue)
+                        {
+                            matchedRight = $"PermissionBitmask:{req.PermissionName}({req.BitmaskValue})&{mask}";
+                            return true;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(req.PermissionName))
+                {
+                    string reqName = req.PermissionName.Trim();
+                    if (permSet.Contains(reqName) || roleSet.Contains(reqName))
+                    {
+                        matchedRight = $"Permission:{reqName}";
+                        return true;
+                    }
+                }
+            }
+
+            // Live app permission-gate corroboration (GAP 112-3): if this endpoint explicitly carries the app's
+            // own permission gate attribute (e.g. PermissionAttribute / PermissionFilter) AND that exact gate
+            // actively enforced HTTP 403 on at least one other endpoint in this run for this same persona,
+            // then passing the gate with HTTP 2xx confirms the persona holds the gate's evaluated right.
+            HashSet<string> endpointGateSources = new(
+                endpoint.EndpointAuth.Permissions
+                    .Where(static p => !string.IsNullOrWhiteSpace(p.SourceAttribute))
+                    .Select(static p => p.SourceAttribute.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (endpointGateSources.Count > 0)
+            {
+                foreach (CachedRoleMatrixCell siblingCell in runState.CachedRoleMatrixCells.Values)
+                {
+                    if (siblingCell.Persona != persona
+                        || siblingCell.StatusCode != HttpStatusCode.Forbidden
+                        || string.Equals(siblingCell.Endpoint.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    foreach (MPermissionRequirementDescriptor siblingPerm in siblingCell.Endpoint.EndpointAuth.Permissions)
+                    {
+                        if (!string.IsNullOrWhiteSpace(siblingPerm.SourceAttribute)
+                            && endpointGateSources.Contains(siblingPerm.SourceAttribute.Trim()))
+                        {
+                            matchedRight = $"AppPermissionGatePassed({siblingPerm.SourceAttribute.Trim()};Enforced403On={siblingCell.Endpoint.EndpointId})";
+                            return true;
+                        }
                     }
                 }
             }
@@ -20497,6 +21202,8 @@ public sealed partial class StatefulCrudAttackRunner
         string bearerToken,
         HashSet<string> roles,
         HashSet<string> permissions,
+        HashSet<string> tokenPermissionClaims,
+        HashSet<long> numericBitmasks,
         IMLog<StatefulCrudAttackRunner>? logger)
     {
         try
@@ -20525,12 +21232,17 @@ public sealed partial class StatefulCrudAttackRunner
             {
                 bool isRoleClaim = string.Equals(prop.Name, "role", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "roles", StringComparison.OrdinalIgnoreCase)
-                    || prop.Name.EndsWith("/claims/role", StringComparison.OrdinalIgnoreCase);
+                    || prop.Name.EndsWith("/claims/role", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("_roles", StringComparison.OrdinalIgnoreCase);
                 bool isPermClaim = string.Equals(prop.Name, "permission", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "permissions", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "perm", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "perms", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(prop.Name, "scope", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(prop.Name, "scp", StringComparison.OrdinalIgnoreCase);
+                    || string.Equals(prop.Name, "scp", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("bitmask", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("/claims/permission", StringComparison.OrdinalIgnoreCase);
 
                 if (!isRoleClaim && !isPermClaim)
                 {
@@ -20543,14 +21255,40 @@ public sealed partial class StatefulCrudAttackRunner
                     string? raw = prop.Value.GetString();
                     if (!string.IsNullOrWhiteSpace(raw))
                     {
+                        if (isPermClaim)
+                        {
+                            tokenPermissionClaims.Add($"{prop.Name}={raw.Trim()}");
+                        }
+
                         foreach (string item in raw.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                         {
                             target.Add(item);
+                            if (isPermClaim && long.TryParse(item, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                            {
+                                numericBitmasks.Add(bm);
+                            }
+                        }
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Number)
+                {
+                    if (prop.Value.TryGetInt64(out long numVal))
+                    {
+                        string numText = numVal.ToString(CultureInfo.InvariantCulture);
+                        target.Add(numText);
+                        if (isPermClaim)
+                        {
+                            tokenPermissionClaims.Add($"{prop.Name}={numText}");
+                            if (numVal > 0)
+                            {
+                                numericBitmasks.Add(numVal);
+                            }
                         }
                     }
                 }
                 else if (prop.Value.ValueKind == JsonValueKind.Array)
                 {
+                    List<string> arrItems = [];
                     foreach (JsonElement elem in prop.Value.EnumerateArray())
                     {
                         if (elem.ValueKind == JsonValueKind.String)
@@ -20559,8 +21297,28 @@ public sealed partial class StatefulCrudAttackRunner
                             if (!string.IsNullOrWhiteSpace(item))
                             {
                                 target.Add(item);
+                                arrItems.Add(item);
+                                if (isPermClaim && long.TryParse(item, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                                {
+                                    numericBitmasks.Add(bm);
+                                }
                             }
                         }
+                        else if (elem.ValueKind == JsonValueKind.Number && elem.TryGetInt64(out long elemNum))
+                        {
+                            string elemText = elemNum.ToString(CultureInfo.InvariantCulture);
+                            target.Add(elemText);
+                            arrItems.Add(elemText);
+                            if (isPermClaim && elemNum > 0)
+                            {
+                                numericBitmasks.Add(elemNum);
+                            }
+                        }
+                    }
+
+                    if (isPermClaim && arrItems.Count > 0)
+                    {
+                        tokenPermissionClaims.Add($"{prop.Name}=[{string.Join(",", arrItems)}]");
                     }
                 }
             }

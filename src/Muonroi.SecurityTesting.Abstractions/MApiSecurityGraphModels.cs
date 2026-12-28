@@ -474,6 +474,9 @@ public sealed class MFieldConstraintDescriptor
 
     /// <summary>Gets or sets a value indicating whether the CLR DTO property is explicitly declared nullable (<c>T?</c> or nullable reference type).</summary>
     public bool IsNullable { get; set; }
+
+    /// <summary>Gets or sets explicit allowed/enum member values discovered from CLR enums, <c>[EnumDataType]</c>, <c>[AllowedValues]</c>, or FluentValidation enum validators.</summary>
+    public IReadOnlyList<string> AllowedValues { get; set; } = [];
 }
 
 /// <summary>

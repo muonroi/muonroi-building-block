@@ -4114,6 +4114,12 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 field.IsEmail = true;
             }
 
+            IReadOnlyList<string> propAllowedValues = ExtractAllowedValuesFromMember(prop, prop.PropertyType);
+            if (propAllowedValues.Count > 0)
+            {
+                field.AllowedValues = MergeAllowedValues(field.AllowedValues, propAllowedValues);
+            }
+
             constraintsByPath[field.FieldPath] = field;
         }
     }
@@ -4128,13 +4134,15 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         StringLengthAttribute? strLenAttr = paramInfo.GetCustomAttribute<StringLengthAttribute>(inherit: true);
         RegularExpressionAttribute? regexAttr = paramInfo.GetCustomAttribute<RegularExpressionAttribute>(inherit: true);
         RequiredAttribute? reqAttr = paramInfo.GetCustomAttribute<RequiredAttribute>(inherit: true);
+        IReadOnlyList<string> allowedValues = ExtractAllowedValuesFromMember(paramInfo, paramInfo.ParameterType);
 
         if (rangeAttr is null
             && maxLenAttr is null
             && minLenAttr is null
             && strLenAttr is null
             && regexAttr is null
-            && reqAttr is null)
+            && reqAttr is null
+            && allowedValues.Count == 0)
         {
             return null;
         }
@@ -4146,7 +4154,8 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             TypeName = underlying.FullName ?? underlying.Name,
             IsNotNull = reqAttr is not null,
             IsNotEmpty = reqAttr is { AllowEmptyStrings: false },
-            IsSensitive = paramDesc.IsSensitive
+            IsSensitive = paramDesc.IsSensitive,
+            AllowedValues = allowedValues
         };
 
         if (rangeAttr is not null)
@@ -4459,9 +4468,90 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     field.MaxLength = MergeUpperInt(field.MaxLength, maxNameLen);
                     field.IsNotNull = true;
                     field.IsNotEmpty = true;
+                    field.AllowedValues = MergeAllowedValues(field.AllowedValues, names);
                 }
             }
         }
+    }
+
+    private static IReadOnlyList<string> ExtractAllowedValuesFromMember(
+        ICustomAttributeProvider attributeProvider,
+        Type memberType)
+    {
+        List<string> values = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddValue(string? val)
+        {
+            if (!string.IsNullOrWhiteSpace(val) && seen.Add(val.Trim()))
+            {
+                values.Add(val.Trim());
+            }
+        }
+
+        Type underlying = Nullable.GetUnderlyingType(memberType) ?? memberType;
+        if (underlying.IsEnum)
+        {
+            foreach (string name in Enum.GetNames(underlying))
+            {
+                AddValue(name);
+            }
+        }
+
+        foreach (object attr in attributeProvider.GetCustomAttributes(inherit: true))
+        {
+            if (attr is EnumDataTypeAttribute enumDataType && enumDataType.EnumType is { IsEnum: true })
+            {
+                foreach (string name in Enum.GetNames(enumDataType.EnumType))
+                {
+                    AddValue(name);
+                }
+            }
+            else if (string.Equals(attr.GetType().Name, "AllowedValuesAttribute", StringComparison.Ordinal))
+            {
+                if (GetPropertyValue(attr, "Values") is Array arr)
+                {
+                    foreach (object? item in arr)
+                    {
+                        if (item is not null)
+                        {
+                            AddValue(Convert.ToString(item, CultureInfo.InvariantCulture));
+                        }
+                    }
+                }
+            }
+        }
+
+        return values;
+    }
+
+    private static IReadOnlyList<string> MergeAllowedValues(
+        IReadOnlyList<string>? existing,
+        IEnumerable<string> additions)
+    {
+        List<string> merged = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        if (existing is not null)
+        {
+            foreach (string item in existing)
+            {
+                if (!string.IsNullOrWhiteSpace(item) && seen.Add(item.Trim()))
+                {
+                    merged.Add(item.Trim());
+                }
+            }
+        }
+
+        foreach (string item in additions)
+        {
+            if (!string.IsNullOrWhiteSpace(item) && seen.Add(item.Trim()))
+            {
+                merged.Add(item.Trim());
+            }
+        }
+
+        return merged;
     }
 
     private static List<EfEntityModelEntry> CollectEfCoreEntityModels(

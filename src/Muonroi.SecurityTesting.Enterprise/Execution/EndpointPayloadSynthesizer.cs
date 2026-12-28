@@ -1591,13 +1591,35 @@ internal static class EndpointPayloadSynthesizer
 
         if (propType.IsEnum)
         {
+            Array values = Enum.GetValues(propType);
             if (dtoDefaultVal is not null && Enum.IsDefined(propType, dtoDefaultVal))
             {
-                return Convert.ToInt32(dtoDefaultVal, CultureInfo.InvariantCulture);
+                int defInt = Convert.ToInt32(dtoDefaultVal, CultureInfo.InvariantCulture);
+                bool mustBeNonDefault = constraint?.IsNotEmpty == true || constraint?.GreaterThan is >= 0m;
+                if (!mustBeNonDefault || defInt != 0)
+                {
+                    return defInt;
+                }
             }
 
-            Array values = Enum.GetValues(propType);
-            return values.Length > 0 ? Convert.ToInt32(values.GetValue(0), CultureInfo.InvariantCulture) : 0;
+            if (values.Length > 0)
+            {
+                if (constraint?.IsNotEmpty == true || constraint?.GreaterThan is >= 0m)
+                {
+                    foreach (object? val in values)
+                    {
+                        int candidateInt = Convert.ToInt32(val, CultureInfo.InvariantCulture);
+                        if (candidateInt != 0)
+                        {
+                            return candidateInt;
+                        }
+                    }
+                }
+
+                return Convert.ToInt32(values.GetValue(0), CultureInfo.InvariantCulture);
+            }
+
+            return 0;
         }
 
         if (IsDictionaryType(propType))
@@ -3023,6 +3045,21 @@ internal static class EndpointPayloadSynthesizer
              routeTemplate.Contains("register", StringComparison.OrdinalIgnoreCase) ||
              !HasRouteActionSegment(routeTemplate));
 
+        if (constraint?.AllowedValues is { Count: > 0 })
+        {
+            string? preferredAllowed = constraint.AllowedValues.FirstOrDefault(static v =>
+                !string.IsNullOrWhiteSpace(v)
+                && !string.Equals(v, "None", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(v, "Unknown", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(v, "Unspecified", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(v, "Default", StringComparison.OrdinalIgnoreCase))
+                ?? constraint.AllowedValues[0];
+            if (!string.IsNullOrWhiteSpace(preferredAllowed))
+            {
+                return preferredAllowed;
+            }
+        }
+
         if (constraint?.IsEmail == true || LooksLikeEmailField(propName))
         {
             candidate = DefaultProbeEmail;
@@ -3217,7 +3254,429 @@ internal static class EndpointPayloadSynthesizer
             }
         }
 
+        if (TryGenerateSampleFromRegex(regexPattern, minLength, maxLength, out string synthesizedFromRegex)
+            && SatisfiesLengthBounds(synthesizedFromRegex, minLength, maxLength)
+            && MatchesRegexSafe(synthesizedFromRegex, regexPattern, logger))
+        {
+            return synthesizedFromRegex;
+        }
+
         return currentCandidate;
+    }
+
+    internal static bool TryGenerateSampleFromRegex(
+        string regexPattern,
+        int? minLength,
+        int? maxLength,
+        out string sample)
+    {
+        sample = string.Empty;
+        if (string.IsNullOrWhiteSpace(regexPattern) || regexPattern.Length > 256)
+        {
+            return false;
+        }
+
+        string pattern = regexPattern.Trim();
+        if (pattern.StartsWith(@"\A", StringComparison.Ordinal))
+        {
+            pattern = pattern[2..];
+        }
+
+        if (pattern.StartsWith('^'))
+        {
+            pattern = pattern[1..];
+        }
+
+        if (pattern.EndsWith(@"\z", StringComparison.Ordinal) || pattern.EndsWith(@"\Z", StringComparison.Ordinal))
+        {
+            pattern = pattern[..^2];
+        }
+
+        if (pattern.EndsWith('$') && !pattern.EndsWith(@"\$", StringComparison.Ordinal))
+        {
+            pattern = pattern[..^1];
+        }
+
+        StringBuilder sb = new(64);
+        int pos = 0;
+        if (!GenerateRegexSequence(pattern, ref pos, stopAtCloseParen: false, sb, maxOutputLength: 64))
+        {
+            return false;
+        }
+
+        string raw = sb.ToString();
+        if (string.IsNullOrEmpty(raw))
+        {
+            return false;
+        }
+
+        // Convert synthetic digit-only calendar shapes (e.g. "01/23/4567" or "0123-45-67") into real valid dates.
+        raw = NormalizeSyntheticDateShape(raw);
+
+        if (minLength is int min && min > 0 && raw.Length < min)
+        {
+            return false;
+        }
+
+        if (maxLength is int max && max > 0 && raw.Length > max)
+        {
+            return false;
+        }
+
+        sample = raw;
+        return true;
+    }
+
+    private static string NormalizeSyntheticDateShape(string raw)
+    {
+        if (raw.Length == 10 && raw[2] == '/' && raw[5] == '/' && raw.Where(static c => c != '/').All(char.IsDigit))
+        {
+            return "15/06/2026";
+        }
+
+        if (raw.Length == 10 && raw[4] == '-' && raw[7] == '-' && raw.Where(static c => c != '-').All(char.IsDigit))
+        {
+            return "2026-06-15";
+        }
+
+        if (raw.Length == 10 && raw[4] == '/' && raw[7] == '/' && raw.Where(static c => c != '/').All(char.IsDigit))
+        {
+            return "2026/06/15";
+        }
+
+        if (raw.Length == 10 && raw[2] == '-' && raw[5] == '-' && raw.Where(static c => c != '-').All(char.IsDigit))
+        {
+            return "15-06-2026";
+        }
+
+        return raw;
+    }
+
+    private static bool GenerateRegexSequence(
+        string pattern,
+        ref int pos,
+        bool stopAtCloseParen,
+        StringBuilder output,
+        int maxOutputLength)
+    {
+        int startLength = output.Length;
+        while (pos < pattern.Length)
+        {
+            char ch = pattern[pos];
+            if (stopAtCloseParen && ch == ')')
+            {
+                pos++;
+                return true;
+            }
+
+            if (ch == '|')
+            {
+                // First alternation branch already generated; skip remaining branches in current group.
+                SkipRemainingAlternation(pattern, ref pos, stopAtCloseParen);
+                return true;
+            }
+
+            string atom;
+            if (ch == '(')
+            {
+                pos++;
+                if (pos + 1 < pattern.Length && pattern[pos] == '?' && pattern[pos + 1] == ':')
+                {
+                    pos += 2;
+                }
+                else if (pos < pattern.Length && pattern[pos] == '?')
+                {
+                    // Skip lookahead / inline flags cleanly
+                    int depth = 1;
+                    while (pos < pattern.Length && depth > 0)
+                    {
+                        if (pattern[pos] == '\\')
+                        {
+                            pos += 2;
+                            continue;
+                        }
+
+                        if (pattern[pos] == '(')
+                        {
+                            depth++;
+                        }
+                        else if (pattern[pos] == ')')
+                        {
+                            depth--;
+                        }
+
+                        pos++;
+                    }
+
+                    continue;
+                }
+
+                StringBuilder groupSb = new();
+                if (!GenerateRegexSequence(pattern, ref pos, stopAtCloseParen: true, groupSb, maxOutputLength))
+                {
+                    return false;
+                }
+
+                atom = groupSb.ToString();
+            }
+            else if (ch == '[')
+            {
+                atom = ParseCharClassSample(pattern, ref pos);
+            }
+            else if (ch == '\\' && pos + 1 < pattern.Length)
+            {
+                pos++;
+                char esc = pattern[pos++];
+                atom = esc switch
+                {
+                    'd' => "5",
+                    'w' => "A",
+                    's' => " ",
+                    'D' => "A",
+                    'W' => "-",
+                    'S' => "A",
+                    'b' or 'B' => string.Empty,
+                    _ => esc.ToString()
+                };
+            }
+            else if (ch == '.')
+            {
+                pos++;
+                atom = "a";
+            }
+            else if (ch is '^' or '$')
+            {
+                pos++;
+                continue;
+            }
+            else
+            {
+                pos++;
+                atom = ch.ToString();
+            }
+
+            int repeatCount = ParseQuantifierCount(pattern, ref pos);
+            if (repeatCount == 0 || atom.Length == 0)
+            {
+                continue;
+            }
+
+            for (int r = 0; r < repeatCount && output.Length < maxOutputLength; r++)
+            {
+                if (atom == "5" && repeatCount >= 4)
+                {
+                    // Use varied non-zero-led digits (e.g. 012345678901 for \d{12}) rather than "555555555555".
+                    output.Append((char)('0' + ((r + 1) % 10)));
+                }
+                else
+                {
+                    output.Append(atom);
+                }
+            }
+        }
+
+        return output.Length >= startLength;
+    }
+
+    private static void SkipRemainingAlternation(string pattern, ref int pos, bool stopAtCloseParen)
+    {
+        int depth = 0;
+        while (pos < pattern.Length)
+        {
+            char c = pattern[pos];
+            if (c == '\\')
+            {
+                pos += 2;
+                continue;
+            }
+
+            if (c == '[')
+            {
+                pos++;
+                while (pos < pattern.Length && pattern[pos] != ']')
+                {
+                    pos += pattern[pos] == '\\' ? 2 : 1;
+                }
+
+                if (pos < pattern.Length)
+                {
+                    pos++;
+                }
+
+                continue;
+            }
+
+            if (c == '(')
+            {
+                depth++;
+            }
+            else if (c == ')')
+            {
+                if (depth == 0 && stopAtCloseParen)
+                {
+                    pos++;
+                    return;
+                }
+
+                depth = Math.Max(0, depth - 1);
+            }
+
+            pos++;
+        }
+    }
+
+    private static string ParseCharClassSample(string pattern, ref int pos)
+    {
+        pos++; // consume '['
+        bool negated = pos < pattern.Length && pattern[pos] == '^';
+        if (negated)
+        {
+            pos++;
+        }
+
+        List<char> candidates = [];
+        while (pos < pattern.Length && pattern[pos] != ']')
+        {
+            char c = pattern[pos++];
+            if (c == '\\' && pos < pattern.Length)
+            {
+                char esc = pattern[pos++];
+                if (esc == 'd')
+                {
+                    candidates.Add('5');
+                }
+                else if (esc == 'w')
+                {
+                    candidates.Add('A');
+                }
+                else
+                {
+                    candidates.Add(esc);
+                }
+
+                continue;
+            }
+
+            if (pos + 1 < pattern.Length && pattern[pos] == '-' && pattern[pos + 1] != ']')
+            {
+                pos++; // consume '-'
+                char end = pattern[pos++];
+                if (c <= end)
+                {
+                    char mid = c == '0' && end == '9'
+                        ? '5'
+                        : c == '1' && end == '9'
+                            ? '5'
+                            : c;
+                    candidates.Add(mid);
+                }
+
+                continue;
+            }
+
+            candidates.Add(c);
+        }
+
+        if (pos < pattern.Length && pattern[pos] == ']')
+        {
+            pos++;
+        }
+
+        if (negated)
+        {
+            HashSet<char> excluded = [.. candidates];
+            foreach (char fallback in "Aa50_-")
+            {
+                if (!excluded.Contains(fallback))
+                {
+                    return fallback.ToString();
+                }
+            }
+
+            return "a";
+        }
+
+        return candidates.Count > 0 ? candidates[0].ToString() : "A";
+    }
+
+    private static int ParseQuantifierCount(string pattern, ref int pos)
+    {
+        if (pos >= pattern.Length)
+        {
+            return 1;
+        }
+
+        char q = pattern[pos];
+        if (q == '?')
+        {
+            pos++;
+            if (pos < pattern.Length && pattern[pos] == '?')
+            {
+                pos++;
+            }
+
+            return 1;
+        }
+
+        if (q == '+')
+        {
+            pos++;
+            if (pos < pattern.Length && pattern[pos] == '?')
+            {
+                pos++;
+            }
+
+            return 3;
+        }
+
+        if (q == '*')
+        {
+            pos++;
+            if (pos < pattern.Length && pattern[pos] == '?')
+            {
+                pos++;
+            }
+
+            return 2;
+        }
+
+        if (q == '{')
+        {
+            int close = pattern.IndexOf('}', pos + 1);
+            if (close > pos + 1)
+            {
+                string body = pattern[(pos + 1)..close];
+                string[] parts = body.Split(',');
+                if (parts.Length == 1 && int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int exact))
+                {
+                    pos = close + 1;
+                    if (pos < pattern.Length && pattern[pos] == '?')
+                    {
+                        pos++;
+                    }
+
+                    return Math.Clamp(exact, 0, 64);
+                }
+
+                if (parts.Length == 2
+                    && int.TryParse(parts[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int min))
+                {
+                    pos = close + 1;
+                    if (pos < pattern.Length && pattern[pos] == '?')
+                    {
+                        pos++;
+                    }
+
+                    int max = int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMax)
+                        ? parsedMax
+                        : Math.Max(min, Math.Min(min + 2, 16));
+                    int chosen = Math.Clamp(min > 0 ? min : Math.Min(max, 3), 0, Math.Min(max, 64));
+                    return chosen;
+                }
+            }
+        }
+
+        return 1;
     }
 
     private static bool MatchesRegexSafe(string value, string pattern, IMLog? logger)

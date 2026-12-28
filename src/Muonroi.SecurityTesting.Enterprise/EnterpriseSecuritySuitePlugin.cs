@@ -125,6 +125,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
 
+        List<SecurityOracleVerificationRecord> iastProbeOracleVerifications = [];
         if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
         {
             ISecurityAuthAdapter activeAuthAdapter = _attackRunner.ResolveActiveAuthAdapter(hostContext);
@@ -183,6 +184,11 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                     {
                         allFindings.AddRange(probeResult.Findings);
                     }
+
+                    if (probeResult.OracleVerifications.Count > 0)
+                    {
+                        iastProbeOracleVerifications.AddRange(probeResult.OracleVerifications);
+                    }
                 }
             }
         }
@@ -235,6 +241,11 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             scenarioOraclesObj is IEnumerable<SecurityOracleVerificationRecord> scenarioOracles)
         {
             mergedOracleVerifications.AddRange(scenarioOracles);
+        }
+
+        if (iastProbeOracleVerifications.Count > 0)
+        {
+            mergedOracleVerifications.AddRange(iastProbeOracleVerifications);
         }
 
         SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
