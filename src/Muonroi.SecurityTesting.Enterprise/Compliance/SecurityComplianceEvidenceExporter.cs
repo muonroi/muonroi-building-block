@@ -117,7 +117,7 @@ public sealed record SecurityComplianceExportResult(
 
 /// <summary>
 /// Exports tamper-evident SHA-256 hash-chained security audit evidence packs (<c>evidence-pack-security-{timestamp}.json</c>)
-/// compatible with <see cref="LicenseConfigs.Compliance"/> and <c>IMComplianceExportService</c>.
+/// compatible with <c>LicenseConfigs.Compliance</c> and <c>IMComplianceExportService</c>.
 /// </summary>
 public sealed class SecurityComplianceEvidenceExporter
 {
@@ -145,27 +145,27 @@ public sealed class SecurityComplianceEvidenceExporter
     };
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly LicenseConfigs? _licenseConfigs;
+    private readonly object? _licenseConfigs;
     private readonly object? _complianceExportService;
     private readonly IServiceProvider? _serviceProvider;
     private readonly IHostEnvironment? _hostEnvironment;
-    private readonly IMLog<SecurityComplianceEvidenceExporter>? _logger;
+    private readonly ILogger<SecurityComplianceEvidenceExporter>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SecurityComplianceEvidenceExporter"/> class.
     /// </summary>
     /// <param name="options">Enterprise security audit options.</param>
-    /// <param name="licenseConfigs">Optional governance license and compliance configuration.</param>
+    /// <param name="licenseConfigs">Optional license and compliance configuration (<c>SecurityLicenseConfigs</c> or host <c>LicenseConfigs</c>).</param>
     /// <param name="complianceExportService">Optional host compliance export service (<c>IMComplianceExportService</c>) invoked dynamically.</param>
     /// <param name="hostEnvironment">Optional host environment used to resolve relative compliance paths.</param>
-    /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="logger">Optional structured logger.</param>
     /// <param name="serviceProvider">Optional service provider used to resolve an optional host compliance export service dynamically when <paramref name="complianceExportService"/> is null.</param>
     public SecurityComplianceEvidenceExporter(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        LicenseConfigs? licenseConfigs = null,
+        object? licenseConfigs = null,
         object? complianceExportService = null,
         IHostEnvironment? hostEnvironment = null,
-        IMLog<SecurityComplianceEvidenceExporter>? logger = null,
+        ILogger<SecurityComplianceEvidenceExporter>? logger = null,
         IServiceProvider? serviceProvider = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
@@ -230,8 +230,8 @@ public sealed class SecurityComplianceEvidenceExporter
         string? outputDirectoryOverride = null,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(graph);
-        MGuard.NotNull(findings);
+        SecurityGuard.NotNull(graph);
+        SecurityGuard.NotNull(findings);
 
         if (string.IsNullOrWhiteSpace(targetFilePath))
         {
@@ -332,7 +332,7 @@ public sealed class SecurityComplianceEvidenceExporter
     /// <returns><see langword="true"/> when every link from <c>GENESIS</c> through <c>PackSha256</c> is intact; otherwise <see langword="false"/>.</returns>
     public static bool VerifyEvidencePack(string evidencePackFilePath, out string? errorMessage)
     {
-        MGuard.NotEmpty(evidencePackFilePath);
+        SecurityGuard.NotEmpty(evidencePackFilePath);
         if (!File.Exists(evidencePackFilePath))
         {
             errorMessage = $"Evidence pack file does not exist: {evidencePackFilePath}";
@@ -480,12 +480,13 @@ public sealed class SecurityComplianceEvidenceExporter
                 : Path.GetFullPath(Path.Combine(ResolveBasePath(), auditOptions.EvidenceOutputDirectory));
         }
 
-        MComplianceConfigs? compliance = _licenseConfigs?.Compliance;
-        string evidenceFolder = string.IsNullOrWhiteSpace(compliance?.EvidencePackFolderName)
+        object? complianceObj = _licenseConfigs?.GetType().GetProperty("Compliance", BindingFlags.Public | BindingFlags.Instance)?.GetValue(_licenseConfigs);
+        string? configuredFolderName = complianceObj?.GetType().GetProperty("EvidencePackFolderName", BindingFlags.Public | BindingFlags.Instance)?.GetValue(complianceObj)?.ToString();
+        string evidenceFolder = string.IsNullOrWhiteSpace(configuredFolderName)
             ? "evidence-packs"
-            : compliance.EvidencePackFolderName.Trim();
+            : configuredFolderName.Trim();
 
-        string? configuredExportRoot = compliance?.ExportRootPath;
+        string? configuredExportRoot = complianceObj?.GetType().GetProperty("ExportRootPath", BindingFlags.Public | BindingFlags.Instance)?.GetValue(complianceObj)?.ToString();
         if (!string.IsNullOrWhiteSpace(configuredExportRoot) && Path.IsPathRooted(configuredExportRoot))
         {
             return Path.Combine(configuredExportRoot, evidenceFolder);

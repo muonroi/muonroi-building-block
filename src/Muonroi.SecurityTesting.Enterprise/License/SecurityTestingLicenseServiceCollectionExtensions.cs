@@ -1,59 +1,43 @@
 using System.Net.Http.Json;
-using System.Security.Cryptography;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Hosting;
-using Muonroi.Core.Abstractions.Guards;
-using Muonroi.Logging.Abstractions;
+using Muonroi.SecurityTesting.Enterprise.License;
 
 namespace Muonroi.Governance.License;
 
 /// <summary>
-/// Lightweight, abstractions-only license registration extensions shipped inside
-/// <c>Muonroi.SecurityTesting.Enterprise</c> so test harnesses and non-Muonroi apps can activate
-/// offline or online Enterprise licenses via <c>services.AddLicenseProtection(configuration)</c>
-/// (or the preferred explicit scanner entry point
-/// <c>services.AddMuonroiSecurityTestingLicense(configuration)</c>) without pulling any Muonroi
-/// runtime implementation packages (<c>Muonroi.Governance</c>, <c>Muonroi.Core</c>,
-/// <c>Muonroi.Tenancy.Core</c>).
-/// <para>
-/// All cryptographic verification and the compiled-in root key live in a single source of truth
-/// inside <c>Muonroi.Governance.Abstractions</c> (<see cref="LicenseVerificationEngine"/> and
-/// <see cref="LicenseTrustAnchors"/>).
-/// </para>
+/// Self-contained license registration extensions shipped inside <c>Muonroi.SecurityTesting.Enterprise</c>
+/// so test harnesses and non-Muonroi apps can activate offline or online Enterprise licenses via
+/// <c>services.AddLicenseProtection(configuration)</c> (or the preferred explicit scanner entry point
+/// <c>services.AddMuonroiSecurityTestingLicense(configuration)</c>) with zero dependency on
+/// <c>Muonroi.Governance</c>, <c>Muonroi.Governance.Abstractions</c>, or any other shared <c>Muonroi.*</c> package.
 /// </summary>
 public static class SecurityTestingLicenseServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers lightweight, abstractions-only Muonroi license protection (<see cref="LicenseConfigs"/>,
-    /// <see cref="ILicenseFingerprintProvider"/>, <see cref="LicenseRuntimeStatus"/>,
-    /// <see cref="LicenseState"/>, and <see cref="ILicenseGuard"/>) backed by the single-source
-    /// <see cref="LicenseVerificationEngine"/> in <c>Muonroi.Governance.Abstractions</c>.
+    /// Registers scanner-owned Muonroi license protection (<see cref="SecurityLicenseConfigs"/>,
+    /// <see cref="SecurityLicenseState"/>, and <see cref="ISecurityLicenseGuard"/>) backed by
+    /// <see cref="SecurityLicenseVerificationEngine"/> and the compiled-in production root key.
     /// </summary>
     /// <remarks>
-    /// Prefer <c>services.AddMuonroiSecurityTestingLicense(configuration)</c> for new harnesses.
-    /// This overload preserves source compatibility for existing harnesses calling
-    /// <c>services.AddLicenseProtection(configuration)</c> without pulling <c>Muonroi.Governance</c>;
-    /// when a host application also references <c>Muonroi.Governance</c> (including older versions
-    /// such as <c>alpha.15</c>), <c>SecurityEnterpriseLicenseGate</c> evaluates both the DI
-    /// <see cref="ILicenseGuard"/> and the host's <see cref="LicenseConfigs"/>/<see cref="IConfiguration"/>
-    /// via the single-source <see cref="LicenseVerificationEngine"/>.
+    /// When a host application also references <c>Muonroi.Governance</c> (at any version, e.g. <c>alpha.15</c>),
+    /// C# overload resolution unambiguously selects <c>Muonroi.Governance</c>'s 2-parameter
+    /// <c>AddLicenseProtection(IServiceCollection, IConfiguration)</c>, while <see cref="SecurityEnterpriseLicenseGate"/>
+    /// verifies the host's configured proof through the scanner's own root-anchored engine without lifting any
+    /// shared <c>Muonroi.*</c> assembly.
     /// </remarks>
     /// <param name="services">The target service collection.</param>
     /// <param name="configuration">Application configuration containing the <c>LicenseConfigs</c> section.</param>
-    /// <param name="configure">Optional callback to customize the bound <see cref="LicenseConfigs"/>.</param>
+    /// <param name="configure">Optional callback to customize the bound <see cref="SecurityLicenseConfigs"/>.</param>
     /// <returns>The updated <see cref="IServiceCollection"/>.</returns>
     public static IServiceCollection AddLicenseProtection(
         this IServiceCollection services,
         IConfiguration configuration,
-        Action<LicenseConfigs>? configure = null)
+        Action<SecurityLicenseConfigs>? configure = null)
     {
-        MGuard.NotNull(services);
-        MGuard.NotNull(configuration);
+        SecurityGuard.NotNull(services);
+        SecurityGuard.NotNull(configuration);
 
-        LicenseConfigs configs = new();
-        configuration.GetSection(LicenseConfigs.SectionName).Bind(configs);
+        SecurityLicenseConfigs configs = new();
+        configuration.GetSection(SecurityLicenseConfigs.SectionName).Bind(configs);
         configure?.Invoke(configs);
         if (string.IsNullOrWhiteSpace(configs.ChainFilePath))
         {
@@ -61,60 +45,42 @@ public static class SecurityTestingLicenseServiceCollectionExtensions
         }
 
         services.TryAddSingleton(configs);
-        services.TryAddSingleton<ILicenseFingerprintProvider>(static sp =>
-            new AbstractionsLicenseFingerprintProvider(
-                sp.GetRequiredService<LicenseConfigs>(),
-                sp.GetService<IHostEnvironment>()));
-        services.TryAddSingleton<LicenseRuntimeStatus>();
 
         services.TryAddSingleton(static sp =>
         {
-            LicenseConfigs cfg = sp.GetRequiredService<LicenseConfigs>();
+            SecurityLicenseConfigs cfg = sp.GetRequiredService<SecurityLicenseConfigs>();
             IHostEnvironment? env = sp.GetService<IHostEnvironment>();
-            ILicenseFingerprintProvider fpProvider = sp.GetRequiredService<ILicenseFingerprintProvider>();
-            LicenseRuntimeStatus runtimeStatus = sp.GetRequiredService<LicenseRuntimeStatus>();
-            IMLog<LicenseState>? logger = sp.GetService<IMLogFactory>()?.CreateLogger<LicenseState>()
-                ?? sp.GetService<IMLog<LicenseState>>();
+            ILogger<SecurityLicenseState>? logger = sp.GetService<ILogger<SecurityLicenseState>>();
 
-            LicenseVerificationEngine engine = new(
-                cfg,
-                env,
-                logInfo: logger is null ? null : (tpl, args) => logger.Info(tpl, args),
-                logWarn: logger is null ? null : (tpl, args) => logger.Warn(tpl, args));
+            SecurityLicenseVerificationEngine engine = new(cfg, env, logger: logger);
+            string fingerprint = SecurityLicenseFingerprintCalculator.Compute(cfg, env);
+            SecurityActivationProof? activationProof = engine.LoadActivationProof();
 
-            string fingerprint = fpProvider.GetFingerprint();
-            ActivationProof? activationProof = engine.LoadActivationProof();
-
-            LicensePayload? payload = null;
-            if (cfg.Mode == LicenseMode.Online && !string.IsNullOrWhiteSpace(cfg.Online.Endpoint))
+            SecurityLicensePayload? payload = null;
+            if (cfg.Mode == SecurityLicenseMode.Online && !string.IsNullOrWhiteSpace(cfg.Online.Endpoint))
             {
                 payload = TryValidateOnline(cfg, engine, fingerprint, logger);
             }
 
             payload ??= engine.LoadPayload(activationProof);
-            LicenseState state = engine.Verify(payload, activationProof, fingerprint);
-            runtimeStatus.InitializeFromProof(state.ActivationProof);
-            return state;
+            return engine.Verify(payload, activationProof, fingerprint);
         });
 
-        services.TryAddScoped<ILicenseGuard>(static sp =>
-            new SecurityTestingLicenseGuard(
-                sp.GetRequiredService<LicenseConfigs>(),
-                sp.GetRequiredService<LicenseState>(),
-                sp.GetService<LicenseRuntimeStatus>()));
+        services.TryAddScoped<ISecurityLicenseGuard>(static sp =>
+            new SecurityTestingLicenseGuard(sp.GetRequiredService<SecurityLicenseState>()));
 
         return services;
     }
 
-    private static LicensePayload? TryValidateOnline(
-        LicenseConfigs configs,
-        LicenseVerificationEngine engine,
+    private static SecurityLicensePayload? TryValidateOnline(
+        SecurityLicenseConfigs configs,
+        SecurityLicenseVerificationEngine engine,
         string fingerprint,
-        IMLog<LicenseState>? logger)
+        ILogger? logger)
     {
         try
         {
-            LicensePayload? existingLicense = engine.LoadPayload();
+            SecurityLicensePayload? existingLicense = engine.LoadPayload();
             if (existingLicense?.LicenseId is null || string.Equals(existingLicense.LicenseId, "FREE", StringComparison.Ordinal))
             {
                 return null;
@@ -138,7 +104,7 @@ public static class SecurityTestingLicenseServiceCollectionExtensions
             if (response.IsSuccessStatusCode)
             {
                 logger?.Debug("[SecurityTestingLicense] Online license validation succeeded.");
-                return response.Content.ReadFromJsonAsync<LicensePayload>().GetAwaiter().GetResult();
+                return response.Content.ReadFromJsonAsync<SecurityLicensePayload>().GetAwaiter().GetResult();
             }
 
             logger?.Warn(
@@ -153,77 +119,5 @@ public static class SecurityTestingLicenseServiceCollectionExtensions
         }
 
         return null;
-    }
-}
-
-internal sealed class SecurityTestingLicenseGuard : ILicenseGuard
-{
-    private readonly LicenseConfigs _configs;
-    private readonly LicenseRuntimeStatus _runtimeStatus;
-
-    internal SecurityTestingLicenseGuard(
-        LicenseConfigs configs,
-        LicenseState state,
-        LicenseRuntimeStatus? runtimeStatus = null)
-    {
-        _configs = MGuard.NotNull(configs);
-        Current = MGuard.NotNull(state);
-        _runtimeStatus = runtimeStatus ?? new LicenseRuntimeStatus();
-        _runtimeStatus.InitializeFromProof(state.ActivationProof);
-        _ = configs.GetEffectiveEnforcementMode(Tier);
-    }
-
-    public LicenseState Current { get; }
-
-    public LicenseTier Tier => _runtimeStatus.GetEffectiveTier(Current);
-
-    public bool IsFreeMode => Tier == LicenseTier.Free;
-
-    public void EnsureValid(
-        string actionType,
-        string? actionName = null,
-        string? payloadHash = null,
-        string? correlationId = null)
-    {
-        _runtimeStatus.EvaluateGracePeriod(DateTimeOffset.UtcNow);
-
-        if (!Current.IsValid && _configs.FailMode != LicenseFailMode.Soft)
-        {
-            MGuard.Fail<object>("[SEC_ERR_01] License validation failed.");
-        }
-
-        if (!HasFeature(actionType))
-        {
-            MGuard.Fail<object>(
-                $"[LICENSE] Feature '{actionType}' is not included in your license. Tier: {Tier}.");
-        }
-    }
-
-    public bool HasFeature(string featureName) =>
-        _runtimeStatus.HasFeature(Current, featureName);
-
-    public void EnsureFeature(string featureName)
-    {
-        if (!HasFeature(featureName))
-        {
-            MGuard.Fail<object>(
-                $"[LICENSE] Feature '{featureName}' is not available under your current license. Tier: {Tier}.");
-        }
-    }
-
-    public void RecordAction(LicenseActionContext context)
-    {
-        MGuard.NotNull(context);
-    }
-
-    public string GetChainToken() => "INITIAL_BOOT";
-
-    public string DecryptSecurely(string purpose, string encryptedData, Func<string, string, string> decryptor)
-    {
-        MGuard.NotNull(decryptor);
-        string projectSeed = _configs.ProjectSeed ?? "DEFAULT";
-        using HMACSHA256 hmac = new(Encoding.UTF8.GetBytes(projectSeed));
-        string key = Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"INITIAL_BOOT:{purpose}")));
-        return decryptor(key, encryptedData);
     }
 }

@@ -116,6 +116,30 @@ public static class DependencyVersionDriftDetector
             .ToList();
     }
 
+    /// <summary>
+    /// Converts detected non-framework dependency version drifts into scan-quality fidelity violation records
+    /// (<c>Coverage.FidelityViolations</c>, GAP 132-1).
+    /// </summary>
+    public static IReadOnlyList<MFidelityViolationRecord> ToFidelityViolations(
+        IReadOnlyList<MDependencyVersionDriftRecord>? drifts)
+    {
+        if (drifts is null || drifts.Count == 0)
+        {
+            return [];
+        }
+
+        return drifts
+            .Select(static d => new MFidelityViolationRecord(
+                Category: "DependencyVersionDrift",
+                Severity: "ScanQualityFailure",
+                PackageOrAssembly: d.PackageOrAssembly,
+                AppPinnedVersion: d.AppPinnedVersion,
+                LoadedVersion: d.LoadedVersion,
+                Message: $"Pinned non-framework dependency '{d.PackageOrAssembly}' drifted from app version '{d.AppPinnedVersion}' to loaded version '{d.LoadedVersion}'.",
+                DepsJsonPath: d.DepsJsonPath))
+            .ToList();
+    }
+
     private static string? TryLocateTargetDepsJson(
         string? applicationName,
         IReadOnlyList<MApiSecurityEndpointNode>? endpoints,
@@ -217,6 +241,11 @@ public static class DependencyVersionDriftDetector
                 continue;
             }
 
+            if (IsLoadedFromSharedDotNetFramework(asm))
+            {
+                continue;
+            }
+
             string? infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
             string? ver = !string.IsNullOrWhiteSpace(infoVer)
                 ? NormalizeSemanticVersion(infoVer)
@@ -262,6 +291,26 @@ public static class DependencyVersionDriftDetector
         }
 
         return false;
+    }
+
+    private static bool IsLoadedFromSharedDotNetFramework(Assembly asm)
+    {
+        try
+        {
+            string loc = asm.Location;
+            if (string.IsNullOrWhiteSpace(loc))
+            {
+                return false;
+            }
+
+            string normalized = loc.Replace('\\', '/');
+            return normalized.Contains("/shared/Microsoft.NETCore.App/", StringComparison.OrdinalIgnoreCase)
+                || normalized.Contains("/shared/Microsoft.AspNetCore.App/", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static bool IsIgnoredFrameworkRuntimePackage(string name) =>

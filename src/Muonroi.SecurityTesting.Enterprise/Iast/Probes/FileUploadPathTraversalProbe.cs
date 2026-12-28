@@ -62,7 +62,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<FileUploadPathTraversalProbe>? _logger;
+    private readonly ILogger<FileUploadPathTraversalProbe>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="FileUploadPathTraversalProbe"/> class.
@@ -71,7 +71,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public FileUploadPathTraversalProbe(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<FileUploadPathTraversalProbe>? logger = null)
+        ILogger<FileUploadPathTraversalProbe>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -88,7 +88,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
@@ -782,7 +782,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
     private static PlantedTraversalCanary? TryPlantTraversalCanary(
         IServiceProvider hostServices,
-        IMLog<FileUploadPathTraversalProbe>? logger)
+        ILogger<FileUploadPathTraversalProbe>? logger)
     {
         string token = Guid.NewGuid().ToString("N")[..12];
         string fileName = $"muonroi_msec109_canary_{token}.txt";
@@ -847,7 +847,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
     private static List<(string Payload, string? ExpectedCanaryMarker)> BuildDownloadTraversalPayloads(
         PlantedTraversalCanary? canary,
         IServiceProvider hostServices,
-        IMLog<FileUploadPathTraversalProbe>? logger)
+        ILogger<FileUploadPathTraversalProbe>? logger)
     {
         List<(string Payload, string? ExpectedCanaryMarker)> payloads = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
@@ -941,7 +941,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         string fullPath,
         string fileName,
         string marker,
-        IMLog<FileUploadPathTraversalProbe>? logger) : IDisposable
+        ILogger<FileUploadPathTraversalProbe>? logger) : IDisposable
     {
         public string FullPath { get; } = fullPath;
         public string FileName { get; } = fileName;

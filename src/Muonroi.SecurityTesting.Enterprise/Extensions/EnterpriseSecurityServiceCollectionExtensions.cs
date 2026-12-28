@@ -19,25 +19,19 @@ public static class EnterpriseSecurityServiceCollectionExtensions
     private static readonly ConditionalWeakTable<ServiceDescriptor, object> DecoratedDescriptors = new();
     private static readonly object DecoratedSentinel = new();
 
-    private static readonly Func<IServiceProvider, object> ResolveSensitiveLeakLogSpyFactory =
-        static sp => sp.GetRequiredService<SensitiveLeakLogSpy>();
-
-    private static readonly Func<IServiceProvider, object> ResolveSensitiveLeakTraceStoreSpyFactory =
-        static sp => sp.GetRequiredService<SensitiveLeakTraceStoreSpy>();
-
     /// <summary>
-    /// Registers lightweight, abstractions-only Muonroi license protection (<see cref="LicenseConfigs"/>,
-    /// <see cref="LicenseState"/>, and <see cref="ILicenseGuard"/>) without pulling <c>Muonroi.Governance</c>
-    /// or any Muonroi runtime implementation package.
+    /// Registers scanner-owned Muonroi license protection (<see cref="SecurityLicenseConfigs"/>,
+    /// <see cref="SecurityLicenseState"/>, and <see cref="ISecurityLicenseGuard"/>) without pulling
+    /// <c>Muonroi.Governance</c>, <c>Muonroi.Governance.Abstractions</c>, or any shared <c>Muonroi.*</c> package.
     /// </summary>
     /// <param name="services">The target service collection.</param>
-    /// <param name="configuration">Application configuration containing the <c>License</c> section.</param>
-    /// <param name="configure">Optional callback to customize the bound <see cref="LicenseConfigs"/>.</param>
+    /// <param name="configuration">Application configuration containing the <c>LicenseConfigs</c> section.</param>
+    /// <param name="configure">Optional callback to customize the bound <see cref="SecurityLicenseConfigs"/>.</param>
     /// <returns>The same <see cref="IServiceCollection"/> for chaining.</returns>
     public static IServiceCollection AddMuonroiSecurityTestingLicense(
         this IServiceCollection services,
         IConfiguration configuration,
-        Action<LicenseConfigs>? configure = null) =>
+        Action<SecurityLicenseConfigs>? configure = null) =>
         Muonroi.Governance.License.SecurityTestingLicenseServiceCollectionExtensions
             .AddLicenseProtection(services, configuration, configure);
 
@@ -54,7 +48,7 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         this IServiceCollection services,
         Action<EnterpriseSecurityAuditOptions>? configure = null)
     {
-        MGuard.NotNull(services);
+        SecurityGuard.NotNull(services);
 
         _ = services.AddOptions<EnterpriseSecurityAuditOptions>();
         if (configure is not null)
@@ -76,7 +70,7 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<SecurityEnterpriseLicenseGate>(static sp =>
             new SecurityEnterpriseLicenseGate(
                 sp.GetRequiredService<IServiceScopeFactory>(),
-                sp.GetService<IMLog<SecurityEnterpriseLicenseGate>>()));
+                sp.GetService<ILogger<SecurityEnterpriseLicenseGate>>()));
         services.TryAddSingleton<ISecurityEnterpriseLicenseGate>(static sp => sp.GetRequiredService<SecurityEnterpriseLicenseGate>());
         services.TryAddSingleton<PersonaTokenMinter>();
         services.TryAddSingleton<ISecurityAuthAdapter>(static sp =>
@@ -139,10 +133,10 @@ public static class EnterpriseSecurityServiceCollectionExtensions
         services.TryAddSingleton<PdfAndHtmlRenderingSsrfProbe>();
         services.TryAddSingleton(static sp => new SecurityComplianceEvidenceExporter(
             options: sp.GetService<IOptions<EnterpriseSecurityAuditOptions>>(),
-            licenseConfigs: sp.GetService<LicenseConfigs>(),
+            licenseConfigs: sp.GetService<SecurityLicenseConfigs>(),
             complianceExportService: null,
             hostEnvironment: sp.GetService<IHostEnvironment>(),
-            logger: sp.GetService<IMLog<SecurityComplianceEvidenceExporter>>(),
+            logger: sp.GetService<ILogger<SecurityComplianceEvidenceExporter>>(),
             serviceProvider: sp));
         services.TryAddSingleton<EnterpriseSecuritySuitePlugin>();
         services.TryAddSingleton<ISecuritySuiteEnterprisePlugin>(
@@ -165,31 +159,11 @@ public static class EnterpriseSecurityServiceCollectionExtensions
 
     private static void EnsurePersonaRefreshTokenValidatorActive(IServiceCollection services)
     {
-        ServiceDescriptor? existing = services.LastOrDefault(static d => d.ServiceType == typeof(IRefreshTokenValidator));
-        if (existing is null || existing.ImplementationType == typeof(PersonaAwareRefreshTokenValidator))
-        {
-            return;
-        }
-
-        if (DecoratedDescriptors.TryGetValue(existing, out _))
-        {
-            return;
-        }
-
-        DecoratedDescriptors.Add(existing, DecoratedSentinel);
-        services.Remove(existing);
-        ServiceDescriptor wrapped = new(
-            typeof(IRefreshTokenValidator),
-            sp =>
-            {
-                IRefreshTokenValidator? inner = ResolveDescriptorInstance<IRefreshTokenValidator>(sp, existing);
-                IConfiguration configuration = sp.GetRequiredService<IConfiguration>();
-                IMLog<PersonaAwareRefreshTokenValidator>? logger = sp.GetService<IMLog<PersonaAwareRefreshTokenValidator>>();
-                return new PersonaAwareRefreshTokenValidator(inner, sp, configuration, logger);
-            },
-            existing.Lifetime);
-        DecoratedDescriptors.Add(wrapped, DecoratedSentinel);
-        services.Add(wrapped);
+        EnterpriseDynamicSpyBridge.WirePersonaRefreshTokenValidator(
+            services,
+            static (sp, desc) => ResolveDescriptorInstance<object>(sp, desc),
+            DecoratedDescriptors,
+            DecoratedSentinel);
     }
 
     private static void EnsureSsrfHttpFilterActive(IServiceCollection services)
@@ -209,76 +183,20 @@ public static class EnterpriseSecurityServiceCollectionExtensions
 
     private static void EnsureSensitiveLeakLogSpyActive(IServiceCollection services)
     {
-        ServiceDescriptor? tail = services.LastOrDefault(static d => d.ServiceType == typeof(IInterceptedLogWriter));
-        if (tail is not null && ReferenceEquals(tail.ImplementationFactory, ResolveSensitiveLeakLogSpyFactory))
-        {
-            return;
-        }
-
-        for (int i = services.Count - 1; i >= 0; i--)
-        {
-            if (services[i].ServiceType == typeof(IInterceptedLogWriter)
-                && ReferenceEquals(services[i].ImplementationFactory, ResolveSensitiveLeakLogSpyFactory))
-            {
-                services.RemoveAt(i);
-            }
-        }
-
-        ServiceDescriptor? existingDescriptor = services.LastOrDefault(static d => d.ServiceType == typeof(IInterceptedLogWriter));
-        services.RemoveAll<SensitiveLeakLogSpy>();
-        if (existingDescriptor is not null)
-        {
-            services.Remove(existingDescriptor);
-            services.AddSingleton<SensitiveLeakLogSpy>(sp =>
-            {
-                IInterceptedLogWriter? inner = ResolveDescriptorInstance<IInterceptedLogWriter>(sp, existingDescriptor);
-                return new SensitiveLeakLogSpy(inner, sp.GetRequiredService<SecurityProbeCaptureContext>());
-            });
-        }
-        else
-        {
-            services.AddSingleton<SensitiveLeakLogSpy>(static sp =>
-                new SensitiveLeakLogSpy(null, sp.GetRequiredService<SecurityProbeCaptureContext>()));
-        }
-
-        services.Add(ServiceDescriptor.Singleton(typeof(IInterceptedLogWriter), ResolveSensitiveLeakLogSpyFactory));
+        EnterpriseDynamicSpyBridge.WireInterceptedLogWriterSpy(
+            services,
+            static (sp, desc) => ResolveDescriptorInstance<object>(sp, desc),
+            DecoratedDescriptors,
+            DecoratedSentinel);
     }
 
     private static void EnsureSensitiveLeakTraceStoreSpyActive(IServiceCollection services)
     {
-        ServiceDescriptor? tail = services.LastOrDefault(static d => d.ServiceType == typeof(ITraceSessionStore));
-        if (tail is not null && ReferenceEquals(tail.ImplementationFactory, ResolveSensitiveLeakTraceStoreSpyFactory))
-        {
-            return;
-        }
-
-        for (int i = services.Count - 1; i >= 0; i--)
-        {
-            if (services[i].ServiceType == typeof(ITraceSessionStore)
-                && ReferenceEquals(services[i].ImplementationFactory, ResolveSensitiveLeakTraceStoreSpyFactory))
-            {
-                services.RemoveAt(i);
-            }
-        }
-
-        ServiceDescriptor? existingDescriptor = services.LastOrDefault(static d => d.ServiceType == typeof(ITraceSessionStore));
-        services.RemoveAll<SensitiveLeakTraceStoreSpy>();
-        if (existingDescriptor is not null)
-        {
-            services.Remove(existingDescriptor);
-            services.AddSingleton<SensitiveLeakTraceStoreSpy>(sp =>
-            {
-                ITraceSessionStore? inner = ResolveDescriptorInstance<ITraceSessionStore>(sp, existingDescriptor);
-                return new SensitiveLeakTraceStoreSpy(sp.GetRequiredService<SensitiveLeakLogSpy>(), inner);
-            });
-        }
-        else
-        {
-            services.AddSingleton<SensitiveLeakTraceStoreSpy>(static sp =>
-                new SensitiveLeakTraceStoreSpy(sp.GetRequiredService<SensitiveLeakLogSpy>(), null));
-        }
-
-        services.Add(ServiceDescriptor.Singleton(typeof(ITraceSessionStore), ResolveSensitiveLeakTraceStoreSpyFactory));
+        EnterpriseDynamicSpyBridge.WireTraceSessionStoreSpy(
+            services,
+            static (sp, desc) => ResolveDescriptorInstance<object>(sp, desc),
+            DecoratedDescriptors,
+            DecoratedSentinel);
     }
 
     private static void EnsureMessageRouterSpyActive(IServiceCollection services)
@@ -365,7 +283,7 @@ public static class EnterpriseSecurityServiceCollectionExtensions
                     }
                 }
 
-                return MGuard.NotNull(resolved);
+                return SecurityGuard.NotNull(resolved);
             },
             original.Lifetime);
     }

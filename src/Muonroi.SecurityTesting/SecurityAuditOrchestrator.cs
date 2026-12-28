@@ -796,6 +796,8 @@ public sealed class SecurityAuditOrchestrator
             graph.ApplicationName,
             graph.Endpoints,
             _logger);
+        coverage.FidelityViolations = DependencyVersionDriftDetector.ToFidelityViolations(
+            coverage.DependencyVersionDrift);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =

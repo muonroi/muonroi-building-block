@@ -54,7 +54,7 @@ public sealed class SsrfHttpSpyStore
 
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SandboxOutboundHttpSpy? _ossHttpSpy;
-    private readonly IMLog? _logger;
+    private readonly ILogger? _logger;
     private readonly HashSet<string> _configuredDownstreamAuthorities;
     private readonly ConcurrentQueue<SsrfSinkHit> _hits = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
@@ -72,7 +72,7 @@ public sealed class SsrfHttpSpyStore
         SecurityProbeCaptureContext? captureContext = null,
         SandboxOutboundHttpSpy? ossHttpSpy = null,
         IConfiguration? configuration = null,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         _captureContext = captureContext;
         _ossHttpSpy = ossHttpSpy;
@@ -80,7 +80,7 @@ public sealed class SsrfHttpSpyStore
         _configuredDownstreamAuthorities = ExtractConfiguredDownstreamAuthorities(configuration);
     }
 
-    internal IMLog? DiagnosticLogger => _logger;
+    internal ILogger? DiagnosticLogger => _logger;
 
     internal bool IsConfiguredDownstreamAuthority(Uri? uri)
         => uri is not null
@@ -189,7 +189,7 @@ public sealed class SsrfHttpSpyStore
     /// <param name="request">The intercepted outbound HTTP request.</param>
     internal bool RecordOutboundRequest(HttpRequestMessage request)
     {
-        MGuard.NotNull(request);
+        SecurityGuard.NotNull(request);
 
         Uri? uri = request.RequestUri;
         string rawUri = uri?.OriginalString ?? string.Empty;
@@ -696,7 +696,7 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
-        MGuard.NotNull(request);
+        SecurityGuard.NotNull(request);
         bool shouldVirtualizeSuccess = _store.RecordOutboundRequest(request);
         if (shouldVirtualizeSuccess)
         {
@@ -715,7 +715,7 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
 
     private static HttpResponseMessage BuildVirtualizedSuccessResponse(
         HttpRequestMessage request,
-        IMLog? logger)
+        ILogger? logger)
     {
         bool prefersPlainText = request.Headers.Accept.Any(static a =>
             string.Equals(a.MediaType, "text/plain", StringComparison.OrdinalIgnoreCase))
@@ -758,7 +758,7 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
         return response;
     }
 
-    private static string SynthesizeCallerTypedJsonOrEmptyObject(IMLog? logger)
+    private static string SynthesizeCallerTypedJsonOrEmptyObject(ILogger? logger)
     {
         try
         {
@@ -1056,12 +1056,12 @@ public sealed class SsrfHttpSpyHandler : DelegatingHandler
 /// </summary>
 public sealed class SsrfHttpMessageHandlerBuilderFilter(SsrfHttpSpyStore store) : IHttpMessageHandlerBuilderFilter
 {
-    private readonly SsrfHttpSpyStore _store = MGuard.NotNull(store);
+    private readonly SsrfHttpSpyStore _store = SecurityGuard.NotNull(store);
 
     /// <inheritdoc />
     public Action<HttpMessageHandlerBuilder> Configure(Action<HttpMessageHandlerBuilder> next)
     {
-        MGuard.NotNull(next);
+        SecurityGuard.NotNull(next);
         return builder =>
         {
             next(builder);

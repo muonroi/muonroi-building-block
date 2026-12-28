@@ -52,7 +52,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<ExpressionAndTemplateInjectionProbe>? _logger;
+    private readonly ILogger<ExpressionAndTemplateInjectionProbe>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ExpressionAndTemplateInjectionProbe"/> class.
@@ -61,7 +61,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public ExpressionAndTemplateInjectionProbe(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<ExpressionAndTemplateInjectionProbe>? logger = null)
+        ILogger<ExpressionAndTemplateInjectionProbe>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -78,7 +78,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];

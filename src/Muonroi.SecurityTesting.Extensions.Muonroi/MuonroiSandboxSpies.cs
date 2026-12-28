@@ -3,8 +3,8 @@ using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
-using Muonroi.Core.Abstractions.Guards;
 using Muonroi.SecurityTesting.Sandbox;
 
 namespace Muonroi.SecurityTesting.Extensions.Muonroi;
@@ -28,12 +28,14 @@ public static class MuonroiDynamicSandboxBridge
     private const string BackgroundJobAssemblyName = "Muonroi.BackgroundJobs.Abstractions";
     private const string MuonroiLoggingExtensionsName = "Muonroi.Logging.MLogServiceCollectionExtensions";
     private const string MuonroiLoggingAssemblyName = "Muonroi.Logging";
+    private const string SystemExecutionContextAccessorInterfaceName = "Muonroi.Core.Abstractions.Context.ISystemExecutionContextAccessor";
+    private const string SystemExecutionContextAccessorImplName = "Muonroi.Core.Abstractions.Context.SystemExecutionContextAccessor";
 
     private static readonly MethodInfo DispatchProxyCreateOpen = typeof(DispatchProxy)
         .GetMethods(BindingFlags.Public | BindingFlags.Static)
         .Single(static m => m.Name == nameof(DispatchProxy.Create) && m.GetGenericArguments().Length == 2);
 
-    private static readonly MethodInfo RecordDynamicRouteOpen = MGuard.NotNull(
+    private static readonly MethodInfo RecordDynamicRouteOpen = RequireNotNull(
         typeof(MuonroiDynamicSandboxBridge)
             .GetMethod(nameof(RecordDynamicRouteAsync), BindingFlags.Public | BindingFlags.Static));
 
@@ -61,7 +63,7 @@ public static class MuonroiDynamicSandboxBridge
         object? message,
         object? routingContext)
     {
-        MGuard.NotNull(recorder);
+        ArgumentNullException.ThrowIfNull(recorder);
         if (message is not null)
         {
             string? tenantId = routingContext?.GetType().GetProperty("TenantId")?.GetValue(routingContext)?.ToString();
@@ -89,13 +91,13 @@ public static class MuonroiDynamicSandboxBridge
     /// <returns>An instance implementing <paramref name="closedRouterInterface"/>.</returns>
     public static object CreateMessageRouterSpy(Type closedRouterInterface, SandboxMessageRouterSpy recorder)
     {
-        MGuard.NotNull(closedRouterInterface);
-        MGuard.NotNull(recorder);
+        ArgumentNullException.ThrowIfNull(closedRouterInterface);
+        ArgumentNullException.ThrowIfNull(recorder);
         Type openRouterType = closedRouterInterface.GetGenericTypeDefinition();
         Type messageType = closedRouterInterface.GetGenericArguments()[0];
-        Type openSpyType = MGuard.NotNull(GetOrEmitOpenGenericMessageRouterSpyType(openRouterType));
+        Type openSpyType = RequireNotNull(GetOrEmitOpenGenericMessageRouterSpyType(openRouterType));
         Type closedSpyType = openSpyType.MakeGenericType(messageType);
-        return MGuard.NotNull(Activator.CreateInstance(closedSpyType, recorder));
+        return RequireNotNull(Activator.CreateInstance(closedSpyType, recorder));
     }
 
     /// <summary>
@@ -107,14 +109,26 @@ public static class MuonroiDynamicSandboxBridge
     /// <returns>An instance implementing <paramref name="schedulerInterface"/>.</returns>
     public static object CreateBackgroundJobSchedulerSpy(Type schedulerInterface, SandboxBackgroundJobSpy recorder)
     {
-        MGuard.NotNull(schedulerInterface);
-        MGuard.NotNull(recorder);
-        object proxy = MGuard.NotNull(
+        ArgumentNullException.ThrowIfNull(schedulerInterface);
+        ArgumentNullException.ThrowIfNull(recorder);
+        object proxy = RequireNotNull(
             DispatchProxyCreateOpen
                 .MakeGenericMethod(schedulerInterface, typeof(SandboxBackgroundJobDispatchProxy))
                 .Invoke(null, null));
         ((SandboxBackgroundJobDispatchProxy)proxy).Configure(recorder);
         return proxy;
+    }
+
+    internal static void TryEnsureSystemExecutionContextAccessor(IServiceCollection services)
+    {
+        Type? ifaceType = ResolveLoadedType(SystemExecutionContextAccessorInterfaceName);
+        Type? implType = ResolveLoadedType(SystemExecutionContextAccessorImplName);
+        if (ifaceType is null || implType is null || !ifaceType.IsAssignableFrom(implType))
+        {
+            return;
+        }
+
+        services.TryAddSingleton(ifaceType, implType);
     }
 
     internal static void TryAddSynchronousMuonroiLogging(IServiceCollection services)
@@ -265,7 +279,7 @@ public static class MuonroiDynamicSandboxBridge
                     CallingConventions.Standard,
                     [typeof(SandboxMessageRouterSpy)]);
                 ILGenerator ctorIl = ctor.GetILGenerator();
-                ConstructorInfo objCtor = MGuard.NotNull(typeof(object).GetConstructor(Type.EmptyTypes));
+                ConstructorInfo objCtor = RequireNotNull(typeof(object).GetConstructor(Type.EmptyTypes));
                 ctorIl.Emit(OpCodes.Ldarg_0);
                 ctorIl.Emit(OpCodes.Call, objCtor);
                 ctorIl.Emit(OpCodes.Ldarg_0);
@@ -336,8 +350,8 @@ public static class MuonroiDynamicSandboxBridge
                     }
                     else if (returnType == typeof(Task))
                     {
-                        PropertyInfo completedTaskProp = MGuard.NotNull(typeof(Task).GetProperty(nameof(Task.CompletedTask)));
-                        il.Emit(OpCodes.Call, MGuard.NotNull(completedTaskProp.GetGetMethod()));
+                        PropertyInfo completedTaskProp = RequireNotNull(typeof(Task).GetProperty(nameof(Task.CompletedTask)));
+                        il.Emit(OpCodes.Call, RequireNotNull(completedTaskProp.GetGetMethod()));
                         il.Emit(OpCodes.Ret);
                     }
                     else if (returnType == typeof(void))
@@ -362,6 +376,12 @@ public static class MuonroiDynamicSandboxBridge
             _lastEmitError = $"Could not emit open-generic sandbox router spy for '{openRouterType.FullName}': {ex.Message}";
             return null;
         }
+    }
+
+    private static T RequireNotNull<T>(T? value) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return value;
     }
 
     private static Type? ResolveLoadedType(string fullTypeName, string? optionalAssemblyName = null)
@@ -390,13 +410,13 @@ public static class MuonroiDynamicSandboxBridge
 
     internal class SandboxBackgroundJobDispatchProxy : DispatchProxy
     {
-        private static readonly MethodInfo RecorderEnqueueOpen = MGuard.NotNull(
+        private static readonly MethodInfo RecorderEnqueueOpen = RequireNotNull(
             typeof(SandboxBackgroundJobSpy).GetMethod(nameof(SandboxBackgroundJobSpy.Enqueue), BindingFlags.Public | BindingFlags.Instance));
 
-        private static readonly MethodInfo RecorderScheduleOpen = MGuard.NotNull(
+        private static readonly MethodInfo RecorderScheduleOpen = RequireNotNull(
             typeof(SandboxBackgroundJobSpy).GetMethod(nameof(SandboxBackgroundJobSpy.Schedule), BindingFlags.Public | BindingFlags.Instance));
 
-        private static readonly MethodInfo RecorderAddOrUpdateRecurringOpen = MGuard.NotNull(
+        private static readonly MethodInfo RecorderAddOrUpdateRecurringOpen = RequireNotNull(
             typeof(SandboxBackgroundJobSpy).GetMethod(nameof(SandboxBackgroundJobSpy.AddOrUpdateRecurring), BindingFlags.Public | BindingFlags.Instance));
 
         private SandboxBackgroundJobSpy? _recorder;

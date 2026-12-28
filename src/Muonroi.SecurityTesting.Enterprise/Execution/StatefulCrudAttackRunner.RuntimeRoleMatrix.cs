@@ -379,7 +379,7 @@ public sealed partial class StatefulCrudAttackRunner
         IServiceProvider hostServices,
         IReadOnlyList<string> policyNames,
         SecurityAuthEnvelope? callerEnvelope,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (policyNames.Count == 0 || string.IsNullOrWhiteSpace(callerEnvelope?.BearerToken))
         {
@@ -427,7 +427,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    private static bool TryExtractJwtRoles(string rawToken, out HashSet<string> roles, IMLog? logger = null)
+    private static bool TryExtractJwtRoles(string rawToken, out HashSet<string> roles, ILogger? logger = null)
     {
         roles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
@@ -1944,7 +1944,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool IsAggregateCountsOnlyRead(
         SecurityProbeCaptureScope scope,
         string? responseBody,
-        IMLog? logger)
+        ILogger? logger)
     {
         List<SqlStatementEvidenceRecord> probeSelects =
         [
@@ -1966,7 +1966,7 @@ public sealed partial class StatefulCrudAttackRunner
         return IsAggregateCountsOnlyJsonPayload(responseBody, logger);
     }
 
-    private static bool IsAggregateCountsOnlyJsonPayload(string? responseBody, IMLog? logger)
+    private static bool IsAggregateCountsOnlyJsonPayload(string? responseBody, ILogger? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -2641,7 +2641,7 @@ public sealed partial class StatefulCrudAttackRunner
         Dictionary<string, Dictionary<string, List<string>>> harvested,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog? logger)
+        ILogger? logger)
     {
         string trimmed = json.Trim();
         if (!trimmed.StartsWith('[') && !trimmed.StartsWith('{'))
@@ -3009,7 +3009,7 @@ public sealed partial class StatefulCrudAttackRunner
         return null;
     }
 
-    private static string? NormalizeResponseForSideEffectDiff(string? body, IMLog? logger)
+    private static string? NormalizeResponseForSideEffectDiff(string? body, ILogger? logger)
     {
         if (string.IsNullOrWhiteSpace(body))
         {
@@ -3082,10 +3082,10 @@ public sealed partial class StatefulCrudAttackRunner
     {
         private readonly FileSystemWatcher _watcher;
         private readonly string _rootPath;
-        private readonly IMLog? _logger;
+        private readonly ILogger? _logger;
         private readonly ConcurrentDictionary<string, byte> _touchedPaths = new(StringComparer.OrdinalIgnoreCase);
 
-        private ContentRootFileWriteMonitor(string rootPath, IMLog? logger)
+        private ContentRootFileWriteMonitor(string rootPath, ILogger? logger)
         {
             _rootPath = rootPath;
             _logger = logger;
@@ -3104,7 +3104,7 @@ public sealed partial class StatefulCrudAttackRunner
             _watcher.EnableRaisingEvents = true;
         }
 
-        public static ContentRootFileWriteMonitor? TryStart(IServiceProvider hostServices, IMLog? logger)
+        public static ContentRootFileWriteMonitor? TryStart(IServiceProvider hostServices, ILogger? logger)
         {
             string? contentRoot = hostServices.GetService<IHostEnvironment>()?.ContentRootPath;
             if (string.IsNullOrWhiteSpace(contentRoot) || !Directory.Exists(contentRoot))
@@ -3334,7 +3334,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? attackerBody,
         string? ownerBody,
         IReadOnlySet<string> callerTokens,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(attackerBody)
             || string.IsNullOrWhiteSpace(ownerBody)
@@ -3370,7 +3370,7 @@ public sealed partial class StatefulCrudAttackRunner
             t.Length >= 2 && trimmedAttacker.Contains(t, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static HashSet<string> ExtractSignificantJsonStringScalars(string json, IMLog? logger = null)
+    private static HashSet<string> ExtractSignificantJsonStringScalars(string json, ILogger? logger = null)
     {
         HashSet<string> result = new(StringComparer.Ordinal);
         try
@@ -3441,7 +3441,7 @@ public sealed partial class StatefulCrudAttackRunner
         EnterpriseSecurityAuditOptions cfg,
         SecurityPersonaKind first,
         SecurityPersonaKind second,
-        IMLog? logger,
+        ILogger? logger,
         CancellationToken cancellationToken)
     {
         try
@@ -3646,7 +3646,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool TryDetectInlineObjectLevelAclGuard(
         MApiSecurityEndpointNode endpoint,
         SecurityProbeCaptureScope scope,
-        IMLog? logger,
+        ILogger? logger,
         out string aclEvidence)
     {
         aclEvidence = string.Empty;
@@ -3754,7 +3754,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool TryDetectInlineObjectLevelAclInMethodIl(
         MApiSecurityEndpointNode endpoint,
-        IMLog? logger,
+        ILogger? logger,
         out string ilEvidence)
     {
         ilEvidence = string.Empty;
@@ -3839,7 +3839,7 @@ public sealed partial class StatefulCrudAttackRunner
         HashSet<MethodBase> visited,
         List<string> aclSignals,
         ref bool hasRefusalSignal,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (depth > maxDepth || !visited.Add(method))
         {

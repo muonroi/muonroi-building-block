@@ -951,10 +951,29 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         }
     }
 
+    private int _asyncDisposeStarted;
+
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
-        await base.DisposeAsync().ConfigureAwait(false);
+        if (Interlocked.Exchange(ref _asyncDisposeStarted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (NullReferenceException ex)
+        {
+            // ASP.NET Core 8 WebApplicationFactory.DisposeAsync() can throw NRE during teardown when a host/server
+            // reference was never initialized or already cleared during concurrent mesh shutdown.
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Ignoring WebApplicationFactory.DisposeAsync NullReferenceException during teardown: {Message}",
+                ex.Message);
+        }
 
         SqliteConnection? sqlite = Interlocked.Exchange(ref _sqliteConnection, null);
         if (sqlite is not null)

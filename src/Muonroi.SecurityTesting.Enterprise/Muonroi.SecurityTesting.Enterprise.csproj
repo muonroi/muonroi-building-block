@@ -23,6 +23,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance.Abstractions\Muonroi.Governance.Abstractions.csproj" />
+  </ItemGroup>
+
+  <!-- Single-source production root public key compiled directly into Enterprise so the scanner
+       has zero NuGet/assembly dependency on Muonroi.Governance.Abstractions or any other shared Muonroi.* package. -->
+  <ItemGroup>
+    <Compile Include="..\Muonroi.Governance.Abstractions\License\LicenseRootKeyAnchor.cs" Link="License\LicenseRootKeyAnchor.cs" />
   </ItemGroup>
 </Project>

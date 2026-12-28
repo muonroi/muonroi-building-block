@@ -1485,9 +1485,9 @@ public sealed class RuntimeRoleMatrixTests
 
     private sealed class AlwaysLicensedGate : Muonroi.SecurityTesting.Enterprise.License.ISecurityEnterpriseLicenseGate
     {
-        public bool IsLicensed(Muonroi.Governance.License.ILicenseGuard? overrideGuard = null) => true;
+        public bool IsLicensed(object? overrideGuard = null) => true;
 
-        public void EnsureLicensed(Muonroi.Governance.License.ILicenseGuard? overrideGuard = null)
+        public void EnsureLicensed(object? overrideGuard = null)
         {
         }
     }

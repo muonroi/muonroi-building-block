@@ -98,10 +98,10 @@ public sealed class PersonaAuthMaterial
     /// <param name="request">The target HTTP request message.</param>
     public void ApplyTo(HttpRequestMessage request)
     {
-        MGuard.NotNull(request);
+        SecurityGuard.NotNull(request);
 
         request.Headers.Authorization = null;
-        _ = request.Headers.Remove(CustomHeader.TenantId);
+        _ = request.Headers.Remove(SecurityHeaderConstants.TenantId);
         _ = request.Headers.Remove("X-Tenant-Id");
         if (!string.IsNullOrWhiteSpace(TenantHeaderName))
         {
@@ -130,7 +130,7 @@ public sealed class PersonaAuthMaterial
 public sealed class PersonaTokenMinter : ISecurityAuthAdapter
 {
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<PersonaTokenMinter>? _logger;
+    private readonly ILogger<PersonaTokenMinter>? _logger;
     private readonly RSA _fallbackRsa = RSA.Create(2048);
 
     /// <summary>
@@ -140,7 +140,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public PersonaTokenMinter(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<PersonaTokenMinter>? logger = null)
+        ILogger<PersonaTokenMinter>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -166,7 +166,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         SecurityPersonaAuthRequest request,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(request);
+        SecurityGuard.NotNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 
         if (!SupportsPersona(request.Persona))
@@ -238,8 +238,8 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         IReadOnlyList<string>? extraRequiredRoles = null,
         IReadOnlyList<string>? extraRequiredPermissions = null)
     {
-        MGuard.NotNull(endpoint);
-        MGuard.NotNull(hostServices);
+        SecurityGuard.NotNull(endpoint);
+        SecurityGuard.NotNull(hostServices);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         string tenantHeaderName = string.IsNullOrWhiteSpace(cfg.TenantHeaderName)
@@ -376,16 +376,16 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         [
             new(JwtRegisteredClaimNames.Sub, subjectUserId),
             new(ClaimTypes.NameIdentifier, subjectUserId),
-            new(ClaimConstants.UserIdentifier, subjectUserId),
-            new(ClaimConstants.Username, subjectUserId),
+            new(SecurityClaimConstants.UserIdentifier, subjectUserId),
+            new(SecurityClaimConstants.Username, subjectUserId),
             new(JwtRegisteredClaimNames.Jti, jti),
-            new(ClaimConstants.TenantId, claimTenantId),
+            new(SecurityClaimConstants.TenantId, claimTenantId),
             new("tid", claimTenantId)
         ];
 
         string? customTenantClaim = NormalizeClaimType(cfg.CustomTenantClaimType);
         if (customTenantClaim is not null &&
-            !string.Equals(customTenantClaim, ClaimConstants.TenantId, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(customTenantClaim, SecurityClaimConstants.TenantId, StringComparison.OrdinalIgnoreCase) &&
             !string.Equals(customTenantClaim, "tid", StringComparison.OrdinalIgnoreCase))
         {
             claims.Add(new Claim(customTenantClaim, claimTenantId));
@@ -477,7 +477,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             if (cfg.EmitMuonroiPermissionBitmask)
             {
                 long fullBitmask = bitmaskPermissions.Aggregate(0L, static (acc, p) => acc | p.BitmaskValue);
-                claims.Add(new Claim(ClaimConstants.Permission, fullBitmask.ToString(CultureInfo.InvariantCulture)));
+                claims.Add(new Claim(SecurityClaimConstants.Permission, fullBitmask.ToString(CultureInfo.InvariantCulture)));
             }
 
             foreach (MPermissionRequirementDescriptor perm in bitmaskPermissions)
@@ -493,14 +493,14 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         {
             if (cfg.EmitMuonroiPermissionBitmask)
             {
-                claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", stringPermissions)));
+                claims.Add(new Claim(SecurityClaimConstants.Permission, string.Join(",", stringPermissions)));
             }
 
             foreach (string perm in stringPermissions)
             {
                 if (cfg.EmitMuonroiPermissionBitmask)
                 {
-                    claims.Add(new Claim(ClaimConstants.Permission, perm));
+                    claims.Add(new Claim(SecurityClaimConstants.Permission, perm));
                 }
 
                 claims.Add(new Claim("permissions", perm));
@@ -509,7 +509,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         }
         else if (cfg.EmitMuonroiPermissionBitmask)
         {
-            claims.Add(new Claim(ClaimConstants.Permission, long.MaxValue.ToString(CultureInfo.InvariantCulture)));
+            claims.Add(new Claim(SecurityClaimConstants.Permission, long.MaxValue.ToString(CultureInfo.InvariantCulture)));
         }
 
         return claims;
@@ -533,7 +533,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             if (cfg.EmitMuonroiPermissionBitmask)
             {
                 long strippedMask = ComputeStrippedBitmask(bitmaskPermissions);
-                claims.Add(new Claim(ClaimConstants.Permission, strippedMask.ToString(CultureInfo.InvariantCulture)));
+                claims.Add(new Claim(SecurityClaimConstants.Permission, strippedMask.ToString(CultureInfo.InvariantCulture)));
             }
             else if (bitmaskPermissions.Count > 1)
             {
@@ -564,7 +564,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
                 string[] subset = ordered[..^1];
                 if (cfg.EmitMuonroiPermissionBitmask)
                 {
-                    claims.Add(new Claim(ClaimConstants.Permission, string.Join(",", subset)));
+                    claims.Add(new Claim(SecurityClaimConstants.Permission, string.Join(",", subset)));
                 }
 
                 foreach (string perm in subset)
@@ -581,7 +581,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         AddRoleClaims(claims, "security-audit-unprivileged", cfg);
         if (cfg.EmitMuonroiPermissionBitmask)
         {
-            claims.Add(new Claim(ClaimConstants.Permission, "0"));
+            claims.Add(new Claim(SecurityClaimConstants.Permission, "0"));
         }
     }
 
@@ -609,7 +609,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         }
 
         if (cfg.EmitMuonroiPermissionBitmask &&
-            string.Equals(customPermissionClaim, ClaimConstants.Permission, StringComparison.OrdinalIgnoreCase))
+            string.Equals(customPermissionClaim, SecurityClaimConstants.Permission, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -657,28 +657,18 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             }
         }
 
-        MTokenInfo? tokenInfo = hostServices.GetService<MTokenInfo>();
-        if (tokenInfo is null)
-        {
-            IConfiguration? configuration = hostServices.GetService<IConfiguration>();
-            if (configuration is not null)
-            {
-                MTokenInfo bound = new();
-                configuration.GetSection(bound.SectionName).Bind(bound);
-                tokenInfo = bound;
-            }
-        }
+        (string? tokenIssuer, string? tokenAudience, bool? tokenUseRsa, string? tokenSymmetricSecret) =
+            ReadHostTokenConfiguration(hostServices);
 
-        issuer = FirstNonEmpty(issuer, tokenInfo?.Issuer, cfg.DefaultJwtIssuer) ?? "muonroi-security-audit";
-        audience = FirstNonEmpty(audience, tokenInfo?.Audience, cfg.DefaultJwtAudience) ?? "muonroi-security-audit";
+        issuer = FirstNonEmpty(issuer, tokenIssuer, cfg.DefaultJwtIssuer) ?? "muonroi-security-audit";
+        audience = FirstNonEmpty(audience, tokenAudience, cfg.DefaultJwtAudience) ?? "muonroi-security-audit";
 
         // Priority 1: Respect explicit HS256 SymmetricSecurityKey configured on JwtBearerOptions
-        // when MTokenInfo explicitly disables RSA (UseRsa == false). Apps commonly register
+        // when host TokenConfigs explicitly disables RSA (UseRsa == false). Apps commonly register
         // IRsaKeyStore unconditionally in DI even when running in HS256 symmetric mode, and signing
         // with RSA + kid when JwtBearer validates a SymmetricSecurityKey causes IDX10503 failures.
         if (bearerConfiguredKey is SymmetricSecurityKey symBearerKey &&
-            tokenInfo is not null &&
-            !tokenInfo.UseRsa)
+            tokenUseRsa == false)
         {
             return (issuer, audience, new SigningCredentials(symBearerKey, SecurityAlgorithms.HmacSha256));
         }
@@ -703,10 +693,10 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
             return (issuer, audience, new SigningCredentials(rsaBearerKey, SecurityAlgorithms.RsaSha256));
         }
 
-        // Priority 4: MTokenInfo symmetric secret key.
-        if (!string.IsNullOrWhiteSpace(tokenInfo?.SymmetricSecretKey))
+        // Priority 4: Host TokenConfigs symmetric secret key.
+        if (!string.IsNullOrWhiteSpace(tokenSymmetricSecret))
         {
-            SymmetricSecurityKey symKey = new(Encoding.UTF8.GetBytes(tokenInfo.SymmetricSecretKey));
+            SymmetricSecurityKey symKey = new(Encoding.UTF8.GetBytes(tokenSymmetricSecret));
             return (issuer, audience, new SigningCredentials(symKey, SecurityAlgorithms.HmacSha256));
         }
 
@@ -767,6 +757,46 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         string encodedHeader = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(header.ToJsonString()));
         string encodedPayload = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes(payload.ToJsonString()));
         return $"{encodedHeader}.{encodedPayload}.";
+    }
+
+    private static (string? Issuer, string? Audience, bool? UseRsa, string? SymmetricSecretKey) ReadHostTokenConfiguration(
+        IServiceProvider hostServices)
+    {
+        string? issuer = null;
+        string? audience = null;
+        bool? useRsa = null;
+        string? symmetricSecretKey = null;
+
+        Type? tokenInfoType = Muonroi.SecurityTesting.Enterprise.Iast.EnterpriseDynamicSpyBridge.ResolveLoadedType("Muonroi.Core.Abstractions.Models.Common.MTokenInfo");
+        object? tokenInfo = tokenInfoType is not null ? hostServices.GetService(tokenInfoType) : null;
+        if (tokenInfo is not null)
+        {
+            Type t = tokenInfo.GetType();
+            issuer = t.GetProperty("Issuer")?.GetValue(tokenInfo)?.ToString();
+            audience = t.GetProperty("Audience")?.GetValue(tokenInfo)?.ToString();
+            if (t.GetProperty("UseRsa")?.GetValue(tokenInfo) is bool rsaFlag)
+            {
+                useRsa = rsaFlag;
+            }
+
+            symmetricSecretKey = t.GetProperty("SymmetricSecretKey")?.GetValue(tokenInfo)?.ToString();
+            return (issuer, audience, useRsa, symmetricSecretKey);
+        }
+
+        IConfiguration? configuration = hostServices.GetService<IConfiguration>();
+        if (configuration is not null)
+        {
+            IConfigurationSection section = configuration.GetSection("TokenConfigs");
+            if (section.Exists())
+            {
+                issuer = section["Issuer"];
+                audience = section["Audience"];
+                useRsa = bool.TryParse(section["UseRsa"], out bool parsedRsa) ? parsedRsa : true;
+                symmetricSecretKey = section["SymmetricSecretKey"];
+            }
+        }
+
+        return (issuer, audience, useRsa, symmetricSecretKey);
     }
 
     private static string? FirstNonEmpty(params string?[] candidates)

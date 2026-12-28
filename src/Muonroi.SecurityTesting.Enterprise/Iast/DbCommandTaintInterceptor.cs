@@ -31,7 +31,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     private static readonly long EfInFlightStaleTicks = Stopwatch.Frequency * 30;
 
     private readonly SecurityProbeCaptureContext? _captureContext;
-    private readonly IMLog? _logger;
+    private readonly ILogger? _logger;
     private readonly ConcurrentQueue<SqlCommandObservation> _observations = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenTaintCommandIds = new();
@@ -50,7 +50,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     /// </summary>
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="logger">Optional diagnostic logger.</param>
-    public DbCommandTaintInterceptor(SecurityProbeCaptureContext? captureContext = null, IMLog? logger = null)
+    public DbCommandTaintInterceptor(SecurityProbeCaptureContext? captureContext = null, ILogger? logger = null)
     {
         _captureContext = captureContext;
         _logger = logger;
@@ -1282,7 +1282,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     /// so database-per-tenant architectures can distinguish writes targeting Tenant A vs Tenant B
     /// even when the SQL command text contains no tenant identifier column (Wave 35 Y1).
     /// </summary>
-    internal static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection, IMLog? logger = null)
+    internal static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection, ILogger? logger = null)
     {
         if (connection is null)
         {
@@ -1643,15 +1643,15 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
     private static readonly ConcurrentDictionary<Type, SqlClientPayloadAccessors> PayloadAccessorsCache = new();
 
     private readonly DbCommandTaintInterceptor _interceptor;
-    private readonly IMLog<EfDiagnosticTaintBridge>? _logger;
+    private readonly ILogger<EfDiagnosticTaintBridge>? _logger;
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private IDisposable? _rootSubscription;
 
     public EfDiagnosticTaintBridge(
         DbCommandTaintInterceptor interceptor,
-        IMLog<EfDiagnosticTaintBridge>? logger = null)
+        ILogger<EfDiagnosticTaintBridge>? logger = null)
     {
-        _interceptor = MGuard.NotNull(interceptor);
+        _interceptor = SecurityGuard.NotNull(interceptor);
         _logger = logger;
         _rootSubscription = DiagnosticListener.AllListeners.Subscribe(this);
     }

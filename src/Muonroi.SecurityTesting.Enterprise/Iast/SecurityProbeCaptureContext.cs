@@ -106,10 +106,10 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         Func<string, bool>? isPerRequestPipelineWrite = null,
         Func<SecurityEntityOwnershipResolver?>? getOwnershipResolver = null)
     {
-        ProbeId = MGuard.NotEmpty(probeId);
-        Endpoint = MGuard.NotNull(endpoint);
+        ProbeId = SecurityGuard.NotEmpty(probeId);
+        Endpoint = SecurityGuard.NotNull(endpoint);
         Persona = persona;
-        _onDispose = MGuard.NotNull(onDispose);
+        _onDispose = SecurityGuard.NotNull(onDispose);
         _onSqlObserved = onSqlObserved;
         _onSelectTableObserved = onSelectTableObserved;
         _hasObservedSelectByPersona = hasObservedSelectByPersona;
@@ -716,7 +716,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <param name="finding">The security finding to record.</param>
     public void RecordFinding(MSecurityFinding finding)
     {
-        MGuard.NotNull(finding);
+        SecurityGuard.NotNull(finding);
         _iastFindings.Enqueue(finding);
     }
 
@@ -1270,7 +1270,7 @@ public sealed class SecurityProbeCaptureContext
         string? correlationId = null,
         string? traceId = null)
     {
-        MGuard.NotNull(endpoint);
+        SecurityGuard.NotNull(endpoint);
         string probeId = $"secprobe-{Guid.NewGuid():N}";
         SecurityProbeCaptureScope? previousAmbient = _ambientScope.Value;
 

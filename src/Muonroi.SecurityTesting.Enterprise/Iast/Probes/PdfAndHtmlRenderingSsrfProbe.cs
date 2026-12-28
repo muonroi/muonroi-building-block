@@ -66,7 +66,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
     private readonly SsrfHttpSpyStore _ssrfSpyStore;
     private readonly SecurityProbeCaptureContext _captureContext;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<PdfAndHtmlRenderingSsrfProbe>? _logger;
+    private readonly ILogger<PdfAndHtmlRenderingSsrfProbe>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PdfAndHtmlRenderingSsrfProbe"/> class.
@@ -79,10 +79,10 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
         SsrfHttpSpyStore ssrfSpyStore,
         SecurityProbeCaptureContext captureContext,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<PdfAndHtmlRenderingSsrfProbe>? logger = null)
+        ILogger<PdfAndHtmlRenderingSsrfProbe>? logger = null)
     {
-        _ssrfSpyStore = MGuard.NotNull(ssrfSpyStore);
-        _captureContext = MGuard.NotNull(captureContext);
+        _ssrfSpyStore = SecurityGuard.NotNull(ssrfSpyStore);
+        _captureContext = SecurityGuard.NotNull(captureContext);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
     }
@@ -98,7 +98,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];

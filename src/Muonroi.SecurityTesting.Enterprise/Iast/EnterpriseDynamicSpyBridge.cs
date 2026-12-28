@@ -1,5 +1,6 @@
 using System.Linq.Expressions;
 using System.Reflection.Emit;
+using Muonroi.SecurityTesting.Enterprise.Auth;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
 
@@ -23,12 +24,15 @@ internal static class EnterpriseDynamicSpyBridge
     private const string EventOutboxStoreName = "Muonroi.Messaging.Abstractions.Events.IEventOutboxStore";
     private const string BackgroundJobSchedulerName = "Muonroi.BackgroundJobs.Abstractions.IBackgroundJobScheduler";
     private const string ComplianceExportServiceName = "Muonroi.Governance.Compliance.IMComplianceExportService";
+    private const string InterceptedLogWriterName = "Muonroi.Logging.Abstractions.IInterceptedLogWriter";
+    private const string TraceSessionStoreName = "Muonroi.Core.Abstractions.Diagnostics.ITraceSessionStore";
+    private const string RefreshTokenValidatorName = "Muonroi.Core.Abstractions.Interfaces.IRefreshTokenValidator";
 
     private static readonly MethodInfo DispatchProxyCreateOpen = typeof(DispatchProxy)
         .GetMethods(BindingFlags.Public | BindingFlags.Static)
         .Single(static m => m.Name == nameof(DispatchProxy.Create) && m.GetGenericArguments().Length == 2);
 
-    private static readonly MethodInfo RecordDynamicRouteOpen = MGuard.NotNull(
+    private static readonly MethodInfo RecordDynamicRouteOpen = SecurityGuard.NotNull(
         typeof(InMemoryMessageRouterSpy)
             .GetMethod(nameof(InMemoryMessageRouterSpy.RecordDynamicRouteAsync), BindingFlags.Public | BindingFlags.Instance));
 
@@ -143,10 +147,163 @@ internal static class EnterpriseDynamicSpyBridge
         services.Add(replacement);
     }
 
+    internal static void WireInterceptedLogWriterSpy(
+        IServiceCollection services,
+        Func<IServiceProvider, ServiceDescriptor, object?> resolveDescriptor,
+        ConditionalWeakTable<ServiceDescriptor, object> decoratedDescriptors,
+        object decoratedSentinel)
+    {
+        Type? writerType = ResolveLoadedType(InterceptedLogWriterName);
+        if (writerType is null)
+        {
+            services.TryAddSingleton<SensitiveLeakLogSpy>(static sp =>
+                new SensitiveLeakLogSpy(null, sp.GetRequiredService<SecurityProbeCaptureContext>()));
+            return;
+        }
+
+        ServiceDescriptor? tail = services.LastOrDefault(d => d.ServiceType == writerType);
+        if (tail is not null && decoratedDescriptors.TryGetValue(tail, out _))
+        {
+            return;
+        }
+
+        ServiceDescriptor? existingDescriptor = tail;
+        services.RemoveAll<SensitiveLeakLogSpy>();
+        if (existingDescriptor is not null)
+        {
+            services.Remove(existingDescriptor);
+            services.AddSingleton<SensitiveLeakLogSpy>(sp =>
+            {
+                object? inner = resolveDescriptor(sp, existingDescriptor);
+                return new SensitiveLeakLogSpy(inner, sp.GetRequiredService<SecurityProbeCaptureContext>());
+            });
+        }
+        else
+        {
+            services.AddSingleton<SensitiveLeakLogSpy>(static sp =>
+                new SensitiveLeakLogSpy(null, sp.GetRequiredService<SecurityProbeCaptureContext>()));
+        }
+
+        ServiceDescriptor proxyDescriptor = ServiceDescriptor.Singleton(
+            writerType,
+            sp => CreateInterceptedLogWriterProxy(writerType, sp.GetRequiredService<SensitiveLeakLogSpy>()));
+        decoratedDescriptors.AddOrUpdate(proxyDescriptor, decoratedSentinel);
+        services.Add(proxyDescriptor);
+    }
+
+    internal static void WireTraceSessionStoreSpy(
+        IServiceCollection services,
+        Func<IServiceProvider, ServiceDescriptor, object?> resolveDescriptor,
+        ConditionalWeakTable<ServiceDescriptor, object> decoratedDescriptors,
+        object decoratedSentinel)
+    {
+        Type? storeType = ResolveLoadedType(TraceSessionStoreName);
+        if (storeType is null)
+        {
+            services.TryAddSingleton<SensitiveLeakTraceStoreSpy>(static sp =>
+                new SensitiveLeakTraceStoreSpy(sp.GetRequiredService<SensitiveLeakLogSpy>(), null));
+            return;
+        }
+
+        ServiceDescriptor? tail = services.LastOrDefault(d => d.ServiceType == storeType);
+        if (tail is not null && decoratedDescriptors.TryGetValue(tail, out _))
+        {
+            return;
+        }
+
+        ServiceDescriptor? existingDescriptor = tail;
+        services.RemoveAll<SensitiveLeakTraceStoreSpy>();
+        if (existingDescriptor is not null)
+        {
+            services.Remove(existingDescriptor);
+            services.AddSingleton<SensitiveLeakTraceStoreSpy>(sp =>
+            {
+                object? inner = resolveDescriptor(sp, existingDescriptor);
+                return new SensitiveLeakTraceStoreSpy(sp.GetRequiredService<SensitiveLeakLogSpy>(), inner);
+            });
+        }
+        else
+        {
+            services.AddSingleton<SensitiveLeakTraceStoreSpy>(static sp =>
+                new SensitiveLeakTraceStoreSpy(sp.GetRequiredService<SensitiveLeakLogSpy>(), null));
+        }
+
+        ServiceDescriptor proxyDescriptor = ServiceDescriptor.Singleton(
+            storeType,
+            sp => CreateTraceSessionStoreProxy(storeType, sp.GetRequiredService<SensitiveLeakTraceStoreSpy>()));
+        decoratedDescriptors.AddOrUpdate(proxyDescriptor, decoratedSentinel);
+        services.Add(proxyDescriptor);
+    }
+
+    internal static void WirePersonaRefreshTokenValidator(
+        IServiceCollection services,
+        Func<IServiceProvider, ServiceDescriptor, object?> resolveDescriptor,
+        ConditionalWeakTable<ServiceDescriptor, object> decoratedDescriptors,
+        object decoratedSentinel)
+    {
+        Type? validatorType = ResolveLoadedType(RefreshTokenValidatorName);
+        if (validatorType is null)
+        {
+            return;
+        }
+
+        ServiceDescriptor? existing = services.LastOrDefault(d => d.ServiceType == validatorType);
+        if (existing is null || decoratedDescriptors.TryGetValue(existing, out _))
+        {
+            return;
+        }
+
+        decoratedDescriptors.Add(existing, decoratedSentinel);
+        services.Remove(existing);
+        ServiceDescriptor wrapped = new(
+            validatorType,
+            sp =>
+            {
+                object? inner = resolveDescriptor(sp, existing);
+                IConfiguration configuration = sp.GetRequiredService<IConfiguration>();
+                ILogger<PersonaAwareRefreshTokenValidator>? logger = sp.GetService<ILogger<PersonaAwareRefreshTokenValidator>>();
+                PersonaAwareRefreshTokenValidator backend = new(inner, sp, configuration, logger);
+                return CreateRefreshTokenValidatorProxy(validatorType, backend);
+            },
+            existing.Lifetime);
+        decoratedDescriptors.Add(wrapped, decoratedSentinel);
+        services.Add(wrapped);
+    }
+
+    internal static object CreateInterceptedLogWriterProxy(Type writerInterface, SensitiveLeakLogSpy logSpy)
+    {
+        object proxy = SecurityGuard.NotNull(
+            DispatchProxyCreateOpen
+                .MakeGenericMethod(writerInterface, typeof(InterceptedLogWriterDispatchProxy))
+                .Invoke(null, null));
+        ((InterceptedLogWriterDispatchProxy)proxy).Configure(logSpy);
+        return proxy;
+    }
+
+    internal static object CreateTraceSessionStoreProxy(Type storeInterface, SensitiveLeakTraceStoreSpy storeSpy)
+    {
+        object proxy = SecurityGuard.NotNull(
+            DispatchProxyCreateOpen
+                .MakeGenericMethod(storeInterface, typeof(TraceSessionStoreDispatchProxy))
+                .Invoke(null, null));
+        ((TraceSessionStoreDispatchProxy)proxy).Configure(storeSpy);
+        return proxy;
+    }
+
+    internal static object CreateRefreshTokenValidatorProxy(Type validatorInterface, PersonaAwareRefreshTokenValidator backend)
+    {
+        object proxy = SecurityGuard.NotNull(
+            DispatchProxyCreateOpen
+                .MakeGenericMethod(validatorInterface, typeof(RefreshTokenValidatorDispatchProxy))
+                .Invoke(null, null));
+        ((RefreshTokenValidatorDispatchProxy)proxy).Configure(backend);
+        return proxy;
+    }
+
     internal static async Task TryRunAuxiliaryGovernanceExportAsync(
         object? explicitService,
         IServiceProvider? serviceProvider,
-        IMLog? logger,
+        ILogger? logger,
         CancellationToken cancellationToken)
     {
         object? svc = explicitService;
@@ -192,23 +349,29 @@ internal static class EnterpriseDynamicSpyBridge
     internal static bool IsBackgroundJobProxy(object? instance) =>
         instance is BackgroundJobDispatchProxy;
 
+    internal static bool IsInterceptedLogWriterProxy(object? instance) =>
+        instance is InterceptedLogWriterDispatchProxy;
+
+    internal static bool IsTraceSessionStoreProxy(object? instance) =>
+        instance is TraceSessionStoreDispatchProxy;
+
     internal static object CreateMessageRouterProxy(
         Type closedRouterInterface,
         InMemoryMessageRouterSpy rootSpy,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
-        MGuard.NotNull(closedRouterInterface);
-        MGuard.NotNull(rootSpy);
+        SecurityGuard.NotNull(closedRouterInterface);
+        SecurityGuard.NotNull(rootSpy);
         Type openRouterType = closedRouterInterface.GetGenericTypeDefinition();
         Type messageType = closedRouterInterface.GetGenericArguments()[0];
-        Type openSpyType = MGuard.NotNull(GetOrEmitOpenGenericMessageRouterSpyType(openRouterType, logger));
+        Type openSpyType = SecurityGuard.NotNull(GetOrEmitOpenGenericMessageRouterSpyType(openRouterType, logger));
         Type closedSpyType = openSpyType.MakeGenericType(messageType);
-        return MGuard.NotNull(Activator.CreateInstance(closedSpyType, rootSpy));
+        return SecurityGuard.NotNull(Activator.CreateInstance(closedSpyType, rootSpy));
     }
 
     internal static object CreateEventOutboxProxy(Type outboxInterface, InMemoryMessageRouterSpy rootSpy, object? innerStore)
     {
-        object proxy = MGuard.NotNull(
+        object proxy = SecurityGuard.NotNull(
             DispatchProxyCreateOpen
                 .MakeGenericMethod(outboxInterface, typeof(EventOutboxDispatchProxy))
                 .Invoke(null, null));
@@ -218,7 +381,7 @@ internal static class EnterpriseDynamicSpyBridge
 
     internal static object CreateBackgroundJobProxy(Type schedulerInterface, InMemoryBackgroundJobSpy jobSpy)
     {
-        object proxy = MGuard.NotNull(
+        object proxy = SecurityGuard.NotNull(
             DispatchProxyCreateOpen
                 .MakeGenericMethod(schedulerInterface, typeof(BackgroundJobDispatchProxy))
                 .Invoke(null, null));
@@ -226,7 +389,7 @@ internal static class EnterpriseDynamicSpyBridge
         return proxy;
     }
 
-    internal static TDecision? ResolvePassThroughDecision<TDecision>(IMLog? logger = null)
+    internal static TDecision? ResolvePassThroughDecision<TDecision>(ILogger? logger = null)
     {
         Type valueType = typeof(TDecision);
         Type? routingDecisionType = ResolveLoadedType(RoutingDecisionTypeName);
@@ -267,10 +430,10 @@ internal static class EnterpriseDynamicSpyBridge
         return default;
     }
 
-    private static Type? GetOrEmitOpenGenericMessageRouterSpyType(Type openRouterType, IMLog? logger = null) =>
+    private static Type? GetOrEmitOpenGenericMessageRouterSpyType(Type openRouterType, ILogger? logger = null) =>
         EmittedOpenRouterSpyCache.GetOrAdd(openRouterType, t => EmitOpenGenericMessageRouterSpyType(t, logger));
 
-    private static Type? EmitOpenGenericMessageRouterSpyType(Type openRouterType, IMLog? logger)
+    private static Type? EmitOpenGenericMessageRouterSpyType(Type openRouterType, ILogger? logger)
     {
         try
         {
@@ -305,7 +468,7 @@ internal static class EnterpriseDynamicSpyBridge
                     CallingConventions.Standard,
                     [typeof(InMemoryMessageRouterSpy)]);
                 ILGenerator ctorIl = ctor.GetILGenerator();
-                ConstructorInfo objCtor = MGuard.NotNull(typeof(object).GetConstructor(Type.EmptyTypes));
+                ConstructorInfo objCtor = SecurityGuard.NotNull(typeof(object).GetConstructor(Type.EmptyTypes));
                 ctorIl.Emit(OpCodes.Ldarg_0);
                 ctorIl.Emit(OpCodes.Call, objCtor);
                 ctorIl.Emit(OpCodes.Ldarg_0);
@@ -376,8 +539,8 @@ internal static class EnterpriseDynamicSpyBridge
                     }
                     else if (returnType == typeof(Task))
                     {
-                        PropertyInfo completedTaskProp = MGuard.NotNull(typeof(Task).GetProperty(nameof(Task.CompletedTask)));
-                        il.Emit(OpCodes.Call, MGuard.NotNull(completedTaskProp.GetGetMethod()));
+                        PropertyInfo completedTaskProp = SecurityGuard.NotNull(typeof(Task).GetProperty(nameof(Task.CompletedTask)));
+                        il.Emit(OpCodes.Call, SecurityGuard.NotNull(completedTaskProp.GetGetMethod()));
                         il.Emit(OpCodes.Ret);
                     }
                     else if (returnType == typeof(void))
@@ -415,7 +578,7 @@ internal static class EnterpriseDynamicSpyBridge
         }
     }
 
-    private static Type? ResolveLoadedType(string fullTypeName)
+    internal static Type? ResolveLoadedType(string fullTypeName)
     {
         foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
         {
@@ -501,13 +664,13 @@ internal static class EnterpriseDynamicSpyBridge
 
     internal class BackgroundJobDispatchProxy : DispatchProxy
     {
-        private static readonly MethodInfo SpyEnqueueOpen = MGuard.NotNull(
+        private static readonly MethodInfo SpyEnqueueOpen = SecurityGuard.NotNull(
             typeof(InMemoryBackgroundJobSpy).GetMethod(nameof(InMemoryBackgroundJobSpy.Enqueue), BindingFlags.Public | BindingFlags.Instance));
 
-        private static readonly MethodInfo SpyScheduleOpen = MGuard.NotNull(
+        private static readonly MethodInfo SpyScheduleOpen = SecurityGuard.NotNull(
             typeof(InMemoryBackgroundJobSpy).GetMethod(nameof(InMemoryBackgroundJobSpy.Schedule), BindingFlags.Public | BindingFlags.Instance));
 
-        private static readonly MethodInfo SpyAddOrUpdateRecurringOpen = MGuard.NotNull(
+        private static readonly MethodInfo SpyAddOrUpdateRecurringOpen = SecurityGuard.NotNull(
             typeof(InMemoryBackgroundJobSpy).GetMethod(nameof(InMemoryBackgroundJobSpy.AddOrUpdateRecurring), BindingFlags.Public | BindingFlags.Instance));
 
         private InMemoryBackgroundJobSpy? _jobSpy;
@@ -555,6 +718,153 @@ internal static class EnterpriseDynamicSpyBridge
             }
 
             return targetMethod.ReturnType == typeof(string) ? $"job:{Guid.NewGuid():N}" : null;
+        }
+    }
+
+    internal class InterceptedLogWriterDispatchProxy : DispatchProxy
+    {
+        private SensitiveLeakLogSpy? _logSpy;
+
+        public void Configure(SensitiveLeakLogSpy logSpy) => _logSpy = logSpy;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null || _logSpy is null || args is null)
+            {
+                return null;
+            }
+
+            if (string.Equals(targetMethod.Name, "Write", StringComparison.Ordinal))
+            {
+                if (args.Length == 5
+                    && args[0] is string cat5
+                    && args[1] is LogLevel lvl5
+                    && args[3] is string tpl5)
+                {
+                    _logSpy.Write(cat5, lvl5, args[2] as ILogger, tpl5, args[4] as object?[] ?? []);
+                    return null;
+                }
+
+                if (args.Length == 6
+                    && args[0] is string cat6
+                    && args[1] is LogLevel lvl6
+                    && args[3] is Exception ex6
+                    && args[4] is string tpl6)
+                {
+                    _logSpy.Write(cat6, lvl6, args[2] as ILogger, ex6, tpl6, args[5] as object?[] ?? []);
+                    return null;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    internal class TraceSessionStoreDispatchProxy : DispatchProxy
+    {
+        private SensitiveLeakTraceStoreSpy? _storeSpy;
+
+        public void Configure(SensitiveLeakTraceStoreSpy storeSpy) => _storeSpy = storeSpy;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null || _storeSpy is null)
+            {
+                return null;
+            }
+
+            string name = targetMethod.Name;
+            if (string.Equals(name, "SaveAsync", StringComparison.Ordinal) && args is { Length: >= 1 } && args[0] is { } sessionArg)
+            {
+                TimeSpan? ttl = args.Length > 1 ? args[1] as TimeSpan? : null;
+                CancellationToken ct = args.Length > 2 && args[2] is CancellationToken token ? token : default;
+                return _storeSpy.SaveAsync(sessionArg, ttl, ct);
+            }
+
+            if (_storeSpy.InnerStore is not null)
+            {
+                return targetMethod.Invoke(_storeSpy.InnerStore, args);
+            }
+
+            Type returnType = targetMethod.ReturnType;
+            if (string.Equals(name, "GetAsync", StringComparison.Ordinal)
+                && returnType.IsGenericType
+                && returnType.GetGenericTypeDefinition() == typeof(Task<>)
+                && args is { Length: >= 1 })
+            {
+                Type elemType = returnType.GetGenericArguments()[0];
+                object? found = _storeSpy.TryGetFallbackSession(args[0]?.ToString() ?? string.Empty, args.Length > 1 ? args[1]?.ToString() : null);
+                MethodInfo fromResult = SecurityGuard.NotNull(typeof(Task).GetMethod(nameof(Task.FromResult))).MakeGenericMethod(elemType);
+                return fromResult.Invoke(null, [found]);
+            }
+
+            if (string.Equals(name, "QueryByTenantAsync", StringComparison.Ordinal)
+                && returnType.IsGenericType
+                && returnType.GetGenericTypeDefinition() == typeof(Task<>)
+                && args is { Length: >= 3 })
+            {
+                Type listIface = returnType.GetGenericArguments()[0];
+                Type elemType = listIface.IsGenericType ? listIface.GetGenericArguments()[0] : typeof(object);
+                string tenantId = args[0]?.ToString() ?? string.Empty;
+                DateTime from = args[1] is DateTime f ? f : DateTime.MinValue;
+                DateTime to = args[2] is DateTime t ? t : DateTime.MaxValue;
+                int max = args.Length > 3 && args[3] is int m ? m : 100;
+                IReadOnlyList<object> raw = _storeSpy.QueryFallbackByTenant(tenantId, from, to, max);
+                Type concreteListType = typeof(List<>).MakeGenericType(elemType);
+                object typedList = SecurityGuard.NotNull(Activator.CreateInstance(concreteListType));
+                MethodInfo addMethod = SecurityGuard.NotNull(concreteListType.GetMethod("Add"));
+                foreach (object item in raw)
+                {
+                    if (elemType.IsInstanceOfType(item))
+                    {
+                        addMethod.Invoke(typedList, [item]);
+                    }
+                }
+
+                MethodInfo fromResult = SecurityGuard.NotNull(typeof(Task).GetMethod(nameof(Task.FromResult))).MakeGenericMethod(listIface);
+                return fromResult.Invoke(null, [typedList]);
+            }
+
+            return returnType == typeof(Task) ? Task.CompletedTask : null;
+        }
+    }
+
+    internal class RefreshTokenValidatorDispatchProxy : DispatchProxy
+    {
+        private PersonaAwareRefreshTokenValidator? _backend;
+
+        public void Configure(PersonaAwareRefreshTokenValidator backend) => _backend = backend;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null || _backend is null)
+            {
+                return null;
+            }
+
+            if (string.Equals(targetMethod.Name, "ValidateAsync", StringComparison.Ordinal)
+                && args is { Length: >= 1 }
+                && args[0] is HttpContext httpContext
+                && targetMethod.ReturnType.IsGenericType
+                && targetMethod.ReturnType.GetGenericTypeDefinition() == typeof(Task<>))
+            {
+                Type resultType = targetMethod.ReturnType.GetGenericArguments()[0];
+                MethodInfo typedHelper = SecurityGuard.NotNull(
+                    typeof(RefreshTokenValidatorDispatchProxy).GetMethod(nameof(InvokeTypedAsync), BindingFlags.NonPublic | BindingFlags.Static))
+                    .MakeGenericMethod(resultType);
+                return typedHelper.Invoke(null, [_backend, httpContext]);
+            }
+
+            return null;
+        }
+
+        private static async Task<TResult?> InvokeTypedAsync<TResult>(
+            PersonaAwareRefreshTokenValidator backend,
+            HttpContext httpContext)
+            where TResult : class
+        {
+            object? result = await backend.ValidateDynamicAsync(httpContext, typeof(TResult)).ConfigureAwait(false);
+            return result as TResult;
         }
     }
 }

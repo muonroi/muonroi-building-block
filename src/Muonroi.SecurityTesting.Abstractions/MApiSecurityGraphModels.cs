@@ -818,9 +818,21 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>
     /// Gets or sets detected scan-time dependency version drifts (GAP 118-1) where an assembly loaded into the
     /// scan process has a different version than the target application's pinned <c>.deps.json</c> version.
-    /// Reported as an informational coverage diagnostic so version unification lifts are always visible.
+    /// Any non-framework drift is also elevated into <see cref="FidelityViolations"/> as a scan-quality failure.
     /// </summary>
     public IReadOnlyList<MDependencyVersionDriftRecord> DependencyVersionDrift { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets scan-quality fidelity violations (GAP 132-1), such as any non-framework assembly pinned by
+    /// the target application drifting to a different loaded version under the scan. Treated as a scan-quality
+    /// failure in summary/SARIF reports rather than an informational finding.
+    /// </summary>
+    public IReadOnlyList<MFidelityViolationRecord> FidelityViolations { get; set; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether any scan-quality fidelity violations were recorded.
+    /// </summary>
+    public bool HasFidelityViolations => FidelityViolations.Count > 0;
 }
 
 /// <summary>
@@ -831,6 +843,19 @@ public sealed record MDependencyVersionDriftRecord(
     string PackageOrAssembly,
     string AppPinnedVersion,
     string LoadedVersion,
+    string? DepsJsonPath = null);
+
+/// <summary>
+/// Records a scan-quality fidelity violation (GAP 132-1), such as a pinned non-framework dependency
+/// being lifted or replaced by the scanner/harness environment.
+/// </summary>
+public sealed record MFidelityViolationRecord(
+    string Category,
+    string Severity,
+    string PackageOrAssembly,
+    string AppPinnedVersion,
+    string LoadedVersion,
+    string Message,
     string? DepsJsonPath = null);
 
 /// <summary>

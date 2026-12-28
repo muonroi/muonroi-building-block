@@ -643,31 +643,31 @@ public sealed partial class StatefulCrudAttackRunner
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(SnapshotEntitySetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
 
     private static readonly MethodInfo DiscoverIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(DiscoverSeededIdCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
 
     private static readonly MethodInfo HarvestFirstDbIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(HarvestFirstEntityIdFromDbSetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
 
     private static readonly MethodInfo HarvestDbCatalogGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(HarvestEntityCatalogCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestEntityCatalogCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestEntityCatalogCoreAsync)}' was not found.");
 
     private static readonly MethodInfo EntityExistsByPrimaryKeyGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(EntityExistsByPrimaryKeyCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
 
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
@@ -679,7 +679,7 @@ public sealed partial class StatefulCrudAttackRunner
     private readonly InMemoryBackgroundJobSpy _backgroundJobSpy;
     private readonly CausalChainLayerOracle _layerOracle;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<StatefulCrudAttackRunner>? _logger;
+    private readonly ILogger<StatefulCrudAttackRunner>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StatefulCrudAttackRunner"/> class.
@@ -688,7 +688,7 @@ public sealed partial class StatefulCrudAttackRunner
     /// <param name="captureContext">Ambient per-probe telemetry coordinator.</param>
     /// <param name="dbInterceptor">EF Core SQL command taint and write interceptor.</param>
     /// <param name="ssrfSpyStore">In-memory outbound HTTP SSRF spy store.</param>
-    /// <param name="sensitiveLeakSpy">Multi-sink <see cref="MTraceSensitiveAttribute"/> leak inspector.</param>
+    /// <param name="sensitiveLeakSpy">Multi-sink <c>[MTraceSensitive]</c> leak inspector.</param>
     /// <param name="messageRouterSpy">In-memory message router and outbox spy.</param>
     /// <param name="backgroundJobSpy">In-memory background job scheduler spy.</param>
     /// <param name="layerOracle">Causal chain and side-effect layer oracle.</param>
@@ -704,16 +704,16 @@ public sealed partial class StatefulCrudAttackRunner
         InMemoryBackgroundJobSpy backgroundJobSpy,
         CausalChainLayerOracle layerOracle,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
-        _tokenMinter = MGuard.NotNull(tokenMinter);
-        _captureContext = MGuard.NotNull(captureContext);
-        _dbInterceptor = MGuard.NotNull(dbInterceptor);
-        _ssrfSpyStore = MGuard.NotNull(ssrfSpyStore);
-        _sensitiveLeakSpy = MGuard.NotNull(sensitiveLeakSpy);
-        _messageRouterSpy = MGuard.NotNull(messageRouterSpy);
-        _backgroundJobSpy = MGuard.NotNull(backgroundJobSpy);
-        _layerOracle = MGuard.NotNull(layerOracle);
+        _tokenMinter = SecurityGuard.NotNull(tokenMinter);
+        _captureContext = SecurityGuard.NotNull(captureContext);
+        _dbInterceptor = SecurityGuard.NotNull(dbInterceptor);
+        _ssrfSpyStore = SecurityGuard.NotNull(ssrfSpyStore);
+        _sensitiveLeakSpy = SecurityGuard.NotNull(sensitiveLeakSpy);
+        _messageRouterSpy = SecurityGuard.NotNull(messageRouterSpy);
+        _backgroundJobSpy = SecurityGuard.NotNull(backgroundJobSpy);
+        _layerOracle = SecurityGuard.NotNull(layerOracle);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
     }
@@ -730,8 +730,8 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         ISecurityAuthAdapter authAdapter = ResolveAuthAdapter(hostContext, cfg);
@@ -10901,13 +10901,13 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal ISecurityAuthAdapter ResolveActiveAuthAdapter(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuthAdapter(hostContext, _options.Value);
     }
 
     internal SecurityAuditProfile ResolveEffectiveAuditProfile(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuditProfile(hostContext, _options.Value);
     }
 
@@ -12827,7 +12827,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string? TryHarvestFirstEntityIdFromCollectionResponse(
         string? responseBody,
         string? resourceSegmentHint = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -13213,7 +13213,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? resourceFamily,
         Dictionary<string, string> seededIds,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -14759,7 +14759,7 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlySet<string>? protectedPersonaIds,
         RunTrackingState? runState,
         int attemptIndex,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         // Workstream B-8: When error middleware masks field validation messages with a uniform generic phrase
         // (e.g. "The request is invalid." for every field), messages carry no constraint signal — prioritize
@@ -16347,7 +16347,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool TryDetectStructuredErrorEnvelope(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (string.IsNullOrWhiteSpace(responseBody))
@@ -16634,7 +16634,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string ClassifyOwnerResponseDataState(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (TryDetectStructuredErrorEnvelope(responseBody, out errorCodeSummary, logger))
         {
@@ -16648,7 +16648,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool IsOwnerBaselineStructuredErrorEnvelope(
         OwnerBaselineCapture? ownerBaseline,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (ownerBaseline is null)
@@ -16727,7 +16727,7 @@ public sealed partial class StatefulCrudAttackRunner
         int ownerStatusCode,
         string? responseBody,
         SecurityProbeCaptureScope scope,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (ownerStatusCode is 401 or 403)
         {
@@ -17107,7 +17107,7 @@ public sealed partial class StatefulCrudAttackRunner
         return trimmed.Length > 2 && trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, IMLog<StatefulCrudAttackRunner>? logger)
+    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, ILogger<StatefulCrudAttackRunner>? logger)
     {
         string category = statusCode switch
         {
@@ -17155,7 +17155,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal static string? FormatValidationFieldDiagnostics(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -17858,7 +17858,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal static IReadOnlyList<string> DiscoverOptimisticConcurrencyQueryParameters(
         MApiSecurityEndpointNode endpoint,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (!IsMutatingResourceMethod(endpoint.Transport.HttpMethod))
         {
@@ -18286,12 +18286,12 @@ public sealed partial class StatefulCrudAttackRunner
     {
         HashSet<string> excludedEchoKeys = new(StringComparer.OrdinalIgnoreCase)
         {
-            nameof(MEntity.IsDeleted),
-            nameof(MEntity.DeletionTime),
-            nameof(MEntity.DeletedDateTs),
-            nameof(MEntity.DeletedUserId),
-            nameof(MEntity.DomainEvents),
-            nameof(MEntity.CreatorUserId),
+            "IsDeleted",
+            "DeletionTime",
+            "DeletedDateTs",
+            "DeletedUserId",
+            "DomainEvents",
+            "CreatorUserId",
             "tenantId"
         };
 
@@ -18912,7 +18912,7 @@ public sealed partial class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode != (int)HttpStatusCode.BadRequest)
         {
@@ -19000,7 +19000,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    private static string? ExtractRejectionCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    private static string? ExtractRejectionCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -19117,7 +19117,7 @@ public sealed partial class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode is < 400 or >= 500)
         {
@@ -19144,7 +19144,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool HasRecognizedBusinessErrorPayload(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -19617,7 +19617,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? tenantIdentifier,
         IReadOnlyList<IDisposable> disposables,
         Action? cleanupAction,
-        IMLog<StatefulCrudAttackRunner>? logger) : IDisposable
+        ILogger<StatefulCrudAttackRunner>? logger) : IDisposable
     {
         public bool IsBootstrapped { get; } = isBootstrapped;
 
@@ -19982,7 +19982,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static CachedTenantServiceTypes ScanAssemblyForTenantServiceTypes(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         HashSet<Type> stores = [];
         HashSet<Type> setters = [];
@@ -20504,7 +20504,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static CachedTenantExtensions ScanAssemblyForTenantExtensions(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         List<MethodInfo> resolveMethods = [];
         List<MethodInfo> applyMethods = [];
@@ -21574,7 +21574,7 @@ public sealed partial class StatefulCrudAttackRunner
             || string.Equals(trimmed, "Invalid input", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string Classify400Or422SubReason(string? responseBody, IMLog? logger = null)
+    private static string Classify400Or422SubReason(string? responseBody, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -21704,7 +21704,7 @@ public sealed partial class StatefulCrudAttackRunner
         return hasStructuredErrors ? "ValidationRejected" : "ValidationRejected";
     }
 
-    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, IMLog? logger = null)
+    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, ILogger? logger = null)
     {
         extracted = string.Empty;
         try
@@ -21894,7 +21894,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? envelope,
         IServiceProvider hostServices,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         if (envelope is null)
@@ -22180,7 +22180,7 @@ public sealed partial class StatefulCrudAttackRunner
         HashSet<string> permissions,
         HashSet<string> tokenPermissionClaims,
         HashSet<long> numericBitmasks,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         try
         {
@@ -22312,7 +22312,7 @@ public sealed partial class StatefulCrudAttackRunner
         string subjectUserId,
         HashSet<string> roles,
         HashSet<string> permissions,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         try
@@ -22469,7 +22469,7 @@ public sealed partial class StatefulCrudAttackRunner
         string filterColumn,
         IReadOnlyCollection<string> filterValues,
         HashSet<string> target,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         if (filterValues.Count == 0)
@@ -22604,7 +22604,7 @@ public sealed partial class StatefulCrudAttackRunner
         ISecurityTestHostContext hostContext,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
         {
@@ -22706,7 +22706,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static void RegisterEntityIdsFromOverrideJson(
         string overrideJson,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(overrideJson))
         {
@@ -22904,7 +22904,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool TryExtractTenantIdFromJwtPayload(
         string bearerToken,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string tenantId)
     {
         tenantId = string.Empty;
@@ -23165,7 +23165,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static JsonObject? TryParseJsonObject(
         string? json,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         string endpointId)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -23218,7 +23218,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static List<string> ExtractFailingValidationFieldNames(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -23251,7 +23251,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool TryExtractConcreteBodyEntityIdentifier(
         string? requestBodyJson,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string entityId,
         IReadOnlySet<string>? knownRealEntityIds = null)
@@ -23360,7 +23360,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? ownerRequestBody,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string targetEntityId,
         out string mutatedRequestBody)
@@ -23613,7 +23613,7 @@ public sealed partial class StatefulCrudAttackRunner
         OwnerBaselineCapture ownerBaseline,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         // Priority 0: Strict typed EnterpriseSecurityAuditOptions.SeededResourceIds resolution.
@@ -23650,7 +23650,7 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlySet<string> protectedPersonaIds,
         IReadOnlyDictionary<string, string>? ownerBaselinePayloadOverrides,
         IReadOnlyDictionary<string, string>? successfulOwnerBodiesByEndpoint,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -23752,7 +23752,7 @@ public sealed partial class StatefulCrudAttackRunner
         string targetIdFieldName,
         IReadOnlyList<string> resourceSegments,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -23900,7 +23900,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool TryExtractHarvestedIdFromResponseBody(
         string? responseBody,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string harvestedId)
     {
         harvestedId = string.Empty;
@@ -24072,7 +24072,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool IsDuplicateOrCollisionErrorEnvelope(
         string? responseBody,
         string? errorSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         List<string> candidates = [];
         if (!string.IsNullOrWhiteSpace(errorSummary))
@@ -25624,7 +25624,7 @@ public sealed partial class StatefulCrudAttackRunner
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
         bool isReadMethod,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (outcome.Scope is not null)
         {
@@ -25705,7 +25705,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static IReadOnlySet<string>? ExtractScannerWrittenColumns(
         string? rawJsonBody,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         HashSet<string> cols = new(StringComparer.OrdinalIgnoreCase);
 
@@ -26261,7 +26261,7 @@ public sealed partial class StatefulCrudAttackRunner
         FlowEntityRowSnapshot beforeSnapshot,
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (!string.IsNullOrWhiteSpace(responseBody))
         {
@@ -26309,7 +26309,7 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityEndpointNode endpoint,
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out bool isActionOnlyPeerHit,
         bool hasVerifiedCrossTenantDbGate = false)
     {
@@ -26730,7 +26730,7 @@ public sealed partial class StatefulCrudAttackRunner
         string responseBody,
         string targetToken,
         IReadOnlySet<string> routeParamHints,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(targetToken))
         {
@@ -26929,7 +26929,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool ResponseExposesEntityData(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -27015,7 +27015,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool HasEmptyOrOmittedPrimaryEntityIdProperty(
         MApiSecurityEndpointNode endpoint,
         string? requestBodyJson,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(requestBodyJson))
         {
@@ -27406,7 +27406,7 @@ public sealed partial class StatefulCrudAttackRunner
             || responseBody.Contains("PredicateValidator", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) ||
             IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
@@ -27466,7 +27466,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool ContainsNotFoundErrorMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool ContainsNotFoundErrorMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -27514,7 +27514,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
         {
@@ -27886,7 +27886,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string? TryDetectEndpointTestDouble(
         MApiSecurityEndpointNode endpoint,
         IServiceProvider? services,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (services is null || string.IsNullOrWhiteSpace(endpoint.Transport.ControllerTypeName))
         {
@@ -28042,7 +28042,7 @@ public sealed partial class StatefulCrudAttackRunner
         {
             Type genericDef = paramType.GetGenericTypeDefinition();
             if (genericDef == typeof(ILogger<>) ||
-                genericDef == typeof(IMLog<>) ||
+                genericDef == typeof(ILogger<>) ||
                 genericDef == typeof(IOptions<>) ||
                 genericDef == typeof(IOptionsSnapshot<>) ||
                 genericDef == typeof(IOptionsMonitor<>) ||
@@ -28052,7 +28052,8 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        return paramType == typeof(ILogger) || paramType == typeof(IMLog);
+        return paramType == typeof(ILogger)
+            || string.Equals(paramType.FullName, "Muonroi.Logging.Abstractions.IMLog", StringComparison.Ordinal);
     }
 
     private static bool IsHardSystemOrMicrosoftAssembly(string assemblyName) =>
@@ -28105,7 +28106,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool IsEchoedRequestOnlyEmptyCollectionResponse(
         string? responseBody,
         string? echoedValue,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(echoedValue))
         {
@@ -28211,7 +28212,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? ownerEnvelope,
         SecurityAuthEnvelope? fallbackOwnerEnvelope,
         EnterpriseSecurityAuditOptions cfg,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? primaryTenant, string? primaryUser) = TryExtractIdentityFromEnvelope(ownerEnvelope, logger);
         (string? fallbackTenant, string? fallbackUser) = TryExtractIdentityFromEnvelope(fallbackOwnerEnvelope, logger);
@@ -28225,7 +28226,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? envelope,
         string fallbackTenantId,
         string fallbackUserId,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? extractedTenant, string? extractedUser) = TryExtractIdentityFromEnvelope(envelope, logger);
         string resolvedTenant = FirstNonEmpty(extractedTenant, fallbackTenantId) ?? fallbackTenantId;
@@ -28235,7 +28236,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static (string? TenantId, string? UserId) TryExtractIdentityFromEnvelope(
         SecurityAuthEnvelope? envelope,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (envelope is null)
         {
@@ -28277,7 +28278,7 @@ public sealed partial class StatefulCrudAttackRunner
         return (tenantId, userId);
     }
 
-    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, IMLog? logger)
+    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, ILogger? logger)
     {
         try
         {
