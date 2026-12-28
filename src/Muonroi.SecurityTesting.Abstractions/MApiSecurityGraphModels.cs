@@ -487,6 +487,9 @@ public sealed class MFieldConstraintDescriptor
     /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-letters predicate (e.g. <c>char.IsLetter</c>/<c>char.IsAsciiLetter</c>).</summary>
     public bool LettersOnly { get; set; }
 
+    /// <summary>Gets or sets the parsed numeric kind (<c>int</c>, <c>long</c>, <c>double</c>, or <c>decimal</c>) when whitebox/FluentValidation IL inspection detected a numeric <c>TryParse</c> on a string property (Workstream B-8).</summary>
+    public string? ParsedNumericKind { get; set; }
+
     /// <summary>
     /// Gets or sets per-index character constraints discovered from whitebox IL comparisons (Workstream B-7),
     /// e.g. <c>{ [0] = "0", [1] = "3-9" }</c> from <c>phone[0] != '0' || phone[1] is &lt; '3' or &gt; '9'</c>.
@@ -749,6 +752,21 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
     public double OwnerReach { get; set; }
 
+    /// <summary>Gets or sets the invariant total number of non-public endpoints discovered in <see cref="MApiSecurityGraph"/>.</summary>
+    public int AuthenticatedGraphEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the invariant <see cref="AuthenticatedGraphEndpointsTotal"/> denominator (<c>AuthenticatedOwnerEndpointsReached / AuthenticatedGraphEndpointsTotal</c>).</summary>
+    public double AuthenticatedGraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the pre-Wave-3.4 probed denominator: non-public endpoints probed during Phases 1–5 (plus any endpoint that succeeded during pre-telemetry self-healing).</summary>
+    public int PhaseProbedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the pre-Wave-3.4 <see cref="PhaseProbedOwnerEndpointsTotal"/> denominator for apples-to-apples trend comparison.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets a human-readable label explaining the denominator used for <see cref="OwnerReach"/>.</summary>
+    public string OwnerReachDenominatorDefinition { get; set; } = "AllProbedNonPublicEndpoints";
+
     /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
     public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -876,6 +894,21 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
     public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the invariant total number of non-public endpoints discovered in <see cref="MApiSecurityGraph"/>.</summary>
+    public int AuthenticatedGraphEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the invariant <see cref="AuthenticatedGraphEndpointsTotal"/> denominator.</summary>
+    public double AuthenticatedGraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the pre-Wave-3.4 probed denominator: non-public endpoints probed during Phases 1–5 (plus any endpoint that succeeded during pre-telemetry self-healing).</summary>
+    public int PhaseProbedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the pre-Wave-3.4 <see cref="PhaseProbedOwnerEndpointsTotal"/> denominator.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets a human-readable label explaining the denominator used for <see cref="OwnerReach"/>.</summary>
+    public string OwnerReachDenominatorDefinition { get; set; } = "AllProbedNonPublicEndpoints";
 
     /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
     public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);

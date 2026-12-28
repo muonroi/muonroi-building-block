@@ -35,10 +35,402 @@ public static class WhiteboxIlConstraintExtractor
         public bool LettersOnly { get; set; }
         public string? DateFormat { get; set; }
         public string? RegexPattern { get; set; }
+        public string? ParsedNumericKind { get; set; }
+        public decimal? GreaterThan { get; set; }
+        public decimal? GreaterThanOrEqual { get; set; }
+        public decimal? LessThan { get; set; }
+        public decimal? LessThanOrEqual { get; set; }
         public List<string> AllowedValues { get; } = [];
         public Dictionary<int, char> PositionalExactChar { get; } = [];
         public Dictionary<int, char> PositionalMinChar { get; } = [];
         public Dictionary<int, char> PositionalMaxChar { get; } = [];
+    }
+
+    /// <summary>
+    /// Workstream B-8: Extracts code-based constraints from FluentValidation <c>Must</c>, <c>MustAsync</c>,
+    /// <c>Matches</c>, and <c>When</c> lambdas bound by <c>RuleFor(x =&gt; x.Prop)</c> on a live validator
+    /// instance and merges them into <paramref name="constraintsByPath"/>.
+    /// </summary>
+    public static void MergeFluentValidationLambdaConstraints(
+        object validator,
+        Type requestBodyType,
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath,
+        ILogger? logger = null)
+    {
+        if (validator is null || requestBodyType is null)
+        {
+            return;
+        }
+
+        MethodInfo? createDescriptorMethod = validator.GetType().GetMethod(
+            "CreateDescriptor",
+            BindingFlags.Public | BindingFlags.Instance,
+            binder: null,
+            types: Type.EmptyTypes,
+            modifiers: null);
+
+        if (createDescriptorMethod is null)
+        {
+            Type? iValidatorIface = validator.GetType().GetInterfaces()
+                .FirstOrDefault(static i => string.Equals(i.FullName, "FluentValidation.IValidator", StringComparison.Ordinal));
+            createDescriptorMethod = iValidatorIface?.GetMethod(
+                "CreateDescriptor",
+                BindingFlags.Public | BindingFlags.Instance,
+                binder: null,
+                types: Type.EmptyTypes,
+                modifiers: null);
+        }
+
+        object? descriptor;
+        try
+        {
+            descriptor = createDescriptorMethod?.Invoke(validator, null);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                "[WhiteboxIlConstraintExtractor] Could not create FluentValidation descriptor for '{Validator}': {Message}",
+                validator.GetType().FullName,
+                ex.Message);
+            return;
+        }
+
+        if (descriptor is null)
+        {
+            return;
+        }
+
+        if (descriptor.GetType().GetProperty("Rules", BindingFlags.Public | BindingFlags.Instance)?.GetValue(descriptor)
+            is not System.Collections.IEnumerable rules)
+        {
+            return;
+        }
+
+        Dictionary<string, PropertyInfo> dtoProps = requestBodyType
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .GroupBy(static p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        Dictionary<string, ExtractedConstraintBucket> buckets = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<MethodBase> visited = [];
+
+        foreach (object? rule in rules)
+        {
+            if (rule is null)
+            {
+                continue;
+            }
+
+            string? propertyName = rule.GetType().GetProperty("PropertyName", BindingFlags.Public | BindingFlags.Instance)?.GetValue(rule) as string;
+            if (string.IsNullOrWhiteSpace(propertyName))
+            {
+                continue;
+            }
+
+            // Inspect rule-level When/Unless conditions if present.
+            InspectFluentConditionDelegates(rule, requestBodyType, dtoProps, buckets, visited, logger);
+
+            if (rule.GetType().GetProperty("Components", BindingFlags.Public | BindingFlags.Instance)?.GetValue(rule)
+                is not System.Collections.IEnumerable components)
+            {
+                continue;
+            }
+
+            foreach (object? component in components)
+            {
+                if (component is null)
+                {
+                    continue;
+                }
+
+                // Inspect component-level When/Unless conditions.
+                InspectFluentConditionDelegates(component, requestBodyType, dtoProps, buckets, visited, logger);
+
+                object? propValidator = component.GetType().GetProperty("Validator", BindingFlags.Public | BindingFlags.Instance)?.GetValue(component);
+                if (propValidator is null)
+                {
+                    continue;
+                }
+
+                List<Delegate> userDelegates = [];
+                HashSet<object> visitedObjects = new(ReferenceEqualityComparer.Instance);
+                CollectNestedUserDelegates(propValidator, userDelegates, visitedObjects, depth: 0, maxDepth: 6, logger);
+
+                foreach (Delegate del in userDelegates)
+                {
+                    InspectFluentPropertyDelegate(del.Method, requestBodyType, dtoProps, propertyName, buckets, visited, logger);
+                }
+            }
+        }
+
+        foreach ((string propName, ExtractedConstraintBucket bucket) in buckets)
+        {
+            Type propType = dtoProps.TryGetValue(propName, out PropertyInfo? propInfo)
+                ? propInfo.PropertyType
+                : typeof(string);
+            string canonicalName = propInfo?.Name ?? propName;
+            MFieldConstraintDescriptor? built = BuildDescriptorFromBucket(canonicalName, propType, bucket);
+            if (built is not null)
+            {
+                MergeSingleDescriptor(built, constraintsByPath);
+            }
+        }
+    }
+
+    private static void InspectFluentConditionDelegates(
+        object ruleOrComponent,
+        Type requestBodyType,
+        IReadOnlyDictionary<string, PropertyInfo> dtoProps,
+        Dictionary<string, ExtractedConstraintBucket> buckets,
+        HashSet<MethodBase> visited,
+        ILogger? logger)
+    {
+        List<Delegate> condDelegates = [];
+        HashSet<object> visitedObjects = new(ReferenceEqualityComparer.Instance);
+        Type t = ruleOrComponent.GetType();
+        for (Type? cur = t; cur is not null && cur != typeof(object); cur = cur.BaseType)
+        {
+            foreach (FieldInfo f in cur.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (!f.Name.Contains("condition", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    object? val = f.GetValue(ruleOrComponent);
+                    if (val is not null)
+                    {
+                        CollectNestedUserDelegates(val, condDelegates, visitedObjects, depth: 0, maxDepth: 5, logger);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogDebug(
+                        "[WhiteboxIlConstraintExtractor] Could not read FluentValidation condition field '{Field}': {Message}",
+                        f.Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        foreach (Delegate del in condDelegates)
+        {
+            InspectMethodIl(
+                del.Method,
+                requestBodyType,
+                dtoProps,
+                argPropertyMap: null,
+                depth: 0,
+                maxDepth: 2,
+                visited,
+                buckets,
+                logger);
+        }
+    }
+
+    private static void InspectFluentPropertyDelegate(
+        MethodInfo lambdaMethod,
+        Type requestBodyType,
+        IReadOnlyDictionary<string, PropertyInfo> dtoProps,
+        string propertyName,
+        Dictionary<string, ExtractedConstraintBucket> buckets,
+        HashSet<MethodBase> visited,
+        ILogger? logger)
+    {
+        ParameterInfo[] parameters;
+        try
+        {
+            parameters = lambdaMethod.GetParameters();
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                "[WhiteboxIlConstraintExtractor] Could not read parameters of FluentValidation lambda '{Method}': {Message}",
+                lambdaMethod.Name,
+                ex.Message);
+            return;
+        }
+
+        // Map the property value argument in Must(prop => ...), Must((dto, prop) => ...),
+        // Must((dto, prop, ctx) => ...), or Matches(dto => Regex()).
+        Dictionary<int, string> argMap = [];
+        if (parameters.Length == 1)
+        {
+            if (parameters[0].ParameterType != requestBodyType)
+            {
+                argMap[0] = propertyName;
+            }
+        }
+        else if (parameters.Length >= 2)
+        {
+            if (parameters[0].ParameterType == requestBodyType || parameters[0].ParameterType.IsAssignableFrom(requestBodyType))
+            {
+                argMap[1] = propertyName;
+            }
+            else
+            {
+                argMap[0] = propertyName;
+            }
+        }
+
+        // Handle Matches(dto => PhoneNumberRegex()) where lambda returns Regex directly.
+        if (typeof(Regex).IsAssignableFrom(lambdaMethod.ReturnType))
+        {
+            if (TryExtractRegexPatternFromMethod(lambdaMethod, logger, out string directRegex))
+            {
+                GetOrCreateBucket(buckets, propertyName).RegexPattern ??= directRegex;
+                return;
+            }
+        }
+
+        InspectMethodIl(
+            lambdaMethod,
+            requestBodyType,
+            dtoProps,
+            argPropertyMap: argMap.Count > 0 ? argMap : null,
+            depth: 0,
+            maxDepth: 2,
+            visited,
+            buckets,
+            logger,
+            defaultTargetProperty: propertyName);
+    }
+
+    private static void CollectNestedUserDelegates(
+        object root,
+        List<Delegate> results,
+        HashSet<object> visited,
+        int depth,
+        int maxDepth,
+        ILogger? logger)
+    {
+        if (depth > maxDepth || root is null || !visited.Add(root))
+        {
+            return;
+        }
+
+        if (root is Delegate del)
+        {
+            Assembly? declAsm = del.Method.DeclaringType?.Assembly;
+            if (!IsFrameworkOrScannerAssembly(declAsm))
+            {
+                results.Add(del);
+            }
+
+            if (del.Target is not null)
+            {
+                CollectNestedUserDelegates(del.Target, results, visited, depth + 1, maxDepth, logger);
+            }
+
+            return;
+        }
+
+        Type t = root.GetType();
+        if (t.IsPrimitive || t == typeof(string) || t.IsEnum)
+        {
+            return;
+        }
+
+        for (Type? cur = t; cur is not null && cur != typeof(object); cur = cur.BaseType)
+        {
+            FieldInfo[] fields;
+            try
+            {
+                fields = cur.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogDebug(
+                    "[WhiteboxIlConstraintExtractor] Could not inspect fields on '{Type}': {Message}",
+                    cur.FullName,
+                    ex.Message);
+                break;
+            }
+
+            foreach (FieldInfo f in fields)
+            {
+                Type ft = f.FieldType;
+                if (ft.IsPrimitive || ft == typeof(string) || ft.IsEnum)
+                {
+                    continue;
+                }
+
+                // Follow delegates and compiler closure/wrapper objects (display classes, FluentValidation wrappers).
+                bool isDelegateOrClosure = typeof(Delegate).IsAssignableFrom(ft)
+                    || ft.Name.Contains("DisplayClass", StringComparison.Ordinal)
+                    || ft.Name.Contains("<>c", StringComparison.Ordinal)
+                    || ft.Namespace?.StartsWith("FluentValidation", StringComparison.Ordinal) == true;
+                if (!isDelegateOrClosure)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    object? val = f.GetValue(root);
+                    if (val is not null)
+                    {
+                        CollectNestedUserDelegates(val, results, visited, depth + 1, maxDepth, logger);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogDebug(
+                        "[WhiteboxIlConstraintExtractor] Could not read field '{Field}' on '{Type}': {Message}",
+                        f.Name,
+                        cur.FullName,
+                        ex.Message);
+                }
+            }
+        }
+    }
+
+    private static bool TryExtractRegexPatternFromMethod(MethodInfo method, ILogger? logger, out string pattern)
+    {
+        pattern = string.Empty;
+        try
+        {
+            foreach (object attr in method.GetCustomAttributes(inherit: false))
+            {
+                if (string.Equals(attr.GetType().FullName, "System.Text.RegularExpressions.GeneratedRegexAttribute", StringComparison.Ordinal))
+                {
+                    string? p = attr.GetType().GetProperty("Pattern", BindingFlags.Public | BindingFlags.Instance)?.GetValue(attr) as string;
+                    if (!string.IsNullOrWhiteSpace(p) && p.Length <= 256)
+                    {
+                        pattern = p;
+                        return true;
+                    }
+                }
+            }
+
+            // Static parameterless Regex factory (e.g. [GeneratedRegex] partial method or helper returning cached Regex).
+            if (method.IsStatic
+                && method.GetParameters().Length == 0
+                && typeof(Regex).IsAssignableFrom(method.ReturnType)
+                && !method.IsGenericMethodDefinition)
+            {
+                if (method.Invoke(null, null) is Regex rx)
+                {
+                    string p = rx.ToString();
+                    if (!string.IsNullOrWhiteSpace(p) && p.Length <= 256)
+                    {
+                        pattern = p;
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                "[WhiteboxIlConstraintExtractor] Could not extract Regex pattern from method '{Method}': {Message}",
+                method.Name,
+                ex.Message);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -199,6 +591,31 @@ public static class WhiteboxIlConstraintExtractor
             existing.AllowedValues = item.AllowedValues;
         }
 
+        if (!string.IsNullOrWhiteSpace(item.ParsedNumericKind) && string.IsNullOrWhiteSpace(existing.ParsedNumericKind))
+        {
+            existing.ParsedNumericKind = item.ParsedNumericKind;
+        }
+
+        if (item.GreaterThan.HasValue && (!existing.GreaterThan.HasValue || item.GreaterThan.Value > existing.GreaterThan.Value))
+        {
+            existing.GreaterThan = item.GreaterThan;
+        }
+
+        if (item.GreaterThanOrEqual.HasValue && (!existing.GreaterThanOrEqual.HasValue || item.GreaterThanOrEqual.Value > existing.GreaterThanOrEqual.Value))
+        {
+            existing.GreaterThanOrEqual = item.GreaterThanOrEqual;
+        }
+
+        if (item.LessThan.HasValue && (!existing.LessThan.HasValue || item.LessThan.Value < existing.LessThan.Value))
+        {
+            existing.LessThan = item.LessThan;
+        }
+
+        if (item.LessThanOrEqual.HasValue && (!existing.LessThanOrEqual.HasValue || item.LessThanOrEqual.Value < existing.LessThanOrEqual.Value))
+        {
+            existing.LessThanOrEqual = item.LessThanOrEqual;
+        }
+
         if (item.PositionalCharConstraints is { Count: > 0 })
         {
             existing.PositionalCharConstraints ??= [];
@@ -326,6 +743,11 @@ public static class WhiteboxIlConstraintExtractor
             && !bucket.LettersOnly
             && string.IsNullOrWhiteSpace(bucket.DateFormat)
             && string.IsNullOrWhiteSpace(regexPattern)
+            && string.IsNullOrWhiteSpace(bucket.ParsedNumericKind)
+            && bucket.GreaterThan is null
+            && bucket.GreaterThanOrEqual is null
+            && bucket.LessThan is null
+            && bucket.LessThanOrEqual is null
             && bucket.AllowedValues.Count == 0
             && positional is null)
         {
@@ -342,6 +764,11 @@ public static class WhiteboxIlConstraintExtractor
             LettersOnly = bucket.LettersOnly,
             DateFormat = bucket.DateFormat,
             RegexPattern = regexPattern,
+            ParsedNumericKind = bucket.ParsedNumericKind,
+            GreaterThan = bucket.GreaterThan,
+            GreaterThanOrEqual = bucket.GreaterThanOrEqual,
+            LessThan = bucket.LessThan,
+            LessThanOrEqual = bucket.LessThanOrEqual,
             AllowedValues = bucket.AllowedValues
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList(),
@@ -478,7 +905,8 @@ public static class WhiteboxIlConstraintExtractor
         int maxDepth,
         HashSet<MethodBase> visited,
         Dictionary<string, ExtractedConstraintBucket> buckets,
-        ILogger? logger)
+        ILogger? logger,
+        string? defaultTargetProperty = null)
     {
         if (depth > maxDepth || !visited.Add(method))
         {
@@ -529,21 +957,29 @@ public static class WhiteboxIlConstraintExtractor
         (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables.Value;
 
         Dictionary<int, string> localToProp = [];
+        Dictionary<int, string> parsedNumericLocalToProp = [];
         Dictionary<int, (string Prop, int CharIndex)> localToCharAt = [];
         Dictionary<FieldInfo, string> fieldToProp = [];
-        string? activeProperty = null;
+        string? activeProperty = defaultTargetProperty;
         int activePropAge = 0;
+        string? activeParsedNumericProp = null;
+        int activeParsedNumericAge = 0;
+        int? recentLocalAddrIdx = null;
+        int recentLocalAddrAge = 0;
         string? lengthCheckProperty = null;
         int lengthCheckAge = 0;
         (string Prop, int CharIndex)? activeCharAt = null;
         int activeCharAtAge = 0;
         int? recentIntLiteral = null;
         int recentIntAge = 0;
+        decimal? recentNumericLiteral = null;
+        int recentNumericAge = 0;
         List<string> recentStrings = [];
         int recentStringAge = 0;
         Type? recentTypeToken = null;
         int recentTypeAge = 0;
         Regex? recentStaticRegex = null;
+        string? recentStaticRegexPattern = null;
         int recentStaticRegexAge = 0;
         List<string>? recentStaticStringSet = null;
         int recentStaticStringSetAge = 0;
@@ -579,17 +1015,30 @@ public static class WhiteboxIlConstraintExtractor
             }
 
             activePropAge++;
+            activeParsedNumericAge++;
+            recentLocalAddrAge++;
             lengthCheckAge++;
             activeCharAtAge++;
             recentIntAge++;
+            recentNumericAge++;
             recentStringAge++;
             recentTypeAge++;
             recentStaticRegexAge++;
             recentStaticStringSetAge++;
 
-            if (activePropAge > 24)
+            if (activePropAge > 24 && string.IsNullOrWhiteSpace(defaultTargetProperty))
             {
                 activeProperty = null;
+            }
+
+            if (activeParsedNumericAge > 8)
+            {
+                activeParsedNumericProp = null;
+            }
+
+            if (recentLocalAddrAge > 6)
+            {
+                recentLocalAddrIdx = null;
             }
 
             if (lengthCheckAge > 6)
@@ -607,6 +1056,11 @@ public static class WhiteboxIlConstraintExtractor
                 recentIntLiteral = null;
             }
 
+            if (recentNumericAge > 6)
+            {
+                recentNumericLiteral = null;
+            }
+
             if (recentStringAge > 12)
             {
                 recentStrings.Clear();
@@ -617,9 +1071,10 @@ public static class WhiteboxIlConstraintExtractor
                 recentTypeToken = null;
             }
 
-            if (recentStaticRegexAge > 8)
+            if (recentStaticRegexAge > 10)
             {
                 recentStaticRegex = null;
+                recentStaticRegexPattern = null;
             }
 
             if (recentStaticStringSetAge > 14)
@@ -652,7 +1107,12 @@ public static class WhiteboxIlConstraintExtractor
             }
             else if (TryReadLoadLocalIndex(opCode, il, offset, out int ldLocIdx))
             {
-                if (localToCharAt.TryGetValue(ldLocIdx, out (string Prop, int CharIndex) charPair))
+                if (parsedNumericLocalToProp.TryGetValue(ldLocIdx, out string? parsedNumProp))
+                {
+                    activeParsedNumericProp = parsedNumProp;
+                    activeParsedNumericAge = 0;
+                }
+                else if (localToCharAt.TryGetValue(ldLocIdx, out (string Prop, int CharIndex) charPair))
                 {
                     activeCharAt = charPair;
                     activeCharAtAge = 0;
@@ -665,12 +1125,93 @@ public static class WhiteboxIlConstraintExtractor
                     activePropAge = 0;
                 }
             }
+            else if (opCode == OpCodes.Ldloca_S && offset < il.Length)
+            {
+                recentLocalAddrIdx = il[offset];
+                recentLocalAddrAge = 0;
+            }
+            else if (opCode == OpCodes.Ldloca && offset + 2 <= il.Length)
+            {
+                recentLocalAddrIdx = BitConverter.ToUInt16(il, offset);
+                recentLocalAddrAge = 0;
+            }
 
-            // Track integer literals for Length comparisons.
+            // Track integer and floating-point literals for Length and TryParse numeric comparisons.
             if (TryReadIntLiteral(opCode, il, offset, out int intLit))
             {
                 recentIntLiteral = intLit;
                 recentIntAge = 0;
+                recentNumericLiteral = intLit;
+                recentNumericAge = 0;
+            }
+            else if (opCode == OpCodes.Ldc_R8 && offset + 8 <= il.Length)
+            {
+                double dblVal = BitConverter.ToDouble(il, offset);
+                if (!double.IsNaN(dblVal) && !double.IsInfinity(dblVal) && Math.Abs(dblVal) <= 1e12)
+                {
+                    recentNumericLiteral = (decimal)dblVal;
+                    recentNumericAge = 0;
+                }
+            }
+            else if (opCode == OpCodes.Ldc_R4 && offset + 4 <= il.Length)
+            {
+                float fltVal = BitConverter.ToSingle(il, offset);
+                if (!float.IsNaN(fltVal) && !float.IsInfinity(fltVal) && Math.Abs(fltVal) <= 1e9f)
+                {
+                    recentNumericLiteral = (decimal)fltVal;
+                    recentNumericAge = 0;
+                }
+            }
+
+            // B-8: Track comparisons on a local parsed via int/long/double/decimal.TryParse (e.g. `v >= 0`, `v <= 100`).
+            // Floating-point comparisons (`double`/`float`) emit `clt.un`/`cgt.un`/`blt.un`/`bgt.un` for NaN semantics.
+            if (!string.IsNullOrWhiteSpace(activeParsedNumericProp)
+                && recentNumericLiteral is decimal numBound
+                && recentNumericAge <= 3)
+            {
+                bool nextIsNegated = IsFollowedByBoolNegation(il, offset + operandSize);
+                bool isClt = opCode == OpCodes.Clt || opCode == OpCodes.Clt_Un;
+                bool isCgt = opCode == OpCodes.Cgt || opCode == OpCodes.Cgt_Un;
+                if ((isClt && nextIsNegated)
+                    || opCode == OpCodes.Blt || opCode == OpCodes.Blt_S
+                    || opCode == OpCodes.Blt_Un || opCode == OpCodes.Blt_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeParsedNumericProp);
+                    bucket.GreaterThanOrEqual = bucket.GreaterThanOrEqual.HasValue
+                        ? Math.Max(bucket.GreaterThanOrEqual.Value, numBound)
+                        : numBound;
+                    recentNumericLiteral = null;
+                }
+                else if ((isCgt && nextIsNegated)
+                    || opCode == OpCodes.Bgt || opCode == OpCodes.Bgt_S
+                    || opCode == OpCodes.Bgt_Un || opCode == OpCodes.Bgt_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeParsedNumericProp);
+                    bucket.LessThanOrEqual = bucket.LessThanOrEqual.HasValue
+                        ? Math.Min(bucket.LessThanOrEqual.Value, numBound)
+                        : numBound;
+                    recentNumericLiteral = null;
+                }
+                else if ((isCgt && !nextIsNegated)
+                    || opCode == OpCodes.Ble || opCode == OpCodes.Ble_S
+                    || opCode == OpCodes.Ble_Un || opCode == OpCodes.Ble_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeParsedNumericProp);
+                    bucket.GreaterThan = bucket.GreaterThan.HasValue
+                        ? Math.Max(bucket.GreaterThan.Value, numBound)
+                        : numBound;
+                    recentNumericLiteral = null;
+                }
+                else if ((isClt && !nextIsNegated)
+                    || opCode == OpCodes.Bge || opCode == OpCodes.Bge_S
+                    || opCode == OpCodes.Bge_Un || opCode == OpCodes.Bge_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeParsedNumericProp);
+                    bucket.LessThan = bucket.LessThan.HasValue
+                        ? Math.Min(bucket.LessThan.Value, numBound)
+                        : numBound;
+                    recentNumericLiteral = null;
+                }
             }
 
             // Track string literals for DateTime.TryParseExact / Regex.
@@ -964,17 +1505,93 @@ public static class WhiteboxIlConstraintExtractor
                     {
                         GetOrCreateBucket(buckets, activeProperty).LettersOnly = true;
                     }
-                    // 4. DateTime / DateOnly / DateTimeOffset TryParseExact / ParseExact
+                    // 4. DateTime / DateOnly / DateTimeOffset TryParseExact / ParseExact / TryParse (B-8)
                     else if (!string.IsNullOrWhiteSpace(activeProperty)
                         && IsDateParseExactMethod(called)
                         && TryPickDateFormatLiteral(recentStrings, out string detectedDateFmt))
                     {
                         GetOrCreateBucket(buckets, activeProperty).DateFormat ??= detectedDateFmt;
                     }
+                    else if (!string.IsNullOrWhiteSpace(activeProperty) && IsDateTryParseMethod(called))
+                    {
+                        GetOrCreateBucket(buckets, activeProperty).DateFormat ??= "yyyy-MM-dd";
+                    }
+                    // 4b. B-8: Numeric TryParse on string properties (int/long/double/decimal/float.TryParse)
+                    else if (!string.IsNullOrWhiteSpace(activeProperty)
+                        && TryGetNumericTryParseKind(called, out string numericKind))
+                    {
+                        GetOrCreateBucket(buckets, activeProperty).ParsedNumericKind ??= numericKind;
+                        if (recentLocalAddrIdx is int outLocIdx && recentLocalAddrAge <= 5)
+                        {
+                            parsedNumericLocalToProp[outLocIdx] = activeProperty;
+                            recentLocalAddrIdx = null;
+                        }
+                    }
+                    // 4c. B-8: decimal comparison operators following decimal.TryParse
+                    else if (!string.IsNullOrWhiteSpace(activeParsedNumericProp)
+                        && declaringType == typeof(decimal)
+                        && recentNumericLiteral is decimal decBound)
+                    {
+                        ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeParsedNumericProp);
+                        if (string.Equals(calledName, "op_GreaterThanOrEqual", StringComparison.Ordinal))
+                        {
+                            bucket.GreaterThanOrEqual = bucket.GreaterThanOrEqual.HasValue
+                                ? Math.Max(bucket.GreaterThanOrEqual.Value, decBound)
+                                : decBound;
+                            recentNumericLiteral = null;
+                        }
+                        else if (string.Equals(calledName, "op_GreaterThan", StringComparison.Ordinal))
+                        {
+                            bucket.GreaterThan = bucket.GreaterThan.HasValue
+                                ? Math.Max(bucket.GreaterThan.Value, decBound)
+                                : decBound;
+                            recentNumericLiteral = null;
+                        }
+                        else if (string.Equals(calledName, "op_LessThanOrEqual", StringComparison.Ordinal))
+                        {
+                            bucket.LessThanOrEqual = bucket.LessThanOrEqual.HasValue
+                                ? Math.Min(bucket.LessThanOrEqual.Value, decBound)
+                                : decBound;
+                            recentNumericLiteral = null;
+                        }
+                        else if (string.Equals(calledName, "op_LessThan", StringComparison.Ordinal))
+                        {
+                            bucket.LessThan = bucket.LessThan.HasValue
+                                ? Math.Min(bucket.LessThan.Value, decBound)
+                                : decBound;
+                            recentNumericLiteral = null;
+                        }
+                    }
+                    // 4d. B-8: string equality / pattern-matching allowed-value sets (`g is "male" or "female" or "other"`, `g == "active"`, `string.Equals(g, "x", ...)`)
+                    else if (!string.IsNullOrWhiteSpace(activeProperty)
+                        && declaringType == typeof(string)
+                        && (string.Equals(calledName, "op_Equality", StringComparison.Ordinal)
+                            || string.Equals(calledName, "Equals", StringComparison.Ordinal))
+                        && recentStrings.Count > 0
+                        && recentStringAge <= 4)
+                    {
+                        string eqLit = recentStrings[^1];
+                        if (IsPlausibleAllowedLiteral(eqLit))
+                        {
+                            GetOrCreateBucket(buckets, activeProperty).AllowedValues.Add(eqLit);
+                        }
+                    }
+                    // 4e. B-8: [GeneratedRegex] or helper method returning Regex (e.g. PhoneNumberRegex().IsMatch(p))
+                    else if (called is MethodInfo regexFactoryMethod
+                        && typeof(Regex).IsAssignableFrom(regexFactoryMethod.ReturnType)
+                        && TryExtractRegexPatternFromMethod(regexFactoryMethod, logger, out string generatedRegexPattern))
+                    {
+                        recentStaticRegexPattern = generatedRegexPattern;
+                        recentStaticRegexAge = 0;
+                    }
                     // 5. Regex constructor / Regex.IsMatch
                     else if (!string.IsNullOrWhiteSpace(activeProperty) && IsRegexMatchOrCtor(called))
                     {
-                        if (recentStaticRegex is not null)
+                        if (!string.IsNullOrWhiteSpace(recentStaticRegexPattern))
+                        {
+                            GetOrCreateBucket(buckets, activeProperty).RegexPattern ??= recentStaticRegexPattern;
+                        }
+                        else if (recentStaticRegex is not null)
                         {
                             string pat = recentStaticRegex.ToString();
                             if (!string.IsNullOrWhiteSpace(pat) && pat.Length <= 256)
@@ -1081,6 +1698,89 @@ public static class WhiteboxIlConstraintExtractor
 
         Type? decl = called.DeclaringType;
         return decl == typeof(DateTime) || decl == typeof(DateOnly) || decl == typeof(DateTimeOffset);
+    }
+
+    private static bool IsDateTryParseMethod(MethodBase called)
+    {
+        if (called.Name is not ("TryParse" or "Parse"))
+        {
+            return false;
+        }
+
+        Type? decl = called.DeclaringType;
+        return decl == typeof(DateTime) || decl == typeof(DateOnly) || decl == typeof(DateTimeOffset);
+    }
+
+    private static bool TryGetNumericTryParseKind(MethodBase called, out string kind)
+    {
+        kind = string.Empty;
+        if (called.Name is not ("TryParse" or "Parse"))
+        {
+            return false;
+        }
+
+        Type? decl = called.DeclaringType;
+        if (decl == typeof(int) || decl == typeof(short) || decl == typeof(byte))
+        {
+            kind = "int";
+            return true;
+        }
+
+        if (decl == typeof(long))
+        {
+            kind = "long";
+            return true;
+        }
+
+        if (decl == typeof(double) || decl == typeof(float))
+        {
+            kind = "double";
+            return true;
+        }
+
+        if (decl == typeof(decimal))
+        {
+            kind = "decimal";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsFollowedByBoolNegation(byte[] il, int nextOffset)
+    {
+        // Roslyn compiles `!(v < 0)` (i.e. `v >= 0`) as `clt; ldc.i4.0 (0x16); ceq (0xFE 0x01)`.
+        return nextOffset + 2 < il.Length
+            && il[nextOffset] == 0x16
+            && il[nextOffset + 1] == 0xFE
+            && il[nextOffset + 2] == 0x01;
+    }
+
+    private static bool IsPlausibleAllowedLiteral(string literal)
+    {
+        if (string.IsNullOrWhiteSpace(literal) || literal.Length > 48)
+        {
+            return false;
+        }
+
+        if (literal.Contains('\r') || literal.Contains('\n') || literal.Contains('{') || literal.Contains('}'))
+        {
+            return false;
+        }
+
+        // Skip multi-word error sentences; allow single tokens or short 2-word codes (e.g. "Gate In", "male").
+        int spaceCount = literal.Count(static c => c == ' ');
+        if (spaceCount > 2)
+        {
+            return false;
+        }
+
+        if (literal.EndsWith('.') || literal.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     private static bool IsRegexMatchOrCtor(MethodBase called)

@@ -4341,6 +4341,14 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 }
             }
         }
+
+        // Workstream B-8: Inspect FluentValidation Must/MustAsync/Matches/When lambdas bound by RuleFor(x => x.Prop)
+        // so code-only rules (string equality sets, numeric/date TryParse + bounds, [GeneratedRegex]) are captured
+        // even when error middleware replaces all validation messages with a uniform string like "The request is invalid.".
+        WhiteboxIlConstraintExtractor.MergeFluentValidationLambdaConstraints(
+            validator,
+            requestBodyType,
+            constraintsByPath);
     }
 
     private static void ApplyFluentPropertyValidator(object propValidator, MFieldConstraintDescriptor field)

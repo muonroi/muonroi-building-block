@@ -1110,9 +1110,18 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken);
         }
 
+        // Record which endpoints already had an owner baseline probe during Phases 1-5 so telemetry
+        // can report BOTH the pre-Wave-3.4 probed denominator AND the complete/graph denominators cleanly.
+        HashSet<string> phaseProbedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
+        {
+            string epKey = !string.IsNullOrWhiteSpace(kvp.Value.EndpointId) ? kvp.Value.EndpointId : kvp.Key;
+            phaseProbedEndpoints.Add(epKey);
+        }
+
         // Aspect 3 (Workstream B): Ensure every non-public, non-destructive endpoint that has not yet
         // reached a valid 2xx owner baseline gets a bounded EnsureOwnerBaselineAsync self-healing pass
-        // (body + route/query B-5..B-7 constraint repair) before OwnerReach telemetry is computed,
+        // (body + route/query B-5..B-8 constraint repair) before OwnerReach telemetry is computed,
         // even on single-tenant apps or minimal auth adapters that skipped multi-tenant/token-lifecycle probes.
         foreach (MApiSecurityEndpointNode endpoint in nonDestructiveEndpoints)
         {
@@ -1150,7 +1159,7 @@ public sealed partial class StatefulCrudAttackRunner
         findings.AddRange(_ssrfSpyStore.Findings);
         findings.AddRange(_sensitiveLeakSpy.Findings);
 
-        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings);
+        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings, phaseProbedEndpoints);
         ReconcileDeferredPerRequestPipelineFindings(runState, findings);
 
         // Runtime Role Matrix execution ordering:
@@ -14749,14 +14758,80 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
         RunTrackingState? runState,
-        int attemptIndex)
+        int attemptIndex,
+        IMLog? logger = null)
     {
+        // Workstream B-8: When error middleware masks field validation messages with a uniform generic phrase
+        // (e.g. "The request is invalid." for every field), messages carry no constraint signal — prioritize
+        // whitebox/FluentValidation IL constraints first!
+        bool uniformOrGenericHint = IsGenericNonInformativeValidationHint(combinedHints);
+        if (uniformOrGenericHint && constraint is not null)
+        {
+            if (constraint.AllowedValues is { Count: > 0 })
+            {
+                string picked = constraint.AllowedValues[attemptIndex % constraint.AllowedValues.Count];
+                if (!string.Equals(picked, previousStringValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    return JsonValue.Create(picked);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.ParsedNumericKind))
+            {
+                string numStr = EndpointPayloadSynthesizer.SynthesizeNumericStringValue(constraint, attemptIndex);
+                if (!string.Equals(numStr, previousStringValue, StringComparison.Ordinal))
+                {
+                    return JsonValue.Create(numStr);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.DateFormat))
+            {
+                try
+                {
+                    string dateStr = DateTimeOffset.UtcNow.AddDays(attemptIndex).ToString(constraint.DateFormat, CultureInfo.InvariantCulture);
+                    if (!string.Equals(dateStr, previousStringValue, StringComparison.Ordinal))
+                    {
+                        return JsonValue.Create(dateStr);
+                    }
+                }
+                catch (FormatException ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Ignoring invalid extracted DateFormat '{DateFormat}' for '{FieldName}': {Message}",
+                        constraint.DateFormat,
+                        fieldName,
+                        ex.Message);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.RegexPattern))
+            {
+                string regexSample = EndpointPayloadSynthesizer.SynthesizeStringValue(fieldName, constraint);
+                if (!string.IsNullOrWhiteSpace(regexSample)
+                    && !string.Equals(regexSample, previousStringValue, StringComparison.Ordinal))
+                {
+                    return JsonValue.Create(regexSample);
+                }
+            }
+        }
+
         // Workstream B (1): Explicit date format tokens in validation hints (e.g. dd/MM/yyyy, yyyy-MM-dd, MM/dd/yyyy)
         // must be evaluated before allowed-value list extraction so '/' in dd/MM/yyyy is never parsed as an enum list.
         if (TryFormatDateFromValidationHints(combinedHints, attemptIndex, out string formattedDate)
             && !string.Equals(formattedDate, previousStringValue, StringComparison.Ordinal))
         {
             return JsonValue.Create(formattedDate);
+        }
+
+        // Workstream B-8: Numeric string constraints extracted from FluentValidation Must/TryParse IL.
+        if (!string.IsNullOrWhiteSpace(constraint?.ParsedNumericKind))
+        {
+            string parsedNumSample = EndpointPayloadSynthesizer.SynthesizeNumericStringValue(constraint, attemptIndex);
+            if (!string.Equals(parsedNumSample, previousStringValue, StringComparison.Ordinal))
+            {
+                return JsonValue.Create(parsedNumSample);
+            }
         }
 
         // Workstream B (2): Explicit allowed/enum values from validator/attribute metadata or 400 error text.
@@ -17165,7 +17240,8 @@ public sealed partial class StatefulCrudAttackRunner
     private void EvaluateSystemicOwnerBaselineErrorEnvelopes(
         ISecurityTestHostContext hostContext,
         RunTrackingState runState,
-        IReadOnlyList<MSecurityFinding> findings)
+        IReadOnlyList<MSecurityFinding> findings,
+        IReadOnlySet<string>? phaseProbedEndpoints = null)
     {
         Dictionary<string, List<OwnerBaselineCapture>> byEndpoint = new(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
@@ -17419,11 +17495,21 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         List<string> bodyIdBolaCandidates = DetectBodyIdBolaCandidateEndpoints(runState.Graph);
+        int authenticatedGraphEndpointsTotal = graphEndpoints.Count(static ep => !EndpointPayloadSynthesizer.IsPublicEndpoint(ep));
+        int phaseProbedTotal = phaseProbedEndpoints is not null
+            ? byEndpoint.Keys.Count(epId => phaseProbedEndpoints.Contains(epId) || succeededRoutes.Contains(epId))
+            : totalOwnerBaselines;
         double ownerReachRatio = totalOwnerBaselines > 0
             ? Math.Round((double)valid2xxCount / totalOwnerBaselines, 4)
             : 0.0;
         double ownerReachRatioWithoutOverrides = totalOwnerBaselines > 0
             ? Math.Round((double)reachedWithoutOverridesCount / totalOwnerBaselines, 4)
+            : 0.0;
+        double authenticatedGraphOwnerReach = authenticatedGraphEndpointsTotal > 0
+            ? Math.Round((double)valid2xxCount / authenticatedGraphEndpointsTotal, 4)
+            : 0.0;
+        double phaseProbedOwnerReach = phaseProbedTotal > 0
+            ? Math.Round((double)valid2xxCount / phaseProbedTotal, 4)
             : 0.0;
         Dictionary<string, int> sortedOwnerReachMisses = ownerReachMisses
             .OrderByDescending(static kv => kv.Value)
@@ -17440,6 +17526,11 @@ public sealed partial class StatefulCrudAttackRunner
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
             OwnerReach = ownerReachRatio,
+            AuthenticatedGraphEndpointsTotal = authenticatedGraphEndpointsTotal,
+            AuthenticatedGraphOwnerReach = authenticatedGraphOwnerReach,
+            PhaseProbedOwnerEndpointsTotal = phaseProbedTotal,
+            PhaseProbedOwnerReach = phaseProbedOwnerReach,
+            OwnerReachDenominatorDefinition = "AllProbedNonPublicEndpoints (also see PhaseProbedOwnerReach for pre-Wave-3.4 denominator and AuthenticatedGraphOwnerReach for invariant graph denominator)",
             OwnerReachMisses = sortedOwnerReachMisses,
             OwnerBaselineStatusDistribution = statusDistribution,
             OwnerBaselineNon2xxReasons = non2xxReasons,
@@ -21467,7 +21558,23 @@ public sealed partial class StatefulCrudAttackRunner
         return "OtherNon2xx";
     }
 
-    private static string Classify400Or422SubReason(string? responseBody)
+    private static bool IsGenericNonInformativeValidationHint(string? hints)
+    {
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return true;
+        }
+
+        string trimmed = hints.Trim().TrimEnd('.').Trim();
+        return string.Equals(trimmed, "The request is invalid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Invalid request", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "One or more validation errors occurred", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Validation failed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Bad Request", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Invalid input", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Classify400Or422SubReason(string? responseBody, IMLog? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -21475,15 +21582,19 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         string trimmed = responseBody.Trim();
-        // Structured ProblemDetails with explicit field validation errors always stays ValidationRejected.
-        if (trimmed.StartsWith('{')
-            && (trimmed.Contains("\"errors\"", StringComparison.OrdinalIgnoreCase)
-                || trimmed.Contains("One or more validation errors occurred", StringComparison.OrdinalIgnoreCase)))
+        string effectiveText = trimmed;
+        bool hasStructuredErrors = false;
+        if (trimmed.StartsWith('{'))
         {
-            return "ValidationRejected";
+            hasStructuredErrors = trimmed.Contains("\"errors\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("One or more validation errors occurred", StringComparison.OrdinalIgnoreCase);
+            if (TryExtractJsonMessageText(trimmed, out string extractedJsonMsg, logger))
+            {
+                effectiveText = extractedJsonMsg;
+            }
         }
 
-        string normalized = trimmed
+        string normalized = effectiveText
             .Trim('"', '\'')
             .ToLowerInvariant()
             .Replace('_', '-')
@@ -21516,6 +21627,20 @@ public sealed partial class StatefulCrudAttackRunner
             return "FeatureGated";
         }
 
+        // B-8: Entity lookup / reference not found in business state (e.g. "Order not found in the selected site",
+        // "plan not found by EIR at this site") -> UnresolvedId, not ValidationRejected.
+        if (normalized.Contains("not-found", StringComparison.Ordinal)
+            || normalized.Contains("does-not-exist", StringComparison.Ordinal)
+            || normalized.Contains("do-not-exist", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-found", StringComparison.Ordinal)
+            || normalized.Contains("could-not-be-found", StringComparison.Ordinal)
+            || normalized.Contains("no-such-", StringComparison.Ordinal)
+            || normalized.Contains("không-tìm-thấy", StringComparison.Ordinal)
+            || normalized.Contains("không-tồn-tại", StringComparison.Ordinal))
+        {
+            return "UnresolvedId";
+        }
+
         // Never misclassify explicit field-format/input-validation errors as BusinessRuleRejected.
         if (normalized.Contains("required", StringComparison.Ordinal)
             || normalized.Contains("invalid-format", StringComparison.Ordinal)
@@ -21532,7 +21657,8 @@ public sealed partial class StatefulCrudAttackRunner
             return "ValidationRejected";
         }
 
-        // B-2 (2): Business-state / lifecycle / configuration precondition refusals (e.g. "user-already-confirmed").
+        // B-2 (2) + B-8: Business-state / lifecycle / selection / configuration precondition refusals
+        // (e.g. "user-already-confirmed", "Select 1 to 100 plans").
         if (normalized.Contains("already-confirmed", StringComparison.Ordinal)
             || normalized.Contains("already-exists", StringComparison.Ordinal)
             || normalized.Contains("already-active", StringComparison.Ordinal)
@@ -21562,13 +21688,94 @@ public sealed partial class StatefulCrudAttackRunner
             || normalized.Contains("does-not-allow", StringComparison.Ordinal)
             || normalized.Contains("must-be-enabled", StringComparison.Ordinal)
             || normalized.Contains("not-supported", StringComparison.Ordinal)
+            || normalized.Contains("select-1-to-", StringComparison.Ordinal)
+            || normalized.Contains("select-at-least-", StringComparison.Ordinal)
+            || normalized.Contains("at-least-one-", StringComparison.Ordinal)
+            || normalized.Contains("not-belong-to-", StringComparison.Ordinal)
+            || normalized.Contains("does-not-belong", StringComparison.Ordinal)
+            || normalized.Contains("no-eligible-", StringComparison.Ordinal)
+            || normalized.Contains("no-available-", StringComparison.Ordinal)
             || normalized.Contains("oidc-", StringComparison.Ordinal)
             || normalized.Contains("smtp-", StringComparison.Ordinal))
         {
             return "BusinessRuleRejected";
         }
 
-        return "ValidationRejected";
+        return hasStructuredErrors ? "ValidationRejected" : "ValidationRejected";
+    }
+
+    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, IMLog? logger = null)
+    {
+        extracted = string.Empty;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(jsonBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            List<string> parts = [];
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if ((prop.Name.Equals("message", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("detail", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("error", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("errorMessage", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("title", StringComparison.OrdinalIgnoreCase))
+                    && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? s = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        parts.Add(s);
+                    }
+                }
+                else if (prop.Name.Equals("errors", StringComparison.OrdinalIgnoreCase)
+                    && prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty errField in prop.Value.EnumerateObject())
+                    {
+                        if (errField.Value.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (JsonElement item in errField.Value.EnumerateArray())
+                            {
+                                if (item.ValueKind == JsonValueKind.String)
+                                {
+                                    string? s = item.GetString();
+                                    if (!string.IsNullOrWhiteSpace(s))
+                                    {
+                                        parts.Add(s);
+                                    }
+                                }
+                            }
+                        }
+                        else if (errField.Value.ValueKind == JsonValueKind.String)
+                        {
+                            string? s = errField.Value.GetString();
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                parts.Add(s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (parts.Count > 0)
+            {
+                extracted = string.Join(" ", parts);
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] 400/422 body is not structured JSON while classifying sub-reason: {Message}",
+                ex.Message);
+        }
+
+        return false;
     }
 
     private static string? TryExtractPlainTextClientErrorSnippet(string? responseBody)

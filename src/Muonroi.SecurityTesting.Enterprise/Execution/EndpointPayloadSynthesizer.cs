@@ -3383,6 +3383,13 @@ internal static class EndpointPayloadSynthesizer
             }
         }
 
+        // B-8: Honor whitebox/FluentValidation numeric TryParse constraints on string properties
+        // (e.g. DurationDays: int.TryParse(x, out var v) && v >= 0; TaxRate: double.TryParse(x, out var v) && v >= 0).
+        if (!string.IsNullOrWhiteSpace(constraint?.ParsedNumericKind))
+        {
+            return SynthesizeNumericStringValue(constraint, attemptIndex: 0);
+        }
+
         // B-4: Honor whitebox-extracted DigitsOnly / LettersOnly predicates with length bounds.
         if (constraint?.DigitsOnly == true)
         {
@@ -3560,6 +3567,70 @@ internal static class EndpointPayloadSynthesizer
         }
 
         return new string(chars);
+    }
+
+    internal static string SynthesizeNumericStringValue(MFieldConstraintDescriptor constraint, int attemptIndex = 0)
+    {
+        bool isInteger = string.Equals(constraint.ParsedNumericKind, "int", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(constraint.ParsedNumericKind, "long", StringComparison.OrdinalIgnoreCase);
+
+        decimal minInclusive = isInteger ? 1m : 1m;
+        if (constraint.GreaterThanOrEqual.HasValue)
+        {
+            minInclusive = constraint.GreaterThanOrEqual.Value;
+        }
+
+        if (constraint.GreaterThan.HasValue)
+        {
+            decimal exclusiveStep = isInteger ? 1m : 0.1m;
+            minInclusive = Math.Max(minInclusive, constraint.GreaterThan.Value + exclusiveStep);
+        }
+
+        decimal? maxInclusive = constraint.LessThanOrEqual;
+        if (constraint.LessThan.HasValue)
+        {
+            decimal exclusiveStep = isInteger ? 1m : 0.1m;
+            decimal upper = constraint.LessThan.Value - exclusiveStep;
+            maxInclusive = maxInclusive.HasValue ? Math.Min(maxInclusive.Value, upper) : upper;
+        }
+
+        decimal chosen;
+        if (maxInclusive.HasValue)
+        {
+            if (maxInclusive.Value < minInclusive)
+            {
+                chosen = maxInclusive.Value;
+            }
+            else if (attemptIndex == 0)
+            {
+                chosen = isInteger
+                    ? Math.Floor((minInclusive + maxInclusive.Value) / 2m)
+                    : Math.Round((minInclusive + maxInclusive.Value) / 2m, 2);
+                if (chosen < minInclusive)
+                {
+                    chosen = minInclusive;
+                }
+            }
+            else
+            {
+                decimal step = isInteger ? 1m : 0.5m;
+                decimal span = Math.Max(0m, maxInclusive.Value - minInclusive);
+                chosen = span > 0m
+                    ? Math.Min(maxInclusive.Value, minInclusive + ((attemptIndex * step) % (span + step)))
+                    : minInclusive;
+            }
+        }
+        else
+        {
+            decimal baseVal = minInclusive <= 0m ? 1m : minInclusive;
+            chosen = isInteger
+                ? Math.Truncate(baseVal) + attemptIndex
+                : Math.Round(baseVal + (attemptIndex * 0.5m), 2);
+        }
+
+        return isInteger
+            ? ((long)Math.Truncate(chosen)).ToString(CultureInfo.InvariantCulture)
+            : chosen.ToString(CultureInfo.InvariantCulture);
     }
 
     private static bool HasRouteActionSegment(string routeTemplate)

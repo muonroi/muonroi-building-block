@@ -4129,6 +4129,11 @@ public sealed class SecurityAuditOrchestrator
             OwnerReach = ownerBaselineTelemetry is not null && ownerBaselineTelemetry.AuthenticatedOwnerEndpointsTotal > 0
                 ? ownerBaselineTelemetry.OwnerReach
                 : ownerReachRatio,
+            AuthenticatedGraphEndpointsTotal = ownerBaselineTelemetry?.AuthenticatedGraphEndpointsTotal ?? 0,
+            AuthenticatedGraphOwnerReach = ownerBaselineTelemetry?.AuthenticatedGraphOwnerReach ?? 0.0,
+            PhaseProbedOwnerEndpointsTotal = ownerBaselineTelemetry?.PhaseProbedOwnerEndpointsTotal ?? ownerTotal,
+            PhaseProbedOwnerReach = ownerBaselineTelemetry?.PhaseProbedOwnerReach ?? ownerReachRatio,
+            OwnerReachDenominatorDefinition = ownerBaselineTelemetry?.OwnerReachDenominatorDefinition ?? "AllProbedNonPublicEndpoints",
             OwnerReachMisses = ownerBaselineTelemetry?.OwnerReachMisses is { Count: > 0 }
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerReachMisses, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
