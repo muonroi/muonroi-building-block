@@ -728,6 +728,12 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
     public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
 
+    /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
+    public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";
 
@@ -832,6 +838,12 @@ public sealed class SecurityOwnerBaselineTelemetry
 
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
     public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
+
+    /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
+    public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";

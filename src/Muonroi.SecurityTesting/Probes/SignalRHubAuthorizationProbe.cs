@@ -139,14 +139,56 @@ public sealed class SignalRHubAuthorizationProbe : ISecurityIastProbe
             // 1. Anonymous /negotiate authorization check
             bool hasStaticAuthGate = HasStaticAuthorizationGate(hub, options);
             string negotiateUrl = BuildNegotiateUrl(hub.BaseRoute);
+            string negotiateEndpointId = $"POST {negotiateUrl}";
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, negotiateEndpointId))
+            {
+                surfaceRecords.Add(new SecurityAsyncSurfaceRecord
+                {
+                    SurfaceKind = "SignalRHub",
+                    ServiceName = hubDisplayName,
+                    MemberName = "negotiate",
+                    Target = hubTarget,
+                    Status = "NotEvaluated",
+                    ProbesRun = 0,
+                    Notes = SecurityEndpointTimeoutGuard.RequestTimedOutReason
+                });
+                continue;
+            }
+
             probesExecuted++;
 
             try
             {
                 using HttpRequestMessage request = new(HttpMethod.Post, negotiateUrl);
-                using HttpResponseMessage response = await anonymousClient
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        anonymousClient,
+                        request,
+                        context.HostContext,
+                        negotiateEndpointId,
+                        MSecurityRuleIds.MSEC312,
+                        "Anonymous",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    surfaceRecords.Add(new SecurityAsyncSurfaceRecord
+                    {
+                        SurfaceKind = "SignalRHub",
+                        ServiceName = hubDisplayName,
+                        MemberName = "negotiate",
+                        Target = hubTarget,
+                        Status = "NotEvaluated",
+                        ProbesRun = 1,
+                        Notes = SecurityEndpointTimeoutGuard.RequestTimedOutReason
+                    });
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {

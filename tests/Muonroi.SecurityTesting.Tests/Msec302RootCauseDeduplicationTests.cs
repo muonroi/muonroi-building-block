@@ -14,8 +14,9 @@ using Muonroi.SecurityTesting.Simulation;
 namespace Muonroi.SecurityTesting.Tests;
 
 /// <summary>
-/// Regression tests verifying root-cause deduplication for <c>MSEC302</c> swallowed-exception findings:
-/// one finding per distinct <c>(ExceptionType, ThrowingFrame)</c> rather than one finding per affected endpoint.
+/// Regression tests verifying swallow-site root-cause deduplication for <c>MSEC302</c> (GAP 110-1):
+/// one finding per distinct middleware swallow site (the component where the exception stops propagating
+/// and turns into HTTP 200 OK), not one per endpoint or per throwing action.
 /// </summary>
 public sealed class Msec302RootCauseDeduplicationTests
 {
@@ -53,7 +54,6 @@ public sealed class Msec302RootCauseDeduplicationTests
             }).ToList()
         };
 
-        // Simulate malformed Authorization header hitting all 5 endpoints through the shared auth middleware.
         foreach (string path in paths)
         {
             using HttpRequestMessage req = new(HttpMethod.Get, path);
@@ -78,66 +78,54 @@ public sealed class Msec302RootCauseDeduplicationTests
             .ToList();
 
         msec302Findings.Should().ContainSingle(
-            "a single middleware exception root cause swallowed across 5 endpoints must produce ONE MSEC302 finding");
+            "one swallow middleware catching exceptions across 5 endpoints must produce ONE MSEC302 finding");
 
         MSecurityFinding finding = msec302Findings[0];
         finding.Severity.Should().Be(MSecuritySeverity.High);
         finding.Message.Should().Contain("across 5 endpoints");
         finding.Evidence.Should().Contain("AffectedEndpointsCount=5");
-        finding.Evidence.Should().Contain("RootCauseKey=System.FormatException@");
+        finding.Evidence.Should().Contain("SwallowSite=");
         finding.Evidence.Should().Contain("ThrowingFrame=");
         finding.Evidence.Should().Contain("GET /api/rc/a");
         finding.Evidence.Should().Contain("GET /api/rc/e");
     }
 
     [Fact]
-    public async Task MiddlewareLifecycleProbe_EmitsSeparateFindings_ForDistinctRootCauses()
+    public async Task MiddlewareLifecycleProbe_OneCatchAllMiddlewareSwallowingNDifferentThrowingActions_ProducesSingleFinding()
     {
+        // GAP 110-1 generated variant: ONE global exception middleware returning 200,
+        // N = 6 completely different throwing actions (distinct frames AND distinct exception types).
         MuonroiSecurityTestOptions options = new()
         {
             EnvironmentName = "Production",
             EnableDeepRuntimeSimulation = true
         };
 
-        await using MuonroiSecurityWebAppFactory<MultiRootCauseSwallowStartup> factory = new(options);
+        await using MuonroiSecurityWebAppFactory<SingleCatchAllMiddlewareNDistinctThrowsStartup> factory = new(options);
         using HttpClient client = factory.CreateSecurityClient();
+
+        string[] paths =
+        [
+            "/api/variant/throw-1",
+            "/api/variant/throw-2",
+            "/api/variant/throw-3",
+            "/api/variant/throw-4",
+            "/api/variant/throw-5",
+            "/api/variant/throw-6"
+        ];
 
         MApiSecurityGraph graph = new()
         {
-            Endpoints =
-            [
-                new MApiSecurityEndpointNode
-                {
-                    EndpointId = "GET /api/multi-rc/shared-1",
-                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/multi-rc/shared-1" }
-                },
-                new MApiSecurityEndpointNode
-                {
-                    EndpointId = "GET /api/multi-rc/shared-2",
-                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/multi-rc/shared-2" }
-                },
-                new MApiSecurityEndpointNode
-                {
-                    EndpointId = "GET /api/multi-rc/action-format",
-                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/multi-rc/action-format" }
-                },
-                new MApiSecurityEndpointNode
-                {
-                    EndpointId = "GET /api/multi-rc/action-invalid-op",
-                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/api/multi-rc/action-invalid-op" }
-                }
-            ]
+            Endpoints = paths.Select(static p => new MApiSecurityEndpointNode
+            {
+                EndpointId = $"GET {p}",
+                Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = p }
+            }).ToList()
         };
 
-        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        foreach (string path in paths)
         {
-            using HttpRequestMessage req = new(HttpMethod.Get, ep.Transport.RouteTemplate);
-            if (ep.Transport.RouteTemplate.Contains("shared-", StringComparison.Ordinal))
-            {
-                req.Headers.TryAddWithoutValidation("Authorization", "BadScheme");
-            }
-
-            using HttpResponseMessage resp = await client.SendAsync(req);
+            using HttpResponseMessage resp = await client.GetAsync(path);
             ((int)resp.StatusCode).Should().Be(StatusCodes.Status200OK);
         }
 
@@ -156,15 +144,88 @@ public sealed class Msec302RootCauseDeduplicationTests
             .Where(static f => f.RuleId == MSecurityRuleIds.MSEC302 && f.CweId == "CWE-390")
             .ToList();
 
-        msec302Findings.Should().HaveCount(
-            3,
-            "2 shared-middleware endpoints collapse to 1 root cause, plus 2 distinct controller throwing frames = 3 findings total");
-        msec302Findings.Should().ContainSingle(f => f.Evidence != null && f.Evidence.Contains("AffectedEndpointsCount=2", StringComparison.Ordinal));
-        msec302Findings.Count(static f => f.Evidence != null && f.Evidence.Contains("AffectedEndpointsCount=1", StringComparison.Ordinal)).Should().Be(2);
+        msec302Findings.Should().ContainSingle(
+            "one global catch-all middleware swallowing N=6 distinct throwing actions is ONE swallowing defect");
+
+        MSecurityFinding finding = msec302Findings[0];
+        finding.Severity.Should().Be(MSecuritySeverity.High);
+        finding.Message.Should().Contain("across 6 endpoints");
+        finding.Evidence.Should().Contain("AffectedEndpointsCount=6");
+        finding.Evidence.Should().Contain("SwallowSite=");
+        finding.Evidence.Should().Contain("GlobalCatchAllSwallowMiddleware");
+        foreach (string path in paths)
+        {
+            finding.Evidence.Should().Contain($"GET {path}");
+        }
     }
 
     [Fact]
-    public async Task MiddlewareLifecycleProbe_DeduplicatesFrameworkOnlyThrowingFrame_WhenTopAppFrameIsNull()
+    public async Task MiddlewareLifecycleProbe_TwoSeparateSwallowSites_ProducesTwoFindings()
+    {
+        // GAP 110-1 control: TWO distinct swallow-site middlewares in the pipeline
+        // (SwallowSiteAMiddleware for /api/site-a/* and SwallowSiteBMiddleware for /api/site-b/*)
+        // must produce TWO distinct MSEC302 High findings.
+        MuonroiSecurityTestOptions options = new()
+        {
+            EnvironmentName = "Production",
+            EnableDeepRuntimeSimulation = true
+        };
+
+        await using MuonroiSecurityWebAppFactory<TwoDistinctSwallowSitesStartup> factory = new(options);
+        using HttpClient client = factory.CreateSecurityClient();
+
+        string[] paths =
+        [
+            "/api/site-a/one",
+            "/api/site-a/two",
+            "/api/site-b/one",
+            "/api/site-b/two",
+            "/api/site-b/three"
+        ];
+
+        MApiSecurityGraph graph = new()
+        {
+            Endpoints = paths.Select(static p => new MApiSecurityEndpointNode
+            {
+                EndpointId = $"GET {p}",
+                Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = p }
+            }).ToList()
+        };
+
+        foreach (string path in paths)
+        {
+            using HttpResponseMessage resp = await client.GetAsync(path);
+            ((int)resp.StatusCode).Should().Be(StatusCodes.Status200OK);
+        }
+
+        SecurityScenarioContext context = new()
+        {
+            HostContext = factory,
+            Client = client,
+            Graph = graph,
+            Profile = SecurityAuditProfile.StandardAspNetCore
+        };
+
+        MiddlewareLifecycleProbe probe = new();
+        SecurityDeepSimulationModuleResult result = await probe.ExecuteAsync(context);
+
+        List<MSecurityFinding> msec302Findings = result.Findings
+            .Where(static f => f.RuleId == MSecurityRuleIds.MSEC302 && f.CweId == "CWE-390")
+            .ToList();
+
+        msec302Findings.Should().HaveCount(2, "two separate swallow-site middlewares must produce two distinct MSEC302 findings");
+        msec302Findings.Should().ContainSingle(f =>
+            f.Evidence != null
+            && f.Evidence.Contains("SwallowSiteAMiddleware", StringComparison.Ordinal)
+            && f.Evidence.Contains("AffectedEndpointsCount=2", StringComparison.Ordinal));
+        msec302Findings.Should().ContainSingle(f =>
+            f.Evidence != null
+            && f.Evidence.Contains("SwallowSiteBMiddleware", StringComparison.Ordinal)
+            && f.Evidence.Contains("AffectedEndpointsCount=3", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MiddlewareLifecycleProbe_DeduplicatesFrameworkOnlyThrowingFrame_WhenSwallowSiteAndTopAppFrameAreNull()
     {
         MuonroiSecurityTestOptions options = new()
         {
@@ -206,7 +267,7 @@ public sealed class Msec302RootCauseDeduplicationTests
     }
 
     // =========================================================================
-    // Test Startups & Controllers
+    // Test Startups, Middlewares & Controllers
     // =========================================================================
 
     public sealed class SharedAuthMiddlewareSwallowStartup
@@ -218,7 +279,6 @@ public sealed class Msec302RootCauseDeduplicationTests
 
         public void Configure(IApplicationBuilder app)
         {
-            // Outer exception middleware swallows exception and continues anonymously with 200 OK.
             app.Use(async (context, next) =>
             {
                 try
@@ -233,7 +293,6 @@ public sealed class Msec302RootCauseDeduplicationTests
                 }
             });
 
-            // Inner auth middleware throws FormatException on malformed Authorization header across all routes.
             app.Use(async (context, next) =>
             {
                 if (context.Request.Headers.TryGetValue("Authorization", out Microsoft.Extensions.Primitives.StringValues auth)
@@ -256,28 +315,53 @@ public sealed class Msec302RootCauseDeduplicationTests
             throw new FormatException("Malformed Authorization header.");
     }
 
-    [ApiController]
-    [Route("api/multi-rc")]
-    public sealed class MultiRootCauseController : ControllerBase
+    public sealed class GlobalCatchAllSwallowMiddleware(RequestDelegate next)
     {
-        [HttpGet("shared-1")]
-        [AllowAnonymous]
-        public IActionResult Shared1() => Ok(new { ok = true });
-
-        [HttpGet("shared-2")]
-        [AllowAnonymous]
-        public IActionResult Shared2() => Ok(new { ok = true });
-
-        [HttpGet("action-format")]
-        [AllowAnonymous]
-        public IActionResult ActionFormat() => throw new FormatException("Action-specific format failure");
-
-        [HttpGet("action-invalid-op")]
-        [AllowAnonymous]
-        public IActionResult ActionInvalidOp() => throw new InvalidOperationException("Action-specific invalid op");
+        public async Task InvokeAsync(HttpContext context)
+        {
+            try
+            {
+                await next(context).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Swallows every downstream exception and leaves StatusCode at 200 OK.
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync("{\"handled\":true}").ConfigureAwait(false);
+            }
+        }
     }
 
-    public sealed class MultiRootCauseSwallowStartup
+    [ApiController]
+    [Route("api/variant")]
+    public sealed class DistinctThrowingActionsController : ControllerBase
+    {
+        [HttpGet("throw-1")]
+        [AllowAnonymous]
+        public IActionResult Throw1() => throw new InvalidOperationException("Action 1 failure");
+
+        [HttpGet("throw-2")]
+        [AllowAnonymous]
+        public IActionResult Throw2() => throw new ArgumentException("Action 2 failure");
+
+        [HttpGet("throw-3")]
+        [AllowAnonymous]
+        public IActionResult Throw3() => throw new FormatException("Action 3 failure");
+
+        [HttpGet("throw-4")]
+        [AllowAnonymous]
+        public IActionResult Throw4() => throw new KeyNotFoundException("Action 4 failure");
+
+        [HttpGet("throw-5")]
+        [AllowAnonymous]
+        public IActionResult Throw5() => throw new NullReferenceException("Action 5 failure");
+
+        [HttpGet("throw-6")]
+        [AllowAnonymous]
+        public IActionResult Throw6() => throw new NotSupportedException("Action 6 failure");
+    }
+
+    public sealed class SingleCatchAllMiddlewareNDistinctThrowsStartup
     {
         public void ConfigureServices(IServiceCollection services)
         {
@@ -285,50 +369,87 @@ public sealed class Msec302RootCauseDeduplicationTests
             {
                 mgr.ApplicationParts.Clear();
                 mgr.FeatureProviders.Clear();
-                mgr.FeatureProviders.Add(new ExplicitControllerFeatureProvider(typeof(MultiRootCauseController)));
-                mgr.ApplicationParts.Add(new AssemblyPart(typeof(MultiRootCauseController).Assembly));
+                mgr.FeatureProviders.Add(new ExplicitControllerFeatureProvider(typeof(DistinctThrowingActionsController)));
+                mgr.ApplicationParts.Add(new AssemblyPart(typeof(DistinctThrowingActionsController).Assembly));
             });
         }
 
         public void Configure(IApplicationBuilder app)
         {
-            app.Use(async (context, next) =>
-            {
-                try
-                {
-                    await next().ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                    context.Response.StatusCode = StatusCodes.Status200OK;
-                    context.Response.ContentType = "application/json";
-                    await context.Response.WriteAsync("{\"ok\":true}").ConfigureAwait(false);
-                }
-            });
-
-            app.Use(async (context, next) =>
-            {
-                if (context.Request.Headers.TryGetValue("Authorization", out Microsoft.Extensions.Primitives.StringValues auth)
-                    && !auth.ToString().Contains(' ', StringComparison.Ordinal))
-                {
-                    ThrowSharedAuthError();
-                }
-
-                await next().ConfigureAwait(false);
-            });
-
+            app.UseMiddleware<GlobalCatchAllSwallowMiddleware>();
             app.UseRouting();
             app.UseEndpoints(static endpoints => endpoints.MapControllers());
         }
+    }
 
-        private static void ThrowSharedAuthError() =>
-            throw new FormatException("Shared auth middleware parse error");
-
-        private sealed class ExplicitControllerFeatureProvider(params Type[] controllers) : ControllerFeatureProvider
+    public sealed class SwallowSiteAMiddleware(RequestDelegate next)
+    {
+        public async Task InvokeAsync(HttpContext context)
         {
-            private readonly HashSet<Type> _allowed = [.. controllers];
-            protected override bool IsController(System.Reflection.TypeInfo typeInfo) => _allowed.Contains(typeInfo.AsType());
+            if (!context.Request.Path.StartsWithSegments("/api/site-a", StringComparison.OrdinalIgnoreCase))
+            {
+                await next(context).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                await next(context).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                context.Response.StatusCode = StatusCodes.Status200OK;
+                await context.Response.WriteAsync("{\"swallowedBy\":\"A\"}").ConfigureAwait(false);
+            }
         }
+    }
+
+    public sealed class SwallowSiteBMiddleware(RequestDelegate next)
+    {
+        public async Task InvokeAsync(HttpContext context)
+        {
+            if (!context.Request.Path.StartsWithSegments("/api/site-b", StringComparison.OrdinalIgnoreCase))
+            {
+                await next(context).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                await next(context).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                context.Response.StatusCode = StatusCodes.Status200OK;
+                await context.Response.WriteAsync("{\"swallowedBy\":\"B\"}").ConfigureAwait(false);
+            }
+        }
+    }
+
+    public sealed class TwoDistinctSwallowSitesStartup
+    {
+        public void ConfigureServices(IServiceCollection services) => services.AddRouting();
+
+        public void Configure(IApplicationBuilder app)
+        {
+            app.UseMiddleware<SwallowSiteAMiddleware>();
+            app.UseMiddleware<SwallowSiteBMiddleware>();
+            app.UseRouting();
+            app.UseEndpoints(static endpoints =>
+            {
+                endpoints.MapGet("/api/site-a/one", static () => { throw new InvalidOperationException("A1"); });
+                endpoints.MapGet("/api/site-a/two", static () => { throw new FormatException("A2"); });
+                endpoints.MapGet("/api/site-b/one", static () => { throw new InvalidOperationException("B1"); });
+                endpoints.MapGet("/api/site-b/two", static () => { throw new ArgumentException("B2"); });
+                endpoints.MapGet("/api/site-b/three", static () => { throw new KeyNotFoundException("B3"); });
+            });
+        }
+    }
+
+    private sealed class ExplicitControllerFeatureProvider(params Type[] controllers) : ControllerFeatureProvider
+    {
+        private readonly HashSet<Type> _allowed = [.. controllers];
+        protected override bool IsController(System.Reflection.TypeInfo typeInfo) => _allowed.Contains(typeInfo.AsType());
     }
 
     public sealed class CleanNoOpStartup

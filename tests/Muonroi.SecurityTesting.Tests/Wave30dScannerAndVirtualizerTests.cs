@@ -53,7 +53,8 @@ public sealed class Wave30dScannerAndVirtualizerTests
 
     private sealed class RealWave30dKafkaService : IWave30dKafkaService
     {
-        public string Ping() => "real-kafka";
+        private readonly global::Confluent.Kafka.IProducer<string, byte[]>? _producer = null;
+        public string Ping() => _producer is null ? "real-kafka" : "real-kafka";
     }
 
     public interface IWave30dRedisCacheProvider
@@ -63,7 +64,8 @@ public sealed class Wave30dScannerAndVirtualizerTests
 
     private sealed class RealWave30dRedisCacheProvider : IWave30dRedisCacheProvider
     {
-        public string Ping() => "real-redis";
+        private readonly global::StackExchange.Redis.IConnectionMultiplexer? _mux = null;
+        public string Ping() => _mux is null ? "real-redis" : "real-redis";
     }
 
     [Fact]

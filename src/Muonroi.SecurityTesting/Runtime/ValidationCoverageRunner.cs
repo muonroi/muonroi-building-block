@@ -460,6 +460,7 @@ public sealed class ValidationCoverageRunner
             {
                 bool canaryAlive = await IsReadOnlyOwnerCanaryAliveAsync(
                         client,
+                        hostContext,
                         verifiedReadOnlyCanaryUrl,
                         ownerEnvelope,
                         cancellationToken)
@@ -666,6 +667,7 @@ public sealed class ValidationCoverageRunner
 
     private async Task<bool> IsReadOnlyOwnerCanaryAliveAsync(
         HttpClient client,
+        ISecurityTestHostContext? hostContext,
         string canaryUrl,
         SecurityAuthEnvelope ownerEnvelope,
         CancellationToken cancellationToken)
@@ -674,9 +676,24 @@ public sealed class ValidationCoverageRunner
         {
             using HttpRequestMessage canaryRequest = new(HttpMethod.Get, canaryUrl);
             ownerEnvelope.ApplyTo(canaryRequest);
-            using HttpResponseMessage response = await client
-                .SendAsync(canaryRequest, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    canaryRequest,
+                    hostContext,
+                    endpointId: $"GET {canaryUrl}",
+                    ruleId: MSecurityRuleIds.MSEC003,
+                    persona: "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: _logger)
                 .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return true;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             return response.StatusCode != HttpStatusCode.Unauthorized;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

@@ -383,15 +383,22 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
 
     private sealed class FakeKafkaTransport : IFakeBrokerTransport
     {
+        private readonly System.Net.Sockets.TcpClient? _transportSocket = null;
         public FakeBrokerAddress BrokerAddress => new("kafka", "localhost:9092");
         public FakeEndpointRecord DescribeEndpoint() => new("localhost", new Uri("http://localhost:9092"), TimeSpan.FromSeconds(5));
-        public Task<FakeOperateResult> SendAsync(string topic, string payload) => throw new InvalidOperationException("Should be virtualized.");
+        public Task<FakeOperateResult> SendAsync(string topic, string payload) =>
+            _transportSocket is null
+                ? throw new InvalidOperationException("Should be virtualized.")
+                : throw new InvalidOperationException("Should be virtualized.");
     }
 
     private sealed class FakeKafkaConsumerClientFactory : IFakeConsumerClientFactory
     {
+        private readonly System.Net.Sockets.TcpClient? _consumerSocket = null;
         public Task<IFakeConsumerClient> CreateAsync(string groupName, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("Should be virtualized.");
+            _consumerSocket is null
+                ? throw new InvalidOperationException("Should be virtualized.")
+                : throw new InvalidOperationException("Should be virtualized.");
     }
 
     private sealed class FakeKafkaSqlInbox : IFakeKafkaInbox
@@ -416,7 +423,8 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
 
     private sealed class FakeKafkaConsumerHostedService : IHostedService
     {
-        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        private readonly System.Net.Sockets.TcpClient? _brokerSocket = null;
+        public Task StartAsync(CancellationToken cancellationToken) => _brokerSocket is null ? Task.CompletedTask : Task.CompletedTask;
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 

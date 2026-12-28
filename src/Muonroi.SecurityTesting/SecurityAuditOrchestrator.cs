@@ -4121,6 +4121,12 @@ public sealed class SecurityAuditOrchestrator
             AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = ownerReachedViaVirtualDownstream,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
+            OwnerReach = ownerBaselineTelemetry is not null && ownerBaselineTelemetry.AuthenticatedOwnerEndpointsTotal > 0
+                ? ownerBaselineTelemetry.OwnerReach
+                : ownerReachRatio,
+            OwnerReachMisses = ownerBaselineTelemetry?.OwnerReachMisses is { Count: > 0 }
+                ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerReachMisses, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             FlowCoverageStatus = flowCoverageStatus,
             FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
             SimulationSeed = simulationSeed,

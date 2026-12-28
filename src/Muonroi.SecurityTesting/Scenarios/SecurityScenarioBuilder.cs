@@ -1,4 +1,5 @@
 using Muonroi.SecurityTesting.Runtime;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Scenarios;
 
@@ -346,11 +347,33 @@ public sealed class SecurityScenarioBuilder
                 return (null, 0);
             }
 
+            string stepEndpointId = $"{method.Method} {relativeUri}";
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, stepEndpointId))
+            {
+                return (null, 0);
+            }
+
             try
             {
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        stepEndpointId,
+                        owner.RuleId,
+                        persona.ToString(),
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    return (null, 1);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 string body = await response.Content
                     .ReadAsStringAsync(cancellationToken)
@@ -453,11 +476,28 @@ public sealed class SecurityScenarioBuilder
 
                         await launchGate.Task.ConfigureAwait(false);
 
+                        string burstEndpointId = $"{method.Method} {relativeUri}";
                         try
                         {
-                            using HttpResponseMessage response = await context.Client
-                                .SendAsync(request, cancellationToken)
+                            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                                .SendAsync(
+                                    context.Client,
+                                    request,
+                                    context.HostContext,
+                                    burstEndpointId,
+                                    owner.RuleId,
+                                    persona.ToString(),
+                                    timeoutOverride: null,
+                                    outerCancellationToken: cancellationToken,
+                                    logger: logger)
                                 .ConfigureAwait(false);
+
+                            if (timedOut || maybeResponse is null)
+                            {
+                                return (StatusCodes.Status408RequestTimeout, SecurityEndpointTimeoutGuard.RequestTimedOutReason);
+                            }
+
+                            using HttpResponseMessage response = maybeResponse;
 
                             string body = await response.Content
                                 .ReadAsStringAsync(cancellationToken)
@@ -565,11 +605,35 @@ public sealed class SecurityScenarioBuilder
                 return (null, 0);
             }
 
+            string flowEndpointId = $"{method.Method} {relativeUri}";
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, flowEndpointId))
+            {
+                flowState.IsStopped = true;
+                return (null, 0);
+            }
+
             try
             {
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        flowEndpointId,
+                        owner.RuleId,
+                        persona.ToString(),
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    flowState.IsStopped = true;
+                    return (null, 1);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 string body = await response.Content
                     .ReadAsStringAsync(cancellationToken)

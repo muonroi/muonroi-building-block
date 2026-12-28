@@ -10131,6 +10131,18 @@ public sealed partial class StatefulCrudAttackRunner
                         hostServices,
                         probeCorrelationId);
                     OwnerPostReadEffectProfile? ownerPostReadEffects = null;
+                    bool isPublicHtmlShell = ownerStatusCode is >= 200 and < 300
+                        && string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && scope.ExecutedSqlCommands.Count == 0
+                        && scope.ExecutedWriteSqlCommands.Count == 0
+                        && await SecurityAuditOrchestrator.IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+                            client,
+                            runState.HostContext,
+                            response.Content?.Headers.ContentType?.MediaType,
+                            responseBody,
+                            logger: null,
+                            cancellationToken).ConfigureAwait(false);
+                    bool wasDependencyBlocked = SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response);
 
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
@@ -10151,7 +10163,9 @@ public sealed partial class StatefulCrudAttackRunner
                         HasObservedSql: scope.HasObservedSqlCommand,
                         ObservedSqlStatements: ownerAllStatements,
                         DownstreamCalls: probeDownstreamCalls,
-                        PostReadEffects: ownerPostReadEffects);
+                        PostReadEffects: ownerPostReadEffects,
+                        IsPublicHtmlShell: isPublicHtmlShell,
+                        WasDependencyBlockedByScan: wasDependencyBlocked);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -15494,7 +15508,35 @@ public sealed partial class StatefulCrudAttackRunner
             captures.Add(kvp.Value);
         }
 
-        int totalOwnerBaselines = byEndpoint.Count;
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = new(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<MApiSecurityEndpointNode> graphEndpoints = runState.Graph?.Endpoints ?? [];
+        foreach (MApiSecurityEndpointNode node in graphEndpoints)
+        {
+            if (!string.IsNullOrWhiteSpace(node.EndpointId))
+            {
+                endpointsById[node.EndpointId] = node;
+            }
+        }
+
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        HashSet<string> timedOutUnrecordedNonPublic = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode node in graphEndpoints)
+        {
+            if (string.IsNullOrWhiteSpace(node.EndpointId)
+                || EndpointPayloadSynthesizer.IsPublicEndpoint(node)
+                || byEndpoint.ContainsKey(node.EndpointId))
+            {
+                continue;
+            }
+
+            if (timeoutRegistry is not null
+                && (timeoutRegistry.IsTimedOut(node.EndpointId) || timeoutRegistry.GetTimeoutCount(node.EndpointId) > 0))
+            {
+                timedOutUnrecordedNonPublic.Add(node.EndpointId);
+            }
+        }
+
+        int totalOwnerBaselines = byEndpoint.Count + timedOutUnrecordedNonPublic.Count;
         int valid2xxCount = 0;
         int reachedWithoutOverridesCount = 0;
         int usingOverridesCount = 0;
@@ -15507,13 +15549,25 @@ public sealed partial class StatefulCrudAttackRunner
         Dictionary<string, int> errorCodeCounts = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> statusDistribution = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, string> non2xxReasons = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> ownerReachMisses = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> succeededRoutes = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> failed5xxRoutes = new(StringComparer.OrdinalIgnoreCase);
+
+        static void IncrementMissReason(Dictionary<string, int> map, string reason)
+            => map[reason] = map.TryGetValue(reason, out int existing) ? existing + 1 : 1;
+
+        foreach (string timedOutEndpointId in timedOutUnrecordedNonPublic)
+        {
+            IncrementMissReason(ownerReachMisses, "EndpointTimedOut");
+            non2xxReasons[timedOutEndpointId] = "HTTP 408 (EndpointTimedOut)";
+            statusDistribution["408"] = statusDistribution.TryGetValue("408", out int c408) ? c408 + 1 : 1;
+        }
 
         foreach (KeyValuePair<string, List<OwnerBaselineCapture>> entry in byEndpoint)
         {
             string endpointId = entry.Key;
             List<OwnerBaselineCapture> captures = entry.Value;
+            endpointsById.TryGetValue(endpointId, out MApiSecurityEndpointNode? endpointNode);
 
             bool hasValid2xx = false;
             bool hasValid2xxWithoutOverride = false;
@@ -15521,6 +15575,7 @@ public sealed partial class StatefulCrudAttackRunner
             bool hasValid2xxWithRealNonVirtualResponse = false;
             bool hasValid2xxViaVirtualDownstream = false;
             bool hasValidData = false;
+            bool sawPublicHtmlShell2xx = false;
             int representativeStatus = 0;
             string? detectedErrorSummary = null;
             OwnerBaselineCapture? rejectedCapture = null;
@@ -15534,6 +15589,17 @@ public sealed partial class StatefulCrudAttackRunner
                 int statusCode = (int)capture.StatusCode;
                 if (statusCode is >= 200 and < 300)
                 {
+                    if (capture.IsPublicHtmlShell)
+                    {
+                        sawPublicHtmlShell2xx = true;
+                        if (representativeStatus == 0)
+                        {
+                            representativeStatus = statusCode;
+                        }
+
+                        continue;
+                    }
+
                     if (IsOwnerBaselineStructuredErrorEnvelope(capture, out string? summary, _logger))
                     {
                         detectedErrorSummary ??= summary;
@@ -15616,6 +15682,11 @@ public sealed partial class StatefulCrudAttackRunner
                     validDataCount++;
                 }
             }
+            else if (sawPublicHtmlShell2xx)
+            {
+                IncrementMissReason(ownerReachMisses, "PublicShell");
+                non2xxReasons[endpointId] = $"HTTP {representativeStatus.ToString(CultureInfo.InvariantCulture)} (PublicShell)";
+            }
             else if (detectedErrorSummary is not null)
             {
                 errorEnvelopeCount++;
@@ -15625,18 +15696,23 @@ public sealed partial class StatefulCrudAttackRunner
                 errorCodeCounts[codeKey] = errorCodeCounts.TryGetValue(codeKey, out int existingCount)
                     ? existingCount + 1
                     : 1;
+                IncrementMissReason(ownerReachMisses, "StructuredErrorEnvelope");
                 non2xxReasons[endpointId] = $"HTTP {representativeStatus.ToString(CultureInfo.InvariantCulture)} (StructuredErrorEnvelope: {SanitizeEnvelopeSummary(codeKey)})";
             }
             else if (rejectedCapture is not null)
             {
                 rejected401Or403Count++;
                 representativeStatus = (int)rejectedCapture.StatusCode;
+                string authMissReason = ClassifyOwnerAuthMissSubReason(representativeStatus, endpointNode, runState);
+                IncrementMissReason(ownerReachMisses, authMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, rejectedCapture.ResponseBody, _logger);
             }
             else if (other4xxCapture is not null)
             {
                 other4xxCount++;
                 representativeStatus = (int)other4xxCapture.StatusCode;
+                string clientMissReason = ClassifyOwnerClientMissSubReason(representativeStatus);
+                IncrementMissReason(ownerReachMisses, clientMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, other4xxCapture.ResponseBody, _logger);
             }
             else if (server5xxCapture is not null)
@@ -15644,12 +15720,19 @@ public sealed partial class StatefulCrudAttackRunner
                 server5xxCount++;
                 failed5xxRoutes.Add(endpointId);
                 representativeStatus = (int)server5xxCapture.StatusCode;
+                string serverMissReason = ClassifyOwnerServerMissSubReason(representativeStatus, server5xxCapture);
+                IncrementMissReason(ownerReachMisses, serverMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, server5xxCapture.ResponseBody, _logger);
             }
             else if (fallbackCapture is not null)
             {
                 representativeStatus = (int)fallbackCapture.StatusCode;
+                IncrementMissReason(ownerReachMisses, "OtherNon2xx");
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, fallbackCapture.ResponseBody, _logger);
+            }
+            else
+            {
+                IncrementMissReason(ownerReachMisses, "OtherNon2xx");
             }
 
             if (representativeStatus > 0)
@@ -15668,6 +15751,10 @@ public sealed partial class StatefulCrudAttackRunner
         double ownerReachRatioWithoutOverrides = totalOwnerBaselines > 0
             ? Math.Round((double)reachedWithoutOverridesCount / totalOwnerBaselines, 4)
             : 0.0;
+        Dictionary<string, int> sortedOwnerReachMisses = ownerReachMisses
+            .OrderByDescending(static kv => kv.Value)
+            .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.OrdinalIgnoreCase);
 
         hostContext.Properties[OwnerBaselineTelemetryPropertyKey] = new SecurityOwnerBaselineTelemetry
         {
@@ -15678,6 +15765,8 @@ public sealed partial class StatefulCrudAttackRunner
             AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = reachedViaVirtualDownstreamCount,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
+            OwnerReach = ownerReachRatio,
+            OwnerReachMisses = sortedOwnerReachMisses,
             OwnerBaselineStatusDistribution = statusDistribution,
             OwnerBaselineNon2xxReasons = non2xxReasons,
             BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates,
@@ -19647,6 +19736,46 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityEndpointNode Endpoint,
         string? TargetEntityId);
 
+    private static string ClassifyOwnerAuthMissSubReason(
+        int statusCode,
+        MApiSecurityEndpointNode? endpointNode,
+        RunTrackingState runState)
+    {
+        if (statusCode == 403)
+        {
+            bool hasExplicitRoleOrPolicy = endpointNode is not null
+                && ((endpointNode.EndpointAuth.Roles?.Count ?? 0) > 0
+                    || (endpointNode.EndpointAuth.Policies?.Count ?? 0) > 0
+                    || runState.SkippedRoleGatedEndpoints.Contains(endpointNode.EndpointId));
+            if (hasExplicitRoleOrPolicy)
+            {
+                return "AdminOrRoleGated";
+            }
+        }
+
+        return "OwnerAuthRefused";
+    }
+
+    private static string ClassifyOwnerClientMissSubReason(int statusCode) => statusCode switch
+    {
+        404 => "UnresolvedId",
+        400 or 422 => "ValidationRejected",
+        406 or 415 => "MediaTypeMismatch",
+        408 => "EndpointTimedOut",
+        409 or 412 => "ConflictOrPrecondition",
+        _ => "OtherNon2xx"
+    };
+
+    private static string ClassifyOwnerServerMissSubReason(int statusCode, OwnerBaselineCapture capture)
+    {
+        if (statusCode is 502 or 503 or 504 || capture.WasDependencyBlockedByScan)
+        {
+            return "DependencyFailed";
+        }
+
+        return "ServerError";
+    }
+
     private sealed record OwnerBaselineCapture(
         HttpStatusCode StatusCode,
         string? ResponseBody,
@@ -19666,7 +19795,9 @@ public sealed partial class StatefulCrudAttackRunner
         bool HasObservedSql = false,
         IReadOnlyList<SqlStatementEvidenceRecord>? ObservedSqlStatements = null,
         IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
-        OwnerPostReadEffectProfile? PostReadEffects = null);
+        OwnerPostReadEffectProfile? PostReadEffects = null,
+        bool IsPublicHtmlShell = false,
+        bool WasDependencyBlockedByScan = false);
 
     private sealed record ProbeExecutionOutcome(
         HttpResponseMessage? Response,
