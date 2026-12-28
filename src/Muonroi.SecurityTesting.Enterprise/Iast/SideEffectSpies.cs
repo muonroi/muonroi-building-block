@@ -37,7 +37,7 @@ public sealed record CapturedBackgroundJob(
     DateTimeOffset ObservedAtUtc);
 
 /// <summary>
-/// Singleton in-memory spy capturing all messages routed through <see cref="IMessageRouter{TMessage}"/> or <see cref="IEventOutboxStore"/>
+/// Singleton in-memory spy capturing all messages routed through <c>IMessageRouter&lt;TMessage&gt;</c> or <c>IEventOutboxStore</c>
 /// to detect unauthorized side-effect leaks (<c>MSEC101</c>/<c>MSEC102</c>) and sensitive data leaks (<c>MSEC107</c>).
 /// </summary>
 public sealed class InMemoryMessageRouterSpy
@@ -67,7 +67,7 @@ public sealed class InMemoryMessageRouterSpy
         _ossMessageSpy = ossMessageSpy;
     }
 
-    /// <summary>Gets all messages captured across <see cref="IMessageRouter{TMessage}"/> and outbox sinks.</summary>
+    /// <summary>Gets all messages captured across <c>IMessageRouter&lt;TMessage&gt;</c> and outbox sinks.</summary>
     public IReadOnlyCollection<CapturedRoutedMessage> PublishedMessages => _messages;
 
     /// <summary>
@@ -78,6 +78,39 @@ public sealed class InMemoryMessageRouterSpy
         while (_messages.TryDequeue(out _))
         {
         }
+    }
+
+    /// <summary>
+    /// Records a message published or routed during request execution from a dynamic proxy or host callback.
+    /// </summary>
+    internal void RecordMessageObject(
+        object message,
+        string? tenantId = null,
+        string? correlationId = null) =>
+        RecordMessage(message, tenantId, correlationId);
+
+    /// <summary>
+    /// Infrastructure hook invoked by dynamically emitted <c>IMessageRouter&lt;TMessage&gt;</c> spy adapters
+    /// to record routed messages without requiring a compile-time dependency on <c>Muonroi.Messaging.Abstractions</c>.
+    /// </summary>
+    /// <typeparam name="TDecision">The host routing decision contract type.</typeparam>
+    /// <param name="message">The routed message instance.</param>
+    /// <param name="routingContext">Optional host routing context carrying <c>TenantId</c> and <c>CorrelationId</c>.</param>
+    /// <returns>A completed task carrying the host pass-through routing decision.</returns>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Task<TDecision?> RecordDynamicRouteAsync<TDecision>(
+        object? message,
+        object? routingContext)
+    {
+        if (message is not null)
+        {
+            string? tenantId = routingContext?.GetType().GetProperty("TenantId")?.GetValue(routingContext)?.ToString();
+            string? correlationId = routingContext?.GetType().GetProperty("CorrelationId")?.GetValue(routingContext)?.ToString();
+            RecordMessage(message, tenantId, correlationId);
+        }
+
+        TDecision? decision = EnterpriseDynamicSpyBridge.ResolvePassThroughDecision<TDecision>(_logger);
+        return Task.FromResult(decision);
     }
 
     /// <summary>
@@ -136,76 +169,10 @@ public sealed class InMemoryMessageRouterSpy
 }
 
 /// <summary>
-/// Open-generic <see cref="IMessageRouter{TMessage}"/> spy forwarding routed messages to <see cref="InMemoryMessageRouterSpy"/>.
-/// </summary>
-/// <typeparam name="TMessage">The routed message type.</typeparam>
-public sealed class InMemoryMessageRouterSpy<TMessage>(InMemoryMessageRouterSpy rootSpy) : IMessageRouter<TMessage>
-    where TMessage : class
-{
-    private readonly InMemoryMessageRouterSpy _rootSpy = MGuard.NotNull(rootSpy);
-
-    /// <inheritdoc />
-    public int Order => int.MinValue;
-
-    /// <inheritdoc />
-    public string Code => "muonroi.security.message-spy";
-
-    /// <inheritdoc />
-    public Task<IRoutingDecision> RouteAsync(
-        TMessage message,
-        IRoutingContext context,
-        CancellationToken ct = default)
-    {
-        MGuard.NotNull(message);
-        _rootSpy.RecordMessage(message, context?.TenantId, context?.CorrelationId);
-        return Task.FromResult(RoutingDecision.PassThrough);
-    }
-}
-
-/// <summary>
-/// <see cref="IEventOutboxStore"/> spy decorator that captures outbox persistence events into <see cref="InMemoryMessageRouterSpy"/>.
-/// </summary>
-public sealed class InMemoryEventOutboxSpy(
-    InMemoryMessageRouterSpy messageSpy,
-    IEventOutboxStore? innerStore = null) : IEventOutboxStore
-{
-    private readonly InMemoryMessageRouterSpy _messageSpy = MGuard.NotNull(messageSpy);
-    private readonly IEventOutboxStore? _innerStore = innerStore;
-    private readonly ConcurrentQueue<EventOutbox> _fallbackItems = new();
-
-    /// <inheritdoc />
-    public IQueryable<EventOutbox> EventOutboxes =>
-        _innerStore is not null ? _innerStore.EventOutboxes : _fallbackItems.AsQueryable();
-
-    /// <inheritdoc />
-    public Task AddAsync(EventOutbox outbox, CancellationToken cancellationToken = default)
-    {
-        MGuard.NotNull(outbox);
-        _messageSpy.RecordMessage(outbox);
-
-        if (_innerStore is not null)
-        {
-            return _innerStore.AddAsync(outbox, cancellationToken);
-        }
-
-        _fallbackItems.Enqueue(outbox);
-        return Task.CompletedTask;
-    }
-
-    /// <inheritdoc />
-    public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
-    {
-        return _innerStore is not null
-            ? _innerStore.SaveChangesAsync(cancellationToken)
-            : Task.FromResult(_fallbackItems.Count);
-    }
-}
-
-/// <summary>
-/// In-memory <see cref="IBackgroundJobScheduler"/> spy capturing enqueued, delayed, and recurring background jobs
+/// In-memory background job spy capturing enqueued, delayed, and recurring background jobs
 /// to detect side-effect leaks (<c>MSEC101</c>/<c>MSEC102</c>) and sensitive argument leaks (<c>MSEC107</c>).
 /// </summary>
-public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
+public sealed class InMemoryBackgroundJobSpy
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
@@ -281,7 +248,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
         _ossJobSpy?.RemoveRecurring(recurringJobId);
     }
 
-    private string CaptureJob<T>(Type jobType, Expression<Func<T, Task>> methodCall, string jobId)
+    internal string CaptureJobExpression(Type jobType, LambdaExpression methodCall, string jobId)
     {
         string typeName = jobType.FullName ?? jobType.Name;
         string summary = methodCall.ToString();
@@ -301,6 +268,9 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
         _leakSpy?.InspectSinkPayload($"{summary} | {extractedArgs}", "IBackgroundJobScheduler", typeName);
         return jobId;
     }
+
+    private string CaptureJob<T>(Type jobType, Expression<Func<T, Task>> methodCall, string jobId) =>
+        CaptureJobExpression(jobType, methodCall, jobId);
 
     private string ExtractCallArgumentsText(Expression body)
     {

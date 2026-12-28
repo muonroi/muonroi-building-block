@@ -117,7 +117,7 @@ public sealed record SecurityComplianceExportResult(
 
 /// <summary>
 /// Exports tamper-evident SHA-256 hash-chained security audit evidence packs (<c>evidence-pack-security-{timestamp}.json</c>)
-/// compatible with <see cref="LicenseConfigs.Compliance"/> and <see cref="IMComplianceExportService"/>.
+/// compatible with <see cref="LicenseConfigs.Compliance"/> and <c>IMComplianceExportService</c>.
 /// </summary>
 public sealed class SecurityComplianceEvidenceExporter
 {
@@ -146,7 +146,8 @@ public sealed class SecurityComplianceEvidenceExporter
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
     private readonly LicenseConfigs? _licenseConfigs;
-    private readonly IMComplianceExportService? _complianceExportService;
+    private readonly object? _complianceExportService;
+    private readonly IServiceProvider? _serviceProvider;
     private readonly IHostEnvironment? _hostEnvironment;
     private readonly IMLog<SecurityComplianceEvidenceExporter>? _logger;
 
@@ -155,19 +156,22 @@ public sealed class SecurityComplianceEvidenceExporter
     /// </summary>
     /// <param name="options">Enterprise security audit options.</param>
     /// <param name="licenseConfigs">Optional governance license and compliance configuration.</param>
-    /// <param name="complianceExportService">Optional governance compliance export service to synchronize audit trails.</param>
+    /// <param name="complianceExportService">Optional host compliance export service (<c>IMComplianceExportService</c>) invoked dynamically.</param>
     /// <param name="hostEnvironment">Optional host environment used to resolve relative compliance paths.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="serviceProvider">Optional service provider used to resolve an optional host compliance export service dynamically when <paramref name="complianceExportService"/> is null.</param>
     public SecurityComplianceEvidenceExporter(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
         LicenseConfigs? licenseConfigs = null,
-        IMComplianceExportService? complianceExportService = null,
+        object? complianceExportService = null,
         IHostEnvironment? hostEnvironment = null,
-        IMLog<SecurityComplianceEvidenceExporter>? logger = null)
+        IMLog<SecurityComplianceEvidenceExporter>? logger = null,
+        IServiceProvider? serviceProvider = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _licenseConfigs = licenseConfigs;
         _complianceExportService = complianceExportService;
+        _serviceProvider = serviceProvider;
         _hostEnvironment = hostEnvironment;
         _logger = logger;
     }
@@ -229,18 +233,11 @@ public sealed class SecurityComplianceEvidenceExporter
         MGuard.NotNull(graph);
         MGuard.NotNull(findings);
 
-        if (string.IsNullOrWhiteSpace(targetFilePath) && _complianceExportService is { IsEnabled: true })
+        if (string.IsNullOrWhiteSpace(targetFilePath))
         {
-            try
-            {
-                _ = await _complianceExportService.ExportAsync(cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                _logger?.Warn(
-                    "[SecurityComplianceEvidenceExporter] Auxiliary governance compliance export failed: {Message}",
-                    ex.Message);
-            }
+            await Muonroi.SecurityTesting.Enterprise.Iast.EnterpriseDynamicSpyBridge
+                .TryRunAuxiliaryGovernanceExportAsync(_complianceExportService, _serviceProvider, _logger, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         DateTimeOffset now = DateTimeOffset.UtcNow;

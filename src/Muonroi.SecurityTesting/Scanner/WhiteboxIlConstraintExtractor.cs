@@ -36,6 +36,94 @@ public static class WhiteboxIlConstraintExtractor
         public string? DateFormat { get; set; }
         public string? RegexPattern { get; set; }
         public List<string> AllowedValues { get; } = [];
+        public Dictionary<int, char> PositionalExactChar { get; } = [];
+        public Dictionary<int, char> PositionalMinChar { get; } = [];
+        public Dictionary<int, char> PositionalMaxChar { get; } = [];
+    }
+
+    /// <summary>
+    /// Extracts code-based validation constraints on scalar route and query action parameters
+    /// (Workstream B-5, e.g. <c>GetDriver(string customerNo)</c> checking <c>customerNo.Length != 12</c>
+    /// or <c>GetHistory(string key)</c> checking <c>key.Length &gt; 20</c>) and merges them into
+    /// <paramref name="constraintsByPath"/>.
+    /// </summary>
+    public static void MergeWhiteboxActionParameterConstraints(
+        MethodInfo? actionMethod,
+        IReadOnlyList<MApiParameterDescriptor> parameters,
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath,
+        ILogger? logger = null)
+    {
+        if (actionMethod is null || parameters.Count == 0)
+        {
+            return;
+        }
+
+        ParameterInfo[] methodParams;
+        try
+        {
+            methodParams = actionMethod.GetParameters();
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                "[WhiteboxIlConstraintExtractor] Unable to read parameters of action '{Action}': {Message}",
+                actionMethod.Name,
+                ex.Message);
+            return;
+        }
+
+        Dictionary<int, string> argMap = [];
+        Dictionary<string, Type> paramTypes = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < methodParams.Length; i++)
+        {
+            ParameterInfo p = methodParams[i];
+            if (string.IsNullOrWhiteSpace(p.Name) || p.ParameterType != typeof(string))
+            {
+                continue;
+            }
+
+            bool isRouteOrQuery = parameters.Any(ap =>
+                string.Equals(ap.Name, p.Name, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(ap.Source, "Route", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(ap.Source, "Query", StringComparison.OrdinalIgnoreCase)));
+            if (isRouteOrQuery)
+            {
+                argMap[i] = p.Name;
+                paramTypes[p.Name] = p.ParameterType;
+            }
+        }
+
+        if (argMap.Count == 0)
+        {
+            return;
+        }
+
+        Dictionary<string, ExtractedConstraintBucket> buckets = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<MethodBase> visited = [];
+        InspectMethodIl(
+            actionMethod,
+            dtoType: typeof(object),
+            dtoProps: new Dictionary<string, PropertyInfo>(StringComparer.OrdinalIgnoreCase),
+            argPropertyMap: argMap,
+            depth: 0,
+            maxDepth: 2,
+            visited,
+            buckets,
+            logger);
+
+        foreach ((string paramName, ExtractedConstraintBucket bucket) in buckets)
+        {
+            if (!paramTypes.TryGetValue(paramName, out Type? pType))
+            {
+                continue;
+            }
+
+            MFieldConstraintDescriptor? desc = BuildDescriptorFromBucket(paramName, pType, bucket);
+            if (desc is not null)
+            {
+                MergeSingleDescriptor(desc, constraintsByPath);
+            }
+        }
     }
 
     /// <summary>
@@ -51,56 +139,72 @@ public static class WhiteboxIlConstraintExtractor
         IReadOnlyList<MFieldConstraintDescriptor> extracted = ExtractConstraintsForDtoType(dtoType, controllerType, logger);
         foreach (MFieldConstraintDescriptor item in extracted)
         {
-            if (string.IsNullOrWhiteSpace(item.FieldPath))
-            {
-                continue;
-            }
+            MergeSingleDescriptor(item, constraintsByPath);
+        }
+    }
 
-            if (!constraintsByPath.TryGetValue(item.FieldPath, out MFieldConstraintDescriptor? existing))
-            {
-                existing = new MFieldConstraintDescriptor
-                {
-                    FieldPath = item.FieldPath,
-                    TypeName = item.TypeName
-                };
-                constraintsByPath[item.FieldPath] = existing;
-            }
+    private static void MergeSingleDescriptor(
+        MFieldConstraintDescriptor item,
+        Dictionary<string, MFieldConstraintDescriptor> constraintsByPath)
+    {
+        if (string.IsNullOrWhiteSpace(item.FieldPath))
+        {
+            return;
+        }
 
-            if (item.MinLength.HasValue && (!existing.MinLength.HasValue || item.MinLength.Value > existing.MinLength.Value))
+        if (!constraintsByPath.TryGetValue(item.FieldPath, out MFieldConstraintDescriptor? existing))
+        {
+            existing = new MFieldConstraintDescriptor
             {
-                existing.MinLength = item.MinLength;
-            }
+                FieldPath = item.FieldPath,
+                TypeName = item.TypeName
+            };
+            constraintsByPath[item.FieldPath] = existing;
+        }
 
-            // Never tighten an already-declared DTO/FluentValidation MaxLength with a whitebox code bound
-            // (domain truncation helpers like `if (s.Length > 10) s = s.Substring(0, 10)` must not mask MSEC003 DTO-vs-DB drift).
-            if (item.MaxLength.HasValue && !existing.MaxLength.HasValue)
-            {
-                existing.MaxLength = item.MaxLength;
-            }
+        if (item.MinLength.HasValue && (!existing.MinLength.HasValue || item.MinLength.Value > existing.MinLength.Value))
+        {
+            existing.MinLength = item.MinLength;
+        }
 
-            if (item.DigitsOnly)
-            {
-                existing.DigitsOnly = true;
-            }
+        // Never tighten an already-declared DTO/FluentValidation MaxLength with a whitebox code bound
+        // (domain truncation helpers like `if (s.Length > 10) s = s.Substring(0, 10)` must not mask MSEC003 DTO-vs-DB drift).
+        if (item.MaxLength.HasValue && !existing.MaxLength.HasValue)
+        {
+            existing.MaxLength = item.MaxLength;
+        }
 
-            if (item.LettersOnly)
-            {
-                existing.LettersOnly = true;
-            }
+        if (item.DigitsOnly)
+        {
+            existing.DigitsOnly = true;
+        }
 
-            if (!string.IsNullOrWhiteSpace(item.DateFormat) && string.IsNullOrWhiteSpace(existing.DateFormat))
-            {
-                existing.DateFormat = item.DateFormat;
-            }
+        if (item.LettersOnly)
+        {
+            existing.LettersOnly = true;
+        }
 
-            if (!string.IsNullOrWhiteSpace(item.RegexPattern) && string.IsNullOrWhiteSpace(existing.RegexPattern))
-            {
-                existing.RegexPattern = item.RegexPattern;
-            }
+        if (!string.IsNullOrWhiteSpace(item.DateFormat) && string.IsNullOrWhiteSpace(existing.DateFormat))
+        {
+            existing.DateFormat = item.DateFormat;
+        }
 
-            if (item.AllowedValues.Count > 0 && existing.AllowedValues.Count == 0)
+        if (!string.IsNullOrWhiteSpace(item.RegexPattern) && string.IsNullOrWhiteSpace(existing.RegexPattern))
+        {
+            existing.RegexPattern = item.RegexPattern;
+        }
+
+        if (item.AllowedValues.Count > 0 && existing.AllowedValues.Count == 0)
+        {
+            existing.AllowedValues = item.AllowedValues;
+        }
+
+        if (item.PositionalCharConstraints is { Count: > 0 })
+        {
+            existing.PositionalCharConstraints ??= [];
+            foreach ((int idx, string spec) in item.PositionalCharConstraints)
             {
-                existing.AllowedValues = item.AllowedValues;
+                existing.PositionalCharConstraints.TryAdd(idx, spec);
             }
         }
     }
@@ -163,43 +267,86 @@ public static class WhiteboxIlConstraintExtractor
                 continue;
             }
 
-            int? minLen = bucket.ExactLength ?? bucket.MinLength;
-            int? maxLen = bucket.ExactLength ?? bucket.MaxLength;
-            string? regexPattern = bucket.RegexPattern;
-            if (string.IsNullOrWhiteSpace(regexPattern) && bucket.DigitsOnly && bucket.ExactLength is int exactDigits)
+            MFieldConstraintDescriptor? built = BuildDescriptorFromBucket(propInfo.Name, propInfo.PropertyType, bucket);
+            if (built is not null)
             {
-                regexPattern = $"^\\d{{{exactDigits}}}$";
+                results.Add(built);
             }
-
-            if (minLen is null
-                && maxLen is null
-                && !bucket.DigitsOnly
-                && !bucket.LettersOnly
-                && string.IsNullOrWhiteSpace(bucket.DateFormat)
-                && string.IsNullOrWhiteSpace(regexPattern)
-                && bucket.AllowedValues.Count == 0)
-            {
-                continue;
-            }
-
-            results.Add(new MFieldConstraintDescriptor
-            {
-                FieldPath = propInfo.Name,
-                TypeName = propInfo.PropertyType.FullName ?? propInfo.PropertyType.Name,
-                MinLength = minLen,
-                MaxLength = maxLen,
-                DigitsOnly = bucket.DigitsOnly,
-                LettersOnly = bucket.LettersOnly,
-                DateFormat = bucket.DateFormat,
-                RegexPattern = regexPattern,
-                AllowedValues = bucket.AllowedValues
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList()
-            });
         }
 
         CacheByDtoType[dtoType] = results;
         return results;
+    }
+
+    private static MFieldConstraintDescriptor? BuildDescriptorFromBucket(
+        string fieldName,
+        Type fieldType,
+        ExtractedConstraintBucket bucket)
+    {
+        int? minLen = bucket.ExactLength ?? bucket.MinLength;
+        int? maxLen = bucket.ExactLength ?? bucket.MaxLength;
+        string? regexPattern = bucket.RegexPattern;
+
+        Dictionary<int, string>? positional = null;
+        HashSet<int> posIndices = [.. bucket.PositionalExactChar.Keys, .. bucket.PositionalMinChar.Keys, .. bucket.PositionalMaxChar.Keys];
+        if (posIndices.Count > 0)
+        {
+            positional = [];
+            foreach (int idx in posIndices.OrderBy(static i => i))
+            {
+                if (bucket.PositionalExactChar.TryGetValue(idx, out char exactCh))
+                {
+                    positional[idx] = exactCh.ToString();
+                }
+                else
+                {
+                    char lo = bucket.PositionalMinChar.TryGetValue(idx, out char minCh) ? minCh : '0';
+                    char hi = bucket.PositionalMaxChar.TryGetValue(idx, out char maxCh) ? maxCh : '9';
+                    if (hi < lo)
+                    {
+                        hi = lo;
+                    }
+
+                    positional[idx] = $"{lo}-{hi}";
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(regexPattern)
+            && bucket.DigitsOnly
+            && bucket.ExactLength is int exactDigits
+            && positional is null)
+        {
+            regexPattern = $"^\\d{{{exactDigits}}}$";
+        }
+
+        if (minLen is null
+            && maxLen is null
+            && !bucket.DigitsOnly
+            && !bucket.LettersOnly
+            && string.IsNullOrWhiteSpace(bucket.DateFormat)
+            && string.IsNullOrWhiteSpace(regexPattern)
+            && bucket.AllowedValues.Count == 0
+            && positional is null)
+        {
+            return null;
+        }
+
+        return new MFieldConstraintDescriptor
+        {
+            FieldPath = fieldName,
+            TypeName = fieldType.FullName ?? fieldType.Name,
+            MinLength = minLen,
+            MaxLength = maxLen,
+            DigitsOnly = bucket.DigitsOnly,
+            LettersOnly = bucket.LettersOnly,
+            DateFormat = bucket.DateFormat,
+            RegexPattern = regexPattern,
+            AllowedValues = bucket.AllowedValues
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            PositionalCharConstraints = positional
+        };
     }
 
     private static IEnumerable<MethodBase> DiscoverMethodsReferencingDtoType(
@@ -347,7 +494,7 @@ public static class WhiteboxIlConstraintExtractor
                 BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
             if (moveNext is not null)
             {
-                InspectMethodIl(moveNext, dtoType, dtoProps, argPropertyMap: null, depth, maxDepth, visited, buckets, logger);
+                InspectMethodIl(moveNext, dtoType, dtoProps, argPropertyMap, depth, maxDepth, visited, buckets, logger);
             }
         }
 
@@ -382,11 +529,14 @@ public static class WhiteboxIlConstraintExtractor
         (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables.Value;
 
         Dictionary<int, string> localToProp = [];
+        Dictionary<int, (string Prop, int CharIndex)> localToCharAt = [];
         Dictionary<FieldInfo, string> fieldToProp = [];
         string? activeProperty = null;
         int activePropAge = 0;
         string? lengthCheckProperty = null;
         int lengthCheckAge = 0;
+        (string Prop, int CharIndex)? activeCharAt = null;
+        int activeCharAtAge = 0;
         int? recentIntLiteral = null;
         int recentIntAge = 0;
         List<string> recentStrings = [];
@@ -395,6 +545,8 @@ public static class WhiteboxIlConstraintExtractor
         int recentTypeAge = 0;
         Regex? recentStaticRegex = null;
         int recentStaticRegexAge = 0;
+        List<string>? recentStaticStringSet = null;
+        int recentStaticStringSetAge = 0;
 
         int offset = 0;
         while (offset < il.Length)
@@ -428,10 +580,12 @@ public static class WhiteboxIlConstraintExtractor
 
             activePropAge++;
             lengthCheckAge++;
+            activeCharAtAge++;
             recentIntAge++;
             recentStringAge++;
             recentTypeAge++;
             recentStaticRegexAge++;
+            recentStaticStringSetAge++;
 
             if (activePropAge > 24)
             {
@@ -441,6 +595,11 @@ public static class WhiteboxIlConstraintExtractor
             if (lengthCheckAge > 6)
             {
                 lengthCheckProperty = null;
+            }
+
+            if (activeCharAtAge > 8)
+            {
+                activeCharAt = null;
             }
 
             if (recentIntAge > 6)
@@ -463,6 +622,11 @@ public static class WhiteboxIlConstraintExtractor
                 recentStaticRegex = null;
             }
 
+            if (recentStaticStringSetAge > 14)
+            {
+                recentStaticStringSet = null;
+            }
+
             // Track helper parameter -> DTO property mapping when descending into 1-hop validators.
             if (argPropertyMap is not null && TryReadArgIndex(opCode, il, offset, out int argIdx))
             {
@@ -474,17 +638,28 @@ public static class WhiteboxIlConstraintExtractor
                 }
             }
 
-            // Track local variable store/load propagation.
+            // Track local variable store/load propagation (both string properties AND indexed chars like `phone[1]`).
             if (TryReadStoreLocalIndex(opCode, il, offset, out int stLocIdx))
             {
-                if (!string.IsNullOrWhiteSpace(activeProperty) && activePropAge <= 4)
+                if (activeCharAt is { } charPair && activeCharAtAge <= 2)
+                {
+                    localToCharAt[stLocIdx] = charPair;
+                }
+                else if (!string.IsNullOrWhiteSpace(activeProperty) && activePropAge <= 4)
                 {
                     localToProp[stLocIdx] = activeProperty;
                 }
             }
             else if (TryReadLoadLocalIndex(opCode, il, offset, out int ldLocIdx))
             {
-                if (localToProp.TryGetValue(ldLocIdx, out string? locProp))
+                if (localToCharAt.TryGetValue(ldLocIdx, out (string Prop, int CharIndex) charPair))
+                {
+                    activeCharAt = charPair;
+                    activeCharAtAge = 0;
+                    activeProperty = charPair.Prop;
+                    activePropAge = 0;
+                }
+                else if (localToProp.TryGetValue(ldLocIdx, out string? locProp))
                 {
                     activeProperty = locProp;
                     activePropAge = 0;
@@ -573,29 +748,105 @@ public static class WhiteboxIlConstraintExtractor
                     {
                         fieldToProp[fld] = activeProperty;
                     }
-                    else if (opCode == OpCodes.Ldfld && fieldToProp.TryGetValue(fld, out string? hoistedProp))
+                    else if (opCode == OpCodes.Ldfld)
                     {
-                        activeProperty = hoistedProp;
-                        activePropAge = 0;
-                    }
-                    else if (opCode == OpCodes.Ldsfld && fld.IsStatic && typeof(Regex).IsAssignableFrom(fld.FieldType))
-                    {
-                        try
+                        if (fieldToProp.TryGetValue(fld, out string? hoistedProp))
                         {
-                            if (fld.GetValue(null) is Regex rx)
+                            activeProperty = hoistedProp;
+                            activePropAge = 0;
+                        }
+                        else if (argPropertyMap is not null
+                            && argPropertyMap.Values.FirstOrDefault(p => string.Equals(p, fld.Name, StringComparison.OrdinalIgnoreCase)) is string asyncParamProp)
+                        {
+                            // Async state machine hoists action parameters as fields with the exact parameter name.
+                            activeProperty = asyncParamProp;
+                            activePropAge = 0;
+                        }
+                    }
+                    else if (opCode == OpCodes.Ldsfld && fld.IsStatic)
+                    {
+                        if (typeof(Regex).IsAssignableFrom(fld.FieldType))
+                        {
+                            try
                             {
-                                recentStaticRegex = rx;
-                                recentStaticRegexAge = 0;
+                                if (fld.GetValue(null) is Regex rx)
+                                {
+                                    recentStaticRegex = rx;
+                                    recentStaticRegexAge = 0;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                logger?.LogDebug(
+                                    "[WhiteboxIlConstraintExtractor] Could not read static Regex field '{Field}': {Message}",
+                                    fld.Name,
+                                    ex.Message);
                             }
                         }
-                        catch (Exception ex)
+                        else if (fld.FieldType != typeof(string)
+                            && typeof(IEnumerable<string>).IsAssignableFrom(fld.FieldType))
                         {
-                            logger?.LogDebug(
-                                "[WhiteboxIlConstraintExtractor] Could not read static Regex field '{Field}': {Message}",
-                                fld.Name,
-                                ex.Message);
+                            // B-7: Static allowed-values collection (e.g. static readonly HashSet<string> AllowedGenders = ...).
+                            try
+                            {
+                                if (fld.GetValue(null) is IEnumerable<string> staticSeq)
+                                {
+                                    List<string> vals = staticSeq
+                                        .Where(static s => !string.IsNullOrWhiteSpace(s) && s.Length <= 64)
+                                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                                        .Take(32)
+                                        .ToList();
+                                    if (vals.Count > 0)
+                                    {
+                                        recentStaticStringSet = vals;
+                                        recentStaticStringSetAge = 0;
+                                    }
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                logger?.LogDebug(
+                                    "[WhiteboxIlConstraintExtractor] Could not read static string collection field '{Field}': {Message}",
+                                    fld.Name,
+                                    ex.Message);
+                            }
                         }
                     }
+                }
+            }
+
+            // B-7: Positional character comparisons following string.get_Chars(idx) + ldc.i4 charCode.
+            // Handles both direct comparisons (`phone[0] != '0'`) and C# relational pattern matching
+            // (`phone[1] is < '3' or > '9'`, where Roslyn lowers `c >= '3' && c <= '9'` or `c < '3' || c > '9'`).
+            if (activeCharAt is { } charTarget
+                && recentIntLiteral is int charCode and >= 32 and <= 126
+                && recentIntAge <= 2)
+            {
+                char ch = (char)charCode;
+                if (opCode == OpCodes.Ceq || opCode == OpCodes.Beq || opCode == OpCodes.Beq_S
+                    || opCode == OpCodes.Bne_Un || opCode == OpCodes.Bne_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, charTarget.Prop);
+                    bucket.PositionalExactChar[charTarget.CharIndex] = ch;
+                    recentIntLiteral = null;
+                }
+                else if (opCode == OpCodes.Clt || opCode == OpCodes.Blt || opCode == OpCodes.Blt_S
+                    || opCode == OpCodes.Bge || opCode == OpCodes.Bge_S
+                    || opCode == OpCodes.Clt_Un || opCode == OpCodes.Blt_Un || opCode == OpCodes.Blt_Un_S
+                    || opCode == OpCodes.Bge_Un || opCode == OpCodes.Bge_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, charTarget.Prop);
+                    bucket.PositionalMinChar[charTarget.CharIndex] = ch;
+                    recentIntLiteral = null;
+                }
+                else if (opCode == OpCodes.Cgt || opCode == OpCodes.Bgt || opCode == OpCodes.Bgt_S
+                    || opCode == OpCodes.Ble || opCode == OpCodes.Ble_S
+                    || opCode == OpCodes.Cgt_Un || opCode == OpCodes.Bgt_Un || opCode == OpCodes.Bgt_Un_S
+                    || opCode == OpCodes.Ble_Un || opCode == OpCodes.Ble_Un_S)
+                {
+                    ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, charTarget.Prop);
+                    bucket.PositionalMaxChar[charTarget.CharIndex] = ch;
+                    recentIntLiteral = null;
                 }
             }
 
@@ -681,6 +932,28 @@ public static class WhiteboxIlConstraintExtractor
                     {
                         lengthCheckProperty = activeProperty;
                         lengthCheckAge = 0;
+                    }
+                    // 2b. B-7: string.get_Chars(int index) on activeProperty (e.g. phone[0], phone[1])
+                    else if (declaringType == typeof(string)
+                        && string.Equals(calledName, "get_Chars", StringComparison.Ordinal)
+                        && !string.IsNullOrWhiteSpace(activeProperty)
+                        && recentIntLiteral is int charIdx and >= 0 and <= 32)
+                    {
+                        activeCharAt = (activeProperty, charIdx);
+                        activeCharAtAge = 0;
+                        recentIntLiteral = null;
+                    }
+                    // 2c. B-7: Static string collection Contains(activeProperty) (e.g. AllowedGenders.Contains(dto.Gender))
+                    else if (!string.IsNullOrWhiteSpace(activeProperty)
+                        && recentStaticStringSet is { Count: > 0 }
+                        && string.Equals(calledName, "Contains", StringComparison.Ordinal)
+                        && declaringType != typeof(string))
+                    {
+                        ExtractedConstraintBucket bucket = GetOrCreateBucket(buckets, activeProperty);
+                        foreach (string allowedVal in recentStaticStringSet)
+                        {
+                            bucket.AllowedValues.Add(allowedVal);
+                        }
                     }
                     // 3. Digit / Letter predicates (call or ldftn passed to Enumerable.All)
                     else if (!string.IsNullOrWhiteSpace(activeProperty) && IsDigitPredicateMethod(called))

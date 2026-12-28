@@ -173,6 +173,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private readonly IDisposable _allListenersSubscription;
     private readonly Func<DbCommand, DbContext?, bool>? _hostScopeFilter;
     private CaptureBufferState? _fallbackActiveBuffer;
+    private readonly ConcurrentDictionary<string, CaptureBufferState> _activeBuffersByTraceId = new(StringComparer.OrdinalIgnoreCase);
     private int _disposed;
 
     public ScopedEfSqlAuditListener(Func<DbCommand, DbContext?, bool>? hostScopeFilter = null)
@@ -266,12 +267,17 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             : null;
         CaptureBufferState next = new(buffer, captureTraceId);
         _activeBuffer.Value = next;
+        if (!string.IsNullOrWhiteSpace(captureTraceId))
+        {
+            _activeBuffersByTraceId[captureTraceId] = next;
+        }
+
         if (allowFallbackAcrossThreads)
         {
             Volatile.Write(ref _fallbackActiveBuffer, next);
         }
 
-        return new CaptureScope(this, previous, previousFallback, next, allowFallbackAcrossThreads);
+        return new CaptureScope(this, previous, previousFallback, next, allowFallbackAcrossThreads, captureTraceId);
     }
 
     public void OnNext(DiagnosticListener value)
@@ -292,8 +298,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         CaptureBufferState? ambientState = _activeBuffer.Value;
-        bool isOffFlowFallback = ambientState is null;
-        CaptureBufferState? state = ambientState ?? Volatile.Read(ref _fallbackActiveBuffer);
+        CaptureBufferState? traceMatchedState = null;
+        if (ambientState is null && Activity.Current is { TraceId: var currentTid } && currentTid != default)
+        {
+            _activeBuffersByTraceId.TryGetValue(currentTid.ToString(), out traceMatchedState);
+        }
+
+        bool isOffFlowFallback = ambientState is null && traceMatchedState is null;
+        CaptureBufferState? state = ambientState ?? traceMatchedState ?? Volatile.Read(ref _fallbackActiveBuffer);
         if (state is null || value.Value is null)
         {
             return;
@@ -1574,6 +1586,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         Volatile.Write(ref _fallbackActiveBuffer, null);
+        _activeBuffersByTraceId.Clear();
         _allListenersSubscription.Dispose();
         while (_subscriptions.TryTake(out IDisposable? sub))
         {
@@ -2906,7 +2919,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         CaptureBufferState? previous,
         CaptureBufferState? previousFallback,
         CaptureBufferState expected,
-        bool usedFallback) : IDisposable
+        bool usedFallback,
+        string? captureTraceId) : IDisposable
     {
         private int _disposed;
 
@@ -2918,6 +2932,12 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             }
 
             owner._activeBuffer.Value = previous;
+            if (!string.IsNullOrWhiteSpace(captureTraceId))
+            {
+                owner._activeBuffersByTraceId.TryRemove(
+                    new KeyValuePair<string, CaptureBufferState>(captureTraceId, expected));
+            }
+
             if (usedFallback)
             {
                 Interlocked.CompareExchange(ref owner._fallbackActiveBuffer, previousFallback, expected);

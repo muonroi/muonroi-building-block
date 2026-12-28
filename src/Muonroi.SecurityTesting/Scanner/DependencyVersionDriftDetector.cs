@@ -267,7 +267,7 @@ public static class DependencyVersionDriftDetector
     private static bool IsIgnoredFrameworkRuntimePackage(string name) =>
         name.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("Microsoft.NETCore.", StringComparison.OrdinalIgnoreCase)
-        || name.StartsWith("Microsoft.AspNetCore.App", StringComparison.OrdinalIgnoreCase)
+        || name.StartsWith("Microsoft.AspNetCore.", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("runtime.", StringComparison.OrdinalIgnoreCase)
         || name.Equals("NETStandard.Library", StringComparison.OrdinalIgnoreCase);
 }

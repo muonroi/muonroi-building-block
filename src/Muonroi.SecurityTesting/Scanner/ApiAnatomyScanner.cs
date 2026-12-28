@@ -1391,6 +1391,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             requestBodyType,
             unwrappedResponseType,
             controllerType,
+            cad?.MethodInfo ?? delegateMethod,
             parameterPairs,
             transport.Parameters,
             mediatorRequestTypes,
@@ -3842,6 +3843,7 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         Type? requestBodyType,
         Type? unwrappedResponseType,
         Type? controllerType,
+        MethodInfo? actionMethod,
         List<(ParameterInfo Param, MApiParameterDescriptor Descriptor)> parameterPairs,
         IReadOnlyList<MApiParameterDescriptor> allParameters,
         IReadOnlyList<Type> mediatorRequestTypes,
@@ -3978,6 +3980,12 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                 constraintsByPath[queryConstraint.FieldPath] = queryConstraint;
             }
         }
+
+        WhiteboxIlConstraintExtractor.MergeWhiteboxActionParameterConstraints(
+            actionMethod,
+            allParameters,
+            constraintsByPath,
+            logger);
 
         EfEntityModelEntry? matchedEntity = CorrelateEfEntity(
             requestBodyType,

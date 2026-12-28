@@ -24,8 +24,5 @@
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
     <ProjectReference Include="..\Muonroi.Governance.Abstractions\Muonroi.Governance.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance\Muonroi.Governance.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
-    <ProjectReference Include="..\Muonroi.SecurityTesting.Extensions.Muonroi\Muonroi.SecurityTesting.Extensions.Muonroi.csproj" />
   </ItemGroup>
 </Project>

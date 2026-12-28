@@ -23,6 +23,8 @@
     <ProjectReference Include="..\..\src\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.SecurityTesting.Enterprise\Muonroi.SecurityTesting.Enterprise.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.Auth\Muonroi.Auth.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Governance\Muonroi.Governance.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.AspNetCore.RuleEngine\Muonroi.AspNetCore.RuleEngine.csproj" />
     <ProjectReference Include="..\..\src\Muonroi.SecurityTesting.Extensions.Muonroi\Muonroi.SecurityTesting.Extensions.Muonroi.csproj" />
   </ItemGroup>

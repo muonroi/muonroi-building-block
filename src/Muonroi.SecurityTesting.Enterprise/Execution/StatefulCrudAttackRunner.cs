@@ -61,7 +61,7 @@ public sealed partial class StatefulCrudAttackRunner
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValidationMaxLengthRegex = new(
-        @"(?:(?:at\s+most|no\s+more\s+than|maximum(?:\s+length)?(?:\s+of)?|max(?:imum)?\s*[:=]?\s*|fewer\s+than\s+)(\d+)|must\s+be\s+(\d+)\s+characters?\s+or\s+fewer)",
+        @"(?:(?:at\s+most|no\s+more\s+than|maximum(?:\s+length)?(?:\s+of)?|max(?:imum)?\s*[:=]?\s*|fewer\s+than\s+|vượt\s+quá\s+|tối\s+đa\s+|<=)\s*(\d+)|must\s+be\s+(\d+)\s+characters?\s+or\s+fewer)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValidationExactLengthRegex = new(
@@ -1108,6 +1108,41 @@ public sealed partial class StatefulCrudAttackRunner
                 cfg,
                 runState,
                 cancellationToken);
+        }
+
+        // Aspect 3 (Workstream B): Ensure every non-public, non-destructive endpoint that has not yet
+        // reached a valid 2xx owner baseline gets a bounded EnsureOwnerBaselineAsync self-healing pass
+        // (body + route/query B-5..B-7 constraint repair) before OwnerReach telemetry is computed,
+        // even on single-tenant apps or minimal auth adapters that skipped multi-tenant/token-lifecycle probes.
+        foreach (MApiSecurityEndpointNode endpoint in nonDestructiveEndpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
+            if (HasAnyValid2xxOwnerBaselineForEndpoint(runState, endpoint.EndpointId))
+            {
+                continue;
+            }
+
+            string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
+                ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
+                : null;
+
+            _ = await EnsureOwnerBaselineAsync(
+                client,
+                hostContext.Services,
+                endpoint,
+                targetId,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                allowDestructiveDelete: false,
+                cancellationToken: cancellationToken,
+                allowValidationRetry: true);
         }
 
         // Merge any asynchronous/out-of-band IAST findings captured globally by interceptors and spies.
@@ -3153,16 +3188,25 @@ public sealed partial class StatefulCrudAttackRunner
         EnterpriseSecurityAuditOptions cfg,
         string? responseBody,
         RunTrackingState runState,
-        int attemptIndex)
+        int attemptIndex,
+        IReadOnlyDictionary<string, string>? currentParamValues = null,
+        ValidationDifferentialTracker? differentialTracker = null)
     {
-        List<MApiParameterDescriptor> queryParams =
+        // B-5: Repair BOTH Route AND Query scalar parameters (e.g. GET /drivers/{customerNo},
+        // GET /entry-exit-histories/{key}, GET /items?type=...) using the same constraint-guided repair loop.
+        List<MApiParameterDescriptor> repairableParams =
         [
             .. endpoint.Transport.Parameters.Where(static p =>
-                string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase) &&
-                !EndpointPayloadSynthesizer.IsComplexQueryWrapperType(p.TypeName))
+                (string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase))
+                && !string.Equals(p.Name, "tenantId", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "tenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "version", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                && !EndpointPayloadSynthesizer.IsComplexQueryWrapperType(p.TypeName))
         ];
 
-        if (queryParams.Count == 0)
+        if (repairableParams.Count == 0)
         {
             return null;
         }
@@ -3171,21 +3215,65 @@ public sealed partial class StatefulCrudAttackRunner
         List<string> globalHints = [];
         if (!string.IsNullOrWhiteSpace(responseBody))
         {
+            string trimmedBody = responseBody.Trim();
             try
             {
-                using JsonDocument doc = JsonDocument.Parse(responseBody);
-                CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                if (doc.RootElement.ValueKind == JsonValueKind.String)
+                {
+                    string? s = doc.RootElement.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        globalHints.Add(s);
+                    }
+                }
+                else if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in doc.RootElement.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? s = item.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                globalHints.Add(s);
+                            }
+                        }
+                        else if (item.ValueKind == JsonValueKind.Object)
+                        {
+                            CollectValidationFieldErrors(item, failedFields, globalHints, depth: 1);
+                        }
+                    }
+                }
+                else
+                {
+                    CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+                }
             }
             catch (JsonException ex)
             {
                 _logger?.Debug(
-                    "[StatefulCrudAttackRunner] Could not parse GET/DELETE 400/422 JSON for query retry on '{EndpointId}': {Message}",
+                    "[StatefulCrudAttackRunner] 400/422 route/query response for '{EndpointId}' is non-JSON; treating as plain-text hint: {Message}",
                     endpoint.EndpointId,
                     ex.Message);
+                if (!trimmedBody.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                    && !trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+                {
+                    string plain = trimmedBody.Trim('"', '\'', ' ', '\r', '\n', '\t');
+                    if (!string.IsNullOrWhiteSpace(plain))
+                    {
+                        globalHints.Add(plain);
+                    }
+                }
             }
         }
 
-        string combinedGlobalHints = string.Join(" ", globalHints) + " " + (responseBody ?? string.Empty);
+        string combinedGlobalHints = string.Join(" ", globalHints);
+        if (string.IsNullOrWhiteSpace(combinedGlobalHints) && !string.IsNullOrWhiteSpace(responseBody))
+        {
+            combinedGlobalHints = responseBody.Trim();
+        }
+
         bool mentionsRange = combinedGlobalHints.Contains("range", StringComparison.OrdinalIgnoreCase)
             || combinedGlobalHints.Contains("start", StringComparison.OrdinalIgnoreCase)
             || combinedGlobalHints.Contains("end", StringComparison.OrdinalIgnoreCase)
@@ -3198,24 +3286,99 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredIdsView = runState.GetReadOnlySeededResourceIds();
         DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
 
-        foreach (MApiParameterDescriptor param in queryParams)
+        bool hasDateHint = TryFormatDateFromValidationHints(combinedGlobalHints, attemptIndex, out _);
+        bool hasAllowedHint = !hasDateHint && ExtractAllowedValuesFromValidationHints(combinedGlobalHints).Count > 0;
+        bool hasDigitHint = !hasDateHint && TryBuildDigitsFromValidationHints(combinedGlobalHints, previousValue: null, attemptIndex, out _);
+        bool hasLengthHint = TryExtractLengthBoundsFromValidationHints(combinedGlobalHints, out _, out _);
+        bool hasConstraintSignal = hasDateHint || hasAllowedHint || hasDigitHint || hasLengthHint;
+
+        List<MApiParameterDescriptor> matchedParams = [];
+        foreach (MApiParameterDescriptor param in repairableParams)
         {
-            bool explicitlyMentioned = failedFields.ContainsKey(param.Name) ||
-                combinedGlobalHints.Contains(param.Name, StringComparison.OrdinalIgnoreCase);
-            bool isRangeParam = EndpointPayloadSynthesizer.IsRangeStartFieldName(param.Name) ||
-                EndpointPayloadSynthesizer.IsRangeEndFieldName(param.Name);
-
-            bool shouldHydrate = explicitlyMentioned
-                || (mentionsRange && isRangeParam)
-                || (attemptIndex >= 1 && (param.IsPaginationParameter || isRangeParam || !param.IsOptional));
-
-            if (!shouldHydrate)
+            bool explicitlyMentioned = failedFields.ContainsKey(param.Name)
+                || combinedGlobalHints.Contains(param.Name, StringComparison.OrdinalIgnoreCase);
+            bool isRangeParam = EndpointPayloadSynthesizer.IsRangeStartFieldName(param.Name)
+                || EndpointPayloadSynthesizer.IsRangeEndFieldName(param.Name);
+            if (explicitlyMentioned || (mentionsRange && isRangeParam))
             {
-                continue;
+                matchedParams.Add(param);
+            }
+        }
+
+        // B-5 + B-3: When no parameter name appeared in the 400/422 message (e.g. Vietnamese
+        // "CCCD phải gồm đúng 12 chữ số." on GET /drivers/{customerNo} or "... không được vượt quá 20 ký tự"
+        // on GET /entry-exit-histories/{key}), pick ONE untried route/query parameter differentially!
+        if (matchedParams.Count == 0 && hasConstraintSignal)
+        {
+            MApiParameterDescriptor? candidateParam = repairableParams
+                .Where(p => differentialTracker is null
+                    || (!differentialTracker.IsFieldRejectedForError(responseBody, p.Name)
+                        && !differentialTracker.IsFieldConfirmed(p.Name)))
+                .OrderBy(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ThenBy(static p => p.IsOptional ? 1 : 0)
+                .FirstOrDefault();
+            if (candidateParam is not null)
+            {
+                matchedParams.Add(candidateParam);
+                if (differentialTracker is not null)
+                {
+                    differentialTracker.PendingSpeculativeField = candidateParam.Name;
+                }
+            }
+        }
+        else if (matchedParams.Count == 0 && attemptIndex >= 1)
+        {
+            foreach (MApiParameterDescriptor param in repairableParams)
+            {
+                if (param.IsPaginationParameter
+                    || EndpointPayloadSynthesizer.IsRangeStartFieldName(param.Name)
+                    || EndpointPayloadSynthesizer.IsRangeEndFieldName(param.Name)
+                    || !param.IsOptional)
+                {
+                    matchedParams.Add(param);
+                }
+            }
+        }
+
+        foreach (MApiParameterDescriptor param in matchedParams)
+        {
+            string? previousParamVal = currentParamValues is not null
+                && currentParamValues.TryGetValue(param.Name, out string? existingVal)
+                    ? existingVal
+                    : null;
+            string paramHints = failedFields.TryGetValue(param.Name, out List<string>? fieldMsgs)
+                ? string.Join(" ", fieldMsgs.Concat(globalHints))
+                : combinedGlobalHints;
+            MFieldConstraintDescriptor? constraint = endpoint.ValidationAndStorage.FieldConstraints
+                .FirstOrDefault(c => string.Equals(c.FieldPath.Split('.').Last(), param.Name, StringComparison.OrdinalIgnoreCase));
+
+            ValidationFieldKind paramKind = ResolveParameterValidationFieldKind(param.TypeName);
+            JsonNode? constraintNode = SynthesizeConstraintGuidedFieldPatch(
+                param.Name,
+                paramKind,
+                previousParamVal,
+                paramHints,
+                constraint,
+                baselinePayload: null,
+                currentOverrides: new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase),
+                disposableTargetEntityIds: disposableMap,
+                protectedPersonaIds: runState.ProtectedPersonaIds,
+                runState: runState,
+                attemptIndex: attemptIndex);
+
+            if (constraintNode is JsonValue cv)
+            {
+                string healedText = cv.ToString().Trim('"');
+                if (!string.IsNullOrWhiteSpace(healedText)
+                    && !string.Equals(healedText, previousParamVal, StringComparison.Ordinal))
+                {
+                    overrides[param.Name] = healedText;
+                    continue;
+                }
             }
 
-            if (attemptIndex > 0 &&
-                EndpointPayloadSynthesizer.TryResolveHarvestedFieldValue(
+            if (attemptIndex > 0
+                && EndpointPayloadSynthesizer.TryResolveHarvestedFieldValue(
                     param.Name,
                     endpoint.Transport.RouteTemplate,
                     harvestedView,
@@ -3241,6 +3404,35 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return overrides.Count > 0 ? overrides : null;
+    }
+
+    private static ValidationFieldKind ResolveParameterValidationFieldKind(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return ValidationFieldKind.String;
+        }
+
+        if (typeName.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Guid;
+        }
+
+        if (typeName.Contains("Date", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Date;
+        }
+
+        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Byte", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Numeric;
+        }
+
+        return ValidationFieldKind.String;
     }
 
     private Dictionary<string, JsonNode?>? TryBuildBusinessErrorRetryOverrides(
@@ -6348,22 +6540,27 @@ public sealed partial class StatefulCrudAttackRunner
 
             HttpStatusCode currentQueryStatus = initialStatus.Value;
             string? currentQueryBody = initialBody;
+            ValidationDifferentialTracker queryDiffTracker = new();
 
             for (int attempt = 0; attempt < MaxValidationSelfHealingRetries &&
                  currentQueryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity; attempt++)
             {
+                queryDiffTracker.ObserveOutcomeString(currentQueryBody, mergedQueryOverrides);
                 Dictionary<string, string>? queryPatches = TryBuildQueryValidationRetryOverrides(
                     endpoint,
                     cfg,
                     currentQueryBody,
                     runState,
-                    attempt);
+                    attempt,
+                    mergedQueryOverrides,
+                    queryDiffTracker);
 
                 if (queryPatches is not { Count: > 0 })
                 {
                     break;
                 }
 
+                queryDiffTracker.PrepareNextStringOverrides(currentQueryBody, mergedQueryOverrides, queryPatches);
                 bool queryChanged = false;
                 foreach (KeyValuePair<string, string> patch in queryPatches)
                 {
@@ -14303,6 +14500,65 @@ public sealed partial class StatefulCrudAttackRunner
 
         public bool IsFieldConfirmed(string fieldName) => _confirmedFields.Contains(fieldName);
 
+        public void ObserveOutcomeString(string? currentResponseBody, Dictionary<string, string> mergedOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(_lastSpeculativeField) || string.IsNullOrWhiteSpace(_lastErrorSignature))
+            {
+                return;
+            }
+
+            string currentSig = NormalizeErrorSignature(currentResponseBody);
+            if (string.Equals(currentSig, _lastErrorSignature, StringComparison.Ordinal))
+            {
+                if (!_rejectedFieldsByError.TryGetValue(_lastErrorSignature, out HashSet<string>? rejected))
+                {
+                    rejected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _rejectedFieldsByError[_lastErrorSignature] = rejected;
+                }
+
+                rejected.Add(_lastSpeculativeField);
+                if (_hadPreviousValue && _previousValue is JsonValue prevVal)
+                {
+                    mergedOverrides[_lastSpeculativeField] = prevVal.ToString().Trim('"');
+                }
+                else
+                {
+                    mergedOverrides.Remove(_lastSpeculativeField);
+                }
+            }
+            else
+            {
+                _confirmedFields.Add(_lastSpeculativeField);
+            }
+
+            _lastSpeculativeField = null;
+            _hadPreviousValue = false;
+            _previousValue = null;
+        }
+
+        public void PrepareNextStringOverrides(
+            string? currentResponseBody,
+            Dictionary<string, string> mergedOverrides,
+            IReadOnlyDictionary<string, string> nextOverrides)
+        {
+            _lastErrorSignature = NormalizeErrorSignature(currentResponseBody);
+            if (!string.IsNullOrWhiteSpace(PendingSpeculativeField)
+                && nextOverrides.ContainsKey(PendingSpeculativeField))
+            {
+                _lastSpeculativeField = PendingSpeculativeField;
+                _hadPreviousValue = mergedOverrides.TryGetValue(PendingSpeculativeField, out string? existing);
+                _previousValue = existing is not null ? JsonValue.Create(existing) : null;
+            }
+            else
+            {
+                _lastSpeculativeField = null;
+                _hadPreviousValue = false;
+                _previousValue = null;
+            }
+
+            PendingSpeculativeField = null;
+        }
+
         private static string NormalizeErrorSignature(string? body)
         {
             if (string.IsNullOrWhiteSpace(body))
@@ -15010,18 +15266,27 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
+        // B-6: Language-independent colon-delimited allowed value(s), supporting BOTH multi-value lists
+        // (e.g. "...: Driver, SubDriver") AND single-value hints (e.g. "... một trong các giá trị: GateIn").
         if (results.Count == 0)
         {
             Match colonList = Regex.Match(
                 hints,
-                @":\s*([A-Za-z0-9_'\""\-]+(?:\s*,\s*[A-Za-z0-9_'\""\-]+)+)(?:[.!;\s]|$)",
+                @":\s*([A-Za-z][A-Za-z0-9_'\""\-]*(?:\s*,\s*[A-Za-z0-9_'\""\-]+)*)(?:\s*[.!;\)\]]|\s*$)",
                 RegexOptions.None,
                 TimeSpan.FromMilliseconds(100));
             if (colonList.Success)
             {
-                foreach (string part in colonList.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                string rawCapture = colonList.Groups[1].Value.Trim();
+                // Skip URL scheme prefixes (http:, https:) or bare JSON keys.
+                if (!rawCapture.StartsWith("//", StringComparison.Ordinal)
+                    && !string.Equals(rawCapture, "true", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(rawCapture, "false", StringComparison.OrdinalIgnoreCase))
                 {
-                    AddToken(part);
+                    foreach (string part in rawCapture.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        AddToken(part);
+                    }
                 }
             }
         }
@@ -16871,6 +17136,30 @@ public sealed partial class StatefulCrudAttackRunner
                 ex.Message);
             return null;
         }
+    }
+
+    private bool HasAnyValid2xxOwnerBaselineForEndpoint(RunTrackingState runState, string endpointId)
+    {
+        foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
+        {
+            string entryEndpointId = !string.IsNullOrWhiteSpace(kvp.Value.EndpointId)
+                ? kvp.Value.EndpointId
+                : kvp.Key;
+            if (!string.Equals(entryEndpointId, endpointId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int statusCode = (int)kvp.Value.StatusCode;
+            if (statusCode is >= 200 and < 300
+                && !kvp.Value.IsPublicHtmlShell
+                && !IsOwnerBaselineStructuredErrorEnvelope(kvp.Value, out _, _logger))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void EvaluateSystemicOwnerBaselineErrorEnvelopes(

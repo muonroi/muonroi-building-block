@@ -220,7 +220,8 @@ public sealed class IastSpiesExtendedTests
         SandboxMessageRouterSpy ossMsgSpy = new();
 
         InMemoryMessageRouterSpy messageSpy = new(captureContext, leakSpy, msgLogger, ossMsgSpy);
-        InMemoryMessageRouterSpy<UnserializableMessage> typedRouter = new(messageSpy);
+        IMessageRouter<UnserializableMessage> typedRouter = (IMessageRouter<UnserializableMessage>)
+            EnterpriseDynamicSpyBridge.CreateMessageRouterProxy(typeof(IMessageRouter<UnserializableMessage>), messageSpy, msgLogger);
         Assert.Equal(int.MinValue, typedRouter.Order);
         Assert.Equal("muonroi.security.message-spy", typedRouter.Code);
 
@@ -243,7 +244,8 @@ public sealed class IastSpiesExtendedTests
         Assert.Empty(messageSpy.PublishedMessages);
 
         // Outbox fallback vs inner store
-        InMemoryEventOutboxSpy fallbackOutbox = new(messageSpy, innerStore: null);
+        IEventOutboxStore fallbackOutbox = (IEventOutboxStore)
+            EnterpriseDynamicSpyBridge.CreateEventOutboxProxy(typeof(IEventOutboxStore), messageSpy, innerStore: null);
         await fallbackOutbox.AddAsync(new EventOutbox { EventName = "Ev1", EventContent = "{}" });
         Assert.Single(fallbackOutbox.EventOutboxes);
         Assert.Equal(1, await fallbackOutbox.SaveChangesAsync());
@@ -251,7 +253,8 @@ public sealed class IastSpiesExtendedTests
         IEventOutboxStore innerOutbox = Substitute.For<IEventOutboxStore>();
         innerOutbox.EventOutboxes.Returns(Array.Empty<EventOutbox>().AsQueryable());
         innerOutbox.SaveChangesAsync(Arg.Any<CancellationToken>()).Returns(7);
-        InMemoryEventOutboxSpy wrappedOutbox = new(messageSpy, innerOutbox);
+        IEventOutboxStore wrappedOutbox = (IEventOutboxStore)
+            EnterpriseDynamicSpyBridge.CreateEventOutboxProxy(typeof(IEventOutboxStore), messageSpy, innerOutbox);
         Assert.Empty(wrappedOutbox.EventOutboxes);
         await wrappedOutbox.AddAsync(new EventOutbox { EventName = "Ev2", EventContent = "{}" });
         await innerOutbox.Received(1).AddAsync(Arg.Any<EventOutbox>(), Arg.Any<CancellationToken>());

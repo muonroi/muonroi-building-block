@@ -232,8 +232,8 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
         SensitiveLeakTraceStoreSpy traceSpy = Assert.IsType<SensitiveLeakTraceStoreSpy>(sp.GetRequiredService<ITraceSessionStore>());
         Assert.Same(customTraceStore2, traceSpy.InnerStore);
 
-        // Outbox wrapped in InMemoryEventOutboxSpy
-        Assert.IsType<InMemoryEventOutboxSpy>(sp.GetRequiredService<IEventOutboxStore>());
+        // Outbox wrapped in EnterpriseDynamicSpyBridge EventOutboxDispatchProxy
+        Assert.True(EnterpriseDynamicSpyBridge.IsEventOutboxProxy(sp.GetRequiredService<IEventOutboxStore>()));
 
         // LogWriter wrapped in SensitiveLeakLogSpy
         Assert.IsType<SensitiveLeakLogSpy>(sp.GetRequiredService<IInterceptedLogWriter>());
@@ -248,7 +248,7 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
         scopedOutboxServices.AddMuonroiSecurityTestingEnterprise();
         using ServiceProvider scopedSp = scopedOutboxServices.BuildServiceProvider();
         using IServiceScope scope = scopedSp.CreateScope();
-        Assert.IsNotType<InMemoryEventOutboxSpy>(scope.ServiceProvider.GetRequiredService<IEventOutboxStore>());
+        Assert.False(EnterpriseDynamicSpyBridge.IsEventOutboxProxy(scope.ServiceProvider.GetRequiredService<IEventOutboxStore>()));
     }
 
     [Fact]

@@ -1410,13 +1410,15 @@ public sealed class CombinatorialFlowMatrixRunner(
 
         // GAP 112-2: Whenever IntraTenantNonOwner fails capability on a family that AuthorizedOwner reached,
         // search the live EF Core role/permission catalog for a distinct same-tenant peer user holding the
-        // required/owner function right, and retry ONCE.
+        // required/owner function right (synthesizing a verified peer user via the app's DbContext when the
+        // DB holds no second user with that role), and retry ONCE.
+        string? peerDiscoverySubReason = null;
         if (persona == SecurityPersonaDescriptor.IntraTenantNonOwner
             && statusCode is StatusCodes.Status403Forbidden or StatusCodes.Status401Unauthorized or 0
             && HasOwnerSucceededInFamily(flowGraph, effectiveFamilyName, state)
             && !state.TryGetDerivedSameTenantPeer(effectiveFamilyName, out _))
         {
-            string? derivedPeerUserId = await TryDiscoverSameTenantPeerWithFunctionRightAsync(
+            SameTenantPeerDiscoveryResult discovery = await TryDiscoverOrSynthesizeSameTenantPeerWithFunctionRightAsync(
                     state.Context.HostContext.Services,
                     state.Context.UserAId,
                     state.Context.UserBId,
@@ -1426,6 +1428,8 @@ public sealed class CombinatorialFlowMatrixRunner(
                     cancellationToken,
                     excludeDefaultPeer: true)
                 .ConfigureAwait(false);
+            peerDiscoverySubReason = discovery.DiagnosticSubReason;
+            string? derivedPeerUserId = discovery.PeerUserId;
 
             if (!string.IsNullOrWhiteSpace(derivedPeerUserId))
             {
@@ -1457,7 +1461,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                         ProbeEndpoint: retryExec.ProbeEndpointId ?? targetEndpointId,
                         ObservedStatusCode: retrySuccess.StatusCode,
                         TenantScopeProof: retryEffectiveProof,
-                        Reason: $"DerivedSameTenantPeerWithFunctionRight:{derivedPeerUserId}",
+                        Reason: $"DerivedSameTenantPeerWithFunctionRight:{derivedPeerUserId}({discovery.DiagnosticSubReason})",
                         EndpointId: targetEndpointId);
                     state.RecordPersonaEndpointCapability(persona, targetEndpointId, derivedCapable);
                     return derivedCapable;
@@ -1477,6 +1481,11 @@ public sealed class CombinatorialFlowMatrixRunner(
             && HasOwnerSucceededInFamily(flowGraph, effectiveFamilyName, state)
                 ? "NoPeerWithFunctionRight"
                 : "AttackerCapabilityUnproven";
+        string? annotatedSelfCtrlRej = !string.IsNullOrWhiteSpace(peerDiscoverySubReason)
+            ? (string.IsNullOrWhiteSpace(selfCtrlRej)
+                ? $"PeerDiscoverySubReason={peerDiscoverySubReason}"
+                : $"{selfCtrlRej}; PeerDiscoverySubReason={peerDiscoverySubReason}")
+            : selfCtrlRej;
 
         SecurityPersonaResourceCapabilityRecord unproven = new(
             Persona: persona.ToString(),
@@ -1488,7 +1497,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             TenantScopeProof: "None",
             Reason: unprovenReason,
             EndpointId: targetEndpointId,
-            SelfControlRejection: selfCtrlRej);
+            SelfControlRejection: annotatedSelfCtrlRej);
         state.RecordPersonaEndpointCapability(persona, targetEndpointId, unproven);
         return unproven;
     }
@@ -2070,10 +2079,11 @@ public sealed class CombinatorialFlowMatrixRunner(
         int finalObservedStatus = failedBusinessProbeEndpoint is not null ? failedBusinessStatusCode : lastAnyStatusCode;
         bool ownerSucceededInFamily = HasOwnerSucceededInFamily(flowGraph, effectiveFamilyName, state);
 
-        // GAP 112-2 (Broadened trigger): Derive a same-tenant peer with the function right whenever NO attacker
-        // persona proved capability in a family that AuthorizedOwner reached — even if only
-        // InsufficientPermissionOrRole was probed and IntraTenantNonOwner was never tried on this family yet.
+        // GAP 112-2 (Broadened trigger + synthetic peer seed): Derive or synthesize a same-tenant peer with
+        // the owner's role whenever NO attacker persona proved capability in a family that AuthorizedOwner
+        // reached, always recording the explicit PeerDiscoverySubReason.
         string? derivedPeerForUnprovenFamily = null;
+        string? peerDiscoverySubReason = null;
         if (requireSameFamily
             && ownerSucceededInFamily
             && !state.TryGetDerivedSameTenantPeer(effectiveFamilyName, out derivedPeerForUnprovenFamily))
@@ -2082,7 +2092,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ?? flowGraph.Nodes.FirstOrDefault(n => string.Equals(n.ResourceFamily, effectiveFamilyName, StringComparison.OrdinalIgnoreCase))?.Endpoint;
             if (representativeEp is not null)
             {
-                derivedPeerForUnprovenFamily = await TryDiscoverSameTenantPeerWithFunctionRightAsync(
+                SameTenantPeerDiscoveryResult discovery = await TryDiscoverOrSynthesizeSameTenantPeerWithFunctionRightAsync(
                         state.Context.HostContext.Services,
                         state.Context.UserAId,
                         state.Context.UserBId,
@@ -2092,12 +2102,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                         cancellationToken,
                         excludeDefaultPeer: false)
                     .ConfigureAwait(false);
+                peerDiscoverySubReason = discovery.DiagnosticSubReason;
+                derivedPeerForUnprovenFamily = discovery.PeerUserId;
 
                 if (!string.IsNullOrWhiteSpace(derivedPeerForUnprovenFamily))
                 {
                     state.SetDerivedSameTenantPeer(effectiveFamilyName, derivedPeerForUnprovenFamily);
 
-                    // Proactively verify IntraTenantNonOwner capability with the derived peer on this family's candidates.
+                    // Proactively verify IntraTenantNonOwner capability with the derived/synthesized peer,
+                    // then execute a same-tenant IDOR read probe against the owner's entity if available.
                     if (state.Context.AuthAdapter?.SupportsPersona(SecurityPersonaDescriptor.IntraTenantNonOwner) == true
                         && candidates.Count > 0)
                     {
@@ -2168,7 +2181,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 ProbeEndpoint: peerEp.EndpointId,
                                 ObservedStatusCode: peerProbe.StatusCode,
                                 TenantScopeProof: effectivePeerProof,
-                                Reason: $"DerivedSameTenantPeerWithFunctionRight:{derivedPeerForUnprovenFamily}",
+                                Reason: $"DerivedSameTenantPeerWithFunctionRight:{derivedPeerForUnprovenFamily}({discovery.DiagnosticSubReason})",
                                 EndpointId: effectiveEndpointId);
                             state.RecordTenantScopedBusinessCapability(
                                 SecurityPersonaDescriptor.IntraTenantNonOwner,
@@ -2178,6 +2191,15 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 SecurityPersonaDescriptor.IntraTenantNonOwner,
                                 effectiveEndpointId,
                                 derivedPeerCap);
+
+                            await ExecuteDerivedPeerIdorProbeAsync(
+                                    flowGraph,
+                                    effectiveFamilyName,
+                                    derivedPeerForUnprovenFamily,
+                                    discovery.DiagnosticSubReason,
+                                    state,
+                                    cancellationToken)
+                                .ConfigureAwait(false);
                             break;
                         }
                     }
@@ -2192,6 +2214,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     ? $"DerivedSameTenantPeerAvailable:{derivedPeerForUnprovenFamily}"
                     : "NoPeerWithFunctionRight")
                 : "AttackerCapabilityUnproven";
+        string? annotatedBusinessRejection = !string.IsNullOrWhiteSpace(peerDiscoverySubReason)
+            ? (string.IsNullOrWhiteSpace(failedBusinessRejection)
+                ? $"PeerDiscoverySubReason={peerDiscoverySubReason}"
+                : $"{failedBusinessRejection}; PeerDiscoverySubReason={peerDiscoverySubReason}")
+            : failedBusinessRejection;
 
         SecurityPersonaResourceCapabilityRecord unprovenPolicy = new(
             Persona: persona.ToString(),
@@ -2203,7 +2230,7 @@ public sealed class CombinatorialFlowMatrixRunner(
             TenantScopeProof: "None",
             Reason: finalUnprovenReason,
             EndpointId: effectiveEndpointId,
-            SelfControlRejection: failedBusinessRejection);
+            SelfControlRejection: annotatedBusinessRejection);
         state.RecordTenantScopedBusinessCapability(persona, effectiveFamilyName, unprovenPolicy);
 
         SecurityPersonaResourceCapabilityRecord unprovenForEndpoint = unprovenPolicy with
@@ -2249,7 +2276,102 @@ public sealed class CombinatorialFlowMatrixRunner(
         return false;
     }
 
+    internal sealed record SameTenantPeerDiscoveryResult(
+        string? PeerUserId,
+        string DiagnosticSubReason,
+        bool WasSynthesized = false);
+
+    private async Task ExecuteDerivedPeerIdorProbeAsync(
+        ResourceFlowGraph flowGraph,
+        string resourceFamily,
+        string derivedPeerUserId,
+        string peerSubReason,
+        SimulationExecutionState state,
+        CancellationToken cancellationToken)
+    {
+        if (!state.HasBudget(1)
+            || !flowGraph.Families.TryGetValue(resourceFamily, out ResourceFamilyGroup? fam))
+        {
+            return;
+        }
+
+        string? victimEntityId = state.ValuePool.GetLatestOwnedId(resourceFamily, SecurityPersonaDescriptor.AuthorizedOwner)
+            ?? state.ValuePool.GetAllIds(resourceFamily, SecurityPersonaDescriptor.AuthorizedOwner).FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(victimEntityId))
+        {
+            return;
+        }
+
+        ClassifiedEndpointNode? idReader = fam.Readers.FirstOrDefault(static r => HasRoutePlaceholder(r.Endpoint));
+        if (idReader is null)
+        {
+            return;
+        }
+
+        string probeUrl = MaterializeRoute(idReader.Endpoint, resourceId: victimEntityId, state: state);
+        if (string.IsNullOrWhiteSpace(probeUrl))
+        {
+            return;
+        }
+
+        StepExecutionResult idorStep = await SendStepAsync(
+                state,
+                idReader.Endpoint,
+                probeUrl,
+                SecurityPersonaDescriptor.IntraTenantNonOwner,
+                jsonBody: null,
+                stepIndex: 0,
+                chainLabel: "DerivedSameTenantPeerIdorProbe",
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        string details =
+            $"ChainType=C3_DerivedPeer; ResourceFamily={resourceFamily}; DerivedPeerUserId={derivedPeerUserId}; " +
+            $"PeerDiscoverySubReason={peerSubReason}; EntityId={victimEntityId}; ObservedStatus={idorStep.StatusCode}";
+
+        if (!idorStep.IsSuccess)
+        {
+            bool explicitAuthDenial = idorStep.StatusCode is StatusCodes.Status401Unauthorized
+                or StatusCodes.Status403Forbidden
+                or StatusCodes.Status404NotFound;
+            state.RecordChainAttempt("C3");
+            state.RecordChainOutcome(
+                chainType: "C3",
+                completed: true,
+                ruleId: MSecurityRuleIds.MSEC303,
+                persona: SecurityPersonaDescriptor.IntraTenantNonOwner,
+                endpointId: idReader.Endpoint.EndpointId,
+                outcome: explicitAuthDenial ? "Pass" : "NotEvaluated",
+                statusCode: idorStep.StatusCode,
+                reason: explicitAuthDenial ? "DerivedPeerOwnershipDenied" : "DerivedPeerNon2xx",
+                details: details);
+        }
+    }
+
     internal static async Task<string?> TryDiscoverSameTenantPeerWithFunctionRightAsync(
+        IServiceProvider hostServices,
+        string ownerUserId,
+        string defaultPeerUserId,
+        string tenantId,
+        MApiSecurityEndpointNode endpoint,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        bool excludeDefaultPeer = true)
+    {
+        SameTenantPeerDiscoveryResult result = await TryDiscoverOrSynthesizeSameTenantPeerWithFunctionRightAsync(
+                hostServices,
+                ownerUserId,
+                defaultPeerUserId,
+                tenantId,
+                endpoint,
+                logger,
+                cancellationToken,
+                excludeDefaultPeer)
+            .ConfigureAwait(false);
+        return result.PeerUserId;
+    }
+
+    internal static async Task<SameTenantPeerDiscoveryResult> TryDiscoverOrSynthesizeSameTenantPeerWithFunctionRightAsync(
         IServiceProvider hostServices,
         string ownerUserId,
         string defaultPeerUserId,
@@ -2261,8 +2383,10 @@ public sealed class CombinatorialFlowMatrixRunner(
     {
         if (string.IsNullOrWhiteSpace(ownerUserId))
         {
-            return null;
+            return new SameTenantPeerDiscoveryResult(null, "OwnerUserIdMissing");
         }
+
+        string bestDiagnostic = "NoDbContextAvailable";
 
         try
         {
@@ -2289,6 +2413,11 @@ public sealed class CombinatorialFlowMatrixRunner(
                     continue;
                 }
 
+                if (bestDiagnostic == "NoDbContextAvailable")
+                {
+                    bestDiagnostic = "NoUserOrRoleEntityInModel";
+                }
+
                 IReadOnlyList<IEntityType> entityTypes = db.Model.GetEntityTypes().ToList();
                 string qOpen = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "[" : "\"";
                 string qClose = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "]" : "\"";
@@ -2310,6 +2439,21 @@ public sealed class CombinatorialFlowMatrixRunner(
                         || clr.Contains("UserRole", StringComparison.OrdinalIgnoreCase);
                 });
 
+                IEntityType? userEntity = entityTypes.FirstOrDefault(static et =>
+                {
+                    string? tbl = et.GetTableName();
+                    string clr = et.ClrType.Name;
+                    return (tbl is not null && tbl.EndsWith("Users", StringComparison.OrdinalIgnoreCase)
+                            && !tbl.Contains("Role", StringComparison.OrdinalIgnoreCase)
+                            && !tbl.Contains("Token", StringComparison.OrdinalIgnoreCase)
+                            && !tbl.Contains("Claim", StringComparison.OrdinalIgnoreCase)
+                            && !tbl.Contains("Login", StringComparison.OrdinalIgnoreCase))
+                        || string.Equals(clr, "User", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(clr, "MUser", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(clr, "ApplicationUser", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(clr, "AppUser", StringComparison.OrdinalIgnoreCase);
+                });
+
                 DbConnection conn = db.Database.GetDbConnection();
                 bool shouldClose = conn.State != System.Data.ConnectionState.Open;
                 if (shouldClose)
@@ -2317,17 +2461,28 @@ public sealed class CombinatorialFlowMatrixRunner(
                     await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
                 }
 
+                HashSet<string> discoveredTargetRoleIds = new(StringComparer.OrdinalIgnoreCase);
+                IProperty? urRolePropRef = null;
+                IProperty? urUserPropRef = null;
+                IProperty? urTenantPropRef = null;
+                object? directOwnerRoleVal = null;
+                IProperty? directUserRolePropRef = null;
+
                 try
                 {
                     // Strategy A: Standard UserRoles join table (ASP.NET Identity / Muonroi MUserRoles / custom UserRoles).
                     if (userRoleEntity is not null)
                     {
+                        bestDiagnostic = "OwnerHasNoAssignedRoleInDb";
                         IProperty? urUserProp = userRoleEntity.GetProperties()
                             .FirstOrDefault(static p => p.Name.Contains("UserId", StringComparison.OrdinalIgnoreCase));
                         IProperty? urRoleProp = userRoleEntity.GetProperties()
                             .FirstOrDefault(static p => p.Name.Contains("RoleId", StringComparison.OrdinalIgnoreCase));
                         IProperty? urTenantProp = userRoleEntity.GetProperties()
                             .FirstOrDefault(static p => p.Name.Contains("TenantId", StringComparison.OrdinalIgnoreCase));
+                        urUserPropRef = urUserProp;
+                        urRolePropRef = urRoleProp;
+                        urTenantPropRef = urTenantProp;
 
                         string? userRoleTable = userRoleEntity.GetTableName();
                         string? urUserCol = urUserProp?.GetColumnName();
@@ -2341,7 +2496,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                             && urRoleProp is not null)
                         {
                             string qualifiedUrTable = FormatTable(userRoleEntity);
-                            HashSet<string> targetRoleIds = new(StringComparer.OrdinalIgnoreCase);
 
                             if (TryConvertRawIdToColumnValue(ownerUserId.Trim(), urUserProp.ClrType, out object ownerParamVal))
                             {
@@ -2361,7 +2515,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                         string? rid = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)?.Trim();
                                         if (!string.IsNullOrWhiteSpace(rid))
                                         {
-                                            targetRoleIds.Add(rid);
+                                            discoveredTargetRoleIds.Add(rid);
                                         }
                                     }
                                 }
@@ -2417,7 +2571,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                                 string? rid = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)?.Trim();
                                                 if (!string.IsNullOrWhiteSpace(rid))
                                                 {
-                                                    targetRoleIds.Add(rid);
+                                                    discoveredTargetRoleIds.Add(rid);
                                                 }
                                             }
                                         }
@@ -2425,13 +2579,14 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 }
                             }
 
-                            if (targetRoleIds.Count > 0
+                            if (discoveredTargetRoleIds.Count > 0
                                 && TryConvertRawIdToColumnValue(ownerUserId.Trim(), urUserProp.ClrType, out object exclOwnerVal))
                             {
+                                bestDiagnostic = "NoCandidateUserWithRole";
                                 using DbCommand peerCmd = conn.CreateCommand();
                                 List<string> roleParams = [];
                                 int rIdx = 0;
-                                foreach (string rid in targetRoleIds.Take(16))
+                                foreach (string rid in discoveredTargetRoleIds.Take(16))
                                 {
                                     if (!TryConvertRawIdToColumnValue(rid, urRoleProp.ClrType, out object roleVal))
                                     {
@@ -2481,7 +2636,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                                 && !string.Equals(candPeer, ownerUserId, StringComparison.OrdinalIgnoreCase)
                                                 && (!excludeDefaultPeer || !string.Equals(candPeer, defaultPeerUserId, StringComparison.OrdinalIgnoreCase)))
                                             {
-                                                return candPeer;
+                                                return new SameTenantPeerDiscoveryResult(candPeer, "FoundExistingPeerInUserRoles");
                                             }
                                         }
                                     }
@@ -2491,17 +2646,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                     }
 
                     // Strategy B: Direct Users.RoleId / Users.Role FK fallback when no UserRoles join row matched.
-                    IEntityType? userEntity = entityTypes.FirstOrDefault(static et =>
-                    {
-                        string? tbl = et.GetTableName();
-                        string clr = et.ClrType.Name;
-                        return (tbl is not null && tbl.EndsWith("Users", StringComparison.OrdinalIgnoreCase)
-                                && !tbl.Contains("Role", StringComparison.OrdinalIgnoreCase)
-                                && !tbl.Contains("Token", StringComparison.OrdinalIgnoreCase))
-                            || string.Equals(clr, "User", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(clr, "MUser", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(clr, "ApplicationUser", StringComparison.OrdinalIgnoreCase);
-                    });
                     if (userEntity is not null)
                     {
                         IProperty? uPkProp = userEntity.FindPrimaryKey()?.Properties.FirstOrDefault();
@@ -2511,6 +2655,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 || string.Equals(p.Name, "RoleName", StringComparison.OrdinalIgnoreCase));
                         IProperty? uTenantProp = userEntity.GetProperties()
                             .FirstOrDefault(static p => p.Name.Contains("TenantId", StringComparison.OrdinalIgnoreCase));
+                        directUserRolePropRef = uRoleProp;
 
                         string? uPkCol = uPkProp?.GetColumnName();
                         string? uRoleCol = uRoleProp?.GetColumnName();
@@ -2522,7 +2667,6 @@ public sealed class CombinatorialFlowMatrixRunner(
                             && TryConvertRawIdToColumnValue(ownerUserId.Trim(), uPkProp.ClrType, out object ownerIdVal))
                         {
                             string qualifiedUserTable = FormatTable(userEntity);
-                            object? ownerRoleVal = null;
                             using (DbCommand getOwnerRole = conn.CreateCommand())
                             {
                                 DbParameter pOwner = getOwnerRole.CreateParameter();
@@ -2531,15 +2675,16 @@ public sealed class CombinatorialFlowMatrixRunner(
                                 getOwnerRole.Parameters.Add(pOwner);
                                 getOwnerRole.CommandText =
                                     $"SELECT {qOpen}{uRoleCol}{qClose} FROM {qualifiedUserTable} WHERE {qOpen}{uPkCol}{qClose} = @owner";
-                                ownerRoleVal = await getOwnerRole.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                                directOwnerRoleVal = await getOwnerRole.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
                             }
 
-                            if (ownerRoleVal is not null && ownerRoleVal != DBNull.Value)
+                            if (directOwnerRoleVal is not null && directOwnerRoleVal != DBNull.Value)
                             {
+                                bestDiagnostic = "NoCandidateUserWithRole";
                                 using DbCommand findPeer = conn.CreateCommand();
                                 DbParameter pRole = findPeer.CreateParameter();
                                 pRole.ParameterName = "@roleVal";
-                                pRole.Value = ownerRoleVal;
+                                pRole.Value = directOwnerRoleVal;
                                 findPeer.Parameters.Add(pRole);
 
                                 DbParameter pOwner = findPeer.CreateParameter();
@@ -2573,7 +2718,7 @@ public sealed class CombinatorialFlowMatrixRunner(
                                             && !string.Equals(candPeer, ownerUserId, StringComparison.OrdinalIgnoreCase)
                                             && (!excludeDefaultPeer || !string.Equals(candPeer, defaultPeerUserId, StringComparison.OrdinalIgnoreCase)))
                                         {
-                                            return candPeer;
+                                            return new SameTenantPeerDiscoveryResult(candPeer, "FoundExistingPeerInUsersRoleFk");
                                         }
                                     }
                                 }
@@ -2588,6 +2733,36 @@ public sealed class CombinatorialFlowMatrixRunner(
                         await conn.CloseAsync().ConfigureAwait(false);
                     }
                 }
+
+                // GAP 112-2 (Synthetic Peer Seed): When the DB has an owner with role(s) (NoCandidateUserWithRole)
+                // and zero second users holding that role, synthesize a verified same-tenant peer user with the
+                // owner's role through the app's own DbContext so the same-tenant IDOR probe can execute!
+                if (bestDiagnostic == "NoCandidateUserWithRole"
+                    && (discoveredTargetRoleIds.Count > 0 || (directOwnerRoleVal is not null && directOwnerRoleVal != DBNull.Value)))
+                {
+                    string? synthesizedPeerId = await TrySynthesizePeerUserWithRoleInDbContextAsync(
+                            db,
+                            userEntity,
+                            userRoleEntity,
+                            urUserPropRef,
+                            urRolePropRef,
+                            urTenantPropRef,
+                            discoveredTargetRoleIds,
+                            directUserRolePropRef,
+                            directOwnerRoleVal,
+                            ownerUserId,
+                            tenantId,
+                            logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(synthesizedPeerId))
+                    {
+                        return new SameTenantPeerDiscoveryResult(
+                            synthesizedPeerId,
+                            "SynthesizedPeerWithOwnerRole",
+                            WasSynthesized: true);
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -2599,7 +2774,305 @@ public sealed class CombinatorialFlowMatrixRunner(
                 ex.Message);
         }
 
-        return null;
+        return new SameTenantPeerDiscoveryResult(null, bestDiagnostic);
+    }
+
+    private static async Task<string?> TrySynthesizePeerUserWithRoleInDbContextAsync(
+        DbContext db,
+        IEntityType? userEntity,
+        IEntityType? userRoleEntity,
+        IProperty? urUserProp,
+        IProperty? urRoleProp,
+        IProperty? urTenantProp,
+        HashSet<string> targetRoleIds,
+        IProperty? directUserRoleProp,
+        object? directOwnerRoleVal,
+        string ownerUserId,
+        string tenantId,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            string suffix = Guid.NewGuid().ToString("N")[..8];
+            string? syntheticUserIdStr = null;
+
+            // 1. Insert a synthetic user row in Users (when mapped in the DbContext) cloning safe defaults from owner.
+            if (userEntity is not null && !userEntity.ClrType.IsAbstract)
+            {
+                IProperty? pkProp = userEntity.FindPrimaryKey()?.Properties.FirstOrDefault();
+                if (pkProp is null)
+                {
+                    return null;
+                }
+
+                object? ownerInstance = null;
+                if (TryConvertRawIdToColumnValue(ownerUserId.Trim(), pkProp.ClrType, out object ownerPkObj))
+                {
+                    try
+                    {
+                        ownerInstance = await db.FindAsync(userEntity.ClrType, [ownerPkObj], cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[CombinatorialFlowMatrixRunner] Could not load owner user entity '{Entity}' for synthetic peer cloning: {Message}",
+                            userEntity.ClrType.Name,
+                            ex.Message);
+                    }
+                }
+
+                object? synthUser = CreateEntityInstance(userEntity.ClrType, logger);
+                if (synthUser is null)
+                {
+                    return null;
+                }
+
+                foreach (IProperty prop in userEntity.GetProperties())
+                {
+                    if (prop.IsShadowProperty() || prop.PropertyInfo is null || !prop.PropertyInfo.CanWrite)
+                    {
+                        continue;
+                    }
+
+                    // Copy non-key scalar defaults from the owner row when available (preserves required FKs/hashes/tenant).
+                    if (ownerInstance is not null && !prop.IsPrimaryKey())
+                    {
+                        try
+                        {
+                            object? ownerVal = prop.PropertyInfo.GetValue(ownerInstance);
+                            if (ownerVal is not null)
+                            {
+                                prop.PropertyInfo.SetValue(synthUser, ownerVal);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogDebug(
+                                ex,
+                                "[CombinatorialFlowMatrixRunner] Skipped cloning property '{Prop}' on synthetic peer user: {Message}",
+                                prop.Name,
+                                ex.Message);
+                        }
+                    }
+
+                    string propName = prop.Name;
+                    Type clrType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+
+                    if (prop.IsPrimaryKey())
+                    {
+                        if (clrType == typeof(Guid))
+                        {
+                            Guid synthGuid = Guid.NewGuid();
+                            prop.PropertyInfo.SetValue(synthUser, synthGuid);
+                            syntheticUserIdStr = synthGuid.ToString("D");
+                        }
+                        else if (clrType == typeof(string))
+                        {
+                            syntheticUserIdStr = $"synth-peer-{suffix}";
+                            prop.PropertyInfo.SetValue(synthUser, syntheticUserIdStr);
+                        }
+                        else if (prop.ValueGenerated == ValueGenerated.Never)
+                        {
+                            int synthInt = 900_000 + Math.Abs(suffix.GetHashCode(StringComparison.Ordinal) % 90_000);
+                            object boxed = clrType == typeof(long) ? (long)synthInt : synthInt;
+                            prop.PropertyInfo.SetValue(synthUser, boxed);
+                            syntheticUserIdStr = Convert.ToString(boxed, CultureInfo.InvariantCulture);
+                        }
+
+                        continue;
+                    }
+
+                    if (clrType == typeof(string))
+                    {
+                        if (propName.Contains("NormalizedUserName", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"SYNTH_PEER_{suffix.ToUpperInvariant()}");
+                        }
+                        else if (propName.Contains("UserName", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(propName, "Login", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"synth_peer_{suffix}");
+                        }
+                        else if (propName.Contains("NormalizedEmail", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"SYNTH_PEER_{suffix.ToUpperInvariant()}@SYNTHETIC.LOCAL");
+                        }
+                        else if (propName.Contains("Email", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"synth_peer_{suffix}@synthetic.local");
+                        }
+                        else if (propName.Contains("Phone", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"098{Math.Abs(suffix.GetHashCode(StringComparison.Ordinal)) % 10_000_000:D7}");
+                        }
+                        else if (propName.Contains("Code", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("ExternalId", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("Subject", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"PEER_{suffix}");
+                        }
+                        else if (propName.Contains("TenantId", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(tenantId))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, tenantId.Trim());
+                        }
+                        else if (propName.Contains("SecurityStamp", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("ConcurrencyStamp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, Guid.NewGuid().ToString("D"));
+                        }
+                        else if (!prop.IsNullable && prop.PropertyInfo.GetValue(synthUser) is null)
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, $"synth_{suffix}");
+                        }
+                    }
+                    else if (clrType == typeof(bool))
+                    {
+                        if (propName.Contains("IsDeleted", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("IsLocked", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, false);
+                        }
+                        else if (propName.Contains("IsActive", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("EmailConfirmed", StringComparison.OrdinalIgnoreCase)
+                            || propName.Contains("IsEnabled", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, true);
+                        }
+                    }
+                    else if (directUserRoleProp is not null
+                        && string.Equals(prop.Name, directUserRoleProp.Name, StringComparison.OrdinalIgnoreCase)
+                        && directOwnerRoleVal is not null
+                        && directOwnerRoleVal != DBNull.Value)
+                    {
+                        if (TryConvertRawIdToColumnValue(
+                            Convert.ToString(directOwnerRoleVal, CultureInfo.InvariantCulture) ?? string.Empty,
+                            prop.ClrType,
+                            out object roleVal))
+                        {
+                            prop.PropertyInfo.SetValue(synthUser, roleVal);
+                        }
+                    }
+                }
+
+                db.Add(synthUser);
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+                if (string.IsNullOrWhiteSpace(syntheticUserIdStr) && pkProp.PropertyInfo is not null)
+                {
+                    object? savedPk = pkProp.PropertyInfo.GetValue(synthUser);
+                    syntheticUserIdStr = Convert.ToString(savedPk, CultureInfo.InvariantCulture)?.Trim();
+                }
+            }
+            else if (urUserProp is not null)
+            {
+                Type urUserClr = Nullable.GetUnderlyingType(urUserProp.ClrType) ?? urUserProp.ClrType;
+                syntheticUserIdStr = urUserClr == typeof(Guid)
+                    ? Guid.NewGuid().ToString("D")
+                    : urUserClr == typeof(int) || urUserClr == typeof(long)
+                        ? (900_000 + Math.Abs(suffix.GetHashCode(StringComparison.Ordinal) % 90_000)).ToString(CultureInfo.InvariantCulture)
+                        : $"synth-peer-{suffix}";
+            }
+
+            if (string.IsNullOrWhiteSpace(syntheticUserIdStr))
+            {
+                return null;
+            }
+
+            // 2. If the app uses a UserRoles join table, attach the owner's role(s) to the synthetic peer user.
+            if (userRoleEntity is not null
+                && !userRoleEntity.ClrType.IsAbstract
+                && urUserProp is not null
+                && urRoleProp is not null
+                && targetRoleIds.Count > 0
+                && TryConvertRawIdToColumnValue(syntheticUserIdStr, urUserProp.ClrType, out object synthUrUserVal))
+            {
+                bool addedAnyRole = false;
+                foreach (string rid in targetRoleIds.Take(4))
+                {
+                    if (!TryConvertRawIdToColumnValue(rid, urRoleProp.ClrType, out object roleVal))
+                    {
+                        continue;
+                    }
+
+                    object? urRow = CreateEntityInstance(userRoleEntity.ClrType, logger);
+                    if (urRow is null)
+                    {
+                        break;
+                    }
+
+                    urUserProp.PropertyInfo?.SetValue(urRow, synthUrUserVal);
+                    urRoleProp.PropertyInfo?.SetValue(urRow, roleVal);
+                    if (urTenantProp?.PropertyInfo is not null
+                        && urTenantProp.PropertyInfo.CanWrite
+                        && !string.IsNullOrWhiteSpace(tenantId)
+                        && TryConvertRawIdToColumnValue(tenantId.Trim(), urTenantProp.ClrType, out object tidVal))
+                    {
+                        urTenantProp.PropertyInfo.SetValue(urRow, tidVal);
+                    }
+
+                    // Populate surrogate PK if UserRole has a separate non-composite Id/EntityId Guid PK.
+                    foreach (IProperty pk in userRoleEntity.FindPrimaryKey()?.Properties ?? [])
+                    {
+                        if (pk == urUserProp || pk == urRoleProp || pk.PropertyInfo is null || !pk.PropertyInfo.CanWrite)
+                        {
+                            continue;
+                        }
+
+                        Type pkClr = Nullable.GetUnderlyingType(pk.ClrType) ?? pk.ClrType;
+                        if (pkClr == typeof(Guid))
+                        {
+                            pk.PropertyInfo.SetValue(urRow, Guid.NewGuid());
+                        }
+                        else if (pkClr == typeof(string))
+                        {
+                            pk.PropertyInfo.SetValue(urRow, $"ur-{Guid.NewGuid():N}");
+                        }
+                    }
+
+                    db.Add(urRow);
+                    addedAnyRole = true;
+                }
+
+                if (addedAnyRole)
+                {
+                    await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            logger.LogInformation(
+                "[CombinatorialFlowMatrixRunner] GAP 112-2 synthesized same-tenant peer user '{PeerUserId}' with owner role(s) in DbContext '{DbContext}'.",
+                syntheticUserIdStr,
+                db.GetType().Name);
+            return syntheticUserIdStr;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] GAP 112-2 could not synthesize same-tenant peer user in DbContext '{DbContext}': {Message}",
+                db.GetType().Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static object? CreateEntityInstance(Type entityType, ILogger logger)
+    {
+        try
+        {
+            return Activator.CreateInstance(entityType, nonPublic: true);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[CombinatorialFlowMatrixRunner] Falling back to GetUninitializedObject for synthetic peer entity '{EntityType}': {Message}",
+                entityType.Name,
+                ex.Message);
+            return System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(entityType);
+        }
     }
 
     private static bool TryConvertRawIdToColumnValue(string rawValue, Type targetClrType, out object converted)

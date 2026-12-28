@@ -486,6 +486,12 @@ public sealed class MFieldConstraintDescriptor
 
     /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-letters predicate (e.g. <c>char.IsLetter</c>/<c>char.IsAsciiLetter</c>).</summary>
     public bool LettersOnly { get; set; }
+
+    /// <summary>
+    /// Gets or sets per-index character constraints discovered from whitebox IL comparisons (Workstream B-7),
+    /// e.g. <c>{ [0] = "0", [1] = "3-9" }</c> from <c>phone[0] != '0' || phone[1] is &lt; '3' or &gt; '9'</c>.
+    /// </summary>
+    public Dictionary<int, string>? PositionalCharConstraints { get; set; }
 }
 
 /// <summary>

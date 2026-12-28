@@ -3393,7 +3393,7 @@ internal static class EndpointPayloadSynthesizer
                 digits.Append((char)('0' + ((i + 1) % 10)));
             }
 
-            return digits.ToString();
+            return ApplyPositionalCharConstraints(digits.ToString(), constraint);
         }
 
         if (constraint?.LettersOnly == true)
@@ -3405,7 +3405,7 @@ internal static class EndpointPayloadSynthesizer
                 letters.Append((char)('a' + (i % 26)));
             }
 
-            return letters.ToString();
+            return ApplyPositionalCharConstraints(letters.ToString(), constraint);
         }
 
         if (constraint?.IsEmail == true || LooksLikeEmailField(propName))
@@ -3514,7 +3514,52 @@ internal static class EndpointPayloadSynthesizer
         }
 
         candidate = ApplyStringLengthBounds(candidate, constraint, preserveHyphenTrim: !isSemanticValue);
+        candidate = ApplyPositionalCharConstraints(candidate, constraint);
         return candidate;
+    }
+
+    private static string ApplyPositionalCharConstraints(string value, MFieldConstraintDescriptor? constraint)
+    {
+        if (constraint?.PositionalCharConstraints is not { Count: > 0 })
+        {
+            return value;
+        }
+
+        int requiredLen = Math.Max(value.Length, constraint.PositionalCharConstraints.Keys.Max() + 1);
+        if (constraint.MinLength is int minLen && minLen > requiredLen)
+        {
+            requiredLen = minLen;
+        }
+
+        char[] chars = new char[requiredLen];
+        for (int i = 0; i < requiredLen; i++)
+        {
+            chars[i] = i < value.Length ? value[i] : (constraint.DigitsOnly ? (char)('0' + ((i + 1) % 10)) : 'a');
+        }
+
+        foreach ((int idx, string spec) in constraint.PositionalCharConstraints)
+        {
+            if (idx < 0 || idx >= chars.Length || string.IsNullOrEmpty(spec))
+            {
+                continue;
+            }
+
+            if (spec.Length == 1)
+            {
+                chars[idx] = spec[0];
+            }
+            else if (spec.Length == 3 && spec[1] == '-' && spec[2] >= spec[0])
+            {
+                char lo = spec[0];
+                char hi = spec[2];
+                if (chars[idx] < lo || chars[idx] > hi)
+                {
+                    chars[idx] = lo;
+                }
+            }
+        }
+
+        return new string(chars);
     }
 
     private static bool HasRouteActionSegment(string routeTemplate)
@@ -4568,6 +4613,34 @@ internal static class EndpointPayloadSynthesizer
             MatchesExpectedFormat(harvestedRouteVal))
         {
             return harvestedRouteVal;
+        }
+
+        // B-5: Honor whitebox/validator constraints extracted for scalar route parameters
+        // (e.g. GET /drivers/{customerNo} with 12-digit length, GET /entry-exit-histories/{key} with MaxLength=20)
+        // instead of blindly falling back to a 36-char GUID that violates those constraints.
+        MFieldConstraintDescriptor? routeFieldConstraint = endpoint.ValidationAndStorage.FieldConstraints
+            .FirstOrDefault(c => string.Equals(c.FieldPath, paramName, StringComparison.OrdinalIgnoreCase));
+        if (routeFieldConstraint is not null
+            && (routeFieldConstraint.DigitsOnly
+                || routeFieldConstraint.LettersOnly
+                || !string.IsNullOrWhiteSpace(routeFieldConstraint.DateFormat)
+                || !string.IsNullOrWhiteSpace(routeFieldConstraint.RegexPattern)
+                || routeFieldConstraint.AllowedValues.Count > 0
+                || routeFieldConstraint.PositionalCharConstraints is { Count: > 0 }
+                || routeFieldConstraint.MaxLength.HasValue
+                || routeFieldConstraint.MinLength.HasValue))
+        {
+            return SynthesizeStringValue(
+                paramName,
+                routeFieldConstraint,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                effectiveRouteContext,
+                options,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                endpoint.Transport.HttpMethod,
+                depth: 0);
         }
 
         return SynthesizeScalarString(paramName, constraint ?? descriptor?.TypeName);
