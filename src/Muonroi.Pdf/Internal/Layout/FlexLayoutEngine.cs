@@ -63,8 +63,22 @@ internal sealed class FlexLayoutEngine
 
         // Main / cross gaps. CSS: column-gap is between items on the main axis for a ROW,
         // row-gap is the main-axis gap for a COLUMN; the other dimension is the cross gap between lines.
-        float mainGap = isRow ? container.ColumnGap : container.RowGap;
-        float crossGap = isRow ? container.RowGap : container.ColumnGap;
+        // Symbolic gaps (calc with %): column-gap % against container width,
+        // row-gap % against container height (indefinite height -> 0 per spec
+        // treated as normal; we fall back to the pre-parsed float).
+        float gapCross = isRow
+            ? (container.Height > 0f ? container.Height : -1f)
+            : context.AvailableWidth;
+        float rowGap = container.RowGapRaw is not null && (isRow ? gapCross : containerMain) > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.RowGapRaw, container,
+                isRow ? gapCross : containerMain, container.RowGap)
+            : container.RowGap;
+        float columnGap = container.ColumnGapRaw is not null && (isRow ? containerMain : gapCross) > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.ColumnGapRaw, container,
+                isRow ? containerMain : gapCross, container.ColumnGap)
+            : container.ColumnGap;
+        float mainGap = isRow ? columnGap : rowGap;
+        float crossGap = isRow ? rowGap : columnGap;
 
         // Step 1 — order items (ascending Order, stable tiebreak by original index).
         var ordered = container.Children
@@ -181,7 +195,7 @@ internal sealed class FlexLayoutEngine
         // Explicit flex-basis length (px/pt/%/...) takes priority over width/height.
         if (!basisIsAuto && raw is { } rawLen)
         {
-            float parsed = ParseMainLength(rawLen, containerMain);
+            float parsed = ParseMainLength(rawLen, containerMain, box);
             if (parsed >= 0f)
             {
                 // Still need a cross measurement for non-explicit cross items.
@@ -518,24 +532,13 @@ internal sealed class FlexLayoutEngine
 
     // Parse a main-axis CSS length (px/pt/mm/cm/in/%) into points. % resolves against containerMain.
     // Returns -1f when the value is not a resolvable length.
-    private static float ParseMainLength(string raw, float containerMain)
+    private static float ParseMainLength(string raw, float containerMain, BoxNode box)
     {
-        ReadOnlySpan<char> span = raw.AsSpan().Trim();
-        if (span.IsEmpty) return -1f;
-
-        if (span.EndsWith("%", StringComparison.Ordinal))
-            return TryNum(span[..^1], out float pct) ? containerMain * pct / 100f : -1f;
-        if (span.EndsWith("px", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float px) ? px * (float)Units.PxToPt : -1f;
-        if (span.EndsWith("pt", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float pt) ? pt : -1f;
-        if (span.EndsWith("mm", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float mm) ? mm * (float)Units.MmToPt : -1f;
-        if (span.EndsWith("cm", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float cm) ? cm * (float)Units.CmToPt : -1f;
-        if (span.EndsWith("in", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float inch) ? inch * Units.InToPt : -1f;
-        return TryNum(span, out float bare) ? bare * (float)Units.PxToPt : -1f; // bare number → px
+        // Plain %, lengths, and calc()/min()/max()/clamp() (with or without %)
+        // all resolve through the shared length parser; % against the
+        // container main size.
+        float parsed = BoxTreeBuilder.ParseLength(raw, box.FontSizePx, containerMain, -1f);
+        return parsed;
     }
 
     private static bool TryNum(ReadOnlySpan<char> span, out float value) =>

@@ -1,4 +1,8 @@
+using System.Collections.Concurrent;
+
 namespace Muonroi.Pdf.Enterprise.Registry;
+
+#pragma warning disable MSTD0001 // Public contract exceptions (registry/gate) are caught by callers without a Governance dependency.
 
 /// <summary>
 /// HTTP/REST <see cref="IMPdfTemplateRegistry"/> client. This is the building-block side of the
@@ -7,36 +11,41 @@ namespace Muonroi.Pdf.Enterprise.Registry;
 ///   <item><c>GET {base}/api/v1/pdf-templates/{templateId}</c> → 200 <see cref="TemplateDescriptorDto"/>, 404 → not found.</item>
 ///   <item><c>GET {base}/api/v1/pdf-templates/{templateId}/versions/{version}</c> → 200 <see cref="TemplateVersionDto"/> (content base64), 404 → not found.</item>
 /// </list>
-/// Push-based change notifications (<see cref="SubscribeAsync"/>) require the control-plane hot-reload
-/// transport (SignalR/Redis), which is cross-repo; poll specific templates with
+/// Every call is gated on the <c>pdf.registry</c> capability when a feature gate is supplied
+/// (<c>AddPdfEnterprise</c> wires the license-backed gate). Resolved immutable versions are
+/// cached in memory for <see cref="PdfTemplateRegistryOptions.CacheTtl"/>.
+/// Push-based change notifications (<see cref="SubscribeAsync"/>) require the control-plane
+/// hot-reload transport (SignalR/Redis), which is cross-repo; poll specific templates with
 /// <see cref="PdfTemplateHotReload"/> over this registry instead.
 /// </summary>
 public sealed class HttpPdfTemplateRegistry(
     IHttpClientFactory httpClientFactory,
     PdfTemplateRegistryOptions? options = null,
-    IMLog<HttpPdfTemplateRegistry>? logger = null) : IMPdfTemplateRegistry
+    IMLog<HttpPdfTemplateRegistry>? logger = null,
+    IFeatureGate? featureGate = null) : IMPdfTemplateRegistry
 {
     private readonly PdfTemplateRegistryOptions _options = options ?? new PdfTemplateRegistryOptions();
+    private readonly ConcurrentDictionary<string, (TemplateVersion Version, DateTimeOffset ExpiresAt)> _cache = new(StringComparer.Ordinal);
 
     /// <inheritdoc/>
     public async Task<TemplateDescriptor?> LookupAsync(string templateId, CancellationToken cancellationToken = default)
     {
         MGuard.NotEmpty(templateId);
+        featureGate?.EnsureFeatureOrThrow(CapabilityKeys.PdfRegistry);
 
-        HttpClient client = httpClientFactory.CreateClient(PdfTemplateRegistryOptions.HttpClientName);
-        using HttpRequestMessage request = new(HttpMethod.Get, $"api/v1/pdf-templates/{Uri.EscapeDataString(templateId)}");
-        await ApplyAuthAsync(request, cancellationToken);
-
-        using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+        using HttpResponseMessage response = await SendAsync(
+            $"api/v1/pdf-templates/{Uri.EscapeDataString(templateId)}", cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(response, templateId, null, cancellationToken);
 
-        TemplateDescriptorDto? dto = await response.Content.ReadFromJsonAsync<TemplateDescriptorDto>(cancellationToken);
-        if (dto is null)
-            return null;
+        TemplateDescriptorDto? dto = await ReadJsonAsync<TemplateDescriptorDto>(response, templateId, null, cancellationToken);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.TemplateId) || string.IsNullOrWhiteSpace(dto.LatestVersion))
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}' descriptor payload is malformed (missing templateId/latestVersion).",
+                response.StatusCode);
 
-        return new TemplateDescriptor(dto.TemplateId, dto.Name, dto.LatestVersion, dto.Tags ?? []);
+        return new TemplateDescriptor(dto.TemplateId, dto.Name ?? dto.TemplateId, dto.LatestVersion, dto.Tags ?? []);
     }
 
     /// <inheritdoc/>
@@ -44,63 +53,111 @@ public sealed class HttpPdfTemplateRegistry(
     {
         MGuard.NotEmpty(templateId);
         MGuard.NotEmpty(version);
+        featureGate?.EnsureFeatureOrThrow(CapabilityKeys.PdfRegistry);
 
-        HttpClient client = httpClientFactory.CreateClient(PdfTemplateRegistryOptions.HttpClientName);
-        using HttpRequestMessage request = new(HttpMethod.Get,
-            $"api/v1/pdf-templates/{Uri.EscapeDataString(templateId)}/versions/{Uri.EscapeDataString(version)}");
-        await ApplyAuthAsync(request, cancellationToken);
+        bool cacheable = _options.CacheTtl > TimeSpan.Zero
+            && !string.Equals(version, "latest", StringComparison.OrdinalIgnoreCase);
+        string cacheKey = $"{templateId}@{version}";
+        if (cacheable && _cache.TryGetValue(cacheKey, out var hit) && hit.ExpiresAt > DateTimeOffset.UtcNow)
+            return hit.Version;
 
-        using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+        using HttpResponseMessage response = await SendAsync(
+            $"api/v1/pdf-templates/{Uri.EscapeDataString(templateId)}/versions/{Uri.EscapeDataString(version)}",
+            cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
             return null;
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(response, templateId, version, cancellationToken);
 
-        TemplateVersionDto? dto = await response.Content.ReadFromJsonAsync<TemplateVersionDto>(cancellationToken);
-        if (dto is null)
-            return null;
+        TemplateVersionDto? dto = await ReadJsonAsync<TemplateVersionDto>(response, templateId, version, cancellationToken);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.TemplateId) || string.IsNullOrWhiteSpace(dto.Version))
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}@{version}' payload is malformed (missing templateId/version).",
+                response.StatusCode);
+        if (string.IsNullOrWhiteSpace(dto.ContentBase64))
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}@{version}' returned empty content; refusing to render an empty template.",
+                response.StatusCode);
 
         byte[] content;
         try
         {
-            content = Convert.FromBase64String(dto.ContentBase64 ?? string.Empty);
+            content = Convert.FromBase64String(dto.ContentBase64);
         }
         catch (FormatException ex)
         {
-            logger?.Error(ex, "[PdfRegistry] Template {TemplateId}@{Version} returned invalid base64 content.", templateId, version);
-            return null;
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}@{version}' returned invalid base64 content.",
+                response.StatusCode, ex);
         }
+        if (content.Length == 0 || content.Length > _options.MaxContentBytes)
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}@{version}' content size {content.Length} bytes is outside the allowed range (1..{_options.MaxContentBytes}).",
+                response.StatusCode);
 
-        return new TemplateVersion(dto.TemplateId, dto.Version, dto.ContentType, content, dto.PublishedAt);
+        var resolved = new TemplateVersion(
+            dto.TemplateId, dto.Version, dto.ContentType ?? "text/html", content, dto.PublishedAt);
+        if (cacheable)
+            _cache[cacheKey] = (resolved, DateTimeOffset.UtcNow + _options.CacheTtl);
+        return resolved;
     }
 
     /// <inheritdoc/>
     public Task<IAsyncDisposable> SubscribeAsync(IAsyncObserver<TemplateChange> observer, CancellationToken cancellationToken = default)
     {
-        // Watch-all push notifications are a control-plane transport concern (SignalR/Redis), which is
-        // cross-repo. The building-block side polls specific templates via PdfTemplateHotReload.
-        // MSTD0001 suppressed: NotSupportedException is the idiomatic "feature not implemented on this
-        // implementation" signal for a public API contract; callers must catch it without taking a
-        // Muonroi.Core (MException) dependency.
-#pragma warning disable MSTD0001
-        throw new NotSupportedException(
+        featureGate?.EnsureFeatureOrThrow(CapabilityKeys.PdfRegistry);
+throw new NotSupportedException(
             "HttpPdfTemplateRegistry does not provide push change notifications. Poll specific templates " +
             "with PdfTemplateHotReload, or use the control-plane hot-reload transport for watch-all push.");
-#pragma warning restore MSTD0001
     }
 
-    private async Task ApplyAuthAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(string relativeUrl, CancellationToken cancellationToken)
     {
-        if (_options.AccessTokenFactory is null)
-            return;
+        HttpClient client = httpClientFactory.CreateClient(PdfTemplateRegistryOptions.HttpClientName);
+        using var request = new HttpRequestMessage(HttpMethod.Get, relativeUrl);
+        if (_options.AccessTokenFactory is not null)
+        {
+            string? token = await _options.AccessTokenFactory(cancellationToken);
+            if (!string.IsNullOrWhiteSpace(token))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+        return await client.SendAsync(request, cancellationToken);
+    }
 
-        string? token = await _options.AccessTokenFactory(cancellationToken);
-        if (!string.IsNullOrWhiteSpace(token))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+    private async Task EnsureSuccessAsync(
+        HttpResponseMessage response, string templateId, string? version, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode)
+            return;
+        string body = string.Empty;
+        try { body = await response.Content.ReadAsStringAsync(cancellationToken); } catch { /* body is diagnostic only */ }
+        if (body.Length > 512) body = body[..512];
+        logger?.Error(null,
+            "[PdfRegistry] Request for template {TemplateId}@{Version} failed: {Status} {Body}",
+            templateId, version ?? "-", (int)response.StatusCode, body);
+        throw new PdfTemplateRegistryException(
+            $"[PdfRegistry] Request for template '{templateId}'{(version is null ? "" : $"@{version}")} failed with {(int)response.StatusCode} {response.StatusCode}.",
+            response.StatusCode);
+    }
+
+    private static async Task<T?> ReadJsonAsync<T>(
+        HttpResponseMessage response, string templateId, string? version, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await response.Content.ReadFromJsonAsync<T>(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new PdfTemplateRegistryException(
+                $"[PdfRegistry] Template '{templateId}'{(version is null ? "" : $"@{version}")} returned unreadable JSON.",
+                response.StatusCode, ex);
+        }
     }
 
     /// <summary>Wire DTO for a template descriptor.</summary>
-    public sealed record TemplateDescriptorDto(string TemplateId, string Name, string LatestVersion, List<string>? Tags);
+    public sealed record TemplateDescriptorDto(string TemplateId, string? Name, string LatestVersion, List<string>? Tags);
 
     /// <summary>Wire DTO for a resolved template version; content is base64-encoded.</summary>
-    public sealed record TemplateVersionDto(string TemplateId, string Version, string ContentType, string? ContentBase64, DateTimeOffset PublishedAt);
+    public sealed record TemplateVersionDto(string TemplateId, string Version, string? ContentType, string? ContentBase64, DateTimeOffset PublishedAt);
 }
+#pragma warning restore MSTD0001

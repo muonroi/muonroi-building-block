@@ -120,11 +120,11 @@ public sealed class CryptoAndPadesTltUnitTests
             Assert.Equal(payloads[i], decrypted);
         }
 
-        // Distinct object IDs yield distinct IVs, while identical inputs remain deterministic
+        // IVs are random per encryption: identical inputs must not repeat ciphertext
         byte[] encObj5 = streamEncryptor.EncryptData(payloads[1], objectId: 5);
         byte[] encObj5Repeat = streamEncryptor.EncryptData(payloads[1], objectId: 5);
         byte[] encObj6 = streamEncryptor.EncryptData(payloads[1], objectId: 6);
-        Assert.Equal(encObj5, encObj5Repeat);
+        Assert.NotEqual(encObj5, encObj5Repeat);
         Assert.NotEqual(encObj5[..16], encObj6[..16]);
 
         // Direct decryption with recovered FEK (no per-object MD5 derivation in R=6)

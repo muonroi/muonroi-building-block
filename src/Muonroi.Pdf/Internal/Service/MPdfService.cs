@@ -72,7 +72,8 @@ internal sealed class MPdfService(
                     "Styled document must implement IPdfDocumentContext for policy validation.");
             }
 
-            PolicyValidationResult policy = await _cssPolicy
+            IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
+            PolicyValidationResult policy = await effectivePolicy
                 .ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
             {
@@ -105,7 +106,7 @@ internal sealed class MPdfService(
             activity?.SetStatus(ActivityStatusCode.Ok);
 
             return new PdfRenderResult(
-                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
+                pageCount, byteCount, sw.Elapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
         }
         catch (OperationCanceledException)
         {
@@ -245,10 +246,11 @@ internal sealed class MPdfService(
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentNullException.ThrowIfNull(options);
 
+        IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
         if (htmlPages.Count == 0)
         {
             return new PdfRenderResult(
-                0, 0, TimeSpan.Zero, string.Empty, _cssPolicy.Id, Array.Empty<PolicyViolation>());
+                0, 0, TimeSpan.Zero, string.Empty, effectivePolicy.Id, Array.Empty<PolicyViolation>());
         }
 
         // Layout-level merge: collect each fragment's PositionedPageList, concatenate into a
@@ -281,7 +283,7 @@ internal sealed class MPdfService(
             if (styled is not IPdfDocumentContext documentContext)
                 throw new InvalidOperationException("Styled document must implement IPdfDocumentContext for policy validation.");
 
-            PolicyValidationResult policy = await _cssPolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
+            PolicyValidationResult policy = await effectivePolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
                 throw new PdfPolicyException(policy.Violations);
 
@@ -373,16 +375,15 @@ internal sealed class MPdfService(
         allPages.EmbeddedFonts = allFonts.Values.ToList();
         allPages.Images = allImages;
 
-        sw.Stop();
-        totalElapsed = sw.Elapsed;
-
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render.multi", ActivityKind.Internal);
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
 
         PdfRenderOptions effectiveOptions = FormFieldAnchorResolver.Resolve(options, allPages);
-        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cancellationToken).ConfigureAwait(false);
+        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cts.Token).ConfigureAwait(false);
+        sw.Stop();
+        totalElapsed = sw.Elapsed;
 
         PdfMetrics.OperationCounter.Add(
             1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "ok" } });
@@ -391,7 +392,7 @@ internal sealed class MPdfService(
         activity?.SetStatus(ActivityStatusCode.Ok);
 
         return new PdfRenderResult(
-            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
+            allPages.PageCount, byteCount, totalElapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
     }
 
     // PdfRenderOptions.ShrinkToFit, after wkhtmltopdf EnableIntelligentShrinking: content wider than

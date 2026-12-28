@@ -386,11 +386,8 @@ internal sealed class InlineLayoutEngine
                 {
                     float tokenWidth = box.Width > 0f
                         ? box.Width
-                        : box.WidthRaw is { } raw && raw.TrimEnd().EndsWith('%') &&
-                          float.TryParse(raw.TrimEnd().TrimEnd('%'),
-                              System.Globalization.NumberStyles.Float,
-                              System.Globalization.CultureInfo.InvariantCulture, out float pct)
-                            ? availWidth * pct / 100f
+                        : BoxTreeBuilder.IsSymbolicLength(box.WidthRaw)
+                            ? BoxTreeBuilder.ResolveSymbolic(box.WidthRaw, box, availWidth, 120f)
                             : 120f;
                     float tokenHeight = box.Height > 0f
                         ? box.Height
@@ -568,13 +565,15 @@ internal sealed class InlineLayoutEngine
         float horizontal = box.PaddingLeft + box.PaddingRight + box.BorderLeft + box.BorderRight;
         float available = MathF.Max(0f, lineWidth - box.MarginLeft - box.MarginRight - horizontal);
 
+        BlockLayoutEngine.ResolveSymbolicBoxModel(box, lineWidth);
+        horizontal = box.PaddingLeft + box.PaddingRight + box.BorderLeft + box.BorderRight;
+        available = MathF.Max(0f, lineWidth - box.MarginLeft - box.MarginRight - horizontal);
+
         float contentWidth;
         string? widthRaw = box.WidthRaw?.Trim();
-        if (widthRaw is { Length: > 1 } && widthRaw.EndsWith('%')
-            && float.TryParse(widthRaw.AsSpan(0, widthRaw.Length - 1), System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out float pct))
+        if (BoxTreeBuilder.IsSymbolicLength(widthRaw))
         {
-            contentWidth = lineWidth * pct / 100f;
+            contentWidth = BoxTreeBuilder.ResolveSymbolic(widthRaw, box, lineWidth, available);
         }
         else if (box.Width > 0f)
         {
@@ -588,8 +587,12 @@ internal sealed class InlineLayoutEngine
             // last word of a line that was measured to fit.
             contentWidth = MathF.Min(MathF.Max(min - outer, available), pref - outer + 0.01f);
         }
-        if (box.MaxWidth >= 0f && contentWidth > box.MaxWidth) contentWidth = box.MaxWidth;
-        if (box.MinWidth >= 0f && contentWidth < box.MinWidth) contentWidth = box.MinWidth;
+        float maxWidth = box.MaxWidthRaw is not null
+            ? BoxTreeBuilder.ResolveSymbolic(box.MaxWidthRaw, box, lineWidth, -1f) : box.MaxWidth;
+        float minWidth = box.MinWidthRaw is not null
+            ? BoxTreeBuilder.ResolveSymbolic(box.MinWidthRaw, box, lineWidth, -1f) : box.MinWidth;
+        if (maxWidth >= 0f && contentWidth > maxWidth) contentWidth = maxWidth;
+        if (minWidth >= 0f && contentWidth < minWidth) contentWidth = minWidth;
         contentWidth = MathF.Max(0f, contentWidth);
 
         var elements = new List<PositionedElement>();

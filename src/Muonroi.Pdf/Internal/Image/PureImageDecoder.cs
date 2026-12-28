@@ -16,6 +16,12 @@ internal sealed class PureImageDecoder : IImageDecoder
         if (data.Length >= 8 && data[..8].SequenceEqual(PngMagic))
             return DecodePng(data);
 
+        if (GifBmpDecoder.IsGif(data))
+            return GifBmpDecoder.DecodeGif(data);
+
+        if (GifBmpDecoder.IsBmp(data))
+            return GifBmpDecoder.DecodeBmp(data);
+
         // Fall back to content-type
         if (contentType.Equals("image/png", StringComparison.OrdinalIgnoreCase))
             return DecodePng(data);
@@ -23,6 +29,13 @@ internal sealed class PureImageDecoder : IImageDecoder
         if (contentType.Equals("image/jpeg", StringComparison.OrdinalIgnoreCase) ||
             contentType.Equals("image/jpg", StringComparison.OrdinalIgnoreCase))
             return DecodeJpeg(data);
+
+        if (contentType.Equals("image/gif", StringComparison.OrdinalIgnoreCase))
+            return GifBmpDecoder.DecodeGif(data);
+
+        if (contentType.Equals("image/bmp", StringComparison.OrdinalIgnoreCase) ||
+            contentType.Equals("image/x-ms-bmp", StringComparison.OrdinalIgnoreCase))
+            return GifBmpDecoder.DecodeBmp(data);
 
         string magic = data.Length >= 2
             ? $"{data[0]:X2} {data[1]:X2}"
@@ -43,6 +56,12 @@ internal sealed class PureImageDecoder : IImageDecoder
 
         byte bitDepth  = data[24];
         byte colorType = data[25];
+        if (data.Length > 28 && data[28] != 0)
+            throw new PdfFormatException("PNG-INTERLACED",
+                "Interlaced (Adam7) PNG is not supported. Convert to a non-interlaced PNG.");
+        if (colorType == 3 && bitDepth != 8)
+            throw new PdfFormatException("PNG-PALETTE-DEPTH",
+                $"Palette PNG with bit_depth={bitDepth} is not supported; convert to 8-bit palette or RGB.");
 
         // 16-bit samples are not supported for any colour type — fail loud with actionable message.
         if (bitDepth == 16)

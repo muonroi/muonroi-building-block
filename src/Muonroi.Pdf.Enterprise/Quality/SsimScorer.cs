@@ -57,7 +57,15 @@ public static class SsimScorer
         int width,
         int height)
     {
-        int expectedLength = width * height * 3;
+        if (width <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), width, "Width must be positive.");
+        if (height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(height), height, "Height must be positive.");
+
+        long expected = (long)width * height * 3;
+        if (expected > int.MaxValue)
+            throw new ArgumentException($"Image {width}x{height} is too large to score.", nameof(width));
+        int expectedLength = (int)expected;
 
         if (rgbA.Length != expectedLength)
             throw new ArgumentException(
@@ -80,13 +88,24 @@ public static class SsimScorer
         int rowLimit = height - WindowSize;
         int colLimit = width - WindowSize;
 
-        // Handle images smaller than one window: evaluate a single clipped window
-        // covering the entire image.
+        // Images smaller than one window in either dimension: slide a clipped
+        // window across the full extent so every pixel is compared (a single
+        // top-left window would ignore most of a wide/short or tall/narrow image).
         if (rowLimit < 0 || colLimit < 0)
         {
-            int effectiveRows = Math.Min(height, WindowSize);
-            int effectiveCols = Math.Min(width, WindowSize);
-            return ComputeWindowSsim(rgbA, rgbB, width, 0, 0, effectiveRows, effectiveCols);
+            int winRows = Math.Min(height, WindowSize);
+            int winCols = Math.Min(width, WindowSize);
+            double total = 0.0;
+            int count = 0;
+            for (int row = 0; row + winRows <= height; row++)
+            {
+                for (int col = 0; col + winCols <= width; col++)
+                {
+                    total += ComputeWindowSsim(rgbA, rgbB, width, row, col, winRows, winCols);
+                    count++;
+                }
+            }
+            return count > 0 ? total / count : 1.0;
         }
 
         for (int row = 0; row <= rowLimit; row++)

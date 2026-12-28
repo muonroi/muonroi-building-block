@@ -55,7 +55,7 @@ internal sealed class PdfEncryptor : IPdfStreamEncryptor
     public byte[] EncryptData(byte[] plain, int objectId, int generation = 0)
     {
         byte[] objKey = DeriveObjectKey(objectId, generation);
-        byte[] iv = DeriveDeterministicIv(objKey, objectId, generation);
+        byte[] iv = RandomNumberGenerator.GetBytes(16);
 
         using Aes aes = Aes.Create();
         aes.Key = objKey;
@@ -106,16 +106,6 @@ internal sealed class PdfEncryptor : IPdfStreamEncryptor
         return MD5.HashData(input); // 16 bytes for 128-bit AES
     }
 
-    // Deterministic per-object IV derived from (objKey, objId, gen) so encrypted PDFs remain reproducible
-    // while using a distinct 128-bit IV per object.
-    private static byte[] DeriveDeterministicIv(byte[] objKey, int objectId, int generation)
-    {
-        byte[] seed = new byte[objKey.Length + 8];
-        Buffer.BlockCopy(objKey, 0, seed, 0, objKey.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(seed.AsSpan(objKey.Length, 4), objectId);
-        BinaryPrimitives.WriteInt32LittleEndian(seed.AsSpan(objKey.Length + 4, 4), generation);
-        return SHA256.HashData(seed)[..16];
-    }
 
     private static byte[] PadPassword(string pwd)
     {

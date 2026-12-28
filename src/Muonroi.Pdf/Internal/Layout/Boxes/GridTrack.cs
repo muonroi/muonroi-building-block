@@ -102,6 +102,10 @@ internal sealed class GridTrack
             }
         }
 
+        // Total-track budget: nested repeat() multiplies (CSS forbids nesting),
+        // so cap the final expansion regardless of how it was produced.
+        if (result.Count > MaxRepeatCount)
+            result.RemoveRange(MaxRepeatCount, result.Count - MaxRepeatCount);
         return result;
     }
 
@@ -127,7 +131,7 @@ internal sealed class GridTrack
         if (t.EndsWith("fr", StringComparison.OrdinalIgnoreCase))
         {
             var num = t[..^2].Trim();
-            if (float.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out float fr) && fr >= 0f)
+            if (float.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out float fr) && float.IsFinite(fr) && fr >= 0f)
                 return new GridTrack { Kind = GridTrackKind.Fraction, Fraction = fr };
             return new GridTrack { Kind = GridTrackKind.Auto };
         }
@@ -136,7 +140,7 @@ internal sealed class GridTrack
         if (t.EndsWith('%'))
         {
             var num = t[..^1].Trim();
-            if (float.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out float pct))
+            if (float.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out float pct) && float.IsFinite(pct))
                 return new GridTrack { Kind = GridTrackKind.Percent, Percent = pct / 100f };
             return new GridTrack { Kind = GridTrackKind.Auto };
         }
@@ -206,7 +210,7 @@ internal sealed class GridTrack
         if (expanded.Count == 0)
             return;
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < count && output.Count < MaxRepeatCount; i++)
             output.AddRange(expanded);
     }
 

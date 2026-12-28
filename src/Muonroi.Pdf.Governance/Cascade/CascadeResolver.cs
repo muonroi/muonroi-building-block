@@ -192,16 +192,43 @@ internal sealed class CascadeResolver
         OwnedElement element,
         IReadOnlyDictionary<string, string>? parentResolved)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Ordinal: the parser lowercases ordinary property names, and custom
+        // property names (--*) are case-sensitive, so --Brand != --brand.
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        // Step 1+2: Match rules via OwnedSelectorMatcher, sort, apply last-wins (expanding shorthands in-order).
-        ApplyAuthorRules(element, map);
+        // Cascade order (CSS Cascade 4): author normal → inline normal →
+        // author !important → inline !important. Author !important must beat
+        // inline normal (utility classes rely on this).
+        ApplyAuthorRules(element, map, important: false);
+        ApplyInlineStyle(element, map, important: false);
+        ApplyAuthorRules(element, map, important: true);
+        ApplyInlineStyle(element, map, important: true);
 
-        // Step 3: Inline style= overlay (expanding shorthands in-order).
-        ApplyInlineStyle(element, map);
+        // Step 6 (early, custom properties only): --* always inherit, and
+        // var() substitution below needs the inherited values. Ordinary
+        // inherited properties are copied after UA defaults (step 6 below)
+        // so UA values such as heading font-size still win over inheritance.
+        ApplyInheritance(map, parentResolved, customPropertiesOnly: true);
+
+        // Step 6b: var() substitution (CSS Variables 1). Runs before shorthand
+        // expansion so a shorthand carrying var() (kept raw by ApplyDeclaration)
+        // expands from its substituted value, and before UA defaults so a
+        // property invalidated by a missing variable falls back to UA/initial.
+        SubstituteCustomProperties(map, parentResolved);
 
         // Step 4: Normalize remaining shorthand/composite keys.
         ExpandShorthands(map);
+
+        // A display value that arrived via var() is validated only now.
+        if (map.TryGetValue("display", out string? displayVal)
+            && !ValidDisplayValues.Contains(displayVal.Trim().ToLowerInvariant()))
+        {
+            map.Remove("display");
+        }
+        else if (displayVal is not null)
+        {
+            map["display"] = displayVal.Trim().ToLowerInvariant();
+        }
 
         // Step 5: UA defaults (only for properties not yet set)
         // A paragraph in a table cell uses its own computed font size for
@@ -213,11 +240,12 @@ internal sealed class CascadeResolver
         }
         ApplyUaDefaults(element, map);
 
-        // Step 6: Inheritance
+        // Step 6: Inheritance of ordinary properties (custom already done).
         ApplyInheritance(map, parentResolved);
 
-        // Step 7: Unit resolution (em/rem → px string; % left as-is)
-        ResolveUnits(map);
+        // Step 7: Unit resolution (em/rem → px string; % left as-is;
+        // calc()/min()/max()/clamp() folded unless they need a % base)
+        ResolveUnits(map, parentResolved);
 
         return map;
     }
@@ -226,10 +254,9 @@ internal sealed class CascadeResolver
     // Step 1+2 — Match author rules; sort; apply into map (last-wins)
     // -----------------------------------------------------------------------
 
-    private void ApplyAuthorRules(OwnedElement element, Dictionary<string, string> map)
+    private void ApplyAuthorRules(OwnedElement element, Dictionary<string, string> map, bool important)
     {
-        var nonImportant = new List<(int Specificity, int SourceOrder, CssDeclaration Decl)>();
-        var important    = new List<(int Specificity, int SourceOrder, CssDeclaration Decl)>();
+        var matched = new List<(int Specificity, int SourceOrder, CssDeclaration Decl)>();
 
         foreach (CssMatchableRule rule in _ruleSet.Rules)
         {
@@ -238,20 +265,14 @@ internal sealed class CascadeResolver
 
             foreach (CssDeclaration decl in rule.Declarations)
             {
-                if (decl.Important)
-                    important.Add((rule.Specificity, rule.SourceOrder, decl));
-                else
-                    nonImportant.Add((rule.Specificity, rule.SourceOrder, decl));
+                if (decl.Important == important)
+                    matched.Add((rule.Specificity, rule.SourceOrder, decl));
             }
         }
 
-        nonImportant.Sort(Compare);
-        important.Sort(Compare);
+        matched.Sort(Compare);
 
-        foreach (var (_, _, decl) in nonImportant)
-            ApplyDeclaration(map, decl.Property, decl.Value);
-
-        foreach (var (_, _, decl) in important)
+        foreach (var (_, _, decl) in matched)
             ApplyDeclaration(map, decl.Property, decl.Value);
     }
 
@@ -267,7 +288,7 @@ internal sealed class CascadeResolver
     // Step 3 — Inline style= overlay
     // -----------------------------------------------------------------------
 
-    private void ApplyInlineStyle(OwnedElement element, Dictionary<string, string> map)
+    private void ApplyInlineStyle(OwnedElement element, Dictionary<string, string> map, bool important)
     {
         string? styleAttr = element.GetAttribute("style");
         if (string.IsNullOrWhiteSpace(styleAttr))
@@ -275,23 +296,56 @@ internal sealed class CascadeResolver
 
         List<CssDeclaration> parsed = OwnedCssParser.ParseDeclarations(styleAttr);
 
-        // Inline normal overlays author non-important.
         foreach (CssDeclaration decl in parsed)
         {
-            if (!decl.Important)
-                ApplyDeclaration(map, decl.Property, decl.Value);
-        }
-
-        // Inline important beats everything.
-        foreach (CssDeclaration decl in parsed)
-        {
-            if (decl.Important)
+            if (decl.Important == important)
                 ApplyDeclaration(map, decl.Property, decl.Value);
         }
     }
 
+    private static bool ContainsVarReference(string value) =>
+        value.Contains("var(", StringComparison.OrdinalIgnoreCase);
+
+    // Longhands a deferred shorthand must clear so cascade order is preserved:
+    // a later shorthand beats earlier longhands, earlier shorthand loses to
+    // later longhands (ExpandShorthands writes with overwrite: false).
+    private static readonly Dictionary<string, string[]> ShorthandLonghands = new(StringComparer.Ordinal)
+    {
+        ["border"] = ["border-top-width", "border-top-style", "border-top-color",
+                      "border-right-width", "border-right-style", "border-right-color",
+                      "border-bottom-width", "border-bottom-style", "border-bottom-color",
+                      "border-left-width", "border-left-style", "border-left-color"],
+        ["border-top"] = ["border-top-width", "border-top-style", "border-top-color"],
+        ["border-right"] = ["border-right-width", "border-right-style", "border-right-color"],
+        ["border-bottom"] = ["border-bottom-width", "border-bottom-style", "border-bottom-color"],
+        ["border-left"] = ["border-left-width", "border-left-style", "border-left-color"],
+        ["border-width"] = ["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+        ["border-style"] = ["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+        ["border-color"] = ["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+        ["margin"] = ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+        ["padding"] = ["padding-top", "padding-right", "padding-bottom", "padding-left"],
+        ["background"] = ["background-color", "background-image"],
+        ["font"] = ["font-style", "font-weight", "font-size", "line-height", "font-family"],
+    };
+
     private static void ApplyDeclaration(Dictionary<string, string> map, string prop, string value)
     {
+        // A shorthand (or display) whose value contains var() cannot be
+        // expanded/validated yet: custom properties are inherited and
+        // substituted after the cascade. Keep it raw; ExpandShorthands and
+        // the display check in ResolveCore run after substitution.
+        if (ContainsVarReference(value)
+            && (ShorthandLonghands.ContainsKey(prop) || prop == "display"))
+        {
+            if (ShorthandLonghands.TryGetValue(prop, out string[]? longhands))
+            {
+                foreach (string longhand in longhands)
+                    map.Remove(longhand);
+            }
+            map[prop] = value;
+            return;
+        }
+
         switch (prop)
         {
             case "border":
@@ -371,6 +425,16 @@ internal sealed class CascadeResolver
             {
                 map.Remove(side);
                 ExpandBorderSideShorthand(side, sideVal, map, overwrite: false);
+            }
+        }
+
+        // border-width / border-style / border-color (deferred var() forms)
+        foreach (string suffix in new[] { "width", "style", "color" })
+        {
+            if (map.TryGetValue($"border-{suffix}", out string? borderPart))
+            {
+                map.Remove($"border-{suffix}");
+                ExpandFourBorderSides(suffix, borderPart, map, overwrite: false);
             }
         }
 
@@ -534,7 +598,8 @@ internal sealed class CascadeResolver
 
     private static bool IsLengthValue(string tok)
     {
-        return tok.EndsWith("px", StringComparison.OrdinalIgnoreCase)
+        return CssMathEvaluator.ContainsMathFunction(tok)
+            || tok.EndsWith("px", StringComparison.OrdinalIgnoreCase)
             || tok.EndsWith("em", StringComparison.OrdinalIgnoreCase)
             || tok.EndsWith("rem", StringComparison.OrdinalIgnoreCase)
             || tok.EndsWith("pt", StringComparison.OrdinalIgnoreCase)
@@ -548,11 +613,11 @@ internal sealed class CascadeResolver
 
     private static void ExpandFourSides(string prefix, string value, Dictionary<string, string> map, bool overwrite)
     {
-        string[] tokens = value.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0) return;
+        List<string> tokens = SplitCssTokens(value);
+        if (tokens.Count == 0) return;
         string top, right, bottom, left;
 
-        switch (tokens.Length)
+        switch (tokens.Count)
         {
             case 1:
                 top = right = bottom = left = tokens[0];
@@ -602,7 +667,7 @@ internal sealed class CascadeResolver
 
     private static void ExpandFont(string value, Dictionary<string, string> map, bool overwrite)
     {
-        string[] tokens = value.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        List<string> tokens = SplitCssTokens(value);
 
         var styleKeywords  = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "italic", "oblique", "normal" };
         var weightKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -612,7 +677,7 @@ internal sealed class CascadeResolver
         var familyParts = new List<string>();
         bool sizeFound = false;
 
-        for (int i = 0; i < tokens.Length; i++)
+        for (int i = 0; i < tokens.Count; i++)
         {
             string tok = tokens[i];
 
@@ -759,19 +824,20 @@ internal sealed class CascadeResolver
     /// </summary>
     internal static Dictionary<string, string> ResolveTextNode(IReadOnlyDictionary<string, string>? parentResolved)
     {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
         ApplyInheritance(map, parentResolved);
         return map;
     }
 
     private static void ApplyInheritance(
         Dictionary<string, string> map,
-        IReadOnlyDictionary<string, string>? parentResolved)
+        IReadOnlyDictionary<string, string>? parentResolved,
+        bool customPropertiesOnly = false)
     {
         if (parentResolved is null)
             return;
 
-        foreach (string prop in InheritedProperties)
+        foreach (string prop in customPropertiesOnly ? [] : InheritedProperties)
         {
             if (!map.ContainsKey(prop) && parentResolved.TryGetValue(prop, out string? parentVal)
                 && !string.IsNullOrEmpty(parentVal))
@@ -779,6 +845,247 @@ internal sealed class CascadeResolver
                 map[prop] = parentVal;
             }
         }
+
+        // Custom properties always inherit (CSS Variables 1 §2), including a
+        // guaranteed-invalid sentinel so a descendant does not resurrect an
+        // ancestor value that an intermediate element invalidated.
+        foreach ((string prop, string parentVal) in parentResolved)
+        {
+            if (prop.StartsWith("--", StringComparison.Ordinal) && !map.ContainsKey(prop))
+                map[prop] = parentVal;
+        }
+    }
+
+
+    // -----------------------------------------------------------------------
+    // Step 6b — var() substitution (CSS Variables 1 §3)
+    // -----------------------------------------------------------------------
+
+    // Stored in the map for a custom property whose value is guaranteed-invalid
+    // (cycle, or a var() reference to a missing/invalid property without a
+    // fallback). Descendants inherit the sentinel; var() treats it as invalid.
+    private const string GuaranteedInvalid = "\u0001guaranteed-invalid";
+    private const int MaxVarDepth = 32;
+    private const int MaxSubstitutedLength = 8192;
+
+    /// <summary>
+    /// Resolves custom properties and substitutes <c>var()</c> references in
+    /// every other value. A reference to a missing or guaranteed-invalid
+    /// property without a fallback makes the declaration invalid at
+    /// computed-value time: the property becomes <c>unset</c> (inherited
+    /// properties take the parent value, others are removed so UA/initial
+    /// defaults apply). No literal <c>var(</c> ever survives this step.
+    ///
+    /// Deviation from spec, documented: substitution happens per element
+    /// after inheritance, whereas the spec substitutes a custom property at
+    /// the element that declares it and inherits the substituted token stream.
+    /// Results differ only when a descendant redefines <c>--a</c> while an
+    /// inherited <c>--b: var(--a)</c> was declared on an ancestor; here
+    /// <c>--b</c> then sees the descendant value.
+    /// </summary>
+    private static void SubstituteCustomProperties(
+        Dictionary<string, string> map,
+        IReadOnlyDictionary<string, string>? parentResolved)
+    {
+        // Fast path: no custom properties and no var() anywhere (the hot path
+        // for ordinary templates must stay allocation-free).
+        bool anyCustom = false;
+        bool anyVar = false;
+        foreach ((string prop, string value) in map)
+        {
+            if (prop.StartsWith("--", StringComparison.Ordinal)) anyCustom = true;
+            else if (ContainsVarReference(value)) anyVar = true;
+            if (anyCustom && anyVar) break;
+        }
+        if (!anyVar && !anyCustom)
+            return;
+
+        // Resolve each custom property (recursively, with cycle detection).
+        var resolvedCustom = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (string prop in map.Keys.Where(k => k.StartsWith("--", StringComparison.Ordinal)).ToList())
+        {
+            string? resolved = ResolveCustomProperty(prop, map, resolvedCustom, new HashSet<string>(StringComparer.Ordinal));
+            resolvedCustom[prop] = resolved;
+            map[prop] = resolved ?? GuaranteedInvalid;
+        }
+
+        if (!anyVar)
+            return;
+
+        foreach (string prop in map.Keys
+                     .Where(k => !k.StartsWith("--", StringComparison.Ordinal)
+                                 && ContainsVarReference(map[k]))
+                     .ToList())
+        {
+            string? substituted = SubstituteVarReferences(map[prop], resolvedCustom, depth: 0);
+            if (substituted is not null && substituted.Trim().Length > 0)
+            {
+                map[prop] = substituted.Trim();
+            }
+            else
+            {
+                // Invalid at computed-value time -> unset.
+                map.Remove(prop);
+                if (InheritedProperties.Contains(prop)
+                    && parentResolved is not null
+                    && parentResolved.TryGetValue(prop, out string? parentVal)
+                    && !string.IsNullOrEmpty(parentVal))
+                {
+                    map[prop] = parentVal;
+                }
+            }
+        }
+    }
+
+    private static string? ResolveCustomProperty(
+        string name,
+        Dictionary<string, string> map,
+        Dictionary<string, string?> resolvedCustom,
+        HashSet<string> visiting)
+    {
+        if (resolvedCustom.TryGetValue(name, out string? cached))
+            return cached;
+        if (!map.TryGetValue(name, out string? raw) || raw == GuaranteedInvalid)
+            return null;
+        if (!visiting.Add(name))
+            return null; // cycle -> guaranteed-invalid
+
+        string? result = ContainsVarReference(raw)
+            ? SubstituteVarReferences(raw, resolvedCustom, depth: 0, map, visiting)
+            : raw;
+        visiting.Remove(name);
+        resolvedCustom[name] = result;
+        return result;
+    }
+
+    /// <summary>
+    /// Substitutes every <c>var(--name[, fallback])</c> in <paramref name="value"/>.
+    /// Returns null when a reference is missing/invalid without a fallback, the
+    /// syntax is malformed, or a depth/length limit is exceeded. Quoted strings
+    /// are literal and never substituted.
+    /// </summary>
+    private static string? SubstituteVarReferences(
+        string value,
+        Dictionary<string, string?> resolvedCustom,
+        int depth,
+        Dictionary<string, string>? map = null,
+        HashSet<string>? visiting = null)
+    {
+        if (depth > MaxVarDepth || value.Length > MaxSubstitutedLength)
+            return null;
+
+        var sb = new System.Text.StringBuilder(value.Length);
+        int i = 0;
+        while (i < value.Length)
+        {
+            char c = value[i];
+            if (c is '"' or '\'')
+            {
+                int end = SkipQuoted(value, i);
+                sb.Append(value, i, end - i);
+                i = end;
+                continue;
+            }
+
+            if ((c is 'v' or 'V') && IsVarFunctionAt(value, i))
+            {
+                int openParen = i + 3;
+                int closeParen = FindMatchingParen(value, openParen);
+                if (closeParen < 0)
+                    return null;
+                string inner = value[(openParen + 1)..closeParen];
+                if (!TrySplitVarArguments(inner, out string name, out string? fallback))
+                    return null;
+
+                string? replacement = null;
+                if (map is not null && visiting is not null)
+                    replacement = ResolveCustomProperty(name, map, resolvedCustom, visiting);
+                else if (resolvedCustom.TryGetValue(name, out string? resolved))
+                    replacement = resolved;
+
+                if (replacement is null)
+                {
+                    if (fallback is null)
+                        return null;
+                    replacement = ContainsVarReference(fallback)
+                        ? SubstituteVarReferences(fallback, resolvedCustom, depth + 1, map, visiting)
+                        : fallback;
+                    if (replacement is null)
+                        return null;
+                }
+
+                sb.Append(replacement);
+                if (sb.Length > MaxSubstitutedLength)
+                    return null;
+                i = closeParen + 1;
+                continue;
+            }
+
+            sb.Append(c);
+            i++;
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsVarFunctionAt(string s, int i)
+    {
+        if (i > 0 && (char.IsLetterOrDigit(s[i - 1]) || s[i - 1] is '-' or '_'))
+            return false;
+        return i + 3 < s.Length
+            && s[i + 3] == '('
+            && s.AsSpan(i, 3).Equals("var", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int SkipQuoted(string s, int start)
+    {
+        char quote = s[start];
+        int i = start + 1;
+        while (i < s.Length)
+        {
+            if (s[i] == '\\') { i += 2; continue; }
+            if (s[i] == quote) return i + 1;
+            i++;
+        }
+        return s.Length;
+    }
+
+    private static int FindMatchingParen(string s, int openParen)
+    {
+        int depth = 0;
+        for (int i = openParen; i < s.Length; i++)
+        {
+            if (s[i] is '"' or '\'') { i = SkipQuoted(s, i) - 1; continue; }
+            if (s[i] == '(') depth++;
+            else if (s[i] == ')' && --depth == 0) return i;
+        }
+        return -1;
+    }
+
+    /// <summary>Splits <c>--name, fallback...</c> at the first top-level comma.</summary>
+    private static bool TrySplitVarArguments(string inner, out string name, out string? fallback)
+    {
+        name = string.Empty;
+        fallback = null;
+        int depth = 0;
+        for (int i = 0; i < inner.Length; i++)
+        {
+            char c = inner[i];
+            if (c is '"' or '\'') { i = SkipQuoted(inner, i) - 1; continue; }
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (c == ',' && depth == 0)
+            {
+                name = inner[..i].Trim();
+                fallback = inner[(i + 1)..].Trim();
+                break;
+            }
+        }
+        if (fallback is null)
+            name = inner.Trim();
+        // Custom property name: -- followed by at least one ident character.
+        return name.Length > 2
+            && name.StartsWith("--", StringComparison.Ordinal)
+            && name[2..].All(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_');
     }
 
     // -----------------------------------------------------------------------
@@ -789,7 +1096,7 @@ internal sealed class CascadeResolver
     // % values are left as literal strings for layout to interpret.
     private static readonly string[] LengthProperties =
     [
-        "width", "height", "min-width", "max-width",
+        "width", "height", "min-width", "max-width", "min-height", "max-height",
         "margin-top", "margin-right", "margin-bottom", "margin-left",
         "padding-top", "padding-right", "padding-bottom", "padding-left",
         "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
@@ -797,26 +1104,94 @@ internal sealed class CascadeResolver
         "line-height",
         "top", "left", "right", "bottom",
         "border-spacing",
+        "gap", "row-gap", "column-gap",
+        "border-radius", "flex-basis", "text-indent", "letter-spacing", "word-spacing",
     ];
 
-    private static void ResolveUnits(Dictionary<string, string> map)
+    private static void ResolveUnits(
+        Dictionary<string, string> map,
+        IReadOnlyDictionary<string, string>? parentResolved)
     {
-        // Determine effective font-size in px (for em resolution).
-        float fontSizePx = RootFontSizePx;
+        // Parent font-size is the em/% base for this element's own font-size;
+        // the element's computed font-size is the em base for other properties.
+        float parentFontSizePx = RootFontSizePx;
+        if (parentResolved is not null
+            && parentResolved.TryGetValue("font-size", out string? parentFs)
+            && !string.IsNullOrEmpty(parentFs))
+        {
+            float parsedParent = ParseLengthToPx(parentFs, RootFontSizePx);
+            if (parsedParent > 0f && float.IsFinite(parsedParent))
+                parentFontSizePx = parsedParent;
+        }
+
+        float fontSizePx = parentFontSizePx;
         if (map.TryGetValue("font-size", out string? fsSrc) && !string.IsNullOrEmpty(fsSrc))
         {
-            float parsed = ParseLengthToPx(fsSrc, RootFontSizePx);
-            if (parsed > 0f) fontSizePx = parsed;
+            // calc()/min()/max()/clamp() in font-size: em resolves against the
+            // parent size. A % term is relative to the parent size too
+            // (font-size % base), so fold it here instead of deferring.
+            if (CssMathEvaluator.ContainsMathFunction(fsSrc))
+            {
+                if (CssMathEvaluator.TryEvaluate(fsSrc, parentFontSizePx, parentFontSizePx,
+                        out double foldedFs, out bool fsIsLength) && fsIsLength && foldedFs > 0d)
+                {
+                    fsSrc = $"{foldedFs:0.####}px";
+                    map["font-size"] = fsSrc;
+                }
+                else
+                {
+                    // Invalid at computed-value time -> unset -> inherited size.
+                    map["font-size"] = $"{parentFontSizePx:0.####}px";
+                    fsSrc = map["font-size"];
+                }
+            }
+            float parsed = ParseLengthToPx(fsSrc, parentFontSizePx);
+            if (parsed > 0f && float.IsFinite(parsed)) fontSizePx = parsed;
+            // Resolve font-size itself against the parent base (not its own
+            // computed size — that double-applied em: 2em became 64px).
+            string resolvedFs = ResolveUnitValue(fsSrc, parentFontSizePx);
+            if (resolvedFs != fsSrc)
+                map["font-size"] = resolvedFs;
         }
 
         foreach (string prop in LengthProperties)
         {
+            if (prop == "font-size") continue;
             if (!map.TryGetValue(prop, out string? raw) || string.IsNullOrEmpty(raw))
                 continue;
 
             string resolved = ResolveUnitValue(raw, fontSizePx);
             if (resolved != raw)
                 map[prop] = resolved;
+        }
+
+        // Fold calc()/min()/max()/clamp() in every remaining value (length
+        // properties above, plus grid tracks, transforms, opacity, ...).
+        // Functions containing % stay symbolic for layout to resolve against
+        // the containing block. Invalid math invalidates the declaration
+        // (unset): the property is removed, never passed through as text.
+        // Custom properties are token streams and are not folded.
+        foreach (string prop in map.Keys
+                     .Where(k => !k.StartsWith("--", StringComparison.Ordinal)
+                                 && CssMathEvaluator.ContainsMathFunction(map[k]))
+                     .ToList())
+        {
+            CssMathFoldResult fold = CssMathEvaluator.TryFoldValue(map[prop], fontSizePx, out string folded);
+            if (fold == CssMathFoldResult.Invalid)
+            {
+                map.Remove(prop);
+                if (InheritedProperties.Contains(prop)
+                    && parentResolved is not null
+                    && parentResolved.TryGetValue(prop, out string? parentVal)
+                    && !string.IsNullOrEmpty(parentVal))
+                {
+                    map[prop] = parentVal;
+                }
+            }
+            else if (folded != map[prop])
+            {
+                map[prop] = folded;
+            }
         }
     }
 
@@ -828,13 +1203,13 @@ internal sealed class CascadeResolver
     {
         ReadOnlySpan<char> span = value.AsSpan().Trim();
 
-        if (span.EndsWith("em", StringComparison.Ordinal)
-            && !span.EndsWith("rem", StringComparison.Ordinal))
+        if (span.EndsWith("em", StringComparison.OrdinalIgnoreCase)
+            && !span.EndsWith("rem", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseFloat(span[..^2], out float em))
                 return $"{em * fontSizePx:0.####}px";
         }
-        else if (span.EndsWith("rem", StringComparison.Ordinal))
+        else if (span.EndsWith("rem", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseFloat(span[..^3], out float rem))
                 return $"{rem * RootFontSizePx:0.####}px";
@@ -864,11 +1239,11 @@ internal sealed class CascadeResolver
             // 1pt ≈ 1.333px (96dpi screen: 1px = 0.75pt → 1pt = 1.333px)
             return TryParseFloat(span[..^2], out float pt) ? pt * 4f / 3f : 0f;
 
-        if (span.EndsWith("em", StringComparison.Ordinal)
-            && !span.EndsWith("rem", StringComparison.Ordinal))
+        if (span.EndsWith("em", StringComparison.OrdinalIgnoreCase)
+            && !span.EndsWith("rem", StringComparison.OrdinalIgnoreCase))
             return TryParseFloat(span[..^2], out float em) ? em * emBase : 0f;
 
-        if (span.EndsWith("rem", StringComparison.Ordinal))
+        if (span.EndsWith("rem", StringComparison.OrdinalIgnoreCase))
             return TryParseFloat(span[..^3], out float rem) ? rem * RootFontSizePx : 0f;
 
         if (span.EndsWith("mm", StringComparison.Ordinal))
@@ -884,10 +1259,12 @@ internal sealed class CascadeResolver
 
     private static bool TryParseFloat(ReadOnlySpan<char> span, out float result)
     {
-        return float.TryParse(
+        bool ok = float.TryParse(
             span,
             System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture,
             out result);
+        // 1e999 parses to +Infinity; non-finite lengths must not reach layout.
+        return ok && float.IsFinite(result);
     }
 }

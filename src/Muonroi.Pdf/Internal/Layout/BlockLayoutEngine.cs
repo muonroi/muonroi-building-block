@@ -53,6 +53,14 @@ internal sealed class BlockLayoutEngine
     public float Layout(BoxNode box, LayoutContext context, List<PositionedElement> output, int pageIndex,
         bool isRoot = false, bool widthIsBorderBox = false)
     {
+        // Symbolic height (plain % or calc with %): resolves only against a
+        // definite containing-block height; otherwise it computes to auto.
+        if (box.HeightRaw is not null)
+        {
+            box.Height = context.ContainingHeight > 0f
+                ? BoxTreeBuilder.ResolveSymbolic(box.HeightRaw, box, context.ContainingHeight, -1f)
+                : -1f;
+        }
         float resolvedWidth = ResolveWidth(box, context);
         // The auto-width branch of ResolveWidth already removed padding + border, and an author
         // width is the content width, so only a pre-solved border-box width still contains them.
@@ -95,6 +103,7 @@ internal sealed class BlockLayoutEngine
             PageMargins = context.PageMargins,
             TextAlign = box.TextAlign ?? context.TextAlign,  // inherit text-align from container
             ContainingBlockRect = context.ContainingBlockRect,  // propagate from parent by default
+            ContainingHeight = box.Height > 0f ? box.Height : -1f,
             ContentOriginX = context.ContentOriginX,  // Fix A2: propagate cell origin into nested blocks
             TableHeaders = context.TableHeaders,  // Share table header list so PaginationEngine sees nested <thead> groups
             RepeatRows = context.RepeatRows
@@ -121,6 +130,7 @@ internal sealed class BlockLayoutEngine
         for (int i = 0; i < effectiveChildren.Count; i++)
         {
             var child = effectiveChildren[i];
+            ResolveSymbolicBoxModel(child, availableWidth);
             float childMarginTop = child.MarginTop;
 
             if (firstChild && !bfcRoot)
@@ -165,6 +175,17 @@ internal sealed class BlockLayoutEngine
         float contentHeight = box.Height > 0f
             ? box.Height
             : childY - contentY;
+
+        // min/max-height clamps (symbolic forms resolve against the
+        // containing-block height; without one they do not apply).
+        float maxHeight = box.MaxHeightRaw is not null && context.ContainingHeight > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(box.MaxHeightRaw, box, context.ContainingHeight, -1f)
+            : box.MaxHeight;
+        float minHeight = box.MinHeightRaw is not null && context.ContainingHeight > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(box.MinHeightRaw, box, context.ContainingHeight, -1f)
+            : box.MinHeight;
+        if (maxHeight >= 0f && contentHeight > maxHeight) contentHeight = maxHeight;
+        if (minHeight >= 0f && contentHeight < minHeight) contentHeight = minHeight;
 
         // Post-normal-flow: resolve deferred abs-pos children (CSS 2.1 §9.6).
         foreach (var (absChild, cb, staticX, dispatchWidth) in deferredAbsPos)
@@ -242,10 +263,8 @@ internal sealed class BlockLayoutEngine
     {
         if (box is ReplacedBox || box.Width > 0f) return dispatchWidth;
         string? raw = box.WidthRaw?.Trim();
-        if (raw is { Length: > 1 } && raw[^1] == '%' &&
-            float.TryParse(raw.AsSpan(0, raw.Length - 1), System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out float pct))
-            return cb.Width * pct / 100f;
+        if (raw is not null && BoxTreeBuilder.IsSymbolicLength(raw))
+            return BoxTreeBuilder.ResolveSymbolic(raw, box, cb.Width, dispatchWidth);
         float available = cb.Width - (float.IsNaN(left) ? 0f : left) - (float.IsNaN(right) ? 0f : right);
         if (!float.IsNaN(left) && !float.IsNaN(right))
             return MathF.Max(0f, available - box.MarginLeft - box.MarginRight);
@@ -770,13 +789,38 @@ internal sealed class BlockLayoutEngine
         return result;
     }
 
+    /// <summary>
+    /// Resolves symbolic margin/padding (plain % or calc with %) against the
+    /// containing-block width. Mutates the box; re-resolving with the same
+    /// base is idempotent, and measure/place passes share the base.
+    /// </summary>
+    internal static void ResolveSymbolicBoxModel(BoxNode box, float containingWidth)
+    {
+        if (box.MarginTopRaw is not null)
+            box.MarginTop = BoxTreeBuilder.ResolveSymbolic(box.MarginTopRaw, box, containingWidth, box.MarginTop);
+        if (box.MarginRightRaw is not null)
+            box.MarginRight = BoxTreeBuilder.ResolveSymbolic(box.MarginRightRaw, box, containingWidth, box.MarginRight);
+        if (box.MarginBottomRaw is not null)
+            box.MarginBottom = BoxTreeBuilder.ResolveSymbolic(box.MarginBottomRaw, box, containingWidth, box.MarginBottom);
+        if (box.MarginLeftRaw is not null)
+            box.MarginLeft = BoxTreeBuilder.ResolveSymbolic(box.MarginLeftRaw, box, containingWidth, box.MarginLeft);
+        if (box.PaddingTopRaw is not null)
+            box.PaddingTop = MathF.Max(0f, BoxTreeBuilder.ResolveSymbolic(box.PaddingTopRaw, box, containingWidth, box.PaddingTop));
+        if (box.PaddingRightRaw is not null)
+            box.PaddingRight = MathF.Max(0f, BoxTreeBuilder.ResolveSymbolic(box.PaddingRightRaw, box, containingWidth, box.PaddingRight));
+        if (box.PaddingBottomRaw is not null)
+            box.PaddingBottom = MathF.Max(0f, BoxTreeBuilder.ResolveSymbolic(box.PaddingBottomRaw, box, containingWidth, box.PaddingBottom));
+        if (box.PaddingLeftRaw is not null)
+            box.PaddingLeft = MathF.Max(0f, BoxTreeBuilder.ResolveSymbolic(box.PaddingLeftRaw, box, containingWidth, box.PaddingLeft));
+    }
+
     // CSS 2.1 §10.3.3: when a block has a width, auto horizontal margins share the free space
     // of the containing block (both auto → centred, one auto → it takes all). An auto width
     // fills the line, so its auto margins resolve to 0.
     private static float AutoMarginOffset(BoxNode box, float containingWidth, float borderBoxWidth)
     {
         if (!box.MarginLeftAuto) return 0f;
-        bool hasWidth = box.Width > 0f || (box.WidthRaw?.TrimEnd().EndsWith('%') ?? false);
+        bool hasWidth = box.Width > 0f || BoxTreeBuilder.IsSymbolicLength(box.WidthRaw);
         if (!hasWidth) return 0f;
         float free = containingWidth - borderBoxWidth - box.MarginLeft - box.MarginRight;
         if (free <= 0f) return 0f;
@@ -787,12 +831,12 @@ internal sealed class BlockLayoutEngine
     {
         float width;
 
-        if (box.WidthRaw != null && box.WidthRaw.EndsWith('%') &&
-            float.TryParse(box.WidthRaw.AsSpan(0, box.WidthRaw.Length - 1),
-                System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out float pct))
+        if (BoxTreeBuilder.IsSymbolicLength(box.WidthRaw))
         {
-            width = ctx.AvailableWidth * pct / 100f;
+            // Plain % or calc()/min()/max()/clamp() containing %: resolve
+            // against the containing-block width.
+            width = BoxTreeBuilder.ResolveSymbolic(
+                box.WidthRaw, box, ctx.AvailableWidth, ctx.AvailableWidth);
         }
         else if (box.Width > 0f)
         {
@@ -827,10 +871,16 @@ internal sealed class BlockLayoutEngine
         }
 
         // CSS 2.1 §10.4: apply max-width / min-width clamps when explicitly set.
-        if (box.MaxWidth >= 0f && width > box.MaxWidth)
-            width = box.MaxWidth;
-        if (box.MinWidth >= 0f && width < box.MinWidth)
-            width = box.MinWidth;
+        float maxWidth = box.MaxWidthRaw is not null
+            ? BoxTreeBuilder.ResolveSymbolic(box.MaxWidthRaw, box, ctx.AvailableWidth, -1f)
+            : box.MaxWidth;
+        float minWidth = box.MinWidthRaw is not null
+            ? BoxTreeBuilder.ResolveSymbolic(box.MinWidthRaw, box, ctx.AvailableWidth, -1f)
+            : box.MinWidth;
+        if (maxWidth >= 0f && width > maxWidth)
+            width = maxWidth;
+        if (minWidth >= 0f && width < minWidth)
+            width = minWidth;
 
         return width;
     }

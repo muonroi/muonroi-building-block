@@ -169,11 +169,32 @@ internal sealed class PaginationEngine
 
         // OrderBy buffers its keys before yielding. Preserve stable ties without
         // materializing an additional list of the entire document.
+        float pendingBreakAfterY = float.NaN;
+        float pendingBreakAfterBottom = float.NaN;
+        float lastForcedBreakY = float.NaN;
         foreach (var el in elements.OrderBy(e => e.Position.Y).ThenBy(e => e.Position.X))
         {
             var src = el.Source;
 
-            bool forceBreak = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
+            bool breakBefore = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
+            // A pending break-after fires at the first element below the leaf that
+            // declared it, but not at a same-line sibling whose top is merely
+            // offset within the line box (baseline-aligned text next to a taller
+            // inline-block): that sibling still belongs to the broken-after line.
+            bool forceBreak = breakBefore
+                || (!float.IsNaN(pendingBreakAfterY) && el.Position.Y > pendingBreakAfterY + 0.5f
+                    && el.Position.Y >= pendingBreakAfterBottom - 0.5f);
+            // Container + leaf elements of the same forced break share ~the same Y:
+            // honor it once.
+            if (forceBreak && !float.IsNaN(lastForcedBreakY)
+                && Math.Abs(el.Position.Y - lastForcedBreakY) <= 0.5f)
+                forceBreak = false;
+            if (forceBreak)
+            {
+                pendingBreakAfterY = float.NaN;
+                pendingBreakAfterBottom = float.NaN;
+                lastForcedBreakY = el.Position.Y;
+            }
 
             float elBottom = el.Position.Y + el.Position.Height;
             // An element taller than a whole page is a container (table/block whose
@@ -208,6 +229,44 @@ internal sealed class PaginationEngine
                 // moving just the last band; if that cannot move either, break
                 // plainly (the repeated group headers still identify the row).
                 float moveStartY = float.NaN;
+                bool suppressBreak = false;
+                if (forceBreak && breakBefore)
+                {
+                    // The break was propagated to the container's first leaf, but
+                    // same-line siblings can sort before that leaf: a taller
+                    // inline-block/replaced box starts higher in the line box than
+                    // baseline-aligned text, and the container's own box starts at
+                    // the line top. Those elements overlap the leaf's band and
+                    // belong on the new page with it; walk them back instead of
+                    // stranding them (e.g. a form-field placeholder) on this page.
+                    bool Overlaps(float contY, float height) =>
+                        contY < elBottom - 0.5f && contY + height > el.Position.Y + 0.5f;
+                    // Same-line siblings end within the line band; containers
+                    // (table/wrapper boxes) extend far below it and must not be
+                    // walked back with the leaf.
+                    var stranded = placed
+                        .Where(pe => pe.Element.Position.Height <= pageBodyHeight
+                                     && Overlaps(pe.ContY, pe.Element.Position.Height)
+                                     && pe.ContY + pe.Element.Position.Height
+                                        <= elBottom + el.Position.Height)
+                        .ToList();
+                    if (stranded.Count > 0)
+                    {
+                        float candidateY = stranded.Min(pe => pe.ContY);
+                        bool remains = placed.Any(pe => pe.ContY < candidateY - 0.5f
+                            && !Overlaps(pe.ContY, pe.Element.Position.Height));
+                        if (!remains)
+                        {
+                            // Everything on this page is part of the broken-before
+                            // line: breaking would leave a blank page behind.
+                            suppressBreak = true;
+                        }
+                        else if (elBottom - candidateY <= pageBodyHeight)
+                        {
+                            moveStartY = candidateY;
+                        }
+                    }
+                }
                 if (keepWithPrevious && bands.Count > 0)
                 {
                     int startBand = bands.Count - 1;
@@ -252,7 +311,7 @@ internal sealed class PaginationEngine
                         TrackBand(bandElement.Source, contY, ref bandStartY, ref bandBreakAfterAvoid, bands);
                     }
                 }
-                else
+                else if (!suppressBreak)
                 {
                     StartNewPage(el.Position.Y);
                 }
@@ -269,6 +328,11 @@ internal sealed class PaginationEngine
             currentPage.Elements.Add(placedElement);
             placed.Add((placedElement, continuousY));
             TrackBand(src, continuousY, ref bandStartY, ref bandBreakAfterAvoid, bands);
+            if (string.Equals(src.PageBreakAfter, "always", StringComparison.OrdinalIgnoreCase))
+            {
+                pendingBreakAfterY = continuousY;
+                pendingBreakAfterBottom = continuousY + el.Position.Height;
+            }
         }
     }
 

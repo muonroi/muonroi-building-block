@@ -81,7 +81,12 @@ internal static class OwnedCssParser
             int colon = rawDecl.IndexOf(':');
             if (colon <= 0) continue;
 
-            string prop = rawDecl[..colon].Trim().ToLowerInvariant();
+            string rawProp = rawDecl[..colon].Trim();
+            // Custom property names (--*) are case-sensitive per CSS Variables 1;
+            // every other property name is ASCII case-insensitive and lowercased.
+            string prop = rawProp.StartsWith("--", StringComparison.Ordinal)
+                ? rawProp
+                : rawProp.ToLowerInvariant();
             string val = rawDecl[(colon + 1)..].Trim();
             if (prop.Length == 0 || val.Length == 0) continue;
 
