@@ -25,6 +25,7 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="TopAppFrame">Optional first non-framework stack frame extracted from the caught downstream exception.</param>
 /// <param name="RequestBodySnippet">Optional bounded UTF-8 request body snippet captured when the request stream is seekable and the final HTTP status code is <c>5xx</c>.</param>
 /// <param name="IsIntentionalFaultInjectionWindow">Whether this request executed inside an intentional chaos fault-injection scope (such as <c>MSEC306</c> downstream resilience probes).</param>
+/// <param name="TopThrowingFrame">Optional innermost normalized stack frame (including framework/middleware frames) where the caught downstream exception was thrown, used for root-cause deduplication when <paramref name="TopAppFrame"/> is absent.</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -40,7 +41,8 @@ public sealed record MiddlewareLifecycleObservation(
     string? ResponseBodySnippet = null,
     string? TopAppFrame = null,
     string? RequestBodySnippet = null,
-    bool IsIntentionalFaultInjectionWindow = false);
+    bool IsIntentionalFaultInjectionWindow = false,
+    string? TopThrowingFrame = null);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -195,7 +197,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         responseBodySnippet,
                         tracker.TopAppFrame,
                         requestBodySnippet,
-                        isIntentionalFaultInjection));
+                        isIntentionalFaultInjection,
+                        tracker.TopThrowingFrame));
                 }
             });
 
@@ -421,6 +424,8 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
         public string? TopAppFrame { get; private set; }
 
+        public string? TopThrowingFrame { get; private set; }
+
         public bool ExceptionEscaped { get; set; }
 
         public void RecordException(Exception exception)
@@ -438,6 +443,7 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             }
 
             TopAppFrame ??= TryExtractTopAppFrame(exception);
+            TopThrowingFrame ??= TryExtractTopThrowingFrame(exception);
         }
 
         public static void RecordDownstreamException(HttpContext context, Exception exception)
@@ -471,6 +477,71 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                     ex.Message);
                 return null;
             }
+        }
+
+        private static string? TryExtractTopThrowingFrame(Exception exception)
+        {
+            try
+            {
+                Exception root = GetRootException(exception);
+                string? frame = TryExtractFirstNormalizedFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true));
+                if (string.IsNullOrWhiteSpace(frame) && !ReferenceEquals(root, exception))
+                {
+                    frame = TryExtractFirstNormalizedFrameFromStackTrace(new StackTrace(exception, fNeedFileInfo: true));
+                }
+
+                return frame;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to extract TopThrowingFrame from exception {ExceptionType}: {Message}",
+                    exception.GetType().Name,
+                    ex.Message);
+                return null;
+            }
+        }
+
+        private static string? TryExtractFirstNormalizedFrameFromStackTrace(StackTrace stackTrace)
+        {
+            StackFrame[]? frames = stackTrace.GetFrames();
+            if (frames is null || frames.Length == 0)
+            {
+                return null;
+            }
+
+            foreach (StackFrame frame in frames)
+            {
+                if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+                {
+                    continue;
+                }
+
+                // Skip internal scanner observation wrappers while keeping framework/middleware frames.
+                if (typeFullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                    && !typeFullName.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+                    && !typeFullName.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string formattedType = typeFullName.Replace('+', '.');
+                string? filePath = frame.GetFileName();
+                int lineNumber = frame.GetFileLineNumber();
+                if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+                {
+                    string fileName = Path.GetFileName(filePath);
+                    if (!string.IsNullOrWhiteSpace(fileName))
+                    {
+                        return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+                    }
+                }
+
+                return $"{formattedType}.{displayMethodName}";
+            }
+
+            return null;
         }
 
         private static Exception GetRootException(Exception exception)
@@ -1071,15 +1142,80 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
             }
         }
 
+        // Root-cause deduplication: group swallowed-exception observations by (ExceptionType, ThrowingFrame)
+        // so a single middleware exception (e.g., an auth middleware throwing on malformed Authorization across
+        // 110 endpoints) produces ONE finding per root cause rather than one per endpoint.
+        Dictionary<string, List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame)>> groupedByRootCause =
+            new(StringComparer.OrdinalIgnoreCase);
+
         foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary)) in selectedByEndpoint)
         {
+            string exceptionType = string.IsNullOrWhiteSpace(observation.DownstreamExceptionType)
+                ? "UnknownException"
+                : observation.DownstreamExceptionType.Trim();
+            string throwingFrame = ResolveRootCauseThrowingFrame(observation);
+            string rootCauseKey = $"{exceptionType}@{throwingFrame}";
+
+            if (!groupedByRootCause.TryGetValue(rootCauseKey, out var groupEntries))
+            {
+                groupEntries = [];
+                groupedByRootCause[rootCauseKey] = groupEntries;
+            }
+
+            groupEntries.Add((endpointId, observation, isStructuredEnvelope, envelopeSummary, throwingFrame));
+        }
+
+        foreach ((string rootCauseKey, var groupEntries) in groupedByRootCause
+            .OrderBy(
+                static g => g.Value
+                    .Select(static e => e.EndpointId)
+                    .OrderBy(static id => id, StringComparer.OrdinalIgnoreCase)
+                    .First(),
+                StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static g => g.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame)> sortedEntries =
+                groupEntries
+                    .OrderBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+            // Prefer a true fail-open (High) representative if any endpoint in this root-cause group failed open.
+            var representative = sortedEntries.FirstOrDefault(static e => !e.IsStructuredEnvelope);
+            if (representative.Observation is null)
+            {
+                representative = sortedEntries[0];
+            }
+
+            string endpointId = representative.EndpointId;
+            MiddlewareLifecycleObservation observation = representative.Observation;
+            bool isStructuredEnvelope = representative.IsStructuredEnvelope;
+            string? envelopeSummary = representative.EnvelopeSummary;
+            string throwingFrame = representative.ThrowingFrame;
+            int affectedCount = sortedEntries.Count;
+
             string bodySnippet = Truncate(observation.ResponseBodySnippet ?? string.Empty, 512);
             StringBuilder evidence = new();
             evidence.Append("Method=").Append(observation.Method)
                 .Append("; Path=").Append(observation.Path)
                 .Append("; FinalStatus=").Append(observation.StatusCode)
                 .Append("; DownstreamException=").Append(observation.DownstreamExceptionType)
-                .Append(": ").Append(observation.DownstreamExceptionMessage);
+                .Append(": ").Append(observation.DownstreamExceptionMessage)
+                .Append("; ThrowingFrame=").Append(throwingFrame)
+                .Append("; RootCauseKey=").Append(rootCauseKey)
+                .Append("; AffectedEndpointsCount=").Append(affectedCount);
+
+            if (affectedCount > 1)
+            {
+                const int maxSampleEndpoints = 10;
+                List<string> sampleEndpoints = sortedEntries
+                    .Take(maxSampleEndpoints)
+                    .Select(static e => e.EndpointId)
+                    .ToList();
+                string suffix = affectedCount > maxSampleEndpoints
+                    ? $", ... (+{affectedCount - maxSampleEndpoints} more)"
+                    : string.Empty;
+                evidence.Append("; AffectedEndpoints=[").Append(string.Join(", ", sampleEndpoints)).Append(suffix).Append(']');
+            }
 
             if (isStructuredEnvelope)
             {
@@ -1097,6 +1233,10 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     evidence.Append("; TraceId=").Append(observation.TraceId);
                 }
 
+                string envelopeMessage = affectedCount == 1
+                    ? $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK instead of an error HTTP status code."
+                    : $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' at '{throwingFrame}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK across {affectedCount} endpoints (e.g., '{endpointId}') instead of an error HTTP status code.";
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC302,
@@ -1107,7 +1247,7 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     EndpointId = endpointId,
                     LocationType = nameof(MiddlewareLifecycleProbe),
                     LocationMember = "StructuredErrorEnvelopeWithStatus200",
-                    Message = $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK instead of an error HTTP status code.",
+                    Message = envelopeMessage,
                     Evidence = evidence.ToString(),
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
@@ -1126,6 +1266,10 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     evidence.Append("; ProbeId=").Append(observation.ProbeId);
                 }
 
+                string swallowedMessage = affectedCount == 1
+                    ? $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code."
+                    : $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' at '{throwingFrame}' and returned HTTP 200 OK across {affectedCount} endpoints (e.g., '{endpointId}'). Unhandled errors must fail closed with an error status code.";
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC302,
@@ -1136,7 +1280,7 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     EndpointId = endpointId,
                     LocationType = nameof(MiddlewareLifecycleProbe),
                     LocationMember = "SwallowedExceptionToOk",
-                    Message = $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code.",
+                    Message = swallowedMessage,
                     Evidence = evidence.ToString(),
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
@@ -1145,6 +1289,21 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         return inspected > 0 ? 1 : 0;
+    }
+
+    private static string ResolveRootCauseThrowingFrame(MiddlewareLifecycleObservation observation)
+    {
+        if (!string.IsNullOrWhiteSpace(observation.TopAppFrame))
+        {
+            return observation.TopAppFrame.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(observation.TopThrowingFrame))
+        {
+            return observation.TopThrowingFrame.Trim();
+        }
+
+        return "<unknown>";
     }
 
     private static async Task<HttpRequestMessage> CreateTenantGetRequestAsync(

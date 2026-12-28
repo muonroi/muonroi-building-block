@@ -9864,6 +9864,8 @@ public sealed partial class StatefulCrudAttackRunner
             request.Headers.TryAddWithoutValidation("X-Forwarded-For", forwardedForIpOverride);
         }
 
+        string[] sentRequestHeaderValues = ExtractSentRequestHeaderValues(request);
+
         string? sentRequestBody = BuildEffectiveRequestJsonBody(
             endpoint,
             cfg,
@@ -10238,7 +10240,9 @@ public sealed partial class StatefulCrudAttackRunner
                 HydratedQueryParameters: hydratedConcurrencyQueryParams,
                 SentRequestBody: sentRequestBody,
                 DownstreamCalls: probeDownstreamCalls,
-                ResponseBytes: responseBytes);
+                ResponseBytes: responseBytes,
+                SentRequestUri: requestUri,
+                SentRequestHeaderValues: sentRequestHeaderValues);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -10263,7 +10267,9 @@ public sealed partial class StatefulCrudAttackRunner
                 TargetEntityId: targetEntityId,
                 ProbeCorrelationId: probeCorrelationId,
                 ResolvedRoute: resolvedRoute,
-                SentRequestBody: sentRequestBody);
+                SentRequestBody: sentRequestBody,
+                SentRequestUri: requestUri,
+                SentRequestHeaderValues: sentRequestHeaderValues);
         }
     }
 
@@ -19677,10 +19683,29 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyList<string>? HydratedQueryParameters = null,
         string? SentRequestBody = null,
         IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
-        byte[]? ResponseBytes = null)
+        byte[]? ResponseBytes = null,
+        string? SentRequestUri = null,
+        IReadOnlyList<string>? SentRequestHeaderValues = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);
+    }
+
+    private static string[] ExtractSentRequestHeaderValues(HttpRequestMessage request)
+    {
+        List<string> values = [];
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            foreach (string rawValue in header.Value)
+            {
+                if (!string.IsNullOrWhiteSpace(rawValue))
+                {
+                    values.Add(rawValue);
+                }
+            }
+        }
+
+        return [.. values];
     }
 
     private static void LoadPayloadAndDisposableOverrides(
@@ -23354,6 +23379,7 @@ public sealed partial class StatefulCrudAttackRunner
                 return true;
             }
 
+            RequestEchoContext requestEchoContext = CreateRequestEchoContext(outcome, logger);
             foreach ((string colName, string? colVal) in beforeSnapshot.ColumnValues)
             {
                 if (string.IsNullOrWhiteSpace(colVal)
@@ -23368,6 +23394,11 @@ public sealed partial class StatefulCrudAttackRunner
                     || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(trimmedVal, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (AppearsInRequest(trimmedVal, requestEchoContext))
                 {
                     continue;
                 }

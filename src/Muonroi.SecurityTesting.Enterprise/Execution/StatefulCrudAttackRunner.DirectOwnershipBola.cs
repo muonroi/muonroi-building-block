@@ -59,7 +59,8 @@ public sealed partial class StatefulCrudAttackRunner
         string ListEndpointId,
         bool Succeeded2xx,
         string ResponseBody,
-        IReadOnlyList<SqlStatementEvidenceRecord> ExecutedSqlStatements);
+        IReadOnlyList<SqlStatementEvidenceRecord> ExecutedSqlStatements,
+        RequestEchoContext? RequestEcho = null);
 
     private sealed record PendingReadVisibilityFinding(
         MSecurityFinding Finding,
@@ -1059,6 +1060,7 @@ public sealed partial class StatefulCrudAttackRunner
                         nonVictimTableStringCache[uTable.NormalizedTableName] = nonVictimStrings;
                     }
 
+                    RequestEchoContext parameterlessEchoContext = CreateRequestEchoContext(attackerOutcome);
                     foreach (UserOwnedTargetRowSample sample in currentVictimRows.Where(r =>
                         string.Equals(r.TableInfo.NormalizedTableName, uTable.NormalizedTableName, StringComparison.OrdinalIgnoreCase)))
                     {
@@ -1072,6 +1074,7 @@ public sealed partial class StatefulCrudAttackRunner
                             nonVictimStrings,
                             distinctVictimTokens,
                             distinctAttackerTokens,
+                            parameterlessEchoContext,
                             out string matchedProof))
                         {
                             // Re-capture the live row snapshot before accepting the leak: if an earlier probe
@@ -1644,6 +1647,7 @@ public sealed partial class StatefulCrudAttackRunner
         HashSet<string> nonVictimTableStrings,
         HashSet<string> distinctVictimTokens,
         HashSet<string> distinctAttackerTokens,
+        RequestEchoContext? requestEchoContext,
         out string disclosureProof)
     {
         disclosureProof = string.Empty;
@@ -1664,6 +1668,12 @@ public sealed partial class StatefulCrudAttackRunner
                 nonVictimTableStrings,
                 distinctVictimTokens,
                 distinctAttackerTokens))
+            {
+                continue;
+            }
+
+            // Request-echo rule: a value counts as disclosed ONLY if it did not appear in the request.
+            if (AppearsInRequest(trimmed, requestEchoContext))
             {
                 continue;
             }
@@ -2035,6 +2045,7 @@ public sealed partial class StatefulCrudAttackRunner
             string disclosureProof = $"UnfilteredUserScopedSelect({victimQueriedTable.TableName})";
             if (!IsMetadataOrAggregateOnlyResponse(attackerOutcome.ResponseBody))
             {
+                RequestEchoContext userScopedEchoContext = CreateRequestEchoContext(attackerOutcome);
                 foreach (UserOwnedTargetRowSample sample in discoveredVictimRows.Where(r =>
                     string.Equals(r.TableInfo.NormalizedTableName, victimQueriedTable.NormalizedTableName, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -2044,7 +2055,8 @@ public sealed partial class StatefulCrudAttackRunner
                             sample.PrimaryKeyColumn,
                             sample.PrimaryKeyValue,
                             attackerOwnDistinctiveValues,
-                            out string matchedProof))
+                            out string matchedProof,
+                            userScopedEchoContext))
                     {
                         disclosedDistinctiveVictimValue = true;
                         disclosureProof = matchedProof;
@@ -2386,7 +2398,8 @@ public sealed partial class StatefulCrudAttackRunner
                                                 victimRow.PrimaryKeyColumn,
                                                 victimRow.PrimaryKeyValue,
                                                 attackerOwnDistinctiveValues,
-                                                out optInProof);
+                                                out optInProof,
+                                                CreateRequestEchoContext(optInRetryOutcome));
                                         bool retryMatchesOwner = AreNonEmptyJsonResponsesSubstantivelyEqual(
                                             ownerBody,
                                             optInRetryOutcome.ResponseBody)
@@ -2490,7 +2503,8 @@ public sealed partial class StatefulCrudAttackRunner
                     victimRow.PrimaryKeyColumn,
                     victimRow.PrimaryKeyValue,
                     attackerOwnDistinctiveValues,
-                    out disclosureProof);
+                    out disclosureProof,
+                    CreateRequestEchoContext(attackerOutcome));
 
             if (exclusiveCallerFilter && !victimDataDisclosed)
             {
@@ -2628,7 +2642,8 @@ public sealed partial class StatefulCrudAttackRunner
                                             victimRow.PrimaryKeyColumn,
                                             victimRow.PrimaryKeyValue,
                                             attackerOwnDistinctiveValues,
-                                            out optInProof);
+                                            out optInProof,
+                                            CreateRequestEchoContext(optInRetryOutcome));
                                     bool retryMatchesOwner = AreNonEmptyJsonResponsesSubstantivelyEqual(
                                         ownerBody,
                                         optInRetryOutcome.ResponseBody)
@@ -2919,7 +2934,8 @@ public sealed partial class StatefulCrudAttackRunner
                             listEp.EndpointId,
                             ok,
                             listOutcome.ResponseBody ?? string.Empty,
-                            [.. listOutcome.Scope.ExecutedSqlStatements]);
+                            [.. listOutcome.Scope.ExecutedSqlStatements],
+                            CreateRequestEchoContext(listOutcome));
                     }
                 }
 
@@ -2943,7 +2959,8 @@ public sealed partial class StatefulCrudAttackRunner
                     victimRow.PrimaryKeyColumn,
                     victimRow.PrimaryKeyValue,
                     attackerOwnDistinctiveValues,
-                    out _);
+                    out _,
+                    cached.RequestEcho);
 
             if (victimVisibleInList)
             {
@@ -2961,7 +2978,8 @@ public sealed partial class StatefulCrudAttackRunner
                         atkRow.PrimaryKeyColumn,
                         atkRow.PrimaryKeyValue,
                         emptyExclusion,
-                        out _));
+                        out _,
+                        cached.RequestEcho));
 
             if (touchesTable && listContainsAttackerOwnTableRow)
             {
@@ -3457,7 +3475,8 @@ public sealed partial class StatefulCrudAttackRunner
                                 victimRow.PrimaryKeyColumn,
                                 victimRow.PrimaryKeyValue,
                                 attackerOwnDistinctiveValues,
-                                out disclosureProof));
+                                out disclosureProof,
+                                CreateRequestEchoContext(attackerOutcome)));
 
                     if (isBinaryDownload && !isEmptyZipArchive)
                     {
@@ -6111,13 +6130,268 @@ public sealed partial class StatefulCrudAttackRunner
         }
     }
 
-    private static bool ContainsVictimRowDisclosure(
+    /// <summary>
+    /// Normalized view of everything sent in an HTTP probe request (route, query string, JSON/text body, and headers)
+    /// used to enforce the request-echo exclusion rule: a value counts as disclosed ONLY if it did NOT appear in the
+    /// request sent by the scanner.
+    /// </summary>
+    internal sealed class RequestEchoContext
+    {
+        public string? RequestUri { get; }
+        public string? DecodedRequestUri { get; }
+        public string? RequestBody { get; }
+        public string? DecodedRequestBody { get; }
+        public HashSet<string> RequestBodyScalarLeaves { get; }
+        public IReadOnlyList<string> RequestHeaderValues { get; }
+        public IReadOnlyList<string> DecodedRequestHeaderValues { get; }
+
+        public RequestEchoContext(
+            string? requestUri,
+            string? requestBody,
+            IReadOnlyList<string>? requestHeaderValues,
+            IMLog<StatefulCrudAttackRunner>? logger = null)
+        {
+            RequestUri = string.IsNullOrWhiteSpace(requestUri) ? null : requestUri;
+            DecodedRequestUri = RequestUri is not null ? SafeUrlDecode(RequestUri, logger) : null;
+            RequestBody = string.IsNullOrWhiteSpace(requestBody) ? null : requestBody;
+            DecodedRequestBody = RequestBody is not null && RequestBody.Contains('%', StringComparison.Ordinal)
+                ? SafeUrlDecode(RequestBody, logger)
+                : null;
+            RequestBodyScalarLeaves = ExtractRequestBodyScalarLeaves(RequestBody, logger);
+
+            if (requestHeaderValues is { Count: > 0 })
+            {
+                List<string> raw = [];
+                List<string> decoded = [];
+                foreach (string hv in requestHeaderValues)
+                {
+                    if (string.IsNullOrWhiteSpace(hv))
+                    {
+                        continue;
+                    }
+
+                    raw.Add(hv);
+                    string dec = SafeUrlDecode(hv, logger);
+                    if (!string.Equals(dec, hv, StringComparison.Ordinal))
+                    {
+                        decoded.Add(dec);
+                    }
+                }
+
+                RequestHeaderValues = raw;
+                DecodedRequestHeaderValues = decoded;
+            }
+            else
+            {
+                RequestHeaderValues = [];
+                DecodedRequestHeaderValues = [];
+            }
+        }
+
+        private static string SafeUrlDecode(string input, IMLog<StatefulCrudAttackRunner>? logger)
+        {
+            try
+            {
+                string unescaped = Uri.UnescapeDataString(input);
+                if (unescaped.Contains('+', StringComparison.Ordinal))
+                {
+                    return System.Net.WebUtility.UrlDecode(input);
+                }
+
+                return unescaped;
+            }
+            catch (UriFormatException ex)
+            {
+                logger?.Debug(
+                    "[StatefulCrudAttackRunner.RequestEchoContext] Uri.UnescapeDataString failed ({Message}); falling back to WebUtility.UrlDecode.",
+                    ex.Message);
+                return System.Net.WebUtility.UrlDecode(input);
+            }
+        }
+
+        private static HashSet<string> ExtractRequestBodyScalarLeaves(string? body, IMLog<StatefulCrudAttackRunner>? logger)
+        {
+            HashSet<string> leaves = new(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return leaves;
+            }
+
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                CollectJsonScalarLeaves(doc.RootElement, leaves);
+            }
+            catch (JsonException ex)
+            {
+                // Non-JSON body (e.g. form/plain text) is still checked via raw/decoded substring matching.
+                logger?.Debug(
+                    "[StatefulCrudAttackRunner.RequestEchoContext] Non-JSON request body skipped for leaf extraction: {Message}",
+                    ex.Message);
+            }
+
+            return leaves;
+        }
+
+        private static void CollectJsonScalarLeaves(JsonElement element, HashSet<string> leaves)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.String:
+                {
+                    string? s = element.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(s))
+                    {
+                        leaves.Add(s);
+                    }
+
+                    break;
+                }
+
+                case JsonValueKind.Number:
+                case JsonValueKind.True:
+                case JsonValueKind.False:
+                {
+                    string raw = element.GetRawText().Trim();
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        leaves.Add(raw);
+                    }
+
+                    break;
+                }
+
+                case JsonValueKind.Array:
+                    foreach (JsonElement item in element.EnumerateArray())
+                    {
+                        CollectJsonScalarLeaves(item, leaves);
+                    }
+
+                    break;
+
+                case JsonValueKind.Object:
+                    foreach (JsonProperty prop in element.EnumerateObject())
+                    {
+                        CollectJsonScalarLeaves(prop.Value, leaves);
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private static RequestEchoContext CreateRequestEchoContext(
+        ProbeExecutionOutcome outcome,
+        IMLog<StatefulCrudAttackRunner>? logger = null)
+    {
+        string? uri = !string.IsNullOrWhiteSpace(outcome.SentRequestUri)
+            ? outcome.SentRequestUri
+            : outcome.ResolvedRoute;
+        IReadOnlyList<string>? headers = outcome.SentRequestHeaderValues is { Count: > 0 }
+            ? outcome.SentRequestHeaderValues
+            : !string.IsNullOrWhiteSpace(outcome.AppliedHeaders)
+                ? [outcome.AppliedHeaders]
+                : null;
+        return new RequestEchoContext(uri, outcome.SentRequestBody, headers, logger);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="candidateValue"/> appeared anywhere in the request
+    /// (route, query string, body, or headers — raw, URL-encoded/decoded, or JSON-unescaped).
+    /// Such values are request echoes, never proof of victim data disclosure.
+    /// </summary>
+    internal static bool AppearsInRequest(string? candidateValue, RequestEchoContext? requestContext)
+    {
+        if (requestContext is null || string.IsNullOrWhiteSpace(candidateValue))
+        {
+            return false;
+        }
+
+        string trimmed = candidateValue.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        // 1. JSON scalar leaves parsed from request body (handles JSON escapes and exact scalar matches of any length).
+        if (requestContext.RequestBodyScalarLeaves.Contains(trimmed))
+        {
+            return true;
+        }
+
+        foreach (string leaf in requestContext.RequestBodyScalarLeaves)
+        {
+            if (trimmed.Length >= 3 && leaf.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // 2. Request URI (route + query string, raw / URL-decoded / URL-encoded candidate).
+        if (!string.IsNullOrEmpty(requestContext.RequestUri))
+        {
+            if (requestContext.RequestUri.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(requestContext.DecodedRequestUri)
+                && requestContext.DecodedRequestUri.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string escaped = Uri.EscapeDataString(trimmed);
+            if (!string.Equals(escaped, trimmed, StringComparison.OrdinalIgnoreCase)
+                && requestContext.RequestUri.Contains(escaped, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // 3. Raw / decoded request body.
+        if (!string.IsNullOrEmpty(requestContext.RequestBody))
+        {
+            if (requestContext.RequestBody.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(requestContext.DecodedRequestBody)
+                && requestContext.DecodedRequestBody.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // 4. Request headers (raw and URL-decoded).
+        foreach (string headerVal in requestContext.RequestHeaderValues)
+        {
+            if (headerVal.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (string decodedHeaderVal in requestContext.DecodedRequestHeaderValues)
+        {
+            if (decodedHeaderVal.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool ContainsVictimRowDisclosure(
         string? responseBody,
         FlowEntityRowSnapshot victimSnapshot,
         string pkColumn,
         string pkValue,
         HashSet<string> attackerOwnValues,
-        out string disclosureProof)
+        out string disclosureProof,
+        RequestEchoContext? requestEchoContext = null)
     {
         disclosureProof = string.Empty;
         if (string.IsNullOrWhiteSpace(responseBody))
@@ -6125,7 +6399,8 @@ public sealed partial class StatefulCrudAttackRunner
             return false;
         }
 
-        // 1. Check distinctive victim column strings (title, name, notes, token, GUID, etc.) absent from attacker's own rows.
+        // 1. Check distinctive victim column strings (title, name, notes, token, GUID, etc.) absent from attacker's own rows
+        //    and absent from the request itself (request-echo exclusion rule).
         foreach (KeyValuePair<string, string?> kvp in victimSnapshot.ColumnValues)
         {
             if (kvp.Value is null || !IsDistinctiveDisclosureColumnValue(kvp.Key, kvp.Value, pkColumn))
@@ -6139,6 +6414,11 @@ public sealed partial class StatefulCrudAttackRunner
                 continue;
             }
 
+            if (AppearsInRequest(trimmed, requestEchoContext))
+            {
+                continue;
+            }
+
             if (responseBody.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
             {
                 disclosureProof = $"VictimColumnValueDisclosed({victimSnapshot.TableName}.{kvp.Key})";
@@ -6146,11 +6426,12 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        // 2. Check structured JSON object matching BOTH victim's PK property AND at least one other victim column key/value.
+        // 2. Check structured JSON object matching BOTH victim's PK property AND at least one other victim column key/value
+        //    that did NOT appear in the request.
         try
         {
             using JsonDocument doc = JsonDocument.Parse(responseBody);
-            if (JsonElementContainsVictimRowObject(doc.RootElement, victimSnapshot, pkColumn, pkValue))
+            if (JsonElementContainsVictimRowObject(doc.RootElement, victimSnapshot, pkColumn, pkValue, requestEchoContext))
             {
                 disclosureProof = $"VictimJsonObjectMatched({victimSnapshot.TableName}.{pkColumn}={pkValue})";
                 return true;
@@ -6168,13 +6449,14 @@ public sealed partial class StatefulCrudAttackRunner
         JsonElement element,
         FlowEntityRowSnapshot victimSnapshot,
         string pkColumn,
-        string pkValue)
+        string pkValue,
+        RequestEchoContext? requestEchoContext)
     {
         if (element.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement item in element.EnumerateArray())
             {
-                if (JsonElementContainsVictimRowObject(item, victimSnapshot, pkColumn, pkValue))
+                if (JsonElementContainsVictimRowObject(item, victimSnapshot, pkColumn, pkValue, requestEchoContext))
                 {
                     return true;
                 }
@@ -6195,7 +6477,7 @@ public sealed partial class StatefulCrudAttackRunner
         {
             if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             {
-                if (JsonElementContainsVictimRowObject(prop.Value, victimSnapshot, pkColumn, pkValue))
+                if (JsonElementContainsVictimRowObject(prop.Value, victimSnapshot, pkColumn, pkValue, requestEchoContext))
                 {
                     return true;
                 }
@@ -6226,6 +6508,24 @@ public sealed partial class StatefulCrudAttackRunner
                 && !string.IsNullOrWhiteSpace(dbVal)
                 && string.Equals(jsonScalar, dbVal.Trim(), StringComparison.OrdinalIgnoreCase))
             {
+                string trimmedDbVal = dbVal.Trim();
+                // Request-echo exclusion: values sent in the request (or trivial default scalars "0"/"false" when a
+                // request body was sent, which model-binders materialize on echoed DTOs) do not prove disclosure.
+                if (requestEchoContext is not null)
+                {
+                    if (AppearsInRequest(trimmedDbVal, requestEchoContext))
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(requestEchoContext.RequestBody)
+                        && (string.Equals(trimmedDbVal, "0", StringComparison.Ordinal)
+                            || string.Equals(trimmedDbVal, "false", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+                }
+
                 secondaryMatches++;
             }
         }
