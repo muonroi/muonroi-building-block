@@ -706,7 +706,7 @@ internal sealed class CascadeResolver
             }
 
             if (sizeFound)
-                familyParts.Add(tok.Trim(','));
+                familyParts.Add(tok); // keep commas: they separate the font-family stack
         }
 
         if (familyParts.Count > 0)

@@ -240,7 +240,7 @@ public sealed class CascadeResolverAndCssRuleSetTests
         font1.Style.GetValue("font-weight").Should().Be("bold");
         font1.Style.GetValue("font-size").Should().Be("12px");
         font1.Style.GetValue("line-height").Should().Be("18px");
-        font1.Style.GetValue("font-family").Should().Be("Arial Helvetica");
+        font1.Style.GetValue("font-family").Should().Be("Arial, Helvetica", because: "the shorthand expansion preserves the family stack for fallback itemization");
 
         IStyledNode font2 = FindById(doc.Root, "font2");
         font2.Style.GetValue("font-weight").Should().Be("700");

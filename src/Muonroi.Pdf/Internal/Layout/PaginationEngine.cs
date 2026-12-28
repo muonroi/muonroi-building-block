@@ -129,6 +129,9 @@ internal sealed class PaginationEngine
                                 Position = new Rect(he.Position.X, hLocalY, he.Position.Width, he.Position.Height),
                                 Source = he.Source,
                                 RenderedText = he.RenderedText,
+                                FontFamily = he.FontFamily,
+                                Bold = he.Bold,
+                                Italic = he.Italic,
                                 PageIndex = pageIndex
                             });
                         }
@@ -158,6 +161,9 @@ internal sealed class PaginationEngine
                             Position = new Rect(be.Position.X, bLocalY, be.Position.Width, be.Position.Height),
                             Source = be.Source,
                             RenderedText = be.RenderedText,
+                            FontFamily = be.FontFamily,
+                            Bold = be.Bold,
+                            Italic = be.Italic,
                             PageIndex = pageIndex
                         });
                     }
@@ -322,7 +328,11 @@ internal sealed class PaginationEngine
 
             float continuousY = el.Position.Y;
             bool reuse = ownsElements && retained?.Contains(el) != true;
-            var placedElement = reuse ? el : new PositionedElement { Source = src, RenderedText = el.RenderedText };
+            var placedElement = reuse ? el : new PositionedElement
+            {
+                Source = src, RenderedText = el.RenderedText,
+                FontFamily = el.FontFamily, Bold = el.Bold, Italic = el.Italic
+            };
             placedElement.Position = new Rect(el.Position.X, localY, el.Position.Width, el.Position.Height);
             placedElement.PageIndex = pageIndex;
             currentPage.Elements.Add(placedElement);
@@ -496,7 +506,7 @@ internal sealed class PaginationEngine
             source = new InlineBox
             {
                 Text = SubstituteCounters(t, oneBased, totalPages),
-                FontFamily = ib.FontFamily,
+                FontFamilies = ib.FontFamilies,
                 FontSize = ib.FontSize,
                 Italic = ib.Italic,
                 Color = ib.Color,
@@ -518,6 +528,9 @@ internal sealed class PaginationEngine
             // RenderedText carries the substituted page numbers, which the writer prefers.
             Source = source,
             RenderedText = SubstituteCounters(el.RenderedText, oneBased, totalPages),
+            FontFamily = el.FontFamily,
+            Bold = el.Bold,
+            Italic = el.Italic,
             Position = new Rect(el.Position.X, newY, el.Position.Width, el.Position.Height),
             PageIndex = pageIndex
         };

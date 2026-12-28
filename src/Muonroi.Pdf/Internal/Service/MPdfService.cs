@@ -20,7 +20,8 @@ internal sealed class MPdfService(
     IOptions<PdfConfigs> configs,
     ILogger<MPdfService>? log = null,
     IFontResolver? fontResolver = null,
-    IPdfTenantResolver? tenantResolver = null) : IMPdfService
+    IPdfTenantResolver? tenantResolver = null,
+    IEnumerable<IFontFallbackProvider>? fontFallbackProviders = null) : IMPdfService
 {
     private readonly IHtmlParser _htmlParser = htmlParser ?? throw new ArgumentNullException(nameof(htmlParser));
     private readonly ICssCascadeEngine _cascadeEngine = cascadeEngine ?? throw new ArgumentNullException(nameof(cascadeEngine));
@@ -30,6 +31,10 @@ internal sealed class MPdfService(
     private readonly IResourceResolver _resourceResolver = resourceResolver ?? throw new ArgumentNullException(nameof(resourceResolver));
     private readonly ILogger<MPdfService> _log = log ?? NullLogger<MPdfService>.Instance;
     private readonly IFontResolver? _fontResolver = fontResolver;
+    // DI-registered fallback providers, merged in registration order after any per-call
+    // PdfRenderOptions.FontFallbackProvider.
+    private readonly IReadOnlyList<IFontFallbackProvider> _fontFallbackProviders =
+        fontFallbackProviders?.ToArray() ?? Array.Empty<IFontFallbackProvider>();
     private readonly IPdfTenantResolver _tenantResolver = tenantResolver ?? NullPdfTenantResolver.Instance;
     private readonly PdfConfigs _configs = (configs ?? throw new ArgumentNullException(nameof(configs))).Value;
 
@@ -86,7 +91,7 @@ internal sealed class MPdfService(
             (IPositionedPageList pages, _) = await LayoutToFitAsync(options, fitted => new LayoutEngine().LayoutAsync(
                 styled, fitted, _configs.Limits, _configs.Policy.AllowModernLayout,
                 fitted.FontResolver ?? _fontResolver, fitted.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
-                formFieldCodepoints)).ConfigureAwait(false);
+                formFieldCodepoints, fontFallbackProviders: FallbackProvidersFor(fitted))).ConfigureAwait(false);
 
             // Placeholder-anchored form fields resolve against the final
             // pagination; absolute fields pass through unchanged.
@@ -105,8 +110,14 @@ internal sealed class MPdfService(
                 pageCount, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId } });
             activity?.SetStatus(ActivityStatusCode.Ok);
 
+            // Always-on layout diagnostics (font.missing-glyph) merge with policy violations;
+            // opt-in print diagnostics append on top without re-reporting missing glyphs.
+            var diagnostics = new List<PolicyViolation>(policy.Violations);
+            if (pages is PositionedPageList positionedPages)
+                diagnostics.AddRange(positionedPages.Diagnostics);
+
             return new PdfRenderResult(
-                pageCount, byteCount, sw.Elapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
+                pageCount, byteCount, sw.Elapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, pages, diagnostics));
         }
         catch (OperationCanceledException)
         {
@@ -206,6 +217,19 @@ internal sealed class MPdfService(
     // Glyphs needed by AcroForm appearance streams (default values + drop-down
     // options), threaded into font subsetting so Vietnamese defaults render with
     // an embedded font instead of the Helvetica/WinAnsi fallback.
+    // Per-call provider first (it is the most specific), then DI providers in order.
+    private IReadOnlyList<IFontFallbackProvider>? FallbackProvidersFor(PdfRenderOptions options)
+    {
+        if (options.FontFallbackProvider is null)
+            return _fontFallbackProviders.Count > 0 ? _fontFallbackProviders : null;
+        var merged = new List<IFontFallbackProvider>(_fontFallbackProviders.Count + 1)
+        {
+            options.FontFallbackProvider
+        };
+        merged.AddRange(_fontFallbackProviders);
+        return merged;
+    }
+
     private static IReadOnlySet<int>? FormFieldCodepoints(PdfRenderOptions options)
     {
         if (options.FormFields is not { Count: > 0 } fields) return null;
@@ -213,9 +237,9 @@ internal sealed class MPdfService(
         foreach (PdfFormField field in fields)
         {
             if (field.DefaultValue is { } value)
-                foreach (char c in value) codepoints.Add(c);
+                foreach (int cp in FontTextShaping.Codepoints(value)) codepoints.Add(cp);
             foreach (string option in field.Options)
-                foreach (char c in option) codepoints.Add(c);
+                foreach (int cp in FontTextShaping.Codepoints(option)) codepoints.Add(cp);
         }
         return codepoints.Count > 0 ? codepoints : null;
     }
@@ -342,6 +366,7 @@ internal sealed class MPdfService(
         }
 
         // Phase C: layout-level merge into one page list.
+        var fragmentMissingGlyphs = new List<IReadOnlyList<MissingGlyph>>();
         foreach (IPositionedPageList fragmentPages in layouts)
         {
             if (fragmentPages is PositionedPageList pageList)
@@ -353,6 +378,9 @@ internal sealed class MPdfService(
                     {
                         Source = e.Source,
                         RenderedText = e.RenderedText,
+                        FontFamily = e.FontFamily,
+                        Bold = e.Bold,
+                        Italic = e.Italic,
                         Position = e.Position,
                         PageIndex = reindexed.PageIndex
                     }));
@@ -369,11 +397,17 @@ internal sealed class MPdfService(
                 {
                     allImages.TryAdd(kv.Key, kv.Value);
                 }
+
+                fragmentMissingGlyphs.Add(pageList.MissingGlyphs);
             }
         }
 
         allPages.EmbeddedFonts = allFonts.Values.ToList();
         allPages.Images = allImages;
+        // Deduped union across fragments (counts summed), capped like a single render.
+        allPages.MissingGlyphs = MissingGlyphDiagnostics.Merge(fragmentMissingGlyphs);
+        allPages.Diagnostics = MissingGlyphDiagnostics.ToViolations(allPages.MissingGlyphs);
+        diagnostics.AddRange(allPages.Diagnostics);
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render.multi", ActivityKind.Internal);
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
@@ -452,7 +486,7 @@ internal sealed class MPdfService(
         new LayoutEngine().LayoutAsync(
             styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
             options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, ct, running,
-            additionalCodepoints, pageNumberOffset, totalPagesOverride);
+            additionalCodepoints, pageNumberOffset, totalPagesOverride, FallbackProvidersFor(options));
 
     private static HashSet<int> UnionCodepoints(IEnumerable<IPositionedPageList> layouts)
     {

@@ -13,4 +13,26 @@ internal sealed class PositionedElement
     /// InlineBox.Text to avoid drawing the full line at every word position.
     /// </summary>
     public string? RenderedText { get; set; }
+
+    /// <summary>
+    /// Font family this segment resolved to during fallback itemization, when it differs from
+    /// (or confirms) the source box's first stack family. A word whose codepoints are covered
+    /// by different families is split into one element per family run, each carrying its
+    /// resolved family here. Null means "use <see cref="Boxes.InlineBox.FontFamily"/>".
+    /// Glyph collection, subsetting, diagnostics and the writer all key by
+    /// <see cref="ResolvedFontFamily"/>.
+    /// </summary>
+    public string? FontFamily { get; set; }
+
+    /// <summary>
+    /// Synthetic-bold override for this segment (native-style binding clears it when the
+    /// resolved face is already bold, per segment rather than per shared box). Null = box value.
+    /// </summary>
+    public bool? Bold { get; set; }
+
+    /// <summary>Synthetic-italic override for this segment. Null = box value.</summary>
+    public bool? Italic { get; set; }
+
+    /// <summary>The family this element renders/collects/subsets under.</summary>
+    internal string ResolvedFontFamily(Boxes.InlineBox inline) => FontFamily ?? inline.FontFamily;
 }

@@ -40,12 +40,112 @@ internal sealed class InlineLayoutEngine
     internal static float SingleLineHeight(InlineBox run, ITextMetrics metrics) =>
         MathF.Max(0f, metrics.GetLineHeight(run.FontFamily, run.FontSize)) * run.LineHeightFactor;
 
-    private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text)
+    private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text) =>
+        MeasureCharacters(box, metrics, text, box.FontFamily);
+
+    private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text, string family)
     {
         float width = 0f;
-        foreach (char ch in text)
-            width += metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
+        // Scalar values, not UTF-16 code units: an astral character is one glyph.
+        foreach (Rune rune in text.EnumerateRunes())
+            width += metrics.GetCodepointWidth(rune.Value, family, box.FontSize, box.Bold, box.Italic);
         return width;
+    }
+
+    // One font run inside a word: text that resolved to a single family, measured with that
+    // family's face. Family is null when the metrics have no coverage information (estimated
+    // metrics) and the run renders in the box's first stack family.
+    private readonly record struct FontRun(string Text, string? Family, float Width);
+
+    // Codepoints that never start a new run: whitespace/format characters and combining marks
+    // stay with the preceding base character's family (splitting a mark from its base would
+    // break shaping, and a space has no visible glyph to fall back for).
+    private static bool AttachesToPreviousRun(int codepoint) =>
+        FontTextShaping.IsIgnorableForMissingGlyph(codepoint)
+        || codepoint is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF // variation selectors
+        || CharUnicodeInfo.GetUnicodeCategory(codepoint) is
+            UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark
+            or UnicodeCategory.EnclosingMark;
+
+    // Split a word (or a whole nowrap segment) into font runs by glyph coverage: each
+    // codepoint resolves to the first stack family covering it, then to registered fallback
+    // faces. Runs of one word are glued (no inter-word space, no justify stretch, no line
+    // break between them); widths are measured with the resolved family's face.
+    // printedForWidth substitutes counter(page) tokens for measurement only.
+    private static List<FontRun> Itemize(InlineBox box, ITextMetrics metrics, string text,
+        Func<string, string> printedForWidth)
+    {
+        // Counter tokens are substituted after layout; splitting inside one would lose the
+        // token, so keep such words in the first family (digits are covered there in practice).
+        if (text.Contains("counter(", StringComparison.Ordinal))
+        {
+            return [new FontRun(text, null,
+                MeasureCharacters(box, metrics, printedForWidth(text)))];
+        }
+
+        var runs = new List<FontRun>(1);
+        string? currentFamily = null;
+        int runStart = 0;
+        int i = 0;
+        while (i < text.Length)
+        {
+            Rune.DecodeFromUtf16(text.AsSpan(i), out Rune rune, out int consumed);
+            int cp = rune.Value;
+            string? family;
+            if (AttachesToPreviousRun(cp))
+            {
+                family = currentFamily;
+            }
+            else if (metrics.TryResolveFontFamily(box.FontFamilies, box.FontStackKey, cp,
+                         box.Bold, box.Italic, out string resolved))
+            {
+                family = resolved;
+            }
+            else
+            {
+                // No coverage information: the whole segment stays in the first family.
+                return [new FontRun(text, null,
+                    MeasureCharacters(box, metrics, printedForWidth(text)))];
+            }
+
+            if (family is not null && currentFamily is null)
+            {
+                currentFamily = family;
+            }
+            else if (family is not null && family != currentFamily)
+            {
+                string runText = text[runStart..i];
+                runs.Add(new FontRun(runText, currentFamily,
+                    MeasureCharacters(box, metrics, printedForWidth(runText),
+                        currentFamily ?? box.FontFamily)));
+                runStart = i;
+                currentFamily = family;
+            }
+            i += consumed;
+        }
+
+        string tail = text[runStart..];
+        runs.Add(new FontRun(tail, currentFamily,
+            MeasureCharacters(box, metrics, printedForWidth(tail),
+                currentFamily ?? box.FontFamily)));
+        return runs;
+    }
+
+    // True when every codepoint resolves to the box's first family (or coverage is unknown),
+    // so the plain-line fast path can emit whole words without itemization.
+    private static bool IsSingleFamilyText(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text)
+    {
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            if (AttachesToPreviousRun(rune.Value))
+                continue;
+            if (!metrics.TryResolveFontFamily(box.FontFamilies, box.FontStackKey, rune.Value,
+                    box.Bold, box.Italic, out string resolved))
+                return true; // estimated metrics: no itemization anywhere
+            if (resolved != box.FontFamily)
+                return false;
+        }
+        return true;
     }
 
     // Measure and emit short, single-style lines using the same space and width
@@ -71,6 +171,9 @@ internal sealed class InlineLayoutEngine
         }
 
         var metrics = context.TextMetrics;
+        // Mixed-coverage text needs the general path, which splits words into font runs.
+        if (!IsSingleFamilyText(run, metrics, text))
+            return false;
         float space = count == 1 ? 0f : metrics.GetCharWidth(' ', run.FontFamily, run.FontSize, run.Bold, run.Italic);
         Span<float> widths = stackalloc float[maxWords];
         float total = 0f;
@@ -111,11 +214,20 @@ internal sealed class InlineLayoutEngine
         var metrics = context.TextMetrics;
         // Pagination replaces the tokens only after line layout. Reserve the
         // printed digit width for alignment, keeping the tokens for stamping.
-        float MeasureWord(InlineBox box, string word)
+        // Itemization splits the word into font runs by glyph coverage, each measured
+        // with its resolved family's face.
+        List<FontRun> ItemizeWord(InlineBox box, string word)
         {
             int pages = Math.Max(1, context.TotalPages);
-            string printed = PaginationEngine.SubstituteCounters(word, pages, pages) ?? word;
-            return MeasureCharacters(box, metrics, printed);
+            return Itemize(box, metrics, word,
+                segment => PaginationEngine.SubstituteCounters(segment, pages, pages) ?? segment);
+        }
+
+        static float RunsWidth(List<FontRun> runs)
+        {
+            float width = 0f;
+            foreach (FontRun run in runs) width += run.Width;
+            return width;
         }
 
         // CSS 2.1 §9.5: inline content must be narrowed by any active floats in the same BFC.
@@ -160,8 +272,22 @@ internal sealed class InlineLayoutEngine
         // Height > 0 marks a sized token (data-mr-field placeholder): it takes
         // part in line layout like a replaced element instead of a text word.
         // Atomic != null marks an inline-block; Box is then its strut (font for spaces).
-        // Space is false when the token is glued to the previous one (no source whitespace).
-        var pendingWords = new List<(InlineBox Box, string Word, float Width, float Height, AtomicInline? Atomic, bool Space)>();
+        // Space is false when the token is glued to the previous one (no source whitespace) —
+        // in particular between font runs of one word, so CommitLine inserts no space and
+        // justify does not stretch inside a word. Family is the run's resolved font family.
+        var pendingWords = new List<(InlineBox Box, string Word, float Width, float Height, AtomicInline? Atomic, bool Space, string? Family)>();
+
+        // Queue one word's font runs as glued tokens; only the first carries the word's
+        // leading-space flag.
+        void AddRuns(InlineBox box, List<FontRun> runs, bool firstSpace)
+        {
+            bool space = firstSpace;
+            foreach (FontRun run in runs)
+            {
+                pendingWords.Add((box, run.Text, run.Width, 0f, null, space, run.Family));
+                space = false;
+            }
+        }
         float lineX = 0f;
 
         // CSS 2.1 §16.6: white-space:nowrap suppresses the break opportunity between two
@@ -214,9 +340,12 @@ internal sealed class InlineLayoutEngine
             InlineBox? dominantBox = null;
             float dominantFontSize = 0f;
             bool hasAtomic = false;
-            foreach (var (box, _, _, tokenHeight, atomic, _) in pendingWords)
+            foreach (var (box, _, _, tokenHeight, atomic, _, family) in pendingWords)
             {
-                float asc = metrics.GetAscender(box.FontFamily, box.FontSize);
+                // A fallback run's own face drives its ascender/line height (Arabic and CJK
+                // faces are typically taller than the Latin stack head).
+                string runFamily = family ?? box.FontFamily;
+                float asc = metrics.GetAscender(runFamily, box.FontSize);
                 if (atomic != null)
                 {
                     // The strut keeps a text line's height; the box's baseline may sit lower.
@@ -227,7 +356,7 @@ internal sealed class InlineLayoutEngine
                     if (strutHeight > lineHeight) lineHeight = strutHeight;
                     continue;
                 }
-                float lh = MathF.Max(metrics.GetLineHeight(box.FontFamily, box.FontSize), tokenHeight);
+                float lh = MathF.Max(metrics.GetLineHeight(runFamily, box.FontSize), tokenHeight);
                 if (asc > lineAscender) lineAscender = asc;
                 if (lh > lineHeight) lineHeight = lh;
                 if (box.FontSize > dominantFontSize)
@@ -246,12 +375,13 @@ internal sealed class InlineLayoutEngine
             if (hasAtomic)
             {
                 float requiredHeight = lineHeight;
-                foreach (var (box, _, _, tokenHeight, atomic, _) in pendingWords)
+                foreach (var (box, _, _, tokenHeight, atomic, _, family) in pendingWords)
                 {
+                    string runFamily = family ?? box.FontFamily;
                     float bottom = atomic != null
                         ? AtomicTop(atomic, box, tokenHeight, lineAscender, lineHeight) + tokenHeight
-                        : lineAscender - metrics.GetAscender(box.FontFamily, box.FontSize)
-                          + metrics.GetLineHeight(box.FontFamily, box.FontSize);
+                        : lineAscender - metrics.GetAscender(runFamily, box.FontSize)
+                          + metrics.GetLineHeight(runFamily, box.FontSize);
                     if (bottom > requiredHeight) requiredHeight = bottom;
                 }
                 lineHeight = requiredHeight;
@@ -262,7 +392,7 @@ internal sealed class InlineLayoutEngine
             int wordCount = pendingWords.Count;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, _, wordWidth, _, _, _) = pendingWords[wi];
+                var (box, _, wordWidth, _, _, _, _) = pendingWords[wi];
                 totalLineWidth += wordWidth;
                 if (wi < wordCount - 1 && pendingWords[wi + 1].Space)
                 {
@@ -296,7 +426,7 @@ internal sealed class InlineLayoutEngine
             float currentX = wordOffsetX;
             for (int wi = 0; wi < wordCount; wi++)
             {
-                var (box, word, wordWidth, tokenHeight, atomic, _) = pendingWords[wi];
+                var (box, word, wordWidth, tokenHeight, atomic, _, family) = pendingWords[wi];
                 bool spaceAfter = wi + 1 < wordCount && pendingWords[wi + 1].Space;
                 if (atomic != null)
                 {
@@ -307,10 +437,11 @@ internal sealed class InlineLayoutEngine
                         : wordWidth;
                     continue;
                 }
+                string runFamily = family ?? box.FontFamily;
                 float boxHeight = tokenHeight > 0f
                     ? tokenHeight
-                    : metrics.GetLineHeight(box.FontFamily, box.FontSize);
-                float boxAscender = metrics.GetAscender(box.FontFamily, box.FontSize);
+                    : metrics.GetLineHeight(runFamily, box.FontSize);
+                float boxAscender = metrics.GetAscender(runFamily, box.FontSize);
 
                 float yOffset = tokenHeight > 0f
                     ? 0f // sized placeholder token: top-aligned in the line box
@@ -330,6 +461,7 @@ internal sealed class InlineLayoutEngine
                 {
                     Source = box,
                     RenderedText = word,
+                    FontFamily = family,
                     Position = new Rect(wordX, wordY, wordWidth, boxHeight),
                     PageIndex = pageIndex
                 });
@@ -371,7 +503,7 @@ internal sealed class InlineLayoutEngine
                     float atomicNeeded = Fit(atomicWidth,
                         metrics.GetCharWidth(' ', strut.FontFamily, strut.FontSize, strut.Bold, strut.Italic),
                         atomicSpace, !NoWrapJoin(strut));
-                    pendingWords.Add((strut, string.Empty, atomicWidth, atomicHeight, atomic, atomicSpace));
+                    pendingWords.Add((strut, string.Empty, atomicWidth, atomicHeight, atomic, atomicSpace, null));
                     lineX = atomicNeeded;
                     continue;
                 }
@@ -395,7 +527,7 @@ internal sealed class InlineLayoutEngine
                     float needed = Fit(tokenWidth,
                         metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic),
                         !box.GlueBefore, canBreak: true);
-                    pendingWords.Add((box, string.Empty, tokenWidth, tokenHeight, null, !box.GlueBefore));
+                    pendingWords.Add((box, string.Empty, tokenWidth, tokenHeight, null, !box.GlueBefore, null));
                     lineX = needed;
                     continue;
                 }
@@ -412,12 +544,15 @@ internal sealed class InlineLayoutEngine
                 {
                     text = string.Join(' ', text.Split(CssWhitespace, StringSplitOptions.RemoveEmptyEntries));
                     if (text.Length == 0) continue;
-                    float nobrWidth = MeasureWord(box, text);
+                    // One unbreakable unit, itemized into glued font runs (spaces inside stay
+                    // in the preceding run, so run widths already include them).
+                    List<FontRun> nobrRuns = ItemizeWord(box, text);
+                    float nobrWidth = RunsWidth(nobrRuns);
                     // Place as a single token; if it overflows, it overflows (corpus use-case)
                     float nobrNeeded = Fit(nobrWidth,
                         metrics.GetCharWidth(' ', box.FontFamily, box.FontSize, box.Bold, box.Italic),
                         !box.GlueBefore, !NoWrapJoin(box));
-                    pendingWords.Add((box, text, nobrWidth, 0f, null, !box.GlueBefore));
+                    AddRuns(box, nobrRuns, !box.GlueBefore);
                     lineX = nobrNeeded;
                     continue;
                 }
@@ -441,9 +576,9 @@ internal sealed class InlineLayoutEngine
                         foreach (var lw in lineWords)
                         {
                             if (lw.Length == 0) continue;
-                            float lwWidth = MeasureWord(box, lw);
-                            float lwNeeded = Fit(lwWidth, swPre, firstSpace, canBreak: true);
-                            pendingWords.Add((box, lw, lwWidth, 0f, null, firstSpace));
+                            List<FontRun> lwRuns = ItemizeWord(box, lw);
+                            float lwNeeded = Fit(RunsWidth(lwRuns), swPre, firstSpace, canBreak: true);
+                            AddRuns(box, lwRuns, firstSpace);
                             firstSpace = true;
                             lineX = lwNeeded;
                         }
@@ -464,7 +599,8 @@ internal sealed class InlineLayoutEngine
 
                 foreach (var word in words)
                 {
-                    float wordWidth = MeasureWord(box, word);
+                    List<FontRun> wordRuns = ItemizeWord(box, word);
+                    float wordWidth = RunsWidth(wordRuns);
 
                     // Would adding this word (plus an inter-word space if not first on line) exceed
                     // the line width? Fit commits the line (with any glued run) when it would.
@@ -485,38 +621,63 @@ internal sealed class InlineLayoutEngine
                         // Emit per-character chunks, committing each line at availWidth.
                         // For break-all we re-measure from scratch ignoring the prior word commit;
                         // for break-word the token was placed on a fresh line by the guard above.
+                        // Chunks also split at font-family boundaries so each chunk renders in
+                        // its resolved family, measured with that family's face.
                         float chunkWidth = 0f;
                         var chunkChars = new System.Text.StringBuilder(word.Length);
-                        foreach (char ch in word)
+                        string? chunkFamily = null;
+                        bool chunkSpace = space;
+                        bool firstChunk = true;
+
+                        void FlushChunk()
                         {
-                            float chW = metrics.GetCharWidth(ch, box.FontFamily, box.FontSize, box.Bold, box.Italic);
-                            float trial = lineX == 0f
-                                ? chunkWidth + chW
-                                : (chunkChars.Length == 0 ? lineX + gap + chW : lineX + chW);
+                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null,
+                                chunkSpace, chunkFamily));
+                            lineX = lineX == 0f
+                                ? chunkWidth
+                                : lineX + (firstChunk ? gap : 0f) + chunkWidth;
+                            chunkChars.Clear();
+                            chunkWidth = 0f;
+                            chunkSpace = false;
+                            firstChunk = false;
+                        }
+
+                        // Break between scalar values so a surrogate pair is never split
+                        // across lines (each half alone would collect/render as U+FFFD).
+                        foreach (Rune rune in word.EnumerateRunes())
+                        {
+                            string? family = AttachesToPreviousRun(rune.Value)
+                                ? chunkFamily
+                                : metrics.TryResolveFontFamily(box.FontFamilies, box.FontStackKey,
+                                      rune.Value, box.Bold, box.Italic, out string resolved)
+                                    ? resolved
+                                    : null;
+                            float chW = metrics.GetCodepointWidth(rune.Value,
+                                family ?? box.FontFamily, box.FontSize, box.Bold, box.Italic);
+                            float trial = (lineX == 0f ? 0f : lineX + (firstChunk ? gap : 0f))
+                                + chunkWidth + chW;
+                            if (chunkChars.Length > 0 && family != chunkFamily)
+                                FlushChunk();
                             if (trial > availWidth && (chunkChars.Length > 0 || lineX > 0f))
                             {
                                 if (chunkChars.Length > 0)
-                                {
-                                    pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null, space));
-                                    lineX = lineX == 0f ? chunkWidth : lineX + gap + chunkWidth;
-                                    chunkChars.Clear();
-                                    chunkWidth = 0f;
-                                }
+                                    FlushChunk();
                                 CommitLine(isLastLine: false);
+                                firstChunk = true;
+                                chunkSpace = false;
                             }
-                            chunkChars.Append(ch);
+                            if (chunkChars.Length == 0)
+                                chunkFamily = family;
+                            chunkChars.Append(rune.ToString());
                             chunkWidth += chW;
                         }
                         if (chunkChars.Length > 0)
-                        {
-                            pendingWords.Add((box, chunkChars.ToString(), chunkWidth, 0f, null, space));
-                            lineX = lineX == 0f ? chunkWidth : lineX + gap + chunkWidth;
-                        }
+                            FlushChunk();
                         continue;
                     }
 
                     // Force-break after a word that is wider than the full line (prevents infinite loop)
-                    pendingWords.Add((box, word, wordWidth, 0f, null, space));
+                    AddRuns(box, wordRuns, space);
                     lineX = neededWidth;
 
                     if (lineX >= availWidth && pendingWords.Count > 0)
@@ -643,7 +804,8 @@ internal sealed class InlineLayoutEngine
         {
             if (el.Source is InlineBox run && el.RenderedText is { Length: > 0 })
             {
-                float runBaseline = el.Position.Y + context.TextMetrics.GetAscender(run.FontFamily, run.FontSize);
+                float runBaseline = el.Position.Y + context.TextMetrics.GetAscender(
+                    el.ResolvedFontFamily(run), run.FontSize);
                 if (runBaseline > lastBaseline) lastBaseline = runBaseline;
             }
         }

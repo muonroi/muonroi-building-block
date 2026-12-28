@@ -1,0 +1,48 @@
+namespace Muonroi.Pdf.Internal.Font;
+
+/// <summary>
+/// The single text transform shared by glyph collection and PDF writing, so the font subset
+/// always contains exactly the glyphs the writer emits. The writer draws
+/// <see cref="PositionedElement.RenderedText"/> (the per-word segment, already
+/// text-transformed by inline layout) after BiDi visual reordering / Arabic presentation-form
+/// shaping; collection must apply the identical shaping or shaped codepoints (e.g. U+FE8E)
+/// are missing from the subset and render as <c>.notdef</c> even when the font has them.
+/// </summary>
+internal static class FontTextShaping
+{
+    /// <summary>Visual-order, shaped text for one positioned element — what the writer emits.</summary>
+    internal static string Shape(PositionedElement element, InlineBox inline) =>
+        BidiReorderer.ReorderForVisualDisplay(RenderText(element, inline));
+
+    /// <summary>
+    /// The unshaped text an element renders: its per-word <see cref="PositionedElement.RenderedText"/>
+    /// when present, otherwise the full inline text with CSS text-transform applied (matching
+    /// inline layout, which transforms before word-splitting into RenderedText).
+    /// </summary>
+    internal static string RenderText(PositionedElement element, InlineBox inline) =>
+        element.RenderedText ?? ApplyTextTransform(inline.Text ?? string.Empty, inline.TextTransform);
+
+    internal static string ApplyTextTransform(string text, string? textTransform) =>
+        textTransform == "uppercase" ? text.ToUpperInvariant() : text;
+
+    /// <summary>
+    /// Codepoints of <paramref name="text"/> as Unicode scalar values. Astral characters are a
+    /// single codepoint (never two surrogate halves); unpaired surrogates surface as U+FFFD.
+    /// </summary>
+    internal static IEnumerable<int> Codepoints(string text)
+    {
+        foreach (Rune rune in text.EnumerateRunes())
+            yield return rune.Value;
+    }
+
+    /// <summary>
+    /// Codepoints that never produce a missing-glyph warning: whitespace and control/format
+    /// characters (bidi controls, joiners, BOM) render invisibly or as spacing, so a font
+    /// lacking a glyph for them is not a visible defect.
+    /// </summary>
+    internal static bool IsIgnorableForMissingGlyph(int codepoint) =>
+        codepoint <= 0x20
+        || codepoint is >= 0x7F and <= 0x9F
+        || codepoint is 0x00A0 or 0x1680 or >= 0x2000 and <= 0x200F
+        || codepoint is >= 0x2028 and <= 0x202E or 0x205F or 0x2060 or 0x3000 or 0xFEFF;
+}

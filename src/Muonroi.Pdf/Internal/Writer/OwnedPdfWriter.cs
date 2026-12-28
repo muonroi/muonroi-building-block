@@ -225,7 +225,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             var pageFonts = new List<(string ResourceName, FontObjectIds Ids)>();
             foreach (var (rn, ids, fi) in fontResources)
             {
-                if (page.Elements.Any(e => e.Source is InlineBox ib && ib.FontFamily == fi.Family))
+                if (page.Elements.Any(e => e.Source is InlineBox ib && e.ResolvedFontFamily(ib) == fi.Family))
                     pageFonts.Add((rn, ids));
             }
 
@@ -778,14 +778,16 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         EmbeddedFontInfo fi,
         Dictionary<int, ushort>? cpToNewGid)
     {
-        // Build bfchar entries: newGid → Unicode codepoint
+        // Build bfchar entries: newGid → Unicode codepoint(s)
         var entries = new List<(ushort NewGid, int Cp)>();
 
         if (cpToNewGid != null && cpToNewGid.Count > 0)
         {
             // Build reverse map newGid → cp from the authoritative cp→newGid mapping.
+            // Sorted by codepoint so a glyph shared by several codepoints resolves
+            // deterministically to the smallest one.
             var newGidToCp = new Dictionary<ushort, int>();
-            foreach ((int cp, ushort newGid) in cpToNewGid)
+            foreach ((int cp, ushort newGid) in cpToNewGid.OrderBy(kvp => kvp.Key))
             {
                 if (!newGidToCp.ContainsKey(newGid))
                     newGidToCp[newGid] = cp;
@@ -821,7 +823,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             for (int k = 0; k < count; k++)
             {
                 (ushort newGid, int cp) = entries[offset + k];
-                sb.AppendLine($"<{newGid:X4}> <{cp:X4}>");
+                sb.AppendLine($"<{newGid:X4}> <{ToUnicodeHex(cp)}>");
             }
             sb.AppendLine("endbfchar");
         }
@@ -832,6 +834,28 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         sb.AppendLine("end");
 
         return AsciiBytesLf(sb);
+    }
+
+    // UTF-16BE hex for a ToUnicode bfchar value. Arabic presentation forms map back to their
+    // logical codepoint(s) (lam-alef ligatures to two), and astral codepoints encode as a
+    // surrogate pair, so text extraction yields the author's logical text.
+    private static string ToUnicodeHex(int codepoint)
+    {
+        IReadOnlyList<int> logical = BidiReorderer.TryGetLogicalCodepoints(codepoint, out var mapped)
+            ? mapped
+            : [codepoint];
+
+        var sb = new StringBuilder(logical.Count * 4);
+        Span<char> utf16 = stackalloc char[2];
+        foreach (int cp in logical)
+        {
+            if (!Rune.TryCreate(cp, out Rune rune))
+                continue;
+            int written = rune.EncodeToUtf16(utf16);
+            for (int i = 0; i < written; i++)
+                sb.Append(CultureInfo.InvariantCulture, $"{(int)utf16[i]:X4}");
+        }
+        return sb.ToString();
     }
 
     // PDF content & CMap streams MUST use a fixed LF newline. StringBuilder.AppendLine emits
@@ -2018,19 +2042,22 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 continue; // TableCellBox: no inline text content at this node level
             }
 
-            if (el.Source is not InlineBox inline || string.IsNullOrEmpty(inline.FontFamily))
+            if (el.Source is not InlineBox inline || string.IsNullOrEmpty(el.ResolvedFontFamily(inline)))
                 continue;
+            string elementFamily = el.ResolvedFontFamily(inline);
 
             // Use the per-word text stored by InlineLayoutEngine (Bug A fix).
             // InlineLayoutEngine word-splits each InlineBox and stores the individual word in
             // RenderedText. Falling back to inline.Text would draw the FULL source text (entire
             // line) at every word position, producing overlapping duplicate text.
-            string renderText = el.RenderedText ?? inline.Text ?? string.Empty;
+            string renderText = FontTextShaping.RenderText(el, inline);
             if (string.IsNullOrEmpty(renderText))
                 continue;
 
-            // Pure-managed BiDi UAX #9 visual reordering + Arabic contextual shaping (zero-alloc no-op for LTR/Vietnamese).
-            string visualText = BidiReorderer.ReorderForVisualDisplay(renderText);
+            // Pure-managed BiDi UAX #9 visual reordering + Arabic contextual shaping (zero-alloc
+            // no-op for LTR/Vietnamese). GlyphCollector applies the identical shaping via
+            // FontTextShaping, so the subset contains the presentation forms emitted here.
+            string visualText = FontTextShaping.Shape(el, inline);
 
             int textMcid = -1;
             if (structTree is not null)
@@ -2041,9 +2068,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
 
             // Switch font if needed
-            if (inline.FontFamily != currentFamily || inline.FontSize != currentSize)
+            if (elementFamily != currentFamily || inline.FontSize != currentSize)
             {
-                currentFamily = inline.FontFamily;
+                currentFamily = elementFamily;
                 currentSize = inline.FontSize;
 
                 string resName = familyToResName.TryGetValue(currentFamily, out string? rn) ? rn : "F0";
@@ -2056,7 +2083,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
             // Synthetic bold: set stroke color = fill color and stroke width scaled to font size.
             // Only applied when font size >= 8pt to avoid noisy artifacts at tiny sizes.
-            bool syntheticBold = inline.Bold && inline.FontSize >= 8f;
+            bool syntheticBold = (el.Bold ?? inline.Bold) && inline.FontSize >= 8f;
             if (syntheticBold)
             {
                 // Stroke color equals fill color (RG = stroke counterpart of rg)
@@ -2094,7 +2121,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
             else
             {
-                if (inline.Italic)
+                if (el.Italic ?? inline.Italic)
                 {
                     sb.Append("1 0 0.2 1 ");
                 }
@@ -2111,27 +2138,31 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
             // Text as 2-byte GID hex string using CID encoding.
             // Use visualText (BiDi-reordered per-word segment), NOT inline.Text (the full source line).
-            if (cpToNewGidMap.TryGetValue(inline.FontFamily, out Dictionary<int, ushort>? cpMap) && cpMap.Count > 0)
+            // An embedded font whose subset maps none of this text (every glyph missing) still
+            // renders: each codepoint emits .notdef and font.missing-glyph warned about it.
+            // Only a family with no embedded font at all is a hard failure below.
+            if (cpToNewGidMap.TryGetValue(elementFamily, out Dictionary<int, ushort>? cpMap))
             {
                 sb.Append('<');
-                foreach (char c in visualText)
+                // Iterate scalar values: an astral character is one glyph, not two surrogates.
+                foreach (Rune rune in visualText.EnumerateRunes())
                 {
-                    if (cpMap.TryGetValue((int)c, out ushort newGid))
+                    if (cpMap.TryGetValue(rune.Value, out ushort newGid))
                         sb.Append(CultureInfo.InvariantCulture, $"{newGid:X4}");
                     else
-                        sb.Append("0000"); // .notdef for unmapped glyphs
+                        sb.Append("0000"); // .notdef for unmapped glyphs (see font.missing-glyph)
                 }
                 sb.AppendLine("> Tj");
             }
             else
             {
-                // A missing or empty cpMap means the subsetter did not produce a cp→newGid mapping
-                // for this font family. Under Identity-H encoding, emitting a Latin-1 literal would
+                // No cpMap at all means no embedded font exists for this family. Under
+                // Identity-H encoding, emitting a Latin-1 literal would
                 // be interpreted as 2-byte glyph IDs and produce nothing visible (silent blank output).
                 // This violates the project's fail-loud rule — throw instead.
                 throw new PdfFormatException(
                     "FONT-GID-MAP-MISSING",
-                    $"Font GID map missing or empty for family '{inline.FontFamily}'. " +
+                    $"Font GID map missing or empty for family '{elementFamily}'. " +
                     "Ensure the font is declared in @font-face, the font file is resolvable, " +
                     "and the subsetter produced a valid cp→newGid mapping.");
             }

@@ -15,7 +15,8 @@ internal sealed record OwnedFontFaceRule(
     string Family,
     string Weight,
     string Style,
-    string? Src) : OwnedCssRule;
+    string? Src,
+    string? UnicodeRange = null) : OwnedCssRule;
 
 internal sealed record OwnedPageRuleAst(
     IReadOnlyList<CssDeclaration> Declarations,
@@ -192,15 +193,17 @@ internal static class OwnedCssParser
             string weight = "normal";
             string style = "normal";
             string? src = null;
+            string? unicodeRange = null;
             foreach (CssDeclaration d in decls)
             {
                 if (d.Property == "font-family") family = d.Value.Trim('\'', '"', ' ');
                 else if (d.Property == "font-weight") weight = d.Value.Trim();
                 else if (d.Property == "font-style") style = d.Value.Trim().ToLowerInvariant();
                 else if (d.Property == "src") src = d.Value;
+                else if (d.Property == "unicode-range") unicodeRange = d.Value.Trim();
             }
             if (!string.IsNullOrEmpty(family))
-                rules.Add(new OwnedFontFaceRule(family, weight, style, src));
+                rules.Add(new OwnedFontFaceRule(family, weight, style, src, unicodeRange));
         }
         else if (atName == "page")
         {

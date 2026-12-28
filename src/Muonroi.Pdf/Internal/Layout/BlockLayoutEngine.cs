@@ -361,6 +361,9 @@ internal sealed class BlockLayoutEngine
                         {
                             Source = pe.Source,
                             RenderedText = pe.RenderedText,
+                            FontFamily = pe.FontFamily,
+                            Bold = pe.Bold,
+                            Italic = pe.Italic,
                             Position = new Rect(pe.Position.X + xDelta, pe.Position.Y, pe.Position.Width, pe.Position.Height),
                             PageIndex = pe.PageIndex
                         });
@@ -428,6 +431,9 @@ internal sealed class BlockLayoutEngine
                         {
                             Source = pe.Source,
                             RenderedText = pe.RenderedText,
+                            FontFamily = pe.FontFamily,
+                            Bold = pe.Bold,
+                            Italic = pe.Italic,
                             Position = new Rect(pe.Position.X + xDelta, pe.Position.Y, pe.Position.Width, pe.Position.Height),
                             PageIndex = pe.PageIndex
                         });

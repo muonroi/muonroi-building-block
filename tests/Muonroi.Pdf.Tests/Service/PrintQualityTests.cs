@@ -155,10 +155,16 @@ public sealed class PrintQualityTests
             "<div style='position:absolute;top:0;left:0'>Secret</div></div>" +
             "<div style='margin-left:900px'>OffPage</div><p>Absent\u0378</p>";
         var (_, result, _) = await Print(html, options, 2);
-        foreach (string rule in new[] { "print.text-overlap", "print.page-overflow", "print.missing-glyph" })
+        foreach (string rule in new[] { "print.text-overlap", "print.page-overflow" })
         {
             result.Diagnostics.Should().Contain(d => d.RuleId == rule && d.Message.Contains("Page 2", StringComparison.Ordinal));
         }
+        // Missing glyphs are always-on and deduped across fragments as font.missing-glyph
+        // (U+0378 once per fragment, counted twice), not per-element print.missing-glyph.
+        result.Diagnostics.Should().ContainSingle(d => d.RuleId == "font.missing-glyph" &&
+            d.Message.Contains("U+0378", StringComparison.Ordinal) &&
+            d.Message.Contains("2 occurrences", StringComparison.Ordinal));
+        result.Diagnostics.Should().NotContain(d => d.RuleId == "print.missing-glyph");
         result.Diagnostics.Should().OnlyContain(d => d.Severity == PolicySeverity.Warning &&
             !d.Message.Contains("PrivateName") && !d.Message.Contains("Secret"));
         var (_, clean, _) = await Print("<p>Valid Vietnamese: Phiếu đăng ký</p>", options with {Watermark = new PdfWatermark("DRAFT")});

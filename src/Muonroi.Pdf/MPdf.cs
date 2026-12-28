@@ -15,7 +15,8 @@ public static class MPdf
         IFontResolver? fontResolver = null,
         IPdfCssPolicy? policy = null,
         IResourceResolver? resourceResolver = null,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        IEnumerable<IFontFallbackProvider>? fontFallbackProviders = null)
     {
         var configs = new PdfConfigs();
         configure?.Invoke(configs);
@@ -34,7 +35,8 @@ public static class MPdf
             options,
             svcLogger,
             fontResolver ?? new DefaultFontResolver(options, hostEnvironment: null, logger: fontLogger),
-            NullPdfTenantResolver.Instance);
+            NullPdfTenantResolver.Instance,
+            fontFallbackProviders);
     }
 
     /// <summary>Renders HTML/CSS directly to a stream with zero DI setup.</summary>

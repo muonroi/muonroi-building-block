@@ -1118,21 +1118,14 @@ internal sealed class BoxTreeBuilder
         return 0f;
     }
 
-    // Normalize a CSS font-family value: pick the FIRST family in a comma-separated stack,
-    // strip enclosing single/double quotes (CSS keeps them in computed value), and trim.
-    // Real templates declare e.g. font-family:"Times New Roman" — without this, the literal
+    // Parse a CSS font-family value into its ordered stack (quoted-aware; see
+    // FontFamilyStack). The whole stack is kept for fallback itemization — the first family
+    // remains InlineBox.FontFamily for measurement defaults and back-compat. Real templates
+    // declare e.g. font-family:"Times New Roman", serif — without quote stripping, the literal
     // quotes leak into BundledFonts.TryGetFallback and the GID map lookup → silent rendering
     // failure (FONT-GID-MAP-MISSING).
-    private static string? NormalizeFontFamily(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) return raw;
-        ReadOnlySpan<char> s = raw.AsSpan().Trim();
-        int comma = s.IndexOf(',');
-        if (comma >= 0) s = s[..comma].Trim();
-        if (s.Length >= 2 && (s[0] == '"' || s[0] == '\'') && s[^1] == s[0])
-            s = s[1..^1].Trim();
-        return s.Length == raw.Length ? raw : s.ToString();
-    }
+    private static IReadOnlyList<string> ParseFontFamilies(string? raw) =>
+        FontFamilyStack.Parse(raw);
 
     private void BuildChildren(IStyledNode node, BlockBox parent)
     {
@@ -1161,14 +1154,13 @@ internal sealed class BoxTreeBuilder
         // when no font-family is cascaded. An empty family would cause the writer to silently
         // skip the marker PositionedElement (FontFamily guard in BuildContentStream).
         float fontSize = ParseLength(liNode.Style.GetValue("font-size")) is float fs and > 0f ? fs : 12f;
-        string? rawFontFamily = NormalizeFontFamily(liNode.Style.GetValue("font-family"));
-        string fontFamily = string.IsNullOrWhiteSpace(rawFontFamily) ? "serif" : rawFontFamily;
+        IReadOnlyList<string> fontFamilies = ParseFontFamilies(liNode.Style.GetValue("font-family"));
         string? color = liNode.Style.GetValue("color");
 
         var markerBox = new InlineBox
         {
             Text = markerText,
-            FontFamily = fontFamily,
+            FontFamilies = fontFamilies.Count > 0 ? fontFamilies : ["serif"],
             FontSize = fontSize,
             Color = color,
             Source = liNode
@@ -1595,8 +1587,8 @@ internal sealed class BoxTreeBuilder
         // which the writer recognises. An empty FontFamily causes OwnedPdfWriter to silently
         // skip the element (FontFamily guard at line ~671). See BuildChildrenWithListMarker
         // for the same pattern applied to list markers.
-        var fontFamily = NormalizeFontFamily(style.GetValue("font-family"));
-        if (!string.IsNullOrWhiteSpace(fontFamily)) inline.FontFamily = fontFamily;
+        IReadOnlyList<string> fontFamilies = ParseFontFamilies(style.GetValue("font-family"));
+        if (fontFamilies.Count > 0) inline.FontFamilies = fontFamilies;
         inline.FontSize = fontSize;
 
         // G18: inline.Bold was already initialised by the shared code above (which handles

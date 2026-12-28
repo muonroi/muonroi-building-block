@@ -11,7 +11,8 @@ internal static class PrintDiagnostics
 
         var warnings = new List<PolicyViolation>(existing);
         var (width, height) = LayoutEngine.GetPageDimensions(options);
-        var fonts = layout.EmbeddedFonts.DistinctBy(font => font.Family).ToDictionary(font => font.Family, StringComparer.Ordinal);
+        // Missing glyphs are reported authoritatively (always-on, deduped by family+codepoint)
+        // as font.missing-glyph from layout/subsetting; do not double-report them here.
         foreach (var page in layout.Pages)
         {
             float zoom = PageZoom.Of(options, page);
@@ -35,9 +36,6 @@ internal static class PrintDiagnostics
                 {
                     string text = element.RenderedText ?? inline.Text ?? string.Empty;
                     if (string.IsNullOrWhiteSpace(text)) continue;
-                    if (!fonts.TryGetValue(inline.FontFamily, out var font) ||
-                        text.Any(c => !char.IsWhiteSpace(c) && (!font.CpToNewGid.TryGetValue(c, out var gid) || gid == 0)))
-                        Warn(i, "print.missing-glyph", "Text contains an unavailable glyph.");
                     // Axis-aligned rectangles are invalid for rotated text, including watermarks.
                     if (inline.TransformGroup is not null) continue;
                     labels.Add((box, i));

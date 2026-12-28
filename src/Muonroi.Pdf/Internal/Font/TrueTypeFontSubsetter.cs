@@ -73,101 +73,43 @@ internal sealed class TrueTypeFontSubsetter
         }
 
         // --- Step 3: cmap → GIDs ---
-        HashSet<ushort> usedGids = BuildUsedGids(fontBytes.Span, tables, usedCodepoints);
-
-        // --- Step 4: composite glyph closure ---
         if (!tables.TryGetValue("loca", out var locaTable) || !tables.TryGetValue("glyf", out _))
             return new FontSubsetResult(fontBytes, new Dictionary<ushort, ushort>(), Array.Empty<ushort>(), new Dictionary<int, ushort>()); // malformed; pass through
 
+        // Resolve codepoints through the parsed face so format 12 (astral planes, and BMP
+        // codepoints only mapped there) is honored, not just format 4.
+        TrueTypeFontFace face = TrueTypeFontFace.TryParse(fontBytes)
+            ?? throw new PdfFormatException("FONT-FORMAT", "Font is missing required head/hhea tables");
+        Dictionary<int, ushort> cpToOldGid = BuildCpToOldGid(face, usedCodepoints);
+        var usedGids = new HashSet<ushort>(cpToOldGid.Values) { 0 }; // always include .notdef
+
+        // --- Step 4: composite glyph closure ---
         int indexToLocFormat = ReadIndexToLocFormat(fontBytes.Span, tables);
         ExpandCompositeGlyphs(fontBytes.Span, tables, usedGids, indexToLocFormat);
 
         // --- Step 5: Build subset font ---
-        return BuildSubsetFont(fontBytes.Span, tables, usedGids, usedCodepoints, indexToLocFormat);
+        return BuildSubsetFont(fontBytes.Span, tables, usedGids, cpToOldGid, indexToLocFormat);
     }
 
     // ── cmap parsing ─────────────────────────────────────────────────────────
 
-    private static HashSet<ushort> BuildUsedGids(
-        ReadOnlySpan<byte> font,
-        Dictionary<string, (uint offset, uint length)> tables,
+    /// <summary>
+    /// Codepoint → original GID for every used codepoint the font actually maps
+    /// (format 4 with format 12 fall-through, plus astral codepoints via format 12).
+    /// Unmapped codepoints get no entry: they render as .notdef and are reported by
+    /// missing-glyph diagnostics diffing against the resulting CpToNewGid map.
+    /// </summary>
+    private static Dictionary<int, ushort> BuildCpToOldGid(
+        TrueTypeFontFace face,
         IReadOnlySet<int> usedCodepoints)
     {
-        var gids = new HashSet<ushort> { 0 }; // always include .notdef
-
-        if (!tables.TryGetValue("cmap", out var cmap))
-            return gids;
-
-        int cmapBase = (int)cmap.offset;
-        if (cmapBase + 4 > font.Length) return gids;
-
-        ushort numSubtables = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(cmapBase + 2, 2));
-
-        // Find Format 4 subtable (platform 3 encoding 1 preferred, else any)
-        int fmt4Offset = -1;
-        for (int i = 0; i < numSubtables; i++)
-        {
-            int er = cmapBase + 4 + i * 8;
-            if (er + 8 > font.Length) break;
-            ushort fmt = BinaryPrimitives.ReadUInt16BigEndian(
-                font.Slice(cmapBase + (int)BinaryPrimitives.ReadUInt32BigEndian(font.Slice(er + 4, 4)), 2));
-            if (fmt == 4)
-            {
-                fmt4Offset = cmapBase + (int)BinaryPrimitives.ReadUInt32BigEndian(font.Slice(er + 4, 4));
-                ushort platformId = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(er, 2));
-                ushort encodingId = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(er + 2, 2));
-                if (platformId == 3 && encodingId == 1)
-                    break; // prefer Windows BMP
-            }
-        }
-
-        if (fmt4Offset < 0) return gids;
-
-        // Parse Format 4
-        int segCountX2 = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(fmt4Offset + 6, 2));
-        int segCount = segCountX2 / 2;
-        int endCodesOff = fmt4Offset + 14;
-        int startCodesOff = endCodesOff + segCountX2 + 2;
-        int deltaOff = startCodesOff + segCountX2;
-        int rangeOffOff = deltaOff + segCountX2;
-        int glyphIdArrayOff = rangeOffOff + segCountX2;
-
+        var map = new Dictionary<int, ushort>(usedCodepoints.Count);
         foreach (int cp in usedCodepoints)
         {
-            if (cp < 0 || cp > 0xFFFF) continue;
-            ushort c = (ushort)cp;
-
-            for (int s = 0; s < segCount; s++)
-            {
-                ushort endCode = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(endCodesOff + s * 2, 2));
-                if (c > endCode) continue;
-
-                ushort startCode = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(startCodesOff + s * 2, 2));
-                if (c < startCode) break;
-
-                short delta = (short)BinaryPrimitives.ReadUInt16BigEndian(font.Slice(deltaOff + s * 2, 2));
-                ushort rangeOff = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(rangeOffOff + s * 2, 2));
-
-                ushort gid;
-                if (rangeOff == 0)
-                {
-                    gid = (ushort)((c + delta) & 0xFFFF);
-                }
-                else
-                {
-                    int glyphIdIdx = rangeOffOff + s * 2 + rangeOff + (c - startCode) * 2;
-                    if (glyphIdIdx + 2 > font.Length) break;
-                    ushort rawGid = BinaryPrimitives.ReadUInt16BigEndian(font.Slice(glyphIdIdx, 2));
-                    gid = rawGid == 0 ? (ushort)0 : (ushort)((rawGid + delta) & 0xFFFF);
-                }
-
-                if (gid != 0)
-                    gids.Add(gid);
-                break;
-            }
+            if (face.TryMapCodepointToGid(cp, out ushort gid))
+                map[cp] = gid;
         }
-
-        return gids;
+        return map;
     }
 
     // ── composite glyph closure ───────────────────────────────────────────────
@@ -278,7 +220,7 @@ internal sealed class TrueTypeFontSubsetter
         ReadOnlySpan<byte> src,
         Dictionary<string, (uint offset, uint length)> srcTables,
         HashSet<ushort> usedGids,
-        IReadOnlySet<int> usedCodepoints,
+        Dictionary<int, ushort> cpToOldGid,
         int srcLocFormat)
     {
         ushort[] sortedGids = [.. usedGids.OrderBy(g => g)];
@@ -297,7 +239,7 @@ internal sealed class TrueTypeFontSubsetter
         byte[] hmtxData = BuildHmtxTable(src, srcTables, sortedGids, metricCount);
         // The subset writes a full advance/bearing pair for every retained glyph.
         BinaryPrimitives.WriteUInt16BigEndian(hheaData.AsSpan(34), (ushort)newGlyphCount);
-        (byte[] cmapData, IReadOnlyDictionary<int, ushort> cpToNewGid) = BuildCmapTable(src, srcTables, usedCodepoints, oldToNew);
+        (byte[] cmapData, IReadOnlyDictionary<int, ushort> cpToNewGid) = BuildCmapTable(cpToOldGid, oldToNew);
         byte[] maxpData = PatchMaxp(src, srcTables, (ushort)newGlyphCount);
         byte[] headData = PatchHead(src, srcTables); // checksumAdjustment set at end
 
@@ -559,99 +501,69 @@ internal sealed class TrueTypeFontSubsetter
     }
 
     private static (byte[] CmapBytes, IReadOnlyDictionary<int, ushort> CpToNewGid) BuildCmapTable(
-        ReadOnlySpan<byte> src,
-        Dictionary<string, (uint offset, uint length)> tables,
-        IReadOnlySet<int> usedCodepoints,
+        Dictionary<int, ushort> cpToOldGid,
         Dictionary<ushort, ushort> oldToNew)
     {
-        // Build minimal Format 4 cmap with remapped GIDs.
-        // Also return the authoritative cp→newGid map so callers can emit correct GID hex streams
-        // without a post-hoc cmap parse.
-        var pairs = new List<(ushort cp, ushort gid)>();
-        if (tables.TryGetValue("cmap", out var cmap))
+        // Remapped (codepoint, newGid) pairs, sorted by codepoint for deterministic output.
+        var pairs = new List<(int Cp, ushort Gid)>(cpToOldGid.Count);
+        foreach ((int cp, ushort oldGid) in cpToOldGid)
         {
-            int cmapBase = (int)cmap.offset;
-            if (cmapBase + 4 <= src.Length)
-            {
-                ushort numSubtables = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(cmapBase + 2, 2));
-                int fmt4Off = -1;
-                for (int i = 0; i < numSubtables; i++)
-                {
-                    int er = cmapBase + 4 + i * 8;
-                    if (er + 8 > src.Length) break;
-                    uint subOff = BinaryPrimitives.ReadUInt32BigEndian(src.Slice(er + 4, 4));
-                    int subAbs = cmapBase + (int)subOff;
-                    if (subAbs + 2 > src.Length) continue;
-                    ushort fmt = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(subAbs, 2));
-                    if (fmt == 4)
-                    {
-                        fmt4Off = subAbs;
-                        ushort pid = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(er, 2));
-                        ushort eid = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(er + 2, 2));
-                        if (pid == 3 && eid == 1) break;
-                    }
-                }
-
-                if (fmt4Off >= 0)
-                {
-                    int srcSegCountX2 = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(fmt4Off + 6, 2));
-                    int srcSegCount = srcSegCountX2 / 2;
-                    int endCodesOff = fmt4Off + 14;
-                    int startCodesOff = endCodesOff + srcSegCountX2 + 2;
-                    int deltaOff = startCodesOff + srcSegCountX2;
-                    int rangeOffOff = deltaOff + srcSegCountX2;
-
-                    foreach (int cp in usedCodepoints)
-                    {
-                        if (cp < 0 || cp > 0xFFFF) continue;
-                        ushort c = (ushort)cp;
-                        for (int s = 0; s < srcSegCount; s++)
-                        {
-                            ushort endCode = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(endCodesOff + s * 2, 2));
-                            if (c > endCode) continue;
-                            ushort startCode = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(startCodesOff + s * 2, 2));
-                            if (c < startCode) break;
-                            short delta = (short)BinaryPrimitives.ReadUInt16BigEndian(src.Slice(deltaOff + s * 2, 2));
-                            ushort rangeOff = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(rangeOffOff + s * 2, 2));
-                            ushort oldGid;
-                            if (rangeOff == 0)
-                                oldGid = (ushort)((c + delta) & 0xFFFF);
-                            else
-                            {
-                                int glyphIdIdx = rangeOffOff + s * 2 + rangeOff + (c - startCode) * 2;
-                                if (glyphIdIdx + 2 > src.Length) break;
-                                ushort rawGid = BinaryPrimitives.ReadUInt16BigEndian(src.Slice(glyphIdIdx, 2));
-                                oldGid = rawGid == 0 ? (ushort)0 : (ushort)((rawGid + delta) & 0xFFFF);
-                            }
-                            if (oldGid != 0 && oldToNew.TryGetValue(oldGid, out ushort newGid))
-                                pairs.Add((c, newGid));
-                            break;
-                        }
-                    }
-                }
-            }
+            if (oldToNew.TryGetValue(oldGid, out ushort newGid))
+                pairs.Add((cp, newGid));
         }
+        pairs.Sort((a, b) => a.Cp.CompareTo(b.Cp));
 
-        pairs.Sort((a, b) => a.cp.CompareTo(b.cp));
+        var cpToNewGid = new Dictionary<int, ushort>(pairs.Count);
+        foreach ((int cp, ushort gid) in pairs)
+            cpToNewGid[cp] = gid;
 
-        // Build segments: each cp gets its own 1-cp segment for simplicity
-        // Add terminator segment 0xFFFF → 0xFFFF
-        var segments = pairs.Select(p => (start: p.cp, end: p.cp, delta: (short)(p.gid - p.cp), rangeOff: (ushort)0)).ToList();
-        segments.Add((0xFFFF, 0xFFFF, 1, 0)); // terminator
-
-        int segCount = segments.Count;
-        int fmt4Len = 14 + segCount * 8 + 2; // header + 4 arrays + reservedPad
+        var bmpPairs = pairs.Where(p => p.Cp <= 0xFFFF).ToList();
+        bool hasAstral = pairs.Count > bmpPairs.Count;
 
         var ms = new MemoryStream();
         void WriteU16(ushort v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
         void WriteU32(uint v) { ms.WriteByte((byte)(v >> 24)); ms.WriteByte((byte)(v >> 16)); ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
 
-        // cmap header: version=0, numTables=1
-        WriteU16(0); WriteU16(1);
-        // encoding record: platform=3, encoding=1, offset=12 (right after this record)
-        WriteU16(3); WriteU16(1); WriteU32(12);
+        // cmap header. BMP-only subsets keep the single (3,1) format 4 subtable byte-for-byte;
+        // when astral codepoints are present a (3,10) format 12 subtable covering every pair
+        // is added alongside it.
+        int numSubtables = hasAstral ? 2 : 1;
+        int fmt4Offset = 4 + numSubtables * 8;
+        byte[] fmt4 = BuildCmapFormat4(bmpPairs);
+        int fmt12Offset = fmt4Offset + ((fmt4.Length + 3) & ~3);
 
-        // Format 4 subtable
+        WriteU16(0); WriteU16((ushort)numSubtables);
+        WriteU16(3); WriteU16(1); WriteU32((uint)fmt4Offset); // Windows BMP
+        if (hasAstral)
+        {
+            WriteU16(3); WriteU16(10); WriteU32((uint)fmt12Offset); // Windows full repertoire
+        }
+
+        ms.Write(fmt4);
+        if (hasAstral)
+        {
+            while (ms.Length < fmt12Offset)
+                ms.WriteByte(0);
+            ms.Write(BuildCmapFormat12(pairs));
+        }
+
+        return (ms.ToArray(), cpToNewGid);
+    }
+
+    private static byte[] BuildCmapFormat4(List<(int Cp, ushort Gid)> bmpPairs)
+    {
+        // Each codepoint gets its own 1-cp segment for simplicity, plus the 0xFFFF terminator.
+        var segments = bmpPairs
+            .Select(p => (start: (ushort)p.Cp, end: (ushort)p.Cp, delta: (short)(p.Gid - p.Cp)))
+            .ToList();
+        segments.Add((0xFFFF, 0xFFFF, 1)); // terminator
+
+        int segCount = segments.Count;
+        int fmt4Len = 14 + segCount * 8 + 2; // header + 4 arrays + reservedPad
+
+        var ms = new MemoryStream(fmt4Len);
+        void WriteU16(ushort v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
+
         WriteU16(4); // format
         WriteU16((ushort)fmt4Len); // length
         WriteU16(0); // language
@@ -665,14 +577,46 @@ internal sealed class TrueTypeFontSubsetter
         WriteU16(0); // reservedPad
         foreach (var seg in segments) WriteU16(seg.start);
         foreach (var seg in segments) WriteU16((ushort)seg.delta);
-        foreach (var seg in segments) WriteU16(seg.rangeOff);
+        foreach (var _ in segments) WriteU16(0); // idRangeOffsets: delta-only mapping
 
-        // Build the authoritative cp→newGid dictionary from the sorted pairs
-        var cpToNewGid = new Dictionary<int, ushort>(pairs.Count);
-        foreach ((ushort cp, ushort gid) in pairs)
-            cpToNewGid[cp] = gid;
+        return ms.ToArray();
+    }
 
-        return (ms.ToArray(), cpToNewGid);
+    private static byte[] BuildCmapFormat12(List<(int Cp, ushort Gid)> pairs)
+    {
+        // Merge runs of consecutive codepoints with consecutive GIDs into groups.
+        var groups = new List<(uint Start, uint End, uint StartGlyph)>();
+        foreach ((int cp, ushort gid) in pairs)
+        {
+            if (groups.Count > 0)
+            {
+                var last = groups[^1];
+                if ((uint)cp == last.End + 1 && gid == last.StartGlyph + (last.End - last.Start) + 1)
+                {
+                    groups[^1] = (last.Start, (uint)cp, last.StartGlyph);
+                    continue;
+                }
+            }
+            groups.Add(((uint)cp, (uint)cp, gid));
+        }
+
+        var ms = new MemoryStream(16 + groups.Count * 12);
+        void WriteU16(ushort v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
+        void WriteU32(uint v) { ms.WriteByte((byte)(v >> 24)); ms.WriteByte((byte)(v >> 16)); ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
+
+        WriteU16(12); // format
+        WriteU16(0); // reserved
+        WriteU32((uint)(16 + groups.Count * 12)); // length
+        WriteU32(0); // language
+        WriteU32((uint)groups.Count);
+        foreach ((uint start, uint end, uint startGlyph) in groups)
+        {
+            WriteU32(start);
+            WriteU32(end);
+            WriteU32(startGlyph);
+        }
+
+        return ms.ToArray();
     }
 
     private static byte[] PatchMaxp(ReadOnlySpan<byte> src,

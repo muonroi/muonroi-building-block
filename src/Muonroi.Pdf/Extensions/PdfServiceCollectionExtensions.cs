@@ -51,6 +51,32 @@ public static class PdfServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>
+    /// Registers a font fallback provider (CJK/Arabic/… faces consulted after the CSS
+    /// <c>font-family</c> stack). Call repeatedly to merge several providers; they are
+    /// consulted in registration order, after any per-call
+    /// <see cref="PdfRenderOptions.FontFallbackProvider"/>.
+    /// </summary>
+    public static IServiceCollection AddPdfFontFallbackProvider<
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TProvider>(
+        this IServiceCollection services)
+        where TProvider : class, IFontFallbackProvider
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        services.AddSingleton<IFontFallbackProvider, TProvider>();
+        return services;
+    }
+
+    /// <inheritdoc cref="AddPdfFontFallbackProvider{TProvider}(IServiceCollection)"/>
+    public static IServiceCollection AddPdfFontFallbackProvider(
+        this IServiceCollection services, IFontFallbackProvider provider)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(provider);
+        services.AddSingleton(provider);
+        return services;
+    }
+
     private static void RegisterPipelineServices(IServiceCollection services)
     {
         services.AddLogging();

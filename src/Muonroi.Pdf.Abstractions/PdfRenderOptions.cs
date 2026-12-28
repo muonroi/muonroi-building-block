@@ -57,6 +57,15 @@ public sealed record PdfRenderOptions
     /// <summary>Include page and element warnings in the render result. No field values are recorded.</summary>
     public bool EnablePrintDiagnostics { get; init; }
 
+    /// <summary>
+    /// When <see langword="true"/>, abort rendering with a <see cref="Exceptions.PdfFormatException"/>
+    /// (rule <c>FONT-MISSING-GLYPH</c>) if any shaped codepoint has no glyph in its resolved font,
+    /// instead of rendering it as <c>.notdef</c>. Missing glyphs are always reported as
+    /// <c>font.missing-glyph</c> warnings in <see cref="PdfRenderResult.Diagnostics"/> regardless of
+    /// this option and of <see cref="EnablePrintDiagnostics"/>. Default <see langword="false"/>.
+    /// </summary>
+    public bool ThrowOnMissingGlyphs { get; init; }
+
     /// <summary>Embed distinct available font variants before falling back to synthetic styling.</summary>
     public bool PreferNativeFontStyles { get; init; }
 
@@ -79,6 +88,14 @@ public sealed record PdfRenderOptions
     /// Per-call font resolver override. When null, the engine uses the resolver registered via DI.
     /// </summary>
     public IFontResolver? FontResolver { get; init; }
+
+    /// <summary>
+    /// Per-call font fallback provider: faces consulted after the CSS <c>font-family</c> stack
+    /// for codepoints no stack family covers (CJK, Arabic, …). Merged ahead of any
+    /// <see cref="IFontFallbackProvider"/> registrations from DI. Only faces that text actually
+    /// resolves to are subset and embedded.
+    /// </summary>
+    public IFontFallbackProvider? FontFallbackProvider { get; init; }
 
     /// <summary>
     /// Per-call resource resolver override. When null, the engine uses the resolver registered via DI.

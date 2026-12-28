@@ -1,7 +1,7 @@
 namespace Muonroi.Pdf.Internal.Layout;
 
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
-    Justification = "PdfInputLimitException is the public PDF-contract exception type; consumers catch it directly. Cannot change hierarchy.")]
+    Justification = "PdfInputLimitException/PdfFormatException are the public PDF-contract exception types; consumers catch them directly. Cannot change hierarchy.")]
 
 internal sealed class LayoutEngine
 {
@@ -61,7 +61,8 @@ internal sealed class LayoutEngine
         RunningContentSpec? running = null,
         IReadOnlySet<int>? additionalCodepoints = null,
         int pageNumberOffset = 0,
-        int? totalPagesOverride = null)
+        int? totalPagesOverride = null,
+        IReadOnlyList<IFontFallbackProvider>? fontFallbackProviders = null)
     {
         TrueTypeTextMetrics? realMetrics = null;
         IReadOnlyDictionary<string, Lazy<ReadOnlyMemory<byte>>> fontBytesMap = new Dictionary<string, Lazy<ReadOnlyMemory<byte>>>();
@@ -70,7 +71,8 @@ internal sealed class LayoutEngine
         if (fontResolver != null)
         {
             var fontPipeline = new FontPipeline();
-            (realMetrics, fontBytesMap, fontCollection) = await fontPipeline.ResolveAsync(doc, fontResolver, limits, ct).ConfigureAwait(false);
+            (realMetrics, fontBytesMap, fontCollection) = await fontPipeline.ResolveAsync(
+                doc, fontResolver, limits, ct, fontFallbackProviders).ConfigureAwait(false);
         }
 
         IReadOnlyDictionary<string, DecodedImage> resolvedImages;
@@ -115,7 +117,14 @@ internal sealed class LayoutEngine
         {
             var nativeFaces = options.PreferNativeFontStyles ? NativeFontBinding.Bind(pages, fontCollection) : null;
             var collector = new GlyphCollector();
-            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collector.Collect(pages, fontCollection);
+            // Shaped codepoints with occurrence counts: the subset input and, diffed against
+            // each subset's CpToNewGid below, the authoritative missing-glyph diagnostic.
+            IReadOnlyDictionary<string, IReadOnlyDictionary<int, int>> collectedCounts =
+                collector.CollectWithCounts(pages, fontCollection);
+            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collectedCounts.ToDictionary(
+                kvp => kvp.Key,
+                kvp => (IReadOnlySet<int>)new HashSet<int>(kvp.Value.Keys),
+                StringComparer.Ordinal);
 
             // AcroForm appearance text (field default values / drop-down options) is
             // not part of the laid-out document, so its glyphs would be missing from
@@ -207,9 +216,30 @@ internal sealed class LayoutEngine
                         string[] aliases = BundledFonts.GetAliasesForCanonical(family);
                         if (aliases.Length == 0)
                         {
-                            // Not a bundled font and no @font-face — skip (font bytes came from
-                            // fontResolver but no declaration exists to describe it; should not occur
-                            // in practice but guard defensively).
+                            // A provider fallback family (no @font-face, not bundled): subset
+                            // and embed only when itemization actually resolved text to it.
+                            // An unused fallback face never reaches the PDF.
+                            if (!usedCodepoints.TryGetValue(family, out IReadOnlySet<int>? fallbackCp)
+                                || fallbackCp.Count == 0)
+                                continue;
+
+                            var fallbackSubsetter = new TrueTypeFontSubsetter();
+                            FontSubsetResult fallbackSubset = fallbackSubsetter.Subset(bytes.Value, fallbackCp);
+                            TrueTypeFontFace? fallbackFace =
+                                fontCollection.TryGet(family, out var fallbackFamily)
+                                    ? fallbackFamily.Resolve(bold: false, italic: false)
+                                    : null;
+                            embeddedFonts.Add(new EmbeddedFontInfo(
+                                family,
+                                fallbackFace is { IsBold: true }
+                                    ? Muonroi.Pdf.Abstractions.FontWeight.Bold
+                                    : Muonroi.Pdf.Abstractions.FontWeight.Normal,
+                                fallbackFace is { IsItalic: true }
+                                    ? Muonroi.Pdf.Abstractions.FontStyle.Italic
+                                    : Muonroi.Pdf.Abstractions.FontStyle.Normal,
+                                fallbackSubset.SubsetBytes, fallbackCp,
+                                fallbackSubset.OldToNewGid, fallbackSubset.SortedGids,
+                                fallbackSubset.CpToNewGid));
                             continue;
                         }
 
@@ -235,6 +265,24 @@ internal sealed class LayoutEngine
                         }
                     }
                 }
+            }
+
+            // Authoritative missing-glyph check (always-on): shaped collected codepoints that
+            // no subset for their family maps will render as .notdef. Additional (form-field)
+            // codepoints are unioned into subsets above but are not shaped document text, so
+            // they are not diffed here.
+            IReadOnlyList<MissingGlyph> missingGlyphs =
+                MissingGlyphDiagnostics.Find(collectedCounts, embeddedFonts);
+            pages.MissingGlyphs = missingGlyphs;
+            pages.Diagnostics = MissingGlyphDiagnostics.ToViolations(missingGlyphs);
+            if (options.ThrowOnMissingGlyphs && missingGlyphs.Count > 0)
+            {
+                throw new PdfFormatException(
+                    "FONT-MISSING-GLYPH",
+                    "Missing glyphs (no glyph in the resolved font; would render as .notdef): " +
+                    MissingGlyphDiagnostics.Describe(missingGlyphs) +
+                    ". Supply a font covering these codepoints via @font-face/FontResolver, " +
+                    "or disable PdfRenderOptions.ThrowOnMissingGlyphs to render with warnings.");
             }
         }
 
@@ -274,7 +322,7 @@ internal sealed class LayoutEngine
         width /= zoom;
         height /= zoom;
         const string family = "serif";
-        float emWidth = text.Sum(c => _textMetrics.GetCharWidth(c, family, 1f, false, false));
+        float emWidth = FontTextShaping.Codepoints(text).Sum(cp => _textMetrics.GetCodepointWidth(cp, family, 1f, false, false));
         double radians = mark.AngleDegrees * Math.PI / 180;
         double cos = Math.Cos(radians), sin = Math.Sin(radians);
         double maxSize = Math.Min(width / (Math.Abs(cos) * emWidth + Math.Abs(sin)),
@@ -421,6 +469,9 @@ internal sealed class LayoutEngine
                 {
                     Source = el.Source,
                     RenderedText = el.RenderedText,
+                    FontFamily = el.FontFamily,
+                    Bold = el.Bold,
+                    Italic = el.Italic,
                     Position = new Rect(el.Position.X, el.Position.Y + effectiveTopPt, el.Position.Width, el.Position.Height),
                     PageIndex = page.PageIndex,
                 });
