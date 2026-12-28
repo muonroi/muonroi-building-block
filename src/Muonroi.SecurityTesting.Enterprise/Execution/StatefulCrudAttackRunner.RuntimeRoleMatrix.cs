@@ -1243,6 +1243,20 @@ public sealed partial class StatefulCrudAttackRunner
                             continue;
                         }
 
+                        // Class B Rule 1: Current-user self-service routes (/current, /me, /self) are never matrix outliers.
+                        if (IsCurrentUserSelfServiceRoute(cell.Endpoint))
+                        {
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: "CallerOwnSelfService",
+                                Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingReadList}]; SelfServiceReason=CurrentUserRoute; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
                         // Must NOT be caller-scoped in SQL.
                         if (IsReadCellCallerScopedBySql(ownershipResolver, cell.Scope, resolvedCallerUserId, expandedCallerTokens))
                         {
@@ -1292,9 +1306,22 @@ public sealed partial class StatefulCrudAttackRunner
                         }
 
                         bool isAggregateCountsOnly = IsAggregateCountsOnlyRead(cell.Scope, cell.ResponseBody, _logger);
-                        MSecuritySeverity readSeverity = isAggregateCountsOnly
-                            ? MSecuritySeverity.Medium
-                            : MSecuritySeverity.High;
+                        // Class B Rule 2 (Conservative High): a Runtime Role Matrix read outlier is High ONLY when
+                        // we have positive proof that it returned non-caller user/RBAC data (unfiltered SELECT on a
+                        // user-owned/RBAC table or victim-distinctive identity values in body); shared/catalog/tree
+                        // reads without proven non-caller user data stay Medium.
+                        bool hasNonCallerUserReadProof = !isAggregateCountsOnly
+                            && HasProvenNonCallerReadData(
+                                ownershipResolver,
+                                cell.Scope,
+                                cell.ResponseBody,
+                                ownerBaseline?.ResponseBody,
+                                expandedCallerTokens,
+                                cfg,
+                                runState);
+                        MSecuritySeverity readSeverity = hasNonCallerUserReadProof
+                            ? MSecuritySeverity.High
+                            : MSecuritySeverity.Medium;
 
                         // Cross-rule duplicate suppression: if a stronger/equal rule (e.g. MSEC103 BOLA or MSEC202)
                         // already proves this endpoint, report the stronger rule once and record Corroborates=<RuleId>.
@@ -1430,7 +1457,26 @@ public sealed partial class StatefulCrudAttackRunner
                                     cancellationToken)
                                 .ConfigureAwait(false);
 
-                            if (writeSummary.AllWritesAreCallerOwnSelfService)
+                            bool hasRbacOrOtherUserWrite = writeSummary.Statements.Any(static s =>
+                                s.Classification is WriteStatementOwnershipClassification.RbacOrPrivilegeEscalation
+                                    or WriteStatementOwnershipClassification.OtherUserOwnedRow);
+                            bool hasEfProvenUnownedOrSystemWrite = writeSummary.Statements.Any(static s =>
+                                s.Classification == WriteStatementOwnershipClassification.UnownedOrSystemTable);
+
+                            // Class B Rule 1: Recognize caller-own self-service writes via EF ownership summary,
+                            // current-user route (/current, /me, /self), OR (for unmapped/non-EF tables where EF
+                            // IModel cannot classify ownership) SQL write statements whose parameters reference
+                            // only the caller's own identity tokens.
+                            if (writeSummary.AllWritesAreCallerOwnSelfService
+                                || (!hasRbacOrOtherUserWrite && IsCurrentUserSelfServiceRoute(cell.Endpoint))
+                                || (!hasRbacOrOtherUserWrite
+                                    && !hasEfProvenUnownedOrSystemWrite
+                                    && AllObservedSqlWritesReferenceCallerOnly(
+                                        cell.Scope,
+                                        resolvedCallerUserId,
+                                        expandedCallerTokens,
+                                        cfg,
+                                        runState)))
                             {
                                 oraclesOutput.Add(new SecurityOracleVerificationRecord(
                                     RuleId: MSecurityRuleIds.MSEC102,
@@ -1439,13 +1485,9 @@ public sealed partial class StatefulCrudAttackRunner
                                     Outcome: "NotEvaluated",
                                     StatusCode: (int)cell.StatusCode,
                                     Reason: "CallerOwnSelfService",
-                                    Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingWriteList}]; SelfServiceWrites={writeSummary.CallerOwnSelfServiceWrites}; DetectionSource=RuntimeRoleMatrix"));
+                                    Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingWriteList}]; SelfServiceWrites={Math.Max(writeSummary.CallerOwnSelfServiceWrites, localSubstantiveWrites)}; DetectionSource=RuntimeRoleMatrix"));
                                 continue;
                             }
-
-                            bool hasRbacOrOtherUserWrite = writeSummary.Statements.Any(static s =>
-                                s.Classification is WriteStatementOwnershipClassification.RbacOrPrivilegeEscalation
-                                    or WriteStatementOwnershipClassification.OtherUserOwnedRow);
 
                             severity = hasRbacOrOtherUserWrite
                                 ? MSecuritySeverity.Critical
@@ -1463,11 +1505,39 @@ public sealed partial class StatefulCrudAttackRunner
                         }
                         else if (peerSqlWrites > 0)
                         {
+                            if (IsCurrentUserSelfServiceRoute(cell.Endpoint))
+                            {
+                                oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC102,
+                                    Persona: persona.ToString(),
+                                    EndpointId: cell.Endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)cell.StatusCode,
+                                    Reason: "CallerOwnSelfService",
+                                    Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingWriteList}]; SelfServiceReason=CurrentUserRoute; DetectionSource=RuntimeRoleMatrix"));
+                                continue;
+                            }
+
                             severity = MSecuritySeverity.High;
                             writeProofSegment = $"LocalDbWrites=0; PeerSqlWrites={peerSqlWrites}; WriteClassification=PeerServiceWrite";
                         }
                         else
                         {
+                            // Class B Rule 1: Current-user self-service routes (/current, /me, /self) with 0 DB writes
+                            // (e.g. DELETE /user/current/avatar) are never matrix outliers.
+                            if (IsCurrentUserSelfServiceRoute(cell.Endpoint))
+                            {
+                                oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC102,
+                                    Persona: persona.ToString(),
+                                    EndpointId: cell.Endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)cell.StatusCode,
+                                    Reason: "CallerOwnSelfService",
+                                    Details: $"GroupKey={groupKey}; RefusingSiblings=[{refusingWriteList}]; SelfServiceReason=CurrentUserRoute; DetectionSource=RuntimeRoleMatrix"));
+                                continue;
+                            }
+
                             // If a POST query endpoint executed zero DB writes AND only caller-scoped SELECTs, stay silent.
                             if (IsReadCellCallerScopedBySql(ownershipResolver, cell.Scope, resolvedCallerUserId, expandedCallerTokens))
                             {
@@ -1482,11 +1552,12 @@ public sealed partial class StatefulCrudAttackRunner
                                 continue;
                             }
 
-                            // Non-DB observable side effects (file written under content root, cache flush/event,
-                            // or verified deterministic change on the owner's next read) raise severity to High.
+                            // Class B Rule 2 (Conservative High): Matrix write outliers are High ONLY with a confirmed
+                            // DB write to a row that is not the caller's. Non-DB side effects (file write, cache flush,
+                            // message/job, owner read diff) are recorded in Evidence for forensics at Medium severity.
+                            severity = MSecuritySeverity.Medium;
                             if (cell.ObservedFileWrites is { Count: > 0 })
                             {
-                                severity = MSecuritySeverity.High;
                                 string files = string.Join(",", cell.ObservedFileWrites.Take(5));
                                 writeProofSegment = $"LocalDbWrites=0; PeerSqlWrites=0; ObservedFileWrites=[{files}]; WriteClassification=FileSystemWrite";
                             }
@@ -1494,20 +1565,16 @@ public sealed partial class StatefulCrudAttackRunner
                                 || cell.Scope.PublishedMessages.Count > 0
                                 || cell.Scope.ScheduledJobs.Count > 0)
                             {
-                                severity = MSecuritySeverity.High;
                                 writeProofSegment =
                                     $"LocalDbWrites=0; PeerSqlWrites=0; CacheFlushed={cell.CacheFlushed}; PublishedMessages={cell.Scope.PublishedMessages.Count}; ScheduledJobs={cell.Scope.ScheduledJobs.Count}; WriteClassification=CacheOrEventSideEffect";
                             }
                             else if (cell.OwnerReadChangedAfterMutation)
                             {
-                                severity = MSecuritySeverity.High;
                                 writeProofSegment =
                                     $"LocalDbWrites=0; PeerSqlWrites=0; OwnerReadChangedAfterMutation=True; CompanionReadEndpoint={cell.OwnerReadChangedEndpointId ?? "unknown"}; WriteClassification=OwnerReadStateChanged";
                             }
                             else
                             {
-                                // 2xx with NO observable DB write and NO observable side effect stays capped at Medium.
-                                severity = MSecuritySeverity.Medium;
                                 writeProofSegment = "LocalDbWrites=0; PeerSqlWrites=0; WriteClassification=NoObservableDbWrite";
                             }
                         }
@@ -1590,136 +1657,154 @@ public sealed partial class StatefulCrudAttackRunner
     }
 
     /// <summary>
-    /// Builds adaptive same-verb sibling groups for the Runtime Role Matrix:
+    /// Groups evaluated role-matrix cells strictly by parent route (template up to the last segment, e.g.
+    /// <c>/api/v1/workspaces</c> stays separate from <c>/api/v1/workspaces/{id}/versions/{versionId}/approve</c>):
     /// <list type="number">
-    /// <item>Keep concrete controller groups (<c>ctrl:&lt;type&gt;</c>) that already have <c>&gt;= 3</c> evaluated same-verb cells.</item>
-    /// <item>Merge smaller controller groups (<c>&lt; 3</c>, e.g. vertical-slice / one-action-per-controller classes)
-    /// into their canonical route-resource prefix group (first static segment after the API base, e.g. <c>/indexer</c>, <c>/template</c>, <c>/document</c>).</item>
-    /// <item>If a route-resource group STILL has <c>&lt; 3</c> evaluated cells and its controllers share a dedicated feature
-    /// sub-namespace (e.g. <c>*.Controllers.Template</c>), merge by feature sub-namespace.</item>
+    /// <item>Primary: group by <see cref="ResolveCanonicalParentRouteGroupKey"/>. Parent-route groups with
+    /// <c>&gt;= 3</c> evaluated same-verb siblings are evaluated directly with no coarsening.</item>
+    /// <item>Coarser fallback: ONLY for parent-route groups with <c>&lt; 3</c> evaluated same-verb siblings, fall back
+    /// to the next coarser group (<c>ctrl:</c>, <c>route:</c>, <c>ns:</c>) ONLY when that coarser group has
+    /// <c>&gt;= 5</c> evaluated same-verb siblings (preventing 2 deep supervisor actions from deciding a 3-cell group).</item>
+    /// <item>Whole-API base fallback: if still ungrouped, fall back to <c>api-base:</c> ONLY when
+    /// <c>&gt;= 5</c> refusing AND <c>&gt;= 80%</c> refusing.</item>
     /// </list>
     /// </summary>
     private static Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)>
         BuildAdaptiveRoleMatrixVerbGroups(List<(CachedRoleMatrixCell Cell, bool IsRefusal)> classifiedCells)
     {
-        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> initialGroups = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in classifiedCells)
-        {
-            string key = ResolveRoleMatrixSiblingGroupKey(item.Cell.Endpoint);
-            if (!initialGroups.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? list))
-            {
-                list = [];
-                initialGroups[key] = list;
-            }
-
-            list.Add(item);
-        }
-
-        // Step 1: Keep ctrl: groups with >= 3 evaluated cells; merge smaller ctrl: groups into route-resource prefix groups.
-        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> mergedByRoute = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in initialGroups)
-        {
-            if (key.StartsWith("ctrl:", StringComparison.OrdinalIgnoreCase) && items.Count < 3)
-            {
-                foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in items)
-                {
-                    string routeKey = ResolveCanonicalRouteResourceGroupKey(item.Cell.Endpoint);
-                    if (!mergedByRoute.TryGetValue(routeKey, out List<(CachedRoleMatrixCell, bool)>? routeList))
-                    {
-                        routeList = [];
-                        mergedByRoute[routeKey] = routeList;
-                    }
-
-                    routeList.Add(item);
-                }
-            }
-            else
-            {
-                if (!mergedByRoute.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
-                {
-                    existing = [];
-                    mergedByRoute[key] = existing;
-                }
-
-                existing.AddRange(items);
-            }
-        }
-
-        // Step 2: For any route: group still < 3 evaluated cells whose controllers live in a dedicated feature
-        // sub-namespace (e.g. *.Controllers.Template.* or *.Features.Indexer.*), merge by that feature sub-namespace.
-        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> mergedByNs = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in mergedByRoute)
-        {
-            if (key.StartsWith("route:", StringComparison.OrdinalIgnoreCase) && items.Count < 3)
-            {
-                foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in items)
-                {
-                    string targetKey = TryExtractFeatureSubNamespace(item.Cell.Endpoint.Transport.ControllerTypeName, out string featureNs)
-                        ? $"ns:{featureNs}"
-                        : key;
-                    if (!mergedByNs.TryGetValue(targetKey, out List<(CachedRoleMatrixCell, bool)>? targetList))
-                    {
-                        targetList = [];
-                        mergedByNs[targetKey] = targetList;
-                    }
-
-                    targetList.Add(item);
-                }
-            }
-            else
-            {
-                if (!mergedByNs.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? existing))
-                {
-                    existing = [];
-                    mergedByNs[key] = existing;
-                }
-
-                existing.AddRange(items);
-            }
-        }
-
-        // Step 3: Whole-API base fallback ONLY for tiny standalone resource groups (< 3 evaluated cells)
-        // when the shared API base (e.g. api-base:umbraco/management/api) has an overwhelming refusal consensus
-        // (>= 5 refusing AND >= 4/5 = 80% refusing across the whole API base). Resources with >= 3 cells
-        // (such as editor-accessible /document or /media) NEVER merge into the coarse whole-API group.
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> parentRouteGroups = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> byController = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> byRouteResource = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> byFeatureNs = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> byApiBase = new(StringComparer.OrdinalIgnoreCase);
-        foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in classifiedCells)
+
+        static void AddToBucket(
+            Dictionary<string, List<(CachedRoleMatrixCell Cell, bool IsRefusal)>> map,
+            string? key,
+            (CachedRoleMatrixCell Cell, bool IsRefusal) item)
         {
-            string? apiBase = ResolveCanonicalApiBaseGroupKey(item.Cell.Endpoint);
-            if (string.IsNullOrWhiteSpace(apiBase))
+            if (string.IsNullOrWhiteSpace(key))
             {
-                continue;
+                return;
             }
 
-            if (!byApiBase.TryGetValue(apiBase, out List<(CachedRoleMatrixCell, bool)>? list))
+            if (!map.TryGetValue(key, out List<(CachedRoleMatrixCell, bool)>? list))
             {
                 list = [];
-                byApiBase[apiBase] = list;
+                map[key] = list;
             }
 
             list.Add(item);
+        }
+
+        foreach ((CachedRoleMatrixCell Cell, bool IsRefusal) item in classifiedCells)
+        {
+            MApiSecurityEndpointNode ep = item.Cell.Endpoint;
+            AddToBucket(parentRouteGroups, ResolveCanonicalParentRouteGroupKey(ep), item);
+
+            string ctrlKey = ResolveRoleMatrixSiblingGroupKey(ep);
+            if (ctrlKey.StartsWith("ctrl:", StringComparison.OrdinalIgnoreCase))
+            {
+                AddToBucket(byController, ctrlKey, item);
+            }
+
+            AddToBucket(byRouteResource, ResolveCanonicalRouteResourceGroupKey(ep), item);
+
+            if (TryExtractFeatureSubNamespace(ep.Transport.ControllerTypeName, out string featureNs))
+            {
+                AddToBucket(byFeatureNs, $"ns:{featureNs}", item);
+            }
+
+            AddToBucket(byApiBase, ResolveCanonicalApiBaseGroupKey(ep), item);
         }
 
         Dictionary<string, (List<CachedRoleMatrixCell> Refusing, List<CachedRoleMatrixCell> Accepting)> result =
             new(StringComparer.OrdinalIgnoreCase);
-        foreach ((string key, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in mergedByNs)
+
+        foreach ((string parentKey, List<(CachedRoleMatrixCell Cell, bool IsRefusal)> items) in parentRouteGroups)
         {
-            if (items.Count < 3)
+            if (items.Count >= 3)
             {
-                string? apiBase = ResolveCanonicalApiBaseGroupKey(items[0].Cell.Endpoint);
-                if (!string.IsNullOrWhiteSpace(apiBase)
-                    && byApiBase.TryGetValue(apiBase, out List<(CachedRoleMatrixCell Cell, bool IsRefusal)>? baseItems))
+                List<CachedRoleMatrixCell> parentRefusing = [];
+                List<CachedRoleMatrixCell> parentAccepting = [];
+                foreach ((CachedRoleMatrixCell cell, bool isRefusal) in items)
                 {
-                    int baseRefusing = baseItems.Count(static i => i.IsRefusal);
-                    if (baseRefusing >= 5 && baseRefusing * 5 >= baseItems.Count * 4)
+                    if (isRefusal)
                     {
-                        List<CachedRoleMatrixCell> apiRefusing = [.. baseItems.Where(static i => i.IsRefusal).Select(static i => i.Cell)];
-                        List<CachedRoleMatrixCell> localAccepting = [.. items.Where(static i => !i.IsRefusal).Select(static i => i.Cell)];
-                        if (localAccepting.Count > 0)
+                        parentRefusing.Add(cell);
+                    }
+                    else
+                    {
+                        parentAccepting.Add(cell);
+                    }
+                }
+
+                result[parentKey] = (parentRefusing, parentAccepting);
+                continue;
+            }
+
+            // Parent-route group has < 3 evaluated same-verb siblings: fall back to the next coarser group
+            // ONLY if that coarser group has >= 5 evaluated same-verb siblings.
+            List<CachedRoleMatrixCell> localAccepting = [.. items.Where(static i => !i.IsRefusal).Select(static i => i.Cell)];
+            MApiSecurityEndpointNode exemplar = items[0].Cell.Endpoint;
+
+            if (localAccepting.Count > 0)
+            {
+                string? matchedCoarserKey = null;
+                List<(CachedRoleMatrixCell Cell, bool IsRefusal)>? matchedCoarserItems = null;
+
+                string ctrlKey = ResolveRoleMatrixSiblingGroupKey(exemplar);
+                if (ctrlKey.StartsWith("ctrl:", StringComparison.OrdinalIgnoreCase)
+                    && byController.TryGetValue(ctrlKey, out List<(CachedRoleMatrixCell, bool)>? ctrlItems)
+                    && ctrlItems.Count >= 5)
+                {
+                    matchedCoarserKey = ctrlKey;
+                    matchedCoarserItems = ctrlItems;
+                }
+
+                if (matchedCoarserItems is null)
+                {
+                    string routeKey = ResolveCanonicalRouteResourceGroupKey(exemplar);
+                    if (byRouteResource.TryGetValue(routeKey, out List<(CachedRoleMatrixCell, bool)>? routeItems)
+                        && routeItems.Count >= 5)
+                    {
+                        matchedCoarserKey = routeKey;
+                        matchedCoarserItems = routeItems;
+                    }
+                }
+
+                if (matchedCoarserItems is null
+                    && TryExtractFeatureSubNamespace(exemplar.Transport.ControllerTypeName, out string featureNs)
+                    && byFeatureNs.TryGetValue($"ns:{featureNs}", out List<(CachedRoleMatrixCell, bool)>? nsItems)
+                    && nsItems.Count >= 5)
+                {
+                    matchedCoarserKey = $"ns:{featureNs}";
+                    matchedCoarserItems = nsItems;
+                }
+
+                if (matchedCoarserItems is not null && !string.IsNullOrWhiteSpace(matchedCoarserKey))
+                {
+                    List<CachedRoleMatrixCell> coarserRefusing = [.. matchedCoarserItems.Where(static i => i.IsRefusal).Select(static i => i.Cell)];
+                    List<CachedRoleMatrixCell> coarserAccepting = [.. matchedCoarserItems.Where(static i => !i.IsRefusal).Select(static i => i.Cell)];
+                    // Evaluate consensus over the coarser group, emitting only for localAccepting cells belonging to this parent group.
+                    int totalCoarser = coarserRefusing.Count + coarserAccepting.Count;
+                    if (coarserRefusing.Count * 3 >= totalCoarser * 2)
+                    {
+                        result[$"{matchedCoarserKey}|{parentKey}"] = (coarserRefusing, localAccepting);
+                        continue;
+                    }
+                }
+                else
+                {
+                    string? apiBase = ResolveCanonicalApiBaseGroupKey(exemplar);
+                    if (!string.IsNullOrWhiteSpace(apiBase)
+                        && byApiBase.TryGetValue(apiBase, out List<(CachedRoleMatrixCell Cell, bool IsRefusal)>? baseItems))
+                    {
+                        int baseRefusing = baseItems.Count(static i => i.IsRefusal);
+                        if (baseRefusing >= 5 && baseRefusing * 5 >= baseItems.Count * 4)
                         {
-                            // Represent this tiny resource under its own key backed by the whole-API refusing peers,
-                            // without pulling unrelated >= 3-cell resources into the coarse group.
-                            result[$"{apiBase}|{key}"] = (apiRefusing, localAccepting);
+                            List<CachedRoleMatrixCell> apiRefusing = [.. baseItems.Where(static i => i.IsRefusal).Select(static i => i.Cell)];
+                            result[$"{apiBase}|{parentKey}"] = (apiRefusing, localAccepting);
                             continue;
                         }
                     }
@@ -1740,7 +1825,7 @@ public sealed partial class StatefulCrudAttackRunner
                 }
             }
 
-            result[key] = (refusing, accepting);
+            result[parentKey] = (refusing, accepting);
         }
 
         return result;
@@ -1981,6 +2066,298 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         return ResolveCanonicalRouteResourceGroupKey(endpoint);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the endpoint's route template explicitly acts on the current authenticated
+    /// caller (contains a static <c>current</c>, <c>me</c>, or <c>self</c> segment, e.g. <c>/user/current/avatar</c>).
+    /// </summary>
+    internal static bool IsCurrentUserSelfServiceRoute(MApiSecurityEndpointNode endpoint)
+    {
+        string template = endpoint.Transport.RouteTemplate ?? string.Empty;
+        foreach (string rawSeg in template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawSeg.Contains('{', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (string.Equals(rawSeg, "current", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawSeg, "me", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(rawSeg, "self", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when EVERY captured SQL write statement in <paramref name="scope"/> binds at
+    /// least one of the caller's own identity tokens (and zero foreign/victim identity tokens), catching self-service
+    /// writes on non-EF / unmapped tables (such as NPoco or Dapper user-data tables).
+    /// </summary>
+    private static bool AllObservedSqlWritesReferenceCallerOnly(
+        SecurityProbeCaptureScope scope,
+        string? resolvedCallerUserId,
+        HashSet<string> expandedCallerTokens,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState)
+    {
+        List<SqlStatementEvidenceRecord> writeStatements =
+        [
+            .. scope.ExecutedSqlStatements.Where(static s =>
+                string.Equals(s.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
+        ];
+
+        if (writeStatements.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> callerTokens = new(expandedCallerTokens, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(resolvedCallerUserId))
+        {
+            callerTokens.Add(resolvedCallerUserId.Trim());
+        }
+
+        if (callerTokens.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> foreignOwnerTokens = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(cfg.UserAId) && !callerTokens.Contains(cfg.UserAId.Trim()))
+        {
+            foreignOwnerTokens.Add(cfg.UserAId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(runState.ActiveOwnerEnvelope?.SubjectUserId)
+            && !callerTokens.Contains(runState.ActiveOwnerEnvelope.SubjectUserId.Trim()))
+        {
+            foreignOwnerTokens.Add(runState.ActiveOwnerEnvelope.SubjectUserId.Trim());
+        }
+
+        foreach (SqlStatementEvidenceRecord stmt in writeStatements)
+        {
+            bool referencesCaller = false;
+            bool referencesForeignOwner = false;
+
+            static IEnumerable<string> CollectBoundValues(SqlStatementEvidenceRecord s)
+            {
+                if (s.WhereParameterValues is not null)
+                {
+                    foreach (string v in s.WhereParameterValues)
+                    {
+                        if (!string.IsNullOrWhiteSpace(v))
+                        {
+                            yield return v.Trim();
+                        }
+                    }
+                }
+
+                if (s.InsertParameterValues is not null)
+                {
+                    foreach (string v in s.InsertParameterValues)
+                    {
+                        if (!string.IsNullOrWhiteSpace(v))
+                        {
+                            yield return v.Trim();
+                        }
+                    }
+                }
+
+                if (s.ReferencedIds is not null)
+                {
+                    foreach (string v in s.ReferencedIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(v))
+                        {
+                            yield return v.Trim();
+                        }
+                    }
+                }
+            }
+
+            foreach (string boundVal in CollectBoundValues(stmt))
+            {
+                if (boundVal.Length >= 3 && callerTokens.Contains(boundVal))
+                {
+                    referencesCaller = true;
+                }
+
+                if (boundVal.Length >= 3 && foreignOwnerTokens.Contains(boundVal))
+                {
+                    referencesForeignOwner = true;
+                }
+            }
+
+            if (!referencesCaller && stmt.WherePredicates is { Count: > 0 })
+            {
+                foreach (SqlWherePredicateTerm term in stmt.WherePredicates)
+                {
+                    if (!string.IsNullOrWhiteSpace(term.ColumnName)
+                        && (term.ColumnName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                            || term.ColumnName.Contains("owner", StringComparison.OrdinalIgnoreCase)
+                            || term.ColumnName.Contains("account", StringComparison.OrdinalIgnoreCase))
+                        && !string.IsNullOrWhiteSpace(term.Value)
+                        && callerTokens.Contains(term.Value.Trim()))
+                    {
+                        referencesCaller = true;
+                    }
+                }
+            }
+
+            if (!referencesCaller || referencesForeignOwner)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Class B Rule 2: Determines whether a Runtime Role Matrix read outlier has positive proof of returning data
+    /// that belongs to another user or RBAC store (not the caller's own data and not shared navigation/catalog data).
+    /// </summary>
+    private static bool HasProvenNonCallerReadData(
+        SecurityEntityOwnershipResolver ownershipResolver,
+        SecurityProbeCaptureScope scope,
+        string? attackerResponseBody,
+        string? ownerResponseBody,
+        HashSet<string> expandedCallerTokens,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState)
+    {
+        // Proof 1: Unfiltered SELECT against a discovered user-owned or RBAC table (already passed caller-scope filter).
+        if (ownershipResolver.HasModelMetadata && scope.ExecutedSqlStatements.Count > 0)
+        {
+            foreach (SqlStatementEvidenceRecord stmt in scope.ExecutedSqlStatements)
+            {
+                if (!string.Equals(stmt.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                List<string> candidateTables = [];
+                if (!string.IsNullOrWhiteSpace(stmt.TableName))
+                {
+                    candidateTables.Add(stmt.TableName);
+                }
+
+                if (stmt.TablesReferenced is { Count: > 0 })
+                {
+                    candidateTables.AddRange(stmt.TablesReferenced);
+                }
+
+                foreach (string rawTable in candidateTables)
+                {
+                    TableUserOwnershipInfo? info = ownershipResolver.GetTableOwnership(rawTable);
+                    if (info is not null && (info.IsUserTable || info.IsRbacTable || info.UserOwnershipHopCount >= 1))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Proof 2: Response body contains a non-trivial owner/victim identity token not belonging to the caller.
+        if (!string.IsNullOrWhiteSpace(attackerResponseBody))
+        {
+            HashSet<string> ownerOnlyTokens = new(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(cfg.UserAId) && cfg.UserAId.Trim().Length >= 3)
+            {
+                ownerOnlyTokens.Add(cfg.UserAId.Trim());
+            }
+
+            if (!string.IsNullOrWhiteSpace(runState.ActiveOwnerEnvelope?.SubjectUserId)
+                && runState.ActiveOwnerEnvelope.SubjectUserId.Trim().Length >= 3)
+            {
+                ownerOnlyTokens.Add(runState.ActiveOwnerEnvelope.SubjectUserId.Trim());
+            }
+
+            foreach (string protectedId in runState.ProtectedPersonaIds)
+            {
+                if (protectedId.Trim().Length >= 3 && !expandedCallerTokens.Contains(protectedId.Trim()))
+                {
+                    ownerOnlyTokens.Add(protectedId.Trim());
+                }
+            }
+
+            ownerOnlyTokens.ExceptWith(expandedCallerTokens);
+            foreach (string token in ownerOnlyTokens)
+            {
+                if (attackerResponseBody.Contains(token, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrWhiteSpace(ownerResponseBody)
+                        || ownerResponseBody.Contains(token, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Computes the parent-route group key (the normalized route template up to the last segment, skipping version
+    /// tokens such as <c>v1</c> or <c>v{version:apiVersion}</c> and collapsing parameter names to <c>{}</c>, while
+    /// keeping the root resource segment after the last <c>api</c> segment so <c>/api/v1/workspaces</c> never collides
+    /// with <c>/api/v1/berths</c> AND stays strictly separate from deep sub-actions like
+    /// <c>/api/v1/workspaces/{id}/versions/{versionId}/approve</c>).
+    /// </summary>
+    internal static string ResolveCanonicalParentRouteGroupKey(MApiSecurityEndpointNode endpoint)
+    {
+        string template = endpoint.Transport.RouteTemplate ?? string.Empty;
+        List<string> segments = [];
+        foreach (string rawSeg in template.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (RouteVersionSegmentRegex.IsMatch(rawSeg))
+            {
+                continue;
+            }
+
+            bool hasBrace = rawSeg.Contains('{', StringComparison.Ordinal) || rawSeg.Contains('}', StringComparison.Ordinal);
+            if (hasBrace)
+            {
+                // Skip versioned template segments such as v{version:apiVersion} or v{version}.
+                if ((rawSeg.StartsWith("v{", StringComparison.OrdinalIgnoreCase)
+                     || rawSeg.Contains("version", StringComparison.OrdinalIgnoreCase))
+                    && !rawSeg.Contains("versionId", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                segments.Add("{}");
+                continue;
+            }
+
+            segments.Add(rawSeg.ToLowerInvariant());
+        }
+
+        if (segments.Count == 0)
+        {
+            return "parent-route:/";
+        }
+
+        int lastApiIdx = -1;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            if (string.Equals(segments[i], "api", StringComparison.OrdinalIgnoreCase))
+            {
+                lastApiIdx = i;
+            }
+        }
+
+        int minPrefixCount = lastApiIdx >= 0
+            ? Math.Min(segments.Count, lastApiIdx + 2)
+            : 1;
+        int parentCount = Math.Max(minPrefixCount, segments.Count - 1);
+        return $"parent-route:{string.Join("/", segments.Take(parentCount))}";
     }
 
     /// <summary>

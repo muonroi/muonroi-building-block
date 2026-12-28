@@ -194,6 +194,7 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         HashSet<string> knownDbKeys = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<DbConnection> knownConnections = new(ReferenceEqualityComparer.Instance);
         HashSet<Type> knownDbContextTypes = [];
         try
         {
@@ -206,7 +207,9 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                     knownDbContextTypes.Add(ctxType);
                     if (scope.ServiceProvider.GetService(ctxType) is DbContext db)
                     {
-                        string? dbKey = ComputeConnectionDatabaseIsolationKey(db.Database.GetDbConnection());
+                        DbConnection conn = db.Database.GetDbConnection();
+                        knownConnections.Add(conn);
+                        string? dbKey = ComputeConnectionDatabaseIsolationKey(conn);
                         if (!string.IsNullOrWhiteSpace(dbKey))
                         {
                             knownDbKeys.Add(dbKey);
@@ -223,13 +226,18 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
                 ex.Message);
         }
 
-        if (knownDbKeys.Count == 0 && knownDbContextTypes.Count == 0)
+        if (knownDbKeys.Count == 0 && knownConnections.Count == 0 && knownDbContextTypes.Count == 0)
         {
             return new ScopedEfSqlAuditListener();
         }
 
         return new ScopedEfSqlAuditListener((cmd, ctx) =>
         {
+            if (cmd.Connection is not null && knownConnections.Contains(cmd.Connection))
+            {
+                return true;
+            }
+
             if (knownDbKeys.Count > 0)
             {
                 string? key = ComputeConnectionDatabaseIsolationKey(cmd.Connection);
@@ -492,6 +500,14 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         {
             string dataSource = connection.DataSource ?? string.Empty;
             string database = connection.Database ?? string.Empty;
+            // In-memory SQLite connections share DataSource=":memory:" across independent hosts in the same
+            // process; never use ":memory:|main" as a cross-host string isolation key (use object reference / DbContext type).
+            if (dataSource.Contains(":memory:", StringComparison.OrdinalIgnoreCase)
+                || (connection.ConnectionString?.Contains("mode=memory", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                return null;
+            }
+
             if (!string.IsNullOrWhiteSpace(dataSource))
             {
                 return $"{dataSource}|{database}";

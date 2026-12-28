@@ -445,6 +445,24 @@ public sealed class InsideOutDifferentialOracle(
             }
         }
 
+        // Any table that experienced an existing-row mutation (UPDATE/DELETE) during this sweep is proven to be a
+        // mutable domain table, not an append-only write-only log sink.
+        HashSet<string> tablesWithExistingRowMutation = new(StringComparer.OrdinalIgnoreCase);
+        foreach (PendingGetSideEffectObservation obs in pendingGetSideEffects)
+        {
+            foreach (EntitySnapshotChange c in obs.Changes)
+            {
+                if (!c.IsPureInsert)
+                {
+                    string mutatedNorm = SecurityEntityOwnershipResolver.NormalizeIdentifier(c.TableName ?? c.ClrTypeName);
+                    if (!string.IsNullOrWhiteSpace(mutatedNorm))
+                    {
+                        tablesWithExistingRowMutation.Add(mutatedNorm);
+                    }
+                }
+            }
+        }
+
         // Reconcile GET snapshot diffs AFTER observing all GET endpoints so SELECT read-back and
         // PerRequestPipelineWrite shapes across the sweep are complete (Gate item 5: zero table-name lists).
         foreach (PendingGetSideEffectObservation observation in pendingGetSideEffects)
@@ -476,14 +494,17 @@ public sealed class InsideOutDifferentialOracle(
                     continue;
                 }
 
-                WriteSinkPassiveReason entityPassiveReason = writeSinkTracker.ClassifyEntityAsPassiveSink(
-                    change.ClrTypeName,
-                    change.TableName,
-                    callerKey: "AuthorizedOwner");
-                if (entityPassiveReason != WriteSinkPassiveReason.None)
+                if (!tablesWithExistingRowMutation.Contains(normTable))
                 {
-                    passiveReasons.Add(entityPassiveReason);
-                    continue;
+                    WriteSinkPassiveReason entityPassiveReason = writeSinkTracker.ClassifyEntityAsPassiveSink(
+                        change.ClrTypeName,
+                        change.TableName,
+                        callerKey: "AuthorizedOwner");
+                    if (entityPassiveReason != WriteSinkPassiveReason.None)
+                    {
+                        passiveReasons.Add(entityPassiveReason);
+                        continue;
+                    }
                 }
 
                 substantiveChanges.Add(change.Description);

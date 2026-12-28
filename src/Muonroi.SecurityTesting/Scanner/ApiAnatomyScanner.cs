@@ -1788,6 +1788,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             publicFlowCatalog,
             logger);
 
+        (bool hasInCodeAuthDecision, string? inCodeAuthEvidence) = TryDetectInCodeAuthorizationDecision(
+            methodInfo,
+            controllerType,
+            logger);
+
         return new MEndpointAuthMetadata
         {
             HasAllowAnonymous = hasAllowAnonymous,
@@ -1804,7 +1809,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             OwnerRouteParameterName = ownerAttr?.RouteParameterName,
             RequiresTenantIsolation = !hasPublicEndpoint && !hasAllowAnonymous,
             HasRecognizedCustomAuthGate = hasRecognizedCustomAuthGate,
-            RecognizedCustomAuthGateName = recognizedCustomAuthGateName
+            RecognizedCustomAuthGateName = recognizedCustomAuthGateName,
+            HasInCodeAuthorizationDecision = hasInCodeAuthDecision,
+            InCodeAuthorizationEvidence = inCodeAuthEvidence
         };
     }
 
@@ -2323,6 +2330,276 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Inspects the action's IL (including async state machine <c>MoveNext</c> and same-controller / base-controller
+    /// helpers) to detect whether the action makes its own per-row/in-code authorization decision (calling an
+    /// authorization/permission service, <c>IsInRole</c>, <c>Forbid</c>/<c>Unauthorized</c>, or returning 401/403).
+    /// </summary>
+    private static (bool Detected, string? Evidence) TryDetectInCodeAuthorizationDecision(
+        MethodInfo? methodInfo,
+        Type? controllerType,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        if (methodInfo is null)
+        {
+            return (false, null);
+        }
+
+        HashSet<MethodBase> visited = [];
+        List<MethodBase> queue = [];
+        EnqueueMethodAndAsyncStateMachine(methodInfo, visited, queue);
+
+        int idx = 0;
+        while (idx < queue.Count && idx < 12)
+        {
+            MethodBase current = queue[idx++];
+            string? evidence = InspectMethodIlForInCodeAuthorizationDecision(current, controllerType, visited, queue, logger);
+            if (!string.IsNullOrWhiteSpace(evidence))
+            {
+                return (true, evidence);
+            }
+        }
+
+        return (false, null);
+    }
+
+    private static string? InspectMethodIlForInCodeAuthorizationDecision(
+        MethodBase method,
+        Type? controllerType,
+        HashSet<MethodBase> visited,
+        List<MethodBase> queue,
+        ILogger<ApiAnatomyScanner> logger)
+    {
+        MethodBody? body;
+        try
+        {
+            body = method.GetMethodBody();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "[ApiAnatomyScanner] Could not read IL body for in-code authz inspection on {DeclaringType}.{Method}: {Message}",
+                method.DeclaringType?.FullName,
+                method.Name,
+                ex.Message);
+            return null;
+        }
+
+        byte[]? il = body?.GetILAsByteArray();
+        if (il is null || il.Length == 0)
+        {
+            return null;
+        }
+
+        Module module = method.Module;
+        Type[]? genericTypeArgs = method.DeclaringType is { IsGenericType: true } declaringType
+            ? declaringType.GetGenericArguments()
+            : null;
+        Type[]? genericMethodArgs = method is MethodInfo mi && mi.IsGenericMethod
+            ? mi.GetGenericArguments()
+            : null;
+
+        (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables;
+        int offset = 0;
+        int? recentAuthStatusConstant = null;
+        int instructionsSinceAuthStatus = 0;
+
+        while (offset < il.Length)
+        {
+            byte opcodeByte = il[offset++];
+            OpCode opCode;
+            if (opcodeByte == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                opCode = multiByte[il[offset++]];
+            }
+            else
+            {
+                opCode = singleByte[opcodeByte];
+            }
+
+            if (opCode.Size == 0)
+            {
+                break;
+            }
+
+            instructionsSinceAuthStatus++;
+            if (instructionsSinceAuthStatus > 8)
+            {
+                recentAuthStatusConstant = null;
+            }
+
+            switch (opCode.OperandType)
+            {
+                case OperandType.InlineNone:
+                    break;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    offset += 1;
+                    break;
+                case OperandType.InlineVar:
+                    offset += 2;
+                    break;
+                case OperandType.InlineI:
+                    if (offset + 4 > il.Length)
+                    {
+                        return null;
+                    }
+
+                    int intVal = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+                    if (intVal is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+                    {
+                        recentAuthStatusConstant = intVal;
+                        instructionsSinceAuthStatus = 0;
+                    }
+
+                    break;
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineField:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.InlineTok:
+                case OperandType.InlineType:
+                case OperandType.ShortInlineR:
+                    offset += 4;
+                    break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    offset += 8;
+                    break;
+                case OperandType.InlineSwitch:
+                    if (offset + 4 > il.Length)
+                    {
+                        return null;
+                    }
+
+                    int caseCount = BitConverter.ToInt32(il, offset);
+                    offset += 4 + (caseCount * 4);
+                    break;
+                case OperandType.InlineMethod:
+                    if (offset + 4 > il.Length)
+                    {
+                        return null;
+                    }
+
+                    int token = BitConverter.ToInt32(il, offset);
+                    offset += 4;
+
+                    if (opCode != OpCodes.Call && opCode != OpCodes.Callvirt && opCode != OpCodes.Newobj)
+                    {
+                        continue;
+                    }
+
+                    MethodBase? callee = null;
+                    try
+                    {
+                        callee = module.ResolveMethod(token, genericTypeArgs, genericMethodArgs);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "[ApiAnatomyScanner] Could not resolve IL token 0x{Token:X} during in-code authz inspection in {Method}: {Message}",
+                            token,
+                            method.Name,
+                            ex.Message);
+                    }
+
+                    if (callee is null)
+                    {
+                        continue;
+                    }
+
+                    string calleeName = callee.Name;
+                    string calleeTypeName = callee.DeclaringType?.Name ?? string.Empty;
+                    string calleeNs = callee.DeclaringType?.Namespace ?? string.Empty;
+
+                    // 1. Explicit 401/403 result factories or constructors: Forbid(), Unauthorized(), ForbidResult, UnauthorizedResult.
+                    if ((string.Equals(calleeName, "Forbid", StringComparison.Ordinal)
+                            || string.Equals(calleeName, "Unauthorized", StringComparison.Ordinal))
+                        && (string.Equals(calleeTypeName, "ControllerBase", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "Results", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "TypedResults", StringComparison.Ordinal)))
+                    {
+                        return $"ActionIl:{calleeTypeName}.{calleeName}";
+                    }
+
+                    if (opCode == OpCodes.Newobj
+                        && (string.Equals(calleeTypeName, "ForbidResult", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "UnauthorizedResult", StringComparison.Ordinal)
+                            || string.Equals(calleeTypeName, "UnauthorizedObjectResult", StringComparison.Ordinal)))
+                    {
+                        return $"ActionIl:new {calleeTypeName}";
+                    }
+
+                    if (recentAuthStatusConstant.HasValue
+                        && (string.Equals(calleeName, "StatusCode", StringComparison.Ordinal)
+                            || string.Equals(calleeName, "set_StatusCode", StringComparison.Ordinal)
+                            || (opCode == OpCodes.Newobj
+                                && (string.Equals(calleeTypeName, "StatusCodeResult", StringComparison.Ordinal)
+                                    || string.Equals(calleeTypeName, "ObjectResult", StringComparison.Ordinal)))))
+                    {
+                        return $"ActionIl:StatusCode({recentAuthStatusConstant.Value})";
+                    }
+
+                    // 2. Authorization / permission services and principal role/permission checks.
+                    if (string.Equals(calleeName, "IsInRole", StringComparison.Ordinal)
+                        && (calleeTypeName.Contains("Principal", StringComparison.Ordinal)
+                            || calleeNs.StartsWith("System.Security", StringComparison.Ordinal)))
+                    {
+                        return $"ActionIl:{calleeTypeName}.IsInRole";
+                    }
+
+                    if (calleeTypeName.Contains("AuthorizationService", StringComparison.OrdinalIgnoreCase)
+                        || calleeTypeName.Contains("PermissionService", StringComparison.OrdinalIgnoreCase)
+                        || calleeTypeName.Contains("UserPermissions", StringComparison.OrdinalIgnoreCase)
+                        || calleeTypeName.Contains("AuthzService", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"ActionIl:{calleeTypeName}.{calleeName}";
+                    }
+
+                    if (calleeName.StartsWith("IsAuthorized", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("HasPermission", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("CheckPermission", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("VerifyPermission", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("AuthorizeAsync", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("EnsureAuthorized", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("RequirePermission", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("CanView", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("CanAccess", StringComparison.OrdinalIgnoreCase)
+                        || calleeName.StartsWith("CanEdit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return $"ActionIl:{calleeTypeName}.{calleeName}";
+                    }
+
+                    // Follow 1-hop helper methods on the controller or its non-framework base controller class.
+                    if (controllerType is not null
+                        && callee.DeclaringType is { } declType
+                        && declType != typeof(object)
+                        && declType != typeof(ControllerBase)
+                        && declType != typeof(Controller)
+                        && (declType == controllerType || declType.IsAssignableFrom(controllerType))
+                        && queue.Count < 12)
+                    {
+                        EnqueueMethodAndAsyncStateMachine(callee, visited, queue);
+                    }
+
+                    break;
+                default:
+                    return null;
+            }
+        }
+
+        return null;
     }
 
     private static void EnqueueMethodAndAsyncStateMachine(

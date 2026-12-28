@@ -722,6 +722,10 @@ public sealed class SecurityAuditOrchestrator
         // and collapse repeated sandbox-blocked / DownstreamUnavailable Info findings.
         ConsolidateFindings(allFindings);
 
+        // Class A: Downgrade any runtime-promoted MSEC001 High to Info if the endpoint returned 401/403 for ANY
+        // persona or input during the run (proving per-row/in-code authorization) without a proven private-row leak.
+        ReconcileMsec001WithRuntimeAuthorizationEvidence(allFindings, oracleVerifications, flowTranscripts, graph);
+
         // Count unhandled application 5xx crashes observed across deep simulation modules as well as boundary probes
         // so Coverage.UnhandledServerErrors stays consistent with reported runtime crash findings.
         int simulationUnhandled5xx = CountSimulationUnhandledServerErrors(allFindings);
@@ -2115,24 +2119,52 @@ public sealed class SecurityAuditOrchestrator
                     }
                     else if (HasRuntimeAnonymousSubstantiveData(mediaType, responseBody, _logger))
                     {
-                        // RO46 + Precision Class 1: Static absence of [Authorize] stays Medium without runtime proof,
-                        // but an anonymous 2xx response carrying real non-shell, non-login data IS runtime proof -> High.
-                        if (finding.Severity < MSecuritySeverity.High)
+                        // Class A: Promote to High ONLY when the action contains no authorization decision of its own
+                        // (no [Authorize], no policy/role, no authorization/permission call in IL). When an action
+                        // authorizes per row in code, anonymous 200 means the probed row is public -> at most Info.
+                        bool hasOwnAuthzDecision = endpoint.EndpointAuth.HasAuthorizeAttribute
+                            || endpoint.EndpointAuth.Policies.Count > 0
+                            || endpoint.EndpointAuth.Roles.Count > 0
+                            || endpoint.EndpointAuth.HasInCodeAuthorizationDecision;
+
+                        if (hasOwnAuthzDecision)
                         {
-                            finding.Severity = MSecuritySeverity.High;
+                            finding.Severity = MSecuritySeverity.Info;
+                            finding.IsBehavioralVerified = true;
+                            string authzMarker = endpoint.EndpointAuth.InCodeAuthorizationEvidence ?? "DeclaredPolicyOrRole";
+                            finding.Message =
+                                $"{finding.EndpointId}: Action enforces per-row/in-code authorization ({authzMarker}); anonymous HTTP {(int)response.StatusCode} on this row indicates public content, downgraded static MSEC001 to Info.";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=InCodePerRowAuthorization({authzMarker}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}"
+                                : $"{finding.Evidence}; BehavioralVerification=InCodePerRowAuthorization({authzMarker}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}";
+
+                            _logger.LogInformation(
+                                "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (InCodePerRowAuthorization: {AuthzMarker}).",
+                                finding.EndpointId,
+                                authzMarker);
                         }
+                        else
+                        {
+                            // RO46 + Precision Class 1: Static absence of [Authorize] stays Medium without runtime proof,
+                            // but an anonymous 2xx response carrying real non-shell, non-login data from an action with
+                            // zero authorization logic IS runtime proof -> High.
+                            if (finding.Severity < MSecuritySeverity.High)
+                            {
+                                finding.Severity = MSecuritySeverity.High;
+                            }
 
-                        finding.IsRuntimeFinding = true;
-                        finding.Message =
-                            $"{finding.EndpointId}: Unauthenticated anonymous request returned HTTP {(int)response.StatusCode} with substantive data payload ({mediaType ?? "unknown"}) while lacking [Authorize] and [MPublicEndpoint(\"reason\")].";
-                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
-                            ? $"BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}"
-                            : $"{finding.Evidence}; BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}";
+                            finding.IsRuntimeFinding = true;
+                            finding.Message =
+                                $"{finding.EndpointId}: Unauthenticated anonymous request returned HTTP {(int)response.StatusCode} with substantive data payload ({mediaType ?? "unknown"}) while lacking [Authorize] and [MPublicEndpoint(\"reason\")].";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}"
+                                : $"{finding.Evidence}; BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}";
 
-                        _logger.LogInformation(
-                            "[SecurityAuditOrchestrator] Behavioral auth verification promoted MSEC001 on {EndpointId} to High (RuntimeAnonymousDataExposed, HTTP {StatusCode}).",
-                            finding.EndpointId,
-                            (int)response.StatusCode);
+                            _logger.LogInformation(
+                                "[SecurityAuditOrchestrator] Behavioral auth verification promoted MSEC001 on {EndpointId} to High (RuntimeAnonymousDataExposed, HTTP {StatusCode}).",
+                                finding.EndpointId,
+                                (int)response.StatusCode);
+                        }
                     }
                 }
             }
@@ -6915,6 +6947,77 @@ public sealed class SecurityAuditOrchestrator
             StatusCode: 0,
             Reason: "PhaseFailed",
             Details: entry));
+    }
+
+    private void ReconcileMsec001WithRuntimeAuthorizationEvidence(
+        List<MSecurityFinding> findings,
+        IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications,
+        IReadOnlyList<SecurityFlowTranscript> flowTranscripts,
+        MApiSecurityGraph graph)
+    {
+        HashSet<string> endpointsWith401Or403 = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SecurityOracleVerificationRecord rec in oracleVerifications)
+        {
+            if (rec.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden
+                && !string.IsNullOrWhiteSpace(rec.EndpointId))
+            {
+                endpointsWith401Or403.Add(rec.EndpointId);
+            }
+        }
+
+        foreach (SecurityFlowTranscript transcript in flowTranscripts)
+        {
+            foreach (SecurityFlowStepRecord step in transcript.OriginalSteps)
+            {
+                if (step.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+                {
+                    MApiSecurityEndpointNode? matched = TryMatchEndpoint(graph, step.Method, step.RequestUri);
+                    if (matched is not null && !string.IsNullOrWhiteSpace(matched.EndpointId))
+                    {
+                        endpointsWith401Or403.Add(matched.EndpointId);
+                    }
+                }
+            }
+        }
+
+        if (endpointsWith401Or403.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<string> provenPrivateLeakEndpoints = new(
+            findings
+                .Where(static f =>
+                    !f.IsSuppressedByBaseline
+                    && f.Severity >= MSecuritySeverity.High
+                    && (string.Equals(f.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)))
+                .Select(static f => f.EndpointId),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (MSecurityFinding finding in findings)
+        {
+            if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
+                || finding.IsSuppressedByBaseline
+                || finding.Severity < MSecuritySeverity.High
+                || string.IsNullOrWhiteSpace(finding.EndpointId))
+            {
+                continue;
+            }
+
+            if (endpointsWith401Or403.Contains(finding.EndpointId)
+                && !provenPrivateLeakEndpoints.Contains(finding.EndpointId))
+            {
+                finding.Severity = MSecuritySeverity.Info;
+                finding.IsBehavioralVerified = true;
+                finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                    ? "Reconciled=RuntimePerRowAuthorizationObserved(401/403)"
+                    : $"{finding.Evidence}; Reconciled=RuntimePerRowAuthorizationObserved(401/403)";
+                _logger.LogInformation(
+                    "[SecurityAuditOrchestrator] Downgraded MSEC001 on {EndpointId} to Info because runtime probes observed HTTP 401/403 per-row authorization.",
+                    finding.EndpointId);
+            }
+        }
     }
 }
 

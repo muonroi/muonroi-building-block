@@ -149,6 +149,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 (bool hasAnyRow, object? existingPk) = await TryReadExistingTableStateAsync(
                     db,
                     entityType,
+                    userAId,
                     cancellationToken).ConfigureAwait(false);
                 if (hasAnyRow)
                 {
@@ -240,7 +241,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
 
         // Verify the physical table is genuinely empty (bypassing global query filters) before inserting.
-        (bool hasAnyRow, _) = await TryReadExistingTableStateAsync(db, entityType, cancellationToken).ConfigureAwait(false);
+        (bool hasAnyRow, _) = await TryReadExistingTableStateAsync(db, entityType, userAId, cancellationToken).ConfigureAwait(false);
         if (hasAnyRow)
         {
             return null;
@@ -261,6 +262,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
             (_, object? principalPk) = await TryReadExistingTableStateAsync(
                 db,
                 fk.PrincipalEntityType,
+                userAId,
                 cancellationToken).ConfigureAwait(false);
             if (principalPk is not null)
             {
@@ -423,6 +425,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
     private async Task<(bool HasAnyRow, object? ExistingPk)> TryReadExistingTableStateAsync(
         DbContext db,
         IEntityType entityType,
+        string? preferredUserAId,
         CancellationToken cancellationToken)
     {
         if (db.Database.IsRelational())
@@ -450,8 +453,36 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
 
                     try
                     {
+                        // For user/principal tables, prefer the actual UserA/owner primary key if present so
+                        // seeded FK child rows are owned by Victim A / Owner instead of an arbitrary covering-index row.
+                        if (!string.IsNullOrWhiteSpace(preferredUserAId)
+                            && IsLikelyUserPrincipalEntity(entityType, tableName)
+                            && TryParsePrimaryKeyCandidate(preferredUserAId, pkProp.ClrType, out object? parsedUserPk)
+                            && parsedUserPk is not null)
+                        {
+                            await using DbCommand userCmd = connection.CreateCommand();
+                            userCmd.CommandText = $"SELECT {delimitedPk} FROM {delimitedTable} WHERE {delimitedPk} = @uid";
+                            userCmd.CommandTimeout = 10;
+                            DbParameter uidParam = userCmd.CreateParameter();
+                            uidParam.ParameterName = "@uid";
+                            uidParam.Value = parsedUserPk;
+                            userCmd.Parameters.Add(uidParam);
+
+                            await using DbDataReader userReader = await userCmd
+                                .ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (await userReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                            {
+                                object? rawUserVal = userReader.IsDBNull(0) ? null : userReader.GetValue(0);
+                                object? convertedUserPk = ConvertRawPrimaryKeyValue(rawUserVal, pkProp.ClrType);
+                                return (true, convertedUserPk);
+                            }
+                        }
+
+                        // Always ORDER BY primary key so SQLite/Postgres never pick an arbitrary secondary covering
+                        // index (e.g. alphabetical UserNameIndex returning a low-priv user before owner ID 1).
                         await using DbCommand cmd = connection.CreateCommand();
-                        cmd.CommandText = $"SELECT {delimitedPk} FROM {delimitedTable}";
+                        cmd.CommandText = $"SELECT {delimitedPk} FROM {delimitedTable} ORDER BY {delimitedPk}";
                         cmd.CommandTimeout = 10;
 
                         await using DbDataReader reader = await cmd
@@ -490,6 +521,45 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         }
 
         return TryReadExistingPrimaryKeyNoFilters(db, entityType);
+    }
+
+    private static bool IsLikelyUserPrincipalEntity(IEntityType entityType, string tableName)
+    {
+        string clrName = entityType.ClrType.Name;
+        return tableName.Contains("User", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("User", StringComparison.OrdinalIgnoreCase)
+            || tableName.Equals("Accounts", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryParsePrimaryKeyCandidate(string rawId, Type pkClrType, out object? parsed)
+    {
+        parsed = null;
+        Type dest = Nullable.GetUnderlyingType(pkClrType) ?? pkClrType;
+        if (dest == typeof(int) && int.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i))
+        {
+            parsed = i;
+            return true;
+        }
+
+        if (dest == typeof(long) && long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+        {
+            parsed = l;
+            return true;
+        }
+
+        if (dest == typeof(Guid) && Guid.TryParse(rawId, out Guid g) && g != Guid.Empty)
+        {
+            parsed = g;
+            return true;
+        }
+
+        if (dest == typeof(string) && !string.IsNullOrWhiteSpace(rawId))
+        {
+            parsed = rawId.Trim();
+            return true;
+        }
+
+        return false;
     }
 
     private object? ConvertRawPrimaryKeyValue(object? rawVal, Type pkClrType)

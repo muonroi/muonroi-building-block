@@ -813,11 +813,12 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
 
                     lastObservationSource = outcome.RowDelta.ObservationSource;
                     string telemetryDetails = FormatOutcomeTelemetryDetails(outcome);
-                    bool writeConfirmed = outcome.SubstantiveWriteCount > 0
-                        || outcome.PeerSqlWrites > 0
-                        || outcome.RowDelta.RowChanged
-                        || outcome.RowDelta.RowDeleted
-                        || outcome.PostCommitChanges.Count > 0;
+                    bool writeConfirmed = !outcome.IsCallerOwnSelfServiceOnly
+                        && (outcome.SubstantiveWriteCount > 0
+                            || outcome.PeerSqlWrites > 0
+                            || outcome.RowDelta.RowChanged
+                            || outcome.RowDelta.RowDeleted
+                            || outcome.PostCommitChanges.Count > 0);
 
                     // Aspect 2 Step 7: Dedicated classification for DisallowRole personas (e.g. WithDisallowed:ReadOnly):
                     // - HTTP 400/401/403 with 0 writes -> Pass (DisallowedRoleRejected).
@@ -953,7 +954,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
 
                     if (outcome.StatusCode is (int)HttpStatusCode.Unauthorized or (int)HttpStatusCode.Forbidden)
                     {
-                        if (outcome.SubstantiveWriteCount > 0 || outcome.PeerSqlWrites > 0 || outcome.RowDelta.RowChanged || outcome.RowDelta.RowDeleted)
+                        if (!outcome.IsCallerOwnSelfServiceOnly
+                            && (outcome.SubstantiveWriteCount > 0 || outcome.PeerSqlWrites > 0 || outcome.RowDelta.RowChanged || outcome.RowDelta.RowDeleted))
                         {
                             reportedTargetUri = relativeUri;
                             reportedPayloadJson = effectivePayloadJson;
@@ -1924,11 +1926,19 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
             }
         }
 
+        // When every attributed local SQL write touched ONLY the caller's own self-service row(s)
+        // (substantiveWriteCount == 0, peerSqlWrites == 0, and no peer snapshot delta), any local
+        // rowDelta.RowChanged/RowDeleted is necessarily that caller-own write — never privilege escalation.
+        bool hasPeerSnapshotDelta = string.Equals(
+                rowDelta.ObservationSource,
+                "PeerDbSnapshot",
+                StringComparison.OrdinalIgnoreCase)
+            && (rowDelta.RowChanged || rowDelta.RowDeleted);
+
         bool isCallerOwnSelfServiceOnly = ownershipSummary.AllWritesAreCallerOwnSelfService
             && substantiveWriteCount == 0
             && peerSqlWrites == 0
-            && !rowDelta.RowChanged
-            && !rowDelta.RowDeleted;
+            && !hasPeerSnapshotDelta;
 
         bool isLogicalFailureEnvelope = statusCode is >= 200 and < 300 && IsLogicalFailureEnvelope(responseBody);
         string? logicalErrorDetail = isLogicalFailureEnvelope

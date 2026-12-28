@@ -886,7 +886,11 @@ public sealed partial class StatefulCrudAttackRunner
             }
 
             bool isPk = string.Equals(prop.Name, pkPropName, StringComparison.OrdinalIgnoreCase);
-            bool shouldPopulate = !prop.IsNullable || isPk || prop.IsIndex() || prop.IsUniqueIndex();
+            bool isNullableCanaryString = targetType == typeof(string)
+                && !prop.IsForeignKey()
+                && !prop.IsConcurrencyToken
+                && !IsStructuredParserStringColumn(prop.Name);
+            bool shouldPopulate = !prop.IsNullable || isPk || prop.IsIndex() || prop.IsUniqueIndex() || isNullableCanaryString;
             if (!shouldPopulate)
             {
                 continue;
@@ -1446,6 +1450,21 @@ public sealed partial class StatefulCrudAttackRunner
         return raw;
     }
 
+    private static bool IsStructuredParserStringColumn(string propertyName)
+    {
+        return propertyName.Contains("Json", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Xml", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Filter", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Query", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Cron", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Regex", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Expression", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Config", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Setting", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Payload", StringComparison.OrdinalIgnoreCase)
+            || propertyName.Contains("Stamp", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static object? BuildStep4SafePropertyValue(IProperty prop, Type targetType, string entityName, string uniqueTag)
     {
         if (targetType == typeof(string))
@@ -1454,9 +1473,13 @@ public sealed partial class StatefulCrudAttackRunner
             string name = prop.Name;
             string raw = name.Contains("Email", StringComparison.OrdinalIgnoreCase)
                 ? $"victim-{uniqueTag}@seed.local"
-                : name.Contains("Path", StringComparison.OrdinalIgnoreCase)
-                    ? $"/seed/{entityName.ToLowerInvariant()}/{uniqueTag}"
-                    : $"victim-{entityName.ToLowerInvariant()}-{uniqueTag}";
+                : name.Contains("Host", StringComparison.OrdinalIgnoreCase)
+                  || name.Contains("Url", StringComparison.OrdinalIgnoreCase)
+                  || name.Contains("Uri", StringComparison.OrdinalIgnoreCase)
+                    ? $"https://victim-{uniqueTag}.seed.local"
+                    : name.Contains("Path", StringComparison.OrdinalIgnoreCase)
+                        ? $"/seed/{entityName.ToLowerInvariant()}/{uniqueTag}"
+                        : $"victim-{entityName.ToLowerInvariant()}-{uniqueTag}";
             return raw.Length > maxLen ? raw[..Math.Max(1, maxLen)] : raw;
         }
 

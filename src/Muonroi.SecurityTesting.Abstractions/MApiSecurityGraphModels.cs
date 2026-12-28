@@ -346,6 +346,16 @@ public sealed class MEndpointAuthMetadata
 
     /// <summary>Gets or sets the short type name of the recognized custom authentication attribute or filter, if any.</summary>
     public string? RecognizedCustomAuthGateName { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the action's IL (or helper methods on its controller/base class)
+    /// explicitly invokes an authorization/permission decision (e.g. <c>IAuthorizationService</c>, permission check,
+    /// <c>IsInRole</c>, <c>Forbid</c>, <c>Unauthorized</c>, or HTTP 401/403 status return) for per-row authorization.
+    /// </summary>
+    public bool HasInCodeAuthorizationDecision { get; set; }
+
+    /// <summary>Gets or sets the evidence marker explaining <see cref="HasInCodeAuthorizationDecision"/>, if detected.</summary>
+    public string? InCodeAuthorizationEvidence { get; set; }
 }
 
 /// <summary>

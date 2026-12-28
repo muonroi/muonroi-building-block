@@ -308,6 +308,55 @@ public sealed class PerRequestDbContextIsolationTests
         }
     }
 
+    [Fact]
+    public async Task AutoSeeder_UsesPrimaryKeyOrderAndPrefersUserAId_OverCoveringIndexOrder()
+    {
+        string dbPath = CreateTempSqlitePath("user_pk_order");
+        string connStr = $"Data Source={dbPath};Pooling=False";
+        try
+        {
+            DbContextOptions<CoveringIndexUsersDbContext> opts = new DbContextOptionsBuilder<CoveringIndexUsersDbContext>()
+                .UseSqlite(connStr)
+                .Options;
+            await using (CoveringIndexUsersDbContext initDb = new(opts))
+            {
+                await initDb.Database.EnsureCreatedAsync();
+                // Mirror Kavita's AspNetUsers with UserNameIndex where 'EVAL-LOWPRIV' (Id=3) sorts BEFORE 'EVAL-OWNER' (Id=1).
+                initDb.Users.AddRange(
+                    new IndexedUser { Id = 1, UserName = "eval-owner", NormalizedUserName = "EVAL-OWNER" },
+                    new IndexedUser { Id = 2, UserName = "eval-other", NormalizedUserName = "EVAL-OTHER" },
+                    new IndexedUser { Id = 3, UserName = "eval-lowpriv", NormalizedUserName = "EVAL-LOWPRIV" });
+                await initDb.SaveChangesAsync();
+            }
+
+            ServiceCollection services = new();
+            services.AddDbContext<CoveringIndexUsersDbContext>(o => o.UseSqlite(connStr));
+            RegisteredDbContextRegistry registry = new();
+            registry.Register(typeof(CoveringIndexUsersDbContext));
+            services.AddSingleton(registry);
+
+            await using ServiceProvider sp = services.BuildServiceProvider();
+            AutoEntityDatabaseSeeder seeder = new();
+            await using (AsyncServiceScope scope = sp.CreateAsyncScope())
+            {
+                IReadOnlyDictionary<string, string> seeded = await seeder.SeedAsync(scope.ServiceProvider, "default", "1");
+                seeded.Should().ContainKey("IndexedExternalSource");
+            }
+
+            await using (CoveringIndexUsersDbContext verifyDb = new(opts))
+            {
+                List<IndexedExternalSource> sources = await verifyDb.ExternalSources.ToListAsync();
+                sources.Should().HaveCount(1);
+                sources[0].AppUserId.Should().Be(1, "child rows seeded by AutoEntityDatabaseSeeder must belong to UserAId=1, never a low-priv user from UserNameIndex");
+                sources[0].ApiKey.Should().NotBeNullOrWhiteSpace();
+            }
+        }
+        finally
+        {
+            TryDeleteFile(dbPath);
+        }
+    }
+
     private interface IScopedTenantDbState
     {
         string? ConnectionString { get; }
@@ -434,6 +483,46 @@ public sealed class PerRequestDbContextIsolationTests
                 b.ToTable("StrictAliases");
                 b.HasKey(x => x.AliasId);
                 b.Property(x => x.Code).IsRequired();
+            });
+        }
+    }
+
+    private sealed class IndexedUser
+    {
+        public int Id { get; set; }
+        public string UserName { get; set; } = string.Empty;
+        public string NormalizedUserName { get; set; } = string.Empty;
+    }
+
+    private sealed class IndexedExternalSource
+    {
+        public int Id { get; set; }
+        public string? Name { get; set; }
+        public string? Host { get; set; }
+        public string? ApiKey { get; set; }
+        public int AppUserId { get; set; }
+        public IndexedUser? AppUser { get; set; }
+    }
+
+    private sealed class CoveringIndexUsersDbContext(DbContextOptions<CoveringIndexUsersDbContext> options) : DbContext(options)
+    {
+        public DbSet<IndexedUser> Users => Set<IndexedUser>();
+        public DbSet<IndexedExternalSource> ExternalSources => Set<IndexedExternalSource>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<IndexedUser>(b =>
+            {
+                b.ToTable("AspNetUsers");
+                b.HasKey(x => x.Id);
+                b.HasIndex(x => x.NormalizedUserName).HasDatabaseName("UserNameIndex").IsUnique();
+            });
+
+            modelBuilder.Entity<IndexedExternalSource>(b =>
+            {
+                b.ToTable("AppUserExternalSource");
+                b.HasKey(x => x.Id);
+                b.HasOne(x => x.AppUser).WithMany().HasForeignKey(x => x.AppUserId);
             });
         }
     }
