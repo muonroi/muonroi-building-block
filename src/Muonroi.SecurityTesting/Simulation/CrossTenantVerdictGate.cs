@@ -340,16 +340,20 @@ public static class CrossTenantVerdictGate
                     targetEntityId ?? ownerSnapshot.KeyValue);
             resolvedModelOwner = modelOwner;
 
-            if (modelOwner.Kind == EntityRowOwnerKind.UnownedOrShared && !endpointDeclaresAuthOrOwnershipScope)
+            if (modelOwner.Kind == EntityRowOwnerKind.UnownedOrShared
+                && (operationKind == CrossTenantOperationKind.Read || !endpointDeclaresAuthOrOwnershipScope))
             {
+                string unownedReason = operationKind == CrossTenantOperationKind.Read && endpointDeclaresAuthOrOwnershipScope
+                    ? "SharedOrUnscopedRow"
+                    : "TableHasNoUserOwner";
                 return new SameTenantGateDecision(
                     HasOwnershipOrAuthProof: false,
                     Verdict: "NotEvaluated",
                     RecommendedSeverity: MSecuritySeverity.Info,
-                    Reason: "TableHasNoUserOwner",
+                    Reason: unownedReason,
                     ProofSource: "EfModelNoUserFk",
                     GateEvidence:
-                        $"SameTenantGate=Blocked; Operation={operationKind}; Reason=TableHasNoUserOwner; OwnershipPath={modelOwner.ResolutionPath}; Table={tableLabel}");
+                        $"SameTenantGate=Blocked; Operation={operationKind}; Reason={unownedReason}; RowScopeColumns=[none]; OwnershipPath={modelOwner.ResolutionPath}; Table={tableLabel}");
             }
 
             if (modelOwner.Kind == EntityRowOwnerKind.UserOwned && !string.IsNullOrWhiteSpace(modelOwner.OwnerUserId))
@@ -405,8 +409,50 @@ public static class CrossTenantVerdictGate
         }
 
         // Proof (a): Endpoint explicitly declares authorization (Roles/Permissions for InsufficientPermissionOrRole) or ownership scope (IsOwnerScoped).
+        // For Law2 reads (5a proof gate), require the target row itself to carry a concrete owner or tenant scope column
+        // placing the reader outside the row's audience — NEVER approve a shared/unscoped configuration row read as Critical.
         if (endpointDeclaresAuthOrOwnershipScope)
         {
+            if (operationKind == CrossTenantOperationKind.Read && ownerSnapshot is { Found: true } && ownerSnapshot.ColumnValues.Count > 0)
+            {
+                string? pkCol = ResolvePkColumnNameForSameTenant(ownerSnapshot, targetEntityId);
+                string? rowTenantCol = CrossTenantOwnershipResolver.ResolveDirectTenantColumnName(
+                    ownerSnapshot,
+                    pkCol,
+                    expectedTenantValue: normalizedVictimTenant,
+                    excludedUserValue: normalizedVictimUser,
+                    scannerWrittenColumns: scannerWrittenColumns);
+                string? rowOwnerCol = CrossTenantOwnershipResolver.ResolveDirectOwnerUserColumnName(
+                    ownerSnapshot,
+                    pkCol,
+                    tenantColumnName: rowTenantCol,
+                    expectedUserValue: normalizedVictimUser,
+                    excludedTenantValue: normalizedVictimTenant,
+                    scannerWrittenColumns: scannerWrittenColumns,
+                    entityOwnershipResolver: entityOwnershipResolver);
+                bool hasModelOwner = resolvedModelOwner is { Kind: EntityRowOwnerKind.UserOwned }
+                    && !string.IsNullOrWhiteSpace(resolvedModelOwner.OwnerUserId);
+                bool hasRowTenantScope = !string.IsNullOrWhiteSpace(rowTenantCol)
+                    && ownerSnapshot.ColumnValues.TryGetValue(rowTenantCol, out string? rawTenantVal)
+                    && !string.IsNullOrWhiteSpace(rawTenantVal);
+                bool hasRowOwnerScope = !string.IsNullOrWhiteSpace(rowOwnerCol)
+                    && !CrossTenantOwnershipResolver.IsAuditActorColumnName(rowOwnerCol)
+                    && ownerSnapshot.ColumnValues.TryGetValue(rowOwnerCol, out string? rawOwnerVal)
+                    && !string.IsNullOrWhiteSpace(rawOwnerVal);
+
+                if (!hasModelOwner && !hasRowOwnerScope && !hasRowTenantScope)
+                {
+                    return new SameTenantGateDecision(
+                        HasOwnershipOrAuthProof: false,
+                        Verdict: "NotEvaluated",
+                        RecommendedSeverity: MSecuritySeverity.Info,
+                        Reason: "SharedOrUnscopedRow",
+                        ProofSource: "NoRowOwnerOrTenantScopeColumn",
+                        GateEvidence:
+                            $"SameTenantGate=Blocked; Operation={operationKind}; Reason=SharedOrUnscopedRow; RowScopeColumns=[none]; ReaderUserId={normalizedAttackerUser ?? "unknown"}; Table={tableLabel}");
+                }
+            }
+
             return new SameTenantGateDecision(
                 HasOwnershipOrAuthProof: true,
                 Verdict: "Approved",

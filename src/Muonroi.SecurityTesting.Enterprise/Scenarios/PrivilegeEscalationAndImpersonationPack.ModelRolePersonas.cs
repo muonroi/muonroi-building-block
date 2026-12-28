@@ -1151,13 +1151,12 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
             }
         }
 
-        IRsaKeyStore? rsaKeyStore = hostServices.GetService<IRsaKeyStore>();
-        if (rsaKeyStore is not null)
+        SigningCredentials? rsaCreds = HostAuthServiceBridge.TryGetCurrentRsaSigningCredentials(hostServices, _logger);
+        if (rsaCreds is not null)
         {
-            SigningCredentials creds = rsaKeyStore.GetCurrentSigningCredentials();
             return new LiveJwtSigningConfig(
-                Credentials: creds,
-                Algorithm: creds.Algorithm,
+                Credentials: rsaCreds,
+                Algorithm: rsaCreds.Algorithm,
                 Issuer: null,
                 Audience: null,
                 NameClaimType: ClaimTypes.Name,

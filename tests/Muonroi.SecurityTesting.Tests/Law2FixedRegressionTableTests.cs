@@ -5622,7 +5622,9 @@ public sealed class Law2FixedRegressionTableTests
         ownedLaw1.Verdict.Should().Be("ConfirmedFail");
         ownedLaw1.RecommendedSeverity.Should().Be(MSecuritySeverity.Critical);
 
-        // (3) Proof (a): Endpoint declares [Authorize(Roles = "Admin")] -> low-priv bypass caught even without OwnerUserId.
+        // (3) Wave 3.3 (5a): Law2 reads on an audit-only/unscoped row (no owner column, no tenant column)
+        // MUST return NotEvaluated (SharedOrUnscopedRow) even when endpointDeclaresAuthOrOwnershipScope=true,
+        // while Law1 writes on [Authorize(Roles="Admin")] still catch unauthorized mutation.
         FlowLawEvaluationResult roleScopedLaw2 = FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
             attackSucceeded: true,
             attackerResponseBody: leakedJson,
@@ -5635,7 +5637,24 @@ public sealed class Law2FixedRegressionTableTests
             isSingleTenantProfile: true,
             isSameTenantCheck: true,
             endpointDeclaresAuthOrOwnershipScope: true);
-        roleScopedLaw2.Verdict.Should().Be("ConfirmedFail");
+        roleScopedLaw2.Verdict.Should().Be("NotEvaluated");
+        roleScopedLaw2.Reason.Should().Be("SharedOrUnscopedRow");
+
+        FlowLawEvaluationResult roleScopedLaw1 = FlowDataStateOracle.EvaluateLaw1UnauthorizedMutation(
+            attackSucceeded: true,
+            delta: mutatedDelta,
+            readBackConfirmedMutation: false,
+            targetEntityId: "11111111-1111-1111-1111-111111111111",
+            ownerSnapshot: auditOnlySnap,
+            isCrossTenantCheck: false,
+            victimTenantId: "tenant-a",
+            attackerTenantId: "tenant-a",
+            isSingleTenantProfile: true,
+            attackerUserId: "user-b",
+            isSameTenantCheck: true,
+            endpointDeclaresAuthOrOwnershipScope: true,
+            victimUserId: "owner-a");
+        roleScopedLaw1.Verdict.Should().Be("ConfirmedFail");
 
         // (4) Proof (c): Observed app SQL user filter on non-audit column -> leak caught; audit column filter ignored.
         ObservedUserOwnershipFilterProof auditSqlProof = new("L1CatalogEntries", "CreatedBy", "SELECT * FROM L1CatalogEntries WHERE CreatedBy = @u");

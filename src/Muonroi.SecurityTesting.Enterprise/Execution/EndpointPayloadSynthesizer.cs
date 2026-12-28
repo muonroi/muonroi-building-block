@@ -722,6 +722,301 @@ internal static class EndpointPayloadSynthesizer
         string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Synthesizes the effective JSON request body node for <paramref name="endpoint"/>, supporting
+    /// top-level JSON objects, top-level JSON arrays (e.g. <c>[FromBody] IList&lt;int&gt; ids</c>),
+    /// and top-level JSON primitives (e.g. <c>[FromBody] string value</c>, <c>[FromBody] int id</c>).
+    /// </summary>
+    public static JsonNode? BuildJsonPayloadNode(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        IReadOnlyDictionary<string, JsonNode?>? propertyOverrides = null,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        IMLog? logger = null,
+        string? effectiveTenantAId = null)
+    {
+        if (!MethodSupportsBody(endpoint.Transport.HttpMethod))
+        {
+            return null;
+        }
+
+        MApiParameterDescriptor? bodyParam = endpoint.Transport.Parameters
+            .FirstOrDefault(static p => string.Equals(p.Source, "Body", StringComparison.OrdinalIgnoreCase));
+        Type? bodyType = ResolveClrType(endpoint.Transport.RequestBodyTypeName)
+            ?? ResolveClrType(bodyParam?.TypeName);
+
+        if (bodyType is not null && propertyOverrides is not { Count: > 0 })
+        {
+            string bodyParamName = !string.IsNullOrWhiteSpace(bodyParam?.Name)
+                ? bodyParam.Name
+                : "ids";
+
+            // B-1 (1): Top-level collection request body (e.g. IList<int> ids, List<int> deviceIds, Guid[] ids, List<Dto> items).
+            if (typeof(System.Collections.IEnumerable).IsAssignableFrom(bodyType)
+                && bodyType != typeof(string)
+                && bodyType != typeof(byte[])
+                && !IsDictionaryType(bodyType))
+            {
+                MFieldConstraintDescriptor requiredCollectionConstraint = new()
+                {
+                    FieldPath = bodyParamName,
+                    TypeName = bodyType.FullName ?? bodyType.Name,
+                    IsNotNull = true,
+                    IsNotEmpty = true
+                };
+                HashSet<string> sensitiveNames = CollectSensitivePropertyNames(endpoint, bodyType);
+                JsonArray arrayNode = SynthesizeCollectionNode(
+                    bodyParamName,
+                    bodyType,
+                    requiredCollectionConstraint,
+                    endpoint,
+                    options,
+                    leakSpy,
+                    sensitiveNames,
+                    depth: 0,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    harvestedFieldValues,
+                    discoveredResourceIds,
+                    logger,
+                    effectiveTenantAId);
+
+                // If integer/long/Guid collection still only used fallback 1L or is empty, try any harvested scalar ID.
+                if (arrayNode.Count == 0)
+                {
+                    Type? elemType = ResolveEnumerableElementType(bodyType);
+                    Type? unwrappedElem = elemType is not null ? (Nullable.GetUnderlyingType(elemType) ?? elemType) : null;
+                    if (unwrappedElem == typeof(int) || unwrappedElem == typeof(long))
+                    {
+                        arrayNode.Add(JsonValue.Create(ResolveFallbackPositiveIntegerId(disposableTargetEntityIds, discoveredResourceIds, harvestedFieldValues)));
+                    }
+                    else if (unwrappedElem == typeof(Guid))
+                    {
+                        arrayNode.Add(JsonValue.Create(DefaultDisposableEntityGuid));
+                    }
+                    else if (unwrappedElem == typeof(string))
+                    {
+                        arrayNode.Add(JsonValue.Create(SynthesizeStringValue(
+                            SingularizeResourceWord(bodyParamName),
+                            constraint: null,
+                            disposableTargetEntityIds,
+                            protectedPersonaIds,
+                            endpoint.Transport.RouteTemplate,
+                            options,
+                            harvestedFieldValues,
+                            discoveredResourceIds,
+                            endpoint.Transport.HttpMethod,
+                            depth: 0)));
+                    }
+                }
+
+                return arrayNode;
+            }
+
+            // B-1 (2): Top-level primitive/scalar request body (e.g. [FromBody] string, int, long, Guid, bool, decimal, Enum).
+            Type unwrappedBody = Nullable.GetUnderlyingType(bodyType) ?? bodyType;
+            if (IsTopLevelScalarBodyType(unwrappedBody))
+            {
+                MFieldConstraintDescriptor? scalarConstraint = endpoint.ValidationAndStorage.FieldConstraints
+                    .FirstOrDefault(c => string.Equals(c.FieldPath, bodyParamName, StringComparison.OrdinalIgnoreCase));
+                return SynthesizeTopLevelScalarBodyValue(
+                    bodyParamName,
+                    unwrappedBody,
+                    scalarConstraint,
+                    endpoint,
+                    options,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    harvestedFieldValues,
+                    discoveredResourceIds);
+            }
+        }
+
+        return BuildJsonPayload(
+            endpoint,
+            options,
+            leakSpy,
+            propertyOverrides,
+            disposableTargetEntityIds,
+            protectedPersonaIds,
+            harvestedFieldValues,
+            discoveredResourceIds,
+            logger,
+            effectiveTenantAId);
+    }
+
+    private static bool IsTopLevelScalarBodyType(Type unwrappedType) =>
+        unwrappedType == typeof(string)
+        || unwrappedType == typeof(Guid)
+        || unwrappedType == typeof(bool)
+        || unwrappedType == typeof(decimal)
+        || unwrappedType == typeof(DateTime)
+        || unwrappedType == typeof(DateTimeOffset)
+        || unwrappedType == typeof(DateOnly)
+        || unwrappedType == typeof(TimeOnly)
+        || unwrappedType == typeof(Uri)
+        || unwrappedType.IsPrimitive
+        || unwrappedType.IsEnum;
+
+    private static JsonNode SynthesizeTopLevelScalarBodyValue(
+        string paramName,
+        Type unwrappedType,
+        MFieldConstraintDescriptor? constraint,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
+        IReadOnlySet<string>? protectedPersonaIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds)
+    {
+        if (unwrappedType == typeof(string) || unwrappedType == typeof(Uri))
+        {
+            return JsonValue.Create(SynthesizeStringValue(
+                paramName,
+                constraint,
+                disposableTargetEntityIds,
+                protectedPersonaIds,
+                endpoint.Transport.RouteTemplate,
+                options,
+                harvestedFieldValues,
+                discoveredResourceIds,
+                endpoint.Transport.HttpMethod,
+                depth: 0));
+        }
+
+        if (unwrappedType == typeof(bool))
+        {
+            return JsonValue.Create(true);
+        }
+
+        if (unwrappedType == typeof(Guid))
+        {
+            if (TryResolveTypedResourceId(
+                    paramName,
+                    endpoint.Transport.RouteTemplate,
+                    options,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    out string typedGuid,
+                    discoveredResourceIds)
+                && Guid.TryParse(typedGuid, out Guid parsedGuid)
+                && parsedGuid != Guid.Empty)
+            {
+                return JsonValue.Create(parsedGuid.ToString());
+            }
+
+            return JsonValue.Create(DefaultDisposableEntityGuid);
+        }
+
+        if (unwrappedType == typeof(DateTime) || unwrappedType == typeof(DateTimeOffset))
+        {
+            return JsonValue.Create(DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        }
+
+        if (unwrappedType == typeof(DateOnly))
+        {
+            return JsonValue.Create(DateOnly.FromDateTime(DateTime.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        }
+
+        if (unwrappedType == typeof(TimeOnly))
+        {
+            return JsonValue.Create("09:00:00");
+        }
+
+        if (unwrappedType.IsEnum)
+        {
+            Array values = Enum.GetValues(unwrappedType);
+            if (values.Length > 0)
+            {
+                object? chosen = values.Length > 1 ? values.GetValue(1) : values.GetValue(0);
+                if (chosen is not null)
+                {
+                    return JsonValue.Create(Convert.ToInt32(chosen, CultureInfo.InvariantCulture));
+                }
+            }
+
+            return JsonValue.Create(0);
+        }
+
+        if (unwrappedType == typeof(int) || unwrappedType == typeof(long) || unwrappedType == typeof(short) || unwrappedType == typeof(byte))
+        {
+            if (TryResolveTypedResourceId(
+                    paramName,
+                    endpoint.Transport.RouteTemplate,
+                    options,
+                    disposableTargetEntityIds,
+                    protectedPersonaIds,
+                    out string typedId,
+                    discoveredResourceIds)
+                && long.TryParse(typedId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedNum)
+                && parsedNum > 0)
+            {
+                return JsonValue.Create(parsedNum);
+            }
+
+            return JsonValue.Create(ResolveFallbackPositiveIntegerId(disposableTargetEntityIds, discoveredResourceIds, harvestedFieldValues));
+        }
+
+        return JsonValue.Create(1);
+    }
+
+    private static long ResolveFallbackPositiveIntegerId(
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues)
+    {
+        if (disposableTargetEntityIds is not null)
+        {
+            foreach (string val in disposableTargetEntityIds.Values)
+            {
+                if (long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0)
+                {
+                    return n;
+                }
+            }
+        }
+
+        if (discoveredResourceIds is not null)
+        {
+            foreach (IReadOnlyList<string> list in discoveredResourceIds.Values)
+            {
+                foreach (string val in list)
+                {
+                    if (long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0)
+                    {
+                        return n;
+                    }
+                }
+            }
+        }
+
+        if (harvestedFieldValues is not null)
+        {
+            foreach ((string key, IReadOnlyList<string> list) in harvestedFieldValues)
+            {
+                if (!key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(key, "id", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                foreach (string val in list)
+                {
+                    if (long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out long n) && n > 0)
+                    {
+                        return n;
+                    }
+                }
+            }
+        }
+
+        return 1L;
+    }
+
     public static JsonObject? BuildJsonPayload(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions options,
@@ -1058,7 +1353,11 @@ internal static class EndpointPayloadSynthesizer
         }
 
         TryResolveType(typeof(DbContext));
-        TryResolveType(typeof(Muonroi.Data.EntityFrameworkCore.Entity.MDbContext));
+        Type? mDbContextType = ResolveClrType("Muonroi.Data.EntityFrameworkCore.Entity.MDbContext");
+        if (mDbContextType is not null)
+        {
+            TryResolveType(mDbContextType);
+        }
 
         foreach (Type candidateDbType in DiscoverLoadedDbContextTypes())
         {
@@ -1865,6 +2164,8 @@ internal static class EndpointPayloadSynthesizer
         bool looksLikeIdOrResourceCollection =
             IsEntityIdCollectionPropertyName(propName) ||
             unwrappedElem == typeof(Guid) ||
+            unwrappedElem == typeof(int) ||
+            unwrappedElem == typeof(long) ||
             LooksLikeResourceReferenceCollectionPropertyName(propName);
 
         if (looksLikeIdOrResourceCollection &&
@@ -1927,7 +2228,11 @@ internal static class EndpointPayloadSynthesizer
             }
             else if (unwrappedElem == typeof(int) || unwrappedElem == typeof(long))
             {
-                arr.Add(JsonValue.Create(1L));
+                long harvestedId = ResolveFallbackPositiveIntegerId(
+                    disposableTargetEntityIds,
+                    discoveredResourceIds,
+                    harvestedFieldValues);
+                arr.Add(JsonValue.Create(harvestedId));
             }
             else
             {
@@ -3035,7 +3340,8 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
         string? httpMethod = null,
-        int depth = 0)
+        int depth = 0,
+        IMLog? logger = null)
     {
         string candidate;
         bool isSemanticValue = true;
@@ -3058,6 +3364,48 @@ internal static class EndpointPayloadSynthesizer
             {
                 return preferredAllowed;
             }
+        }
+
+        // B-4: Honor whitebox-extracted exact DateFormat (e.g. "dd/MM/yyyy") before generic heuristics.
+        if (!string.IsNullOrWhiteSpace(constraint?.DateFormat))
+        {
+            try
+            {
+                return DateTimeOffset.UtcNow.ToString(constraint.DateFormat, CultureInfo.InvariantCulture);
+            }
+            catch (FormatException ex)
+            {
+                logger?.Debug(
+                    "[EndpointPayloadSynthesizer] Ignoring invalid extracted DateFormat '{DateFormat}' for '{PropName}': {Message}",
+                    constraint.DateFormat,
+                    propName,
+                    ex.Message);
+            }
+        }
+
+        // B-4: Honor whitebox-extracted DigitsOnly / LettersOnly predicates with length bounds.
+        if (constraint?.DigitsOnly == true)
+        {
+            int digitLen = ResolveDesiredLength(constraint.MinLength, constraint.MaxLength, fallbackLength: 10);
+            StringBuilder digits = new(digitLen);
+            for (int i = 0; i < digitLen; i++)
+            {
+                digits.Append((char)('0' + ((i + 1) % 10)));
+            }
+
+            return digits.ToString();
+        }
+
+        if (constraint?.LettersOnly == true)
+        {
+            int letterLen = ResolveDesiredLength(constraint.MinLength, constraint.MaxLength, fallbackLength: 8);
+            StringBuilder letters = new(letterLen);
+            for (int i = 0; i < letterLen; i++)
+            {
+                letters.Append((char)('a' + (i % 26)));
+            }
+
+            return letters.ToString();
         }
 
         if (constraint?.IsEmail == true || LooksLikeEmailField(propName))

@@ -4,7 +4,7 @@ namespace Muonroi.SecurityTesting.Enterprise.Auth;
 /// Test-host <see cref="IRefreshTokenValidator"/> decorator that delegates first to the application's real
 /// <see cref="IRefreshTokenValidator"/> and, when no database refresh-token row exists for an ephemeral
 /// security-audit persona, cryptographically validates the incoming Bearer JWT against the host's configured
-/// <see cref="JwtBearerOptions"/> and <see cref="ITokenRevocationStore"/> before populating <see cref="MAuthenticateInfoContext"/>.
+/// <see cref="JwtBearerOptions"/> and <c>ITokenRevocationStore</c> before populating <see cref="MAuthenticateInfoContext"/>.
 /// <para>
 /// Unauthenticated, expired, alg-none/tampered, and revoked tokens ALWAYS fail validation and return <see langword="null"/>,
 /// preserving authentic 401/403 enforcement while allowing valid audit personas to execute deep authenticated flows.
@@ -69,8 +69,8 @@ internal sealed class PersonaAwareRefreshTokenValidator(
         // 4. Strictly enforce token revocation store (RevokedToken persona MUST still be rejected).
         string? jti = principal.FindFirst(JwtRegisteredClaimNames.Jti)?.Value
             ?? principal.FindFirst(ClaimConstants.TokenValidityKey)?.Value;
-        ITokenRevocationStore? revocationStore = _serviceProvider.GetService<ITokenRevocationStore>();
-        if (!string.IsNullOrWhiteSpace(jti) && revocationStore is not null && revocationStore.IsRevoked(jti))
+        if (!string.IsNullOrWhiteSpace(jti)
+            && HostAuthServiceBridge.TryIsTokenRevoked(_serviceProvider, jti, _logger, out _))
         {
             return null;
         }

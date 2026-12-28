@@ -30,7 +30,6 @@ global using Microsoft.Extensions.Http;
 global using Microsoft.Extensions.Logging;
 global using Microsoft.Extensions.Options;
 global using Microsoft.IdentityModel.Tokens;
-global using Muonroi.Auth.Jwt;
 global using Muonroi.BackgroundJobs.Abstractions;
 global using Muonroi.Core.Abstractions.Constants;
 global using Muonroi.Core.Abstractions.Diagnostics;

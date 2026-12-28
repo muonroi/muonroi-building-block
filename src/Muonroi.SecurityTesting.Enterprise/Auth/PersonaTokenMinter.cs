@@ -24,7 +24,7 @@ public enum SecurityPersonaKind
     ExpiredToken = 2,
 
     /// <summary>
-    /// Caller presenting an otherwise valid JWT whose <c>jti</c> has been pre-registered as revoked in <see cref="ITokenRevocationStore"/>.
+    /// Caller presenting an otherwise valid JWT whose <c>jti</c> has been pre-registered as revoked in <c>ITokenRevocationStore</c>.
     /// </summary>
     RevokedToken = 3,
 
@@ -83,12 +83,12 @@ public sealed class PersonaAuthMaterial
     public string? ClaimTenantId { get; init; }
 
     /// <summary>
-    /// Gets a value indicating whether <see cref="Jti"/> was actively registered in a host <see cref="ITokenRevocationStore"/>.
+    /// Gets a value indicating whether <see cref="Jti"/> was actively registered in a host <c>ITokenRevocationStore</c>.
     /// </summary>
     public bool RevocationRegisteredInStore { get; init; }
 
     /// <summary>
-    /// Gets concrete store evidence when <see cref="RevocationRegisteredInStore"/> was verified against a live <see cref="ITokenRevocationStore"/>.
+    /// Gets concrete store evidence when <see cref="RevocationRegisteredInStore"/> was verified against a live <c>ITokenRevocationStore</c>.
     /// </summary>
     public string? RevocationStoreEvidence { get; init; }
 
@@ -125,7 +125,7 @@ public sealed class PersonaAuthMaterial
 
 /// <summary>
 /// Mints deterministic signed, expired, revoked, algorithm-tampered, and persona-scoped JWTs compatible with
-/// Muonroi authentication, <see cref="IRsaKeyStore"/>, <see cref="ITokenRevocationStore"/>, and ASP.NET Core <see cref="JwtBearerOptions"/>.
+/// Muonroi authentication, <c>IRsaKeyStore</c>, <c>ITokenRevocationStore</c>, and ASP.NET Core <see cref="JwtBearerOptions"/>.
 /// </summary>
 public sealed class PersonaTokenMinter : ISecurityAuthAdapter
 {
@@ -176,9 +176,12 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
                 $"Persona '{request.Persona}' is not supported under AuditProfile '{_options.Value.AuditProfile}'."));
         }
 
-        string? userIdOverride = request.Persona == SecurityPersonaDescriptor.AuthorizedOwner
-            && !string.IsNullOrWhiteSpace(request.UserId)
-            && !string.Equals(request.UserId, _options.Value.UserAId, StringComparison.Ordinal)
+        string? userIdOverride = (request.Persona == SecurityPersonaDescriptor.AuthorizedOwner
+                && !string.IsNullOrWhiteSpace(request.UserId)
+                && !string.Equals(request.UserId, _options.Value.UserAId, StringComparison.Ordinal))
+            || (request.Persona == SecurityPersonaDescriptor.IntraTenantNonOwner
+                && !string.IsNullOrWhiteSpace(request.UserId)
+                && !string.Equals(request.UserId, _options.Value.UserBId, StringComparison.Ordinal))
                 ? request.UserId.Trim()
                 : null;
 
@@ -219,7 +222,7 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
     /// </summary>
     /// <param name="persona">The security persona to mint.</param>
     /// <param name="endpoint">The scanned endpoint metadata describing required roles and permissions.</param>
-    /// <param name="hostServices">The target host's <see cref="IServiceProvider"/> used to resolve signing keys and <see cref="ITokenRevocationStore"/>.</param>
+    /// <param name="hostServices">The target host's <see cref="IServiceProvider"/> used to resolve signing keys and <c>ITokenRevocationStore</c>.</param>
     /// <returns>The minted <see cref="PersonaAuthMaterial"/>.</returns>
     public PersonaAuthMaterial Mint(
         SecurityPersonaKind persona,
@@ -320,15 +323,15 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
 
         if (persona == SecurityPersonaKind.RevokedToken)
         {
-            ITokenRevocationStore? revocationStore = hostServices.GetService<ITokenRevocationStore>();
-            if (revocationStore is not null)
+            if (HostAuthServiceBridge.TryRevokeAndVerifyToken(
+                    hostServices,
+                    jti,
+                    expiresUtc,
+                    logger: null,
+                    out string? liveStoreEvidence))
             {
-                revocationStore.Revoke(jti, expiresUtc);
-                if (revocationStore.IsRevoked(jti))
-                {
-                    revocationRegistered = true;
-                    revocationStoreEvidence = $"{revocationStore.GetType().Name}.IsRevoked({jti})=True";
-                }
+                revocationRegistered = true;
+                revocationStoreEvidence = liveStoreEvidence;
             }
         }
 
@@ -681,10 +684,10 @@ public sealed class PersonaTokenMinter : ISecurityAuthAdapter
         }
 
         // Priority 2: IRsaKeyStore in DI (holds active RSA private key + Kid for RS256 / IssuerSigningKeyResolver mode).
-        IRsaKeyStore? rsaKeyStore = hostServices.GetService<IRsaKeyStore>();
-        if (rsaKeyStore is not null)
+        SigningCredentials? rsaStoreCredentials = HostAuthServiceBridge.TryGetCurrentRsaSigningCredentials(hostServices);
+        if (rsaStoreCredentials is not null)
         {
-            return (issuer, audience, rsaKeyStore.GetCurrentSigningCredentials());
+            return (issuer, audience, rsaStoreCredentials);
         }
 
         // Priority 2b: Explicit HS256 SymmetricSecurityKey on JwtBearerOptions when no IRsaKeyStore is registered.

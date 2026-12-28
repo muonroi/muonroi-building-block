@@ -477,6 +477,15 @@ public sealed class MFieldConstraintDescriptor
 
     /// <summary>Gets or sets explicit allowed/enum member values discovered from CLR enums, <c>[EnumDataType]</c>, <c>[AllowedValues]</c>, or FluentValidation enum validators.</summary>
     public IReadOnlyList<string> AllowedValues { get; set; } = [];
+
+    /// <summary>Gets or sets an explicit date/time format string (e.g. <c>dd/MM/yyyy</c>) discovered from whitebox <c>TryParseExact</c>/<c>ParseExact</c> inspection.</summary>
+    public string? DateFormat { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-digits predicate (e.g. <c>char.IsDigit</c>/<c>char.IsAsciiDigit</c>).</summary>
+    public bool DigitsOnly { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-letters predicate (e.g. <c>char.IsLetter</c>/<c>char.IsAsciiLetter</c>).</summary>
+    public bool LettersOnly { get; set; }
 }
 
 /// <summary>
@@ -781,7 +790,24 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets empty read-only EF Core table names into which the scanner inserted a synthetic reference row for owner-reach evaluation.</summary>
     public IReadOnlyList<string> AutoSeededEmptyReadOnlyTables { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets detected scan-time dependency version drifts (GAP 118-1) where an assembly loaded into the
+    /// scan process has a different version than the target application's pinned <c>.deps.json</c> version.
+    /// Reported as an informational coverage diagnostic so version unification lifts are always visible.
+    /// </summary>
+    public IReadOnlyList<MDependencyVersionDriftRecord> DependencyVersionDrift { get; set; } = [];
 }
+
+/// <summary>
+/// Records a single scan-time dependency version drift between the target application's <c>.deps.json</c>
+/// pinned version and the assembly version actually loaded in the scan process (GAP 118-1).
+/// </summary>
+public sealed record MDependencyVersionDriftRecord(
+    string PackageOrAssembly,
+    string AppPinnedVersion,
+    string LoadedVersion,
+    string? DepsJsonPath = null);
 
 /// <summary>
 /// Structured owner-baseline reachability and Body-ID BOLA scope telemetry published into

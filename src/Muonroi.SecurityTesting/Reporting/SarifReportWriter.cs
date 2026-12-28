@@ -96,7 +96,8 @@ public sealed class SarifReportWriter
                         ["budgetExhaustedChainsCount"] = report.Coverage.BudgetExhaustedChainsCount,
                         ["budgetExhaustedChainsByType"] = report.Coverage.BudgetExhaustedChainsByType ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
                         ["tokenRevocationEndpointDeclared"] = report.Coverage.TokenRevocationEndpointDeclared,
-                        ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning
+                        ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning,
+                        ["dependencyVersionDrift"] = report.Coverage.DependencyVersionDrift ?? []
                     }
                 }
             ]

@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Authorization.Infrastructure;
@@ -1363,6 +1366,39 @@ public sealed partial class StatefulCrudAttackRunner
                                 StatusCode: (int)cell.StatusCode,
                                 Reason: "PersonaHoldsRequiredRight",
                                 Details: $"MatchedGrantedRight={readMatchedRight}; {readRightsEvidence}; GroupKey={groupKey}; VerbClass=Read; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
+                        // Wave 3.3 (5b): A Runtime Role Matrix read outlier MUST NOT fire when the accepting read is
+                        // guarded by an inline object-level ACL check (e.g. per-object View permission list or
+                        // IAuthorizationService resource authorization) that the persona legitimately passed.
+                        if (!HasDeclaredStaticEndpointRights(cell.Endpoint)
+                            && TryDetectInlineObjectLevelAclGuard(cell.Endpoint, cell.Scope, _logger, out string aclEvidence))
+                        {
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: "ObjectLevelAclPassed",
+                                Details: $"AclEvidence={aclEvidence}; {readRightsEvidence}; GroupKey={groupKey}; VerbClass=Read; RefusingSiblings=[{refusingReadList}]; DetectionSource=RuntimeRoleMatrix"));
+                            continue;
+                        }
+
+                        // Wave 3.3 (5b): Role-matrix outlier requires the refusing siblings to share a common right;
+                        // when refusing siblings declare mutually divergent per-action rights (e.g. List vs Export/Edit)
+                        // with no shared right in common, the read cannot be proven to be missing a shared sibling gate.
+                        if (TryDetectDivergentRefusingSiblingRights(refusingReads, out string siblingDivergence))
+                        {
+                            oraclesOutput.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC102,
+                                Persona: persona.ToString(),
+                                EndpointId: cell.Endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: (int)cell.StatusCode,
+                                Reason: "SiblingRightsDiverge",
+                                Details: $"SiblingRightsDivergence={siblingDivergence}; {readRightsEvidence}; GroupKey={groupKey}; VerbClass=Read; RefusingSiblings=[{refusingReadList}]; DetectionSource=RuntimeRoleMatrix"));
                             continue;
                         }
 
@@ -3516,4 +3552,530 @@ public sealed partial class StatefulCrudAttackRunner
 
         return true;
     }
+
+    private static readonly Lazy<(OpCode[] SingleByte, OpCode[] MultiByte)> IlOpCodeTables = new(BuildIlOpCodeTables);
+
+    private static readonly Regex SqlAclTableNameRegex = new(
+        @"\b(?:FROM|JOIN)\s+(?:\[?[A-Za-z0-9_]+\]?\.)?[\[\""`]?([A-Za-z0-9_]*(?:Permission|Acl|AccessControl|ObjectRight|EntityRight|NodePermission|ResourceRight)[A-Za-z0-9_]*)[\]\""`]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SqlAnyTableNameRegex = new(
+        @"\b(?:FROM|JOIN)\s+(?:\[?[A-Za-z0-9_]+\]?\.)?[\[\""`]?([A-Za-z0-9_]+)[\]\""`]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static bool HasDeclaredStaticEndpointRights(MApiSecurityEndpointNode endpoint) =>
+        endpoint.EndpointAuth.Roles.Any(static r => !string.IsNullOrWhiteSpace(r))
+        || endpoint.EndpointAuth.Policies.Any(static p => !string.IsNullOrWhiteSpace(p))
+        || endpoint.EndpointAuth.Permissions.Any(static p => !string.IsNullOrWhiteSpace(p.PermissionName) || p.BitmaskValue != 0);
+
+    private static HashSet<string> CollectNormalizedDeclaredRights(MApiSecurityEndpointNode endpoint)
+    {
+        HashSet<string> rights = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string r in endpoint.EndpointAuth.Roles)
+        {
+            if (!string.IsNullOrWhiteSpace(r))
+            {
+                rights.Add($"Role:{r.Trim()}");
+            }
+        }
+
+        foreach (string p in endpoint.EndpointAuth.Policies)
+        {
+            if (!string.IsNullOrWhiteSpace(p))
+            {
+                rights.Add($"Policy:{p.Trim()}");
+            }
+        }
+
+        foreach (MPermissionRequirementDescriptor perm in endpoint.EndpointAuth.Permissions)
+        {
+            if (!string.IsNullOrWhiteSpace(perm.PermissionName))
+            {
+                rights.Add($"Perm:{perm.PermissionName.Trim()}");
+            }
+            else if (perm.BitmaskValue != 0)
+            {
+                rights.Add($"Bit:{perm.BitmaskValue}");
+            }
+        }
+
+        return rights;
+    }
+
+    private static bool TryDetectDivergentRefusingSiblingRights(
+        IReadOnlyList<CachedRoleMatrixCell> refusingSiblings,
+        out string divergenceEvidence)
+    {
+        divergenceEvidence = string.Empty;
+        if (refusingSiblings.Count < 2)
+        {
+            return false;
+        }
+
+        List<HashSet<string>> siblingRightSets = [];
+        foreach (CachedRoleMatrixCell sibling in refusingSiblings)
+        {
+            HashSet<string> set = CollectNormalizedDeclaredRights(sibling.Endpoint);
+            if (set.Count == 0)
+            {
+                return false;
+            }
+
+            siblingRightSets.Add(set);
+        }
+
+        HashSet<string> intersection = new(siblingRightSets[0], StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < siblingRightSets.Count; i++)
+        {
+            intersection.IntersectWith(siblingRightSets[i]);
+        }
+
+        if (intersection.Count > 0)
+        {
+            return false;
+        }
+
+        divergenceEvidence = string.Join(
+            " | ",
+            refusingSiblings
+                .Take(4)
+                .Select((cell, idx) => $"{cell.Endpoint.EndpointId}=[{string.Join(",", siblingRightSets[idx].Take(4))}]"));
+        return true;
+    }
+
+    internal static bool TryDetectInlineObjectLevelAclGuard(
+        MApiSecurityEndpointNode endpoint,
+        SecurityProbeCaptureScope scope,
+        IMLog? logger,
+        out string aclEvidence)
+    {
+        aclEvidence = string.Empty;
+
+        // Exclude endpoints whose primary purpose is managing roles/permissions/ACLs/policies.
+        if (IsRbacOrPermissionManagementRoute(endpoint.Transport.RouteTemplate))
+        {
+            return false;
+        }
+
+        if (TryDetectInlineObjectLevelAclInMethodIl(endpoint, logger, out string ilEvidence))
+        {
+            aclEvidence = ilEvidence;
+            return true;
+        }
+
+        if (TryDetectInlineObjectLevelAclInSql(scope, out string sqlEvidence))
+        {
+            aclEvidence = sqlEvidence;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsRbacOrPermissionManagementRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string path = routeTemplate.Split('?')[0];
+        foreach (string rawSeg in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawSeg.StartsWith('{') && rawSeg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string seg = rawSeg.Trim().ToLowerInvariant();
+            if (seg is "role" or "roles" or "permission" or "permissions" or "acl" or "acls"
+                or "policy" or "policies" or "claim" or "claims" or "privilege" or "privileges"
+                or "rolepermission" or "rolepermissions" or "userrole" or "userroles" or "userpermission" or "userpermissions")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryDetectInlineObjectLevelAclInSql(
+        SecurityProbeCaptureScope scope,
+        out string sqlEvidence)
+    {
+        sqlEvidence = string.Empty;
+        if (scope.ExecutedSqlCommands.Count == 0)
+        {
+            return false;
+        }
+
+        HashSet<string> aclTables = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> nonAclTables = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string sql in scope.ExecutedSqlCommands)
+        {
+            if (string.IsNullOrWhiteSpace(sql))
+            {
+                continue;
+            }
+
+            foreach (Match m in SqlAclTableNameRegex.Matches(sql))
+            {
+                string tbl = m.Groups[1].Value;
+                if (!string.IsNullOrWhiteSpace(tbl))
+                {
+                    aclTables.Add(tbl);
+                }
+            }
+
+            foreach (Match m in SqlAnyTableNameRegex.Matches(sql))
+            {
+                string tbl = m.Groups[1].Value;
+                if (!string.IsNullOrWhiteSpace(tbl) && !aclTables.Contains(tbl)
+                    && !tbl.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+                    && !tbl.Contains("Acl", StringComparison.OrdinalIgnoreCase)
+                    && !tbl.Contains("AccessControl", StringComparison.OrdinalIgnoreCase))
+                {
+                    nonAclTables.Add(tbl);
+                }
+            }
+        }
+
+        // Only treat SQL ACL lookup as an object-level ACL guard when it queried an ACL/Permission table
+        // alongside at least one distinct business resource table.
+        if (aclTables.Count > 0 && nonAclTables.Count > 0)
+        {
+            sqlEvidence = $"SqlAclTables=[{string.Join(",", aclTables.Take(4))}]; ResourceTables=[{string.Join(",", nonAclTables.Take(4))}]";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryDetectInlineObjectLevelAclInMethodIl(
+        MApiSecurityEndpointNode endpoint,
+        IMLog? logger,
+        out string ilEvidence)
+    {
+        ilEvidence = string.Empty;
+        MethodInfo? actionMethod = ResolveControllerActionMethod(endpoint);
+        if (actionMethod is null)
+        {
+            return false;
+        }
+
+        HashSet<MethodBase> visited = [];
+        List<string> aclSignals = [];
+        bool hasRefusalSignal = false;
+        InspectMethodIlForObjectAcl(actionMethod, depth: 0, maxDepth: 2, visited, aclSignals, ref hasRefusalSignal, logger);
+
+        if (aclSignals.Count == 0)
+        {
+            return false;
+        }
+
+        // Resource-based IAuthorizationService.AuthorizeAsync or explicit object-level ACL helper methods
+        // (e.g. IsAuthorized, CanView, AuthorizeEntity) are strong standalone proof; property-level
+        // PermissionList reads additionally require a refusal branch (Forbid/403/Unauthorized/NotFound)
+        // in the action call chain so plain DTO serialization of a Permissions property is never misclassified.
+        bool hasStrongAclCall = aclSignals.Any(static s =>
+            s.StartsWith("IAuthorizationService:", StringComparison.Ordinal)
+            || s.StartsWith("AclMethod:", StringComparison.Ordinal));
+
+        if (hasStrongAclCall || hasRefusalSignal)
+        {
+            ilEvidence = string.Join(",", aclSignals.Distinct(StringComparer.Ordinal).Take(4));
+            if (hasRefusalSignal)
+            {
+                ilEvidence = $"{ilEvidence}; HasRefusalBranch=True";
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static MethodInfo? ResolveControllerActionMethod(MApiSecurityEndpointNode endpoint)
+    {
+        string? controllerName = endpoint.Transport.ControllerTypeName;
+        string? actionName = endpoint.Transport.ActionMethodName;
+        if (string.IsNullOrWhiteSpace(controllerName) || string.IsNullOrWhiteSpace(actionName))
+        {
+            return null;
+        }
+
+        Type? controllerType = EndpointPayloadSynthesizer.ResolveClrType(controllerName);
+        if (controllerType is null)
+        {
+            return null;
+        }
+
+        MethodInfo[] candidates = controllerType
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+            .Where(m => string.Equals(m.Name, actionName, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        if (candidates.Length == 0)
+        {
+            return null;
+        }
+
+        if (candidates.Length == 1)
+        {
+            return candidates[0];
+        }
+
+        int expectedParamCount = endpoint.Transport.Parameters.Count;
+        return candidates
+            .OrderBy(m => Math.Abs(m.GetParameters().Length - expectedParamCount))
+            .First();
+    }
+
+    private static void InspectMethodIlForObjectAcl(
+        MethodBase method,
+        int depth,
+        int maxDepth,
+        HashSet<MethodBase> visited,
+        List<string> aclSignals,
+        ref bool hasRefusalSignal,
+        IMLog? logger)
+    {
+        if (depth > maxDepth || !visited.Add(method))
+        {
+            return;
+        }
+
+        // Unwrap async state machine MoveNext() so async Task<IActionResult> actions are inspected accurately.
+        AsyncStateMachineAttribute? asyncAttr = method.GetCustomAttribute<AsyncStateMachineAttribute>();
+        if (asyncAttr?.StateMachineType is not null)
+        {
+            MethodInfo? moveNext = asyncAttr.StateMachineType.GetMethod(
+                "MoveNext",
+                BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (moveNext is not null)
+            {
+                InspectMethodIlForObjectAcl(moveNext, depth, maxDepth, visited, aclSignals, ref hasRefusalSignal, logger);
+            }
+        }
+
+        MethodBody? body;
+        try
+        {
+            body = method.GetMethodBody();
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Unable to read IL body for {Method}: {Message}",
+                method.Name,
+                ex.Message);
+            return;
+        }
+
+        byte[]? il = body?.GetILAsByteArray();
+        if (il is null || il.Length == 0)
+        {
+            return;
+        }
+
+        Module module = method.Module;
+        Type[]? genericTypeArgs = method.DeclaringType?.IsGenericType == true
+            ? method.DeclaringType.GetGenericArguments()
+            : null;
+        Type[]? genericMethodArgs = method.IsGenericMethod
+            ? method.GetGenericArguments()
+            : null;
+
+        (OpCode[] singleByte, OpCode[] multiByte) = IlOpCodeTables.Value;
+        int offset = 0;
+        while (offset < il.Length)
+        {
+            byte code = il[offset++];
+            OpCode opCode;
+            if (code == 0xFE)
+            {
+                if (offset >= il.Length)
+                {
+                    break;
+                }
+
+                opCode = multiByte[il[offset++]];
+            }
+            else
+            {
+                opCode = singleByte[code];
+            }
+
+            if (opCode.Value == 0 && code != 0)
+            {
+                break;
+            }
+
+            int operandSize = GetIlOperandSize(opCode, il, offset);
+            if (operandSize < 0 || offset + operandSize > il.Length)
+            {
+                break;
+            }
+
+            if (opCode.OperandType is OperandType.InlineMethod or OperandType.InlineField or OperandType.InlineTok)
+            {
+                int metadataToken = BitConverter.ToInt32(il, offset);
+                MemberInfo? member = null;
+                try
+                {
+                    member = module.ResolveMember(metadataToken, genericTypeArgs, genericMethodArgs);
+                }
+                catch (Exception ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner.RuntimeRoleMatrix] Unable to resolve IL token 0x{Token:X8} in {Method}: {Message}",
+                        metadataToken,
+                        method.Name,
+                        ex.Message);
+                }
+
+                if (member is MethodBase called)
+                {
+                    ClassifyCalledMethodForObjectAcl(called, aclSignals, ref hasRefusalSignal);
+
+                    if (depth < maxDepth && ShouldDescendIntoCalledMethod(called))
+                    {
+                        InspectMethodIlForObjectAcl(called, depth + 1, maxDepth, visited, aclSignals, ref hasRefusalSignal, logger);
+                    }
+                }
+            }
+
+            offset += operandSize;
+        }
+    }
+
+    private static void ClassifyCalledMethodForObjectAcl(
+        MethodBase called,
+        List<string> aclSignals,
+        ref bool hasRefusalSignal)
+    {
+        string methodName = called.Name;
+        string declaringName = called.DeclaringType?.FullName ?? called.DeclaringType?.Name ?? string.Empty;
+
+        // Refusal signals (403 Forbid / Unauthorized / UnauthorizedAccessException).
+        if (string.Equals(methodName, "Forbid", StringComparison.Ordinal)
+            || declaringName.Contains("ForbidResult", StringComparison.Ordinal)
+            || declaringName.Contains("UnauthorizedAccessException", StringComparison.Ordinal)
+            || (string.Equals(methodName, "StatusCode", StringComparison.Ordinal) && declaringName.Contains("Controller", StringComparison.Ordinal)))
+        {
+            hasRefusalSignal = true;
+        }
+
+        // Strong Signal 1: ASP.NET Core resource-based IAuthorizationService.AuthorizeAsync(user, resource, ...).
+        if (declaringName.Contains("IAuthorizationService", StringComparison.Ordinal)
+            && methodName.StartsWith("Authorize", StringComparison.Ordinal)
+            && called.GetParameters().Length >= 3)
+        {
+            aclSignals.Add($"IAuthorizationService:{methodName}");
+            return;
+        }
+
+        // Strong Signal 2: Explicit object/entity ACL check methods (e.g. IsAuthorized(user, entity, "View"), CanView(entity, user)).
+        if (methodName is "IsAuthorized" or "IsUserAuthorized" or "AuthorizeEntity" or "AuthorizeObject"
+            or "HasObjectPermission" or "HasEntityPermission" or "CanView" or "CanRead" or "CanAccess"
+            or "CheckObjectAccess" or "CheckEntityPermission" or "EvaluateAcl" or "FilterByPermission"
+            || (methodName.Contains("IsAuthorized", StringComparison.OrdinalIgnoreCase)
+                && !declaringName.StartsWith("System.", StringComparison.Ordinal))
+            || (methodName.Contains("CheckPermission", StringComparison.OrdinalIgnoreCase)
+                && !declaringName.StartsWith("System.", StringComparison.Ordinal))
+            || (methodName.Contains("HasPermission", StringComparison.OrdinalIgnoreCase)
+                && called.GetParameters().Length >= 2
+                && !declaringName.StartsWith("System.", StringComparison.Ordinal)))
+        {
+            aclSignals.Add($"AclMethod:{called.DeclaringType?.Name}.{methodName}");
+            return;
+        }
+
+        // Signal 3: Reading a per-entity PermissionList / ViewPermissions / Acl property on a non-RBAC domain entity.
+        if (methodName.StartsWith("get_", StringComparison.Ordinal))
+        {
+            string propName = methodName[4..];
+            bool isAclProperty = propName.Contains("PermissionList", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("ViewPermission", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("ReadPermission", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("AccessControl", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("Acl", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("AllowedUsers", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("AllowedRoles", StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(propName, "Permissions", StringComparison.OrdinalIgnoreCase)
+                    && !declaringName.Contains("Role", StringComparison.OrdinalIgnoreCase)
+                    && !declaringName.Contains("User", StringComparison.OrdinalIgnoreCase)
+                    && !declaringName.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+                    && !declaringName.Contains("Account", StringComparison.OrdinalIgnoreCase)
+                    && !declaringName.Contains("Claim", StringComparison.OrdinalIgnoreCase));
+
+            if (isAclProperty)
+            {
+                aclSignals.Add($"AclProperty:{called.DeclaringType?.Name}.{propName}");
+            }
+        }
+    }
+
+    private static bool ShouldDescendIntoCalledMethod(MethodBase called)
+    {
+        if (called.IsAbstract || called is ConstructorInfo)
+        {
+            return false;
+        }
+
+        string? asmName = called.DeclaringType?.Assembly.GetName().Name;
+        if (string.IsNullOrWhiteSpace(asmName))
+        {
+            return false;
+        }
+
+        return !asmName.StartsWith("System", StringComparison.OrdinalIgnoreCase)
+            && !asmName.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase)
+            && !asmName.StartsWith("Newtonsoft", StringComparison.OrdinalIgnoreCase)
+            && !asmName.StartsWith("Serilog", StringComparison.OrdinalIgnoreCase)
+            && !asmName.StartsWith("AutoMapper", StringComparison.OrdinalIgnoreCase)
+            && (!asmName.StartsWith("Muonroi.SecurityTesting", StringComparison.OrdinalIgnoreCase)
+                || asmName.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static (OpCode[] SingleByte, OpCode[] MultiByte) BuildIlOpCodeTables()
+    {
+        OpCode[] singleByte = new OpCode[256];
+        OpCode[] multiByte = new OpCode[256];
+        foreach (FieldInfo field in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (field.GetValue(null) is not OpCode op)
+            {
+                continue;
+            }
+
+            ushort val = unchecked((ushort)op.Value);
+            if (val < 256)
+            {
+                singleByte[val] = op;
+            }
+            else if ((val & 0xFF00) == 0xFE00)
+            {
+                multiByte[val & 0xFF] = op;
+            }
+        }
+
+        return (singleByte, multiByte);
+    }
+
+    private static int GetIlOperandSize(OpCode opCode, byte[] il, int offset) => opCode.OperandType switch
+    {
+        OperandType.InlineNone => 0,
+        OperandType.ShortInlineBrTarget or OperandType.ShortInlineI or OperandType.ShortInlineVar => 1,
+        OperandType.InlineVar => 2,
+        OperandType.InlineBrTarget or OperandType.InlineField or OperandType.InlineI
+            or OperandType.InlineMethod or OperandType.InlineSig or OperandType.InlineString
+            or OperandType.InlineTok or OperandType.InlineType or OperandType.ShortInlineR => 4,
+        OperandType.InlineI8 or OperandType.InlineR => 8,
+        OperandType.InlineSwitch => offset + 4 <= il.Length
+            ? 4 + (BitConverter.ToInt32(il, offset) * 4)
+            : -1,
+        _ => -1
+    };
 }

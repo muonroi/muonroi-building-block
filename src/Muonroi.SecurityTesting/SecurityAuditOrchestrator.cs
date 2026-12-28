@@ -792,6 +792,11 @@ public sealed class SecurityAuditOrchestrator
             budgetExhaustedChainsCount,
             budgetExhaustedChainsByType);
 
+        coverage.DependencyVersionDrift = DependencyVersionDriftDetector.DetectForApplication(
+            graph.ApplicationName,
+            graph.Endpoints,
+            _logger);
+
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
             hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? rawHealthGaps)

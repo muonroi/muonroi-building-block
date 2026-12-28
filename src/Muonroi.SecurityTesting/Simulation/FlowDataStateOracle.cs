@@ -2550,13 +2550,113 @@ public static class FlowDataStateOracle
                 }
                 else
                 {
+                    // 5a (P0 proof gate): A Law2 Critical read disclosure against another user/persona requires
+                    // explicit owner or tenant scope columns on the target row proving the reader is outside the
+                    // row's audience. Shared/unscoped rows (no owner column and no tenant column) must return
+                    // NotEvaluated: SharedOrUnscopedRow rather than Critical.
+                    bool isAudienceScopedRead = isSameTenantCheck
+                        || !string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                        || !string.IsNullOrWhiteSpace(normalizedAttackerTenant);
+                    List<string> rowScopeColumns = [];
+
+                    if (isAudienceScopedRead)
+                    {
+                        if (!string.IsNullOrWhiteSpace(tableOwnerColumnName)
+                            && !CrossTenantOwnershipResolver.IsAuditActorColumnName(tableOwnerColumnName)
+                            && ownerSnapshot.ColumnValues.TryGetValue(tableOwnerColumnName, out string? rawRowOwner)
+                            && !string.IsNullOrWhiteSpace(rawRowOwner))
+                        {
+                            string trimmedRowOwner = rawRowOwner.Trim();
+                            bool readerOutsideOwner = string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                                || !string.Equals(trimmedRowOwner, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+                            if (readerOutsideOwner)
+                            {
+                                rowScopeColumns.Add($"{tableOwnerColumnName}={trimmedRowOwner}");
+                            }
+                        }
+
+                        if (entityOwnershipResolver is { HasDiscoveredUserTables: true })
+                        {
+                            EntityRowOwnerResolution resolvedOwner = entityOwnershipResolver.ResolveRowOwnerFromSnapshot(
+                                ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                                ownerSnapshot.ColumnValues,
+                                targetEntityId ?? ownerSnapshot.KeyValue);
+                            if (resolvedOwner is { Kind: EntityRowOwnerKind.UserOwned }
+                                && !string.IsNullOrWhiteSpace(resolvedOwner.OwnerUserId)
+                                && (string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                                    || !string.Equals(resolvedOwner.OwnerUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                rowScopeColumns.Add($"FkChain:{resolvedOwner.ResolutionPath}={resolvedOwner.OwnerUserId}");
+                            }
+                        }
+
+                        if (ownerHasTenantColumn
+                            && !string.IsNullOrWhiteSpace(tableTenantColumnName)
+                            && !string.IsNullOrWhiteSpace(victimStoredTenant))
+                        {
+                            bool readerOutsideTenant = !string.IsNullOrWhiteSpace(normalizedAttackerTenant)
+                                && !string.Equals(victimStoredTenant, normalizedAttackerTenant, StringComparison.OrdinalIgnoreCase);
+                            if (readerOutsideTenant)
+                            {
+                                rowScopeColumns.Add($"{tableTenantColumnName}={victimStoredTenant}");
+                            }
+                        }
+
+                        if (rowScopeColumns.Count == 0 && appProvenUserFilters is { Count: > 0 })
+                        {
+                            string normSnapTable = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(ownerSnapshot.TableName);
+                            string normSnapEntity = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(ownerSnapshot.EntityTypeName);
+                            foreach (ObservedUserOwnershipFilterProof sqlProof in appProvenUserFilters)
+                            {
+                                if (string.IsNullOrWhiteSpace(sqlProof.TableName)
+                                    || string.IsNullOrWhiteSpace(sqlProof.UserColumnName)
+                                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(sqlProof.UserColumnName))
+                                {
+                                    continue;
+                                }
+
+                                string normProofTable = CrossTenantOwnershipResolver.NormalizeTableOrEntityName(sqlProof.TableName);
+                                if (string.Equals(normProofTable, normSnapTable, StringComparison.OrdinalIgnoreCase)
+                                    || string.Equals(normProofTable, normSnapEntity, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string? colVal = ownerSnapshot.ColumnValues.TryGetValue(sqlProof.UserColumnName, out string? v)
+                                        ? v?.Trim()
+                                        : null;
+                                    bool notAttackerOwn = string.IsNullOrWhiteSpace(colVal)
+                                        || string.IsNullOrWhiteSpace(normalizedAttackerUser)
+                                        || !string.Equals(colVal, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase);
+                                    if (notAttackerOwn)
+                                    {
+                                        rowScopeColumns.Add($"SqlUserFilter:{sqlProof.UserColumnName}={colVal ?? normalizedVictimUser ?? "owner"}");
+                                    }
+                                }
+                            }
+                        }
+
+                        if (rowScopeColumns.Count == 0)
+                        {
+                            return new FlowLawEvaluationResult(
+                                LawId: "Law2",
+                                Verdict: "NotEvaluated",
+                                RecommendedSeverity: MSecuritySeverity.Info,
+                                Reason: "SharedOrUnscopedRow",
+                                Evidence:
+                                    $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; RowScopeColumns=[none]; ReaderUserId={normalizedAttackerUser ?? "unknown"}; ReaderTenantId={normalizedAttackerTenant ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; TargetEntityId={targetEntityId ?? "none"}; IsIdScopedRead={isIdScopedRead}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                                InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
+                        }
+                    }
+
+                    string scopeEvidence = rowScopeColumns.Count > 0
+                        ? $"RowScopeColumns=[{string.Join(",", rowScopeColumns)}]; ReaderUserId={normalizedAttackerUser ?? "unknown"}; ReaderTenantId={normalizedAttackerTenant ?? "unknown"}; "
+                        : string.Empty;
+
                     return new FlowLawEvaluationResult(
                         LawId: "Law2",
                         Verdict: "ConfirmedFail",
                         RecommendedSeverity: MSecuritySeverity.Critical,
                         Reason: "UnauthorizedDisclosureConfirmedBySnapshot",
                         Evidence:
-                            $"Law=Law2; SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ElementsFound={collected.Elements.Count}; ElementsProven=0; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TableRowCount={ownerSnapshot.TableRowCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
+                            $"Law=Law2; {scopeEvidence}SnapshotSource={ownerSnapshot.ObservationSource}; Table={ownerSnapshot.TableName ?? "unknown"}; MatchedSnapshotFields=[{string.Join(",", matchedSnapshotFields)}]; NonEchoDomainFields={rawNonEchoDomainFieldCount}; ContainsTargetId={containsTargetId}; ElementsFound={collected.Elements.Count}; ElementsProven=0; IsIdScopedRead={isIdScopedRead}; IdentityOnlyMatch={restrictSnapshotMatchToIdentityOnly}; TableRowCount={ownerSnapshot.TableRowCount}; TargetEntityId={targetEntityId ?? "none"}; InferenceSource={SecurityFlowInferenceSources.EfModelAndSql}",
                         InferenceSource: SecurityFlowInferenceSources.EfModelAndSql);
                 }
             }

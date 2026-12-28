@@ -1461,10 +1461,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                if ((string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase))
-                    && requestBodyType is null
-                    && IsComplexDtoType(paramType))
+                bool isExplicitBodySource = string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase);
+                bool isFormSource = string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase);
+                if (requestBodyType is null
+                    && (isExplicitBodySource || (isFormSource && IsComplexDtoType(paramType))))
                 {
                     requestBodyType = paramType;
                 }
@@ -1526,10 +1526,10 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
                     continue;
                 }
 
-                if ((string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase))
-                    && requestBodyType is null
-                    && IsComplexDtoType(paramType))
+                bool isExplicitBodySource = string.Equals(source, "Body", StringComparison.OrdinalIgnoreCase);
+                bool isFormSource = string.Equals(source, "Form", StringComparison.OrdinalIgnoreCase);
+                if (requestBodyType is null
+                    && (isExplicitBodySource || (isFormSource && IsComplexDtoType(paramType))))
                 {
                     requestBodyType = paramType;
                 }
@@ -3855,6 +3855,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
         if (requestBodyType is not null && IsComplexDtoType(requestBodyType))
         {
             PopulateDtoPropertyConstraints(requestBodyType, constraintsByPath);
+            WhiteboxIlConstraintExtractor.MergeWhiteboxCodeConstraints(
+                requestBodyType,
+                controllerType,
+                constraintsByPath,
+                logger);
 
             try
             {

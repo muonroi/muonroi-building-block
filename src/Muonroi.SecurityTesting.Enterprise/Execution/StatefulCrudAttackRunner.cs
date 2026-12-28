@@ -65,10 +65,10 @@ public sealed partial class StatefulCrudAttackRunner
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValidationExactLengthRegex = new(
-        @"(?:must\s+be|exactly)\s+(\d+)\s+char(?!s?\s+or\s+(?:fewer|less|more))",
+        @"(?:(?:must\s+be|exactly|đúng|gồm(?:\s+đúng)?)\s+(\d+)\s+(?:char(?:acter)?s?|ký\s+tự|chữ\s+số|caracteres?|caractères?|Zeichen)(?!\s+or\s+(?:fewer|less|more)))|\b(\d+)\s+(?:ký\s+tự|chữ\s+số)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private const int MaxValidationSelfHealingRetries = 5;
+    private const int MaxValidationSelfHealingRetries = 8;
     private const int MaxBusinessErrorSelfHealingRetries = 6;
 
     private static readonly HashSet<string> VolatileResponseKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -1731,15 +1731,19 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        // J3-3: Bounded validation self-healing retries (up to 3) on HTTP 400/422 mentioning specific failing field names.
+        // J3-3 + B-3: Bounded validation self-healing retries with differential single-field rollback
+        // so language-independent 400 messages converge on the failing DTO field without keyword matching.
         HttpStatusCode currentStatus = initialStatus;
         string? currentResponseBody = initialResponseBody;
         string? lastSentBody = outcome.SentRequestBody;
         Dictionary<string, JsonNode?> accumulatedOverrides = new(StringComparer.OrdinalIgnoreCase);
+        ValidationDifferentialTracker seedDiffTracker = new();
 
         for (int attempt = 0; !harvested && attempt < MaxValidationSelfHealingRetries &&
              currentStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity; attempt++)
         {
+            seedDiffTracker.ObserveOutcome(currentResponseBody, accumulatedOverrides);
+
             Dictionary<string, JsonNode?>? retryOverrides = TryBuildValidationRetryOverrides(
                 endpoint,
                 cfg,
@@ -1747,13 +1751,15 @@ public sealed partial class StatefulCrudAttackRunner
                 ownerGetResource: null,
                 lastSentRequestBody: lastSentBody,
                 runState: runState,
-                attemptIndex: attempt);
+                attemptIndex: attempt,
+                differentialTracker: seedDiffTracker);
 
             if (retryOverrides is not { Count: > 0 })
             {
                 break;
             }
 
+            seedDiffTracker.PrepareNextOverrides(currentResponseBody, accumulatedOverrides, retryOverrides);
             if (!MergeValidationRetryOverrides(accumulatedOverrides, retryOverrides))
             {
                 break;
@@ -4571,8 +4577,7 @@ public sealed partial class StatefulCrudAttackRunner
         int ownerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : 0;
         if (!string.IsNullOrWhiteSpace(tokenId))
         {
-            ITokenRevocationStore? liveStore = hostServices.GetService<ITokenRevocationStore>();
-            if (liveStore is not null && liveStore.IsRevoked(tokenId))
+            if (HostAuthServiceBridge.TryIsTokenRevoked(hostServices, tokenId, _logger, out string? liveStoreName))
             {
                 (string? preEp, int preStatus) = ResolvePreRevocationAcceptance(currentEndpoint, ownerBaseline, runState);
                 if (preStatus is >= 200 and < 300)
@@ -4581,7 +4586,7 @@ public sealed partial class StatefulCrudAttackRunner
                         ProofKind: "HostTokenRevocationStore",
                         PreRevocationEndpointId: preEp,
                         PreRevocationStatusCode: preStatus,
-                        StoreEvidence: $"{liveStore.GetType().Name}.IsRevoked({tokenId})=True",
+                        StoreEvidence: $"{liveStoreName ?? "ITokenRevocationStore"}.IsRevoked({tokenId})=True",
                         TokenIdentifier: tokenId);
                 }
             }
@@ -6538,6 +6543,7 @@ public sealed partial class StatefulCrudAttackRunner
 
                 HttpStatusCode currentRetryStatus = initialStatus.Value;
                 string? currentRetryBody = initialBody;
+                ValidationDifferentialTracker baselineDiffTracker = new();
 
                 for (int attempt = 0; attempt < MaxValidationSelfHealingRetries &&
                      currentRetryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity or HttpStatusCode.Conflict or HttpStatusCode.NotFound; attempt++)
@@ -6573,6 +6579,7 @@ public sealed partial class StatefulCrudAttackRunner
                     if (retryFieldOverrides is not { Count: > 0 } &&
                         currentRetryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
                     {
+                        baselineDiffTracker.ObserveOutcome(currentRetryBody, mergedRetry);
                         retryFieldOverrides = TryBuildValidationRetryOverrides(
                             endpoint,
                             cfg,
@@ -6580,7 +6587,8 @@ public sealed partial class StatefulCrudAttackRunner
                             ownerGetResource,
                             lastSentRequestBody,
                             runState,
-                            attemptIndex: attempt);
+                            attemptIndex: attempt,
+                            differentialTracker: baselineDiffTracker);
                     }
 
                     if (retryFieldOverrides is not { Count: > 0 })
@@ -6600,6 +6608,7 @@ public sealed partial class StatefulCrudAttackRunner
                         break;
                     }
 
+                    baselineDiffTracker.PrepareNextOverrides(currentRetryBody, mergedRetry, retryFieldOverrides);
                     if (!MergeValidationRetryOverrides(mergedRetry, retryFieldOverrides))
                     {
                         break;
@@ -14213,6 +14222,99 @@ public sealed partial class StatefulCrudAttackRunner
         return currentEntityId;
     }
 
+    private sealed class ValidationDifferentialTracker
+    {
+        private readonly Dictionary<string, HashSet<string>> _rejectedFieldsByError = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _confirmedFields = new(StringComparer.OrdinalIgnoreCase);
+        private string? _lastErrorSignature;
+        private string? _lastSpeculativeField;
+        private bool _hadPreviousValue;
+        private JsonNode? _previousValue;
+
+        public string? PendingSpeculativeField { get; set; }
+
+        public void ObserveOutcome(string? currentResponseBody, Dictionary<string, JsonNode?> mergedOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(_lastSpeculativeField) || string.IsNullOrWhiteSpace(_lastErrorSignature))
+            {
+                return;
+            }
+
+            string currentSig = NormalizeErrorSignature(currentResponseBody);
+            if (string.Equals(currentSig, _lastErrorSignature, StringComparison.Ordinal))
+            {
+                // Changing this speculative field left the 400/422 error identical -> rule it out and revert.
+                if (!_rejectedFieldsByError.TryGetValue(_lastErrorSignature, out HashSet<string>? rejected))
+                {
+                    rejected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _rejectedFieldsByError[_lastErrorSignature] = rejected;
+                }
+
+                rejected.Add(_lastSpeculativeField);
+                if (_hadPreviousValue)
+                {
+                    mergedOverrides[_lastSpeculativeField] = _previousValue?.DeepClone();
+                }
+                else
+                {
+                    mergedOverrides.Remove(_lastSpeculativeField);
+                }
+            }
+            else
+            {
+                // Changing this field changed the error (or moved past it) -> keep it locked in mergedOverrides!
+                _confirmedFields.Add(_lastSpeculativeField);
+            }
+
+            _lastSpeculativeField = null;
+            _hadPreviousValue = false;
+            _previousValue = null;
+        }
+
+        public void PrepareNextOverrides(
+            string? currentResponseBody,
+            Dictionary<string, JsonNode?> mergedOverrides,
+            IReadOnlyDictionary<string, JsonNode?> nextOverrides)
+        {
+            _lastErrorSignature = NormalizeErrorSignature(currentResponseBody);
+            if (!string.IsNullOrWhiteSpace(PendingSpeculativeField)
+                && nextOverrides.ContainsKey(PendingSpeculativeField))
+            {
+                _lastSpeculativeField = PendingSpeculativeField;
+                _hadPreviousValue = mergedOverrides.TryGetValue(PendingSpeculativeField, out JsonNode? existing);
+                _previousValue = existing?.DeepClone();
+            }
+            else
+            {
+                _lastSpeculativeField = null;
+                _hadPreviousValue = false;
+                _previousValue = null;
+            }
+
+            PendingSpeculativeField = null;
+        }
+
+        public bool IsFieldRejectedForError(string? responseBody, string fieldName)
+        {
+            string sig = NormalizeErrorSignature(responseBody);
+            return _rejectedFieldsByError.TryGetValue(sig, out HashSet<string>? rejected)
+                && rejected.Contains(fieldName);
+        }
+
+        public bool IsFieldConfirmed(string fieldName) => _confirmedFields.Contains(fieldName);
+
+        private static string NormalizeErrorSignature(string? body)
+        {
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = body.Trim();
+            return trimmed.Length > 240 ? trimmed[..240] : trimmed;
+        }
+    }
+
     private Dictionary<string, JsonNode?>? TryBuildValidationRetryOverrides(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
@@ -14220,7 +14322,8 @@ public sealed partial class StatefulCrudAttackRunner
         JsonObject? ownerGetResource = null,
         string? lastSentRequestBody = null,
         RunTrackingState? runState = null,
-        int attemptIndex = 0)
+        int attemptIndex = 0,
+        ValidationDifferentialTracker? differentialTracker = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -14229,18 +14332,58 @@ public sealed partial class StatefulCrudAttackRunner
 
         Dictionary<string, List<string>> failedFields = new(StringComparer.OrdinalIgnoreCase);
         List<string> globalHints = [];
+        string trimmedBody = responseBody.Trim();
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(responseBody);
-            CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+            using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+            if (doc.RootElement.ValueKind == JsonValueKind.String)
+            {
+                string? plainJsonStr = doc.RootElement.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(plainJsonStr))
+                {
+                    globalHints.Add(plainJsonStr);
+                }
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in doc.RootElement.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string? s = item.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(s))
+                        {
+                            globalHints.Add(s);
+                        }
+                    }
+                    else if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        CollectValidationFieldErrors(item, failedFields, globalHints, depth: 1);
+                    }
+                }
+            }
+            else
+            {
+                CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+            }
         }
         catch (JsonException ex)
         {
+            // B-2: text/plain 400/422 responses (e.g. BadRequest("user-already-confirmed") or localized messages)
+            // must feed into globalHints instead of returning null immediately.
             _logger?.Debug(
-                "[StatefulCrudAttackRunner] Unable to parse 400/422 validation response JSON for {EndpointId}: {Message}",
+                "[StatefulCrudAttackRunner] 400/422 response for {EndpointId} is non-JSON; treating body as plain-text validation hint: {Message}",
                 endpoint.EndpointId,
                 ex.Message);
-            return null;
+            if (!trimmedBody.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                && !trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+            {
+                string plainHint = trimmedBody.Trim('"', '\'', ' ', '\r', '\n', '\t');
+                if (!string.IsNullOrWhiteSpace(plainHint))
+                {
+                    globalHints.Add(plainHint);
+                }
+            }
         }
 
         JsonObject? lastSentPayload = TryParseJsonObject(lastSentRequestBody, _logger, endpoint.EndpointId);
@@ -14257,7 +14400,15 @@ public sealed partial class StatefulCrudAttackRunner
         // match any known DTO / payload field names mentioned in the global hints.
         if (failedFields.Count == 0 && globalHints.Count > 0)
         {
-            InferFailedFieldsFromGlobalHints(globalHints, bodyType, baselinePayload, endpoint, failedFields);
+            InferFailedFieldsFromGlobalHints(
+                globalHints,
+                bodyType,
+                baselinePayload,
+                endpoint,
+                failedFields,
+                responseBody,
+                attemptIndex,
+                differentialTracker);
         }
 
         if (failedFields.Count == 0)
@@ -14729,8 +14880,11 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         Match exact = ValidationExactLengthRegex.Match(hints);
-        if (exact.Success &&
-            int.TryParse(exact.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactLen) &&
+        string exactCapture = exact.Success
+            ? (!string.IsNullOrEmpty(exact.Groups[1].Value) ? exact.Groups[1].Value : exact.Groups[2].Value)
+            : string.Empty;
+        if (!string.IsNullOrEmpty(exactCapture) &&
+            int.TryParse(exactCapture, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactLen) &&
             exactLen >= 1)
         {
             minLength = exactLen;
@@ -14839,6 +14993,39 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
+        // B-3: Language-independent bracketed or colon-delimited value lists, e.g. "[A, B, C]" or ": A, B, C"
+        if (results.Count == 0)
+        {
+            Match bracketList = Regex.Match(
+                hints,
+                @"\[([A-Za-z0-9_'\""\-]+(?:\s*,\s*[A-Za-z0-9_'\""\-]+)+)\]",
+                RegexOptions.None,
+                TimeSpan.FromMilliseconds(100));
+            if (bracketList.Success)
+            {
+                foreach (string part in bracketList.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    AddToken(part);
+                }
+            }
+        }
+
+        if (results.Count == 0)
+        {
+            Match colonList = Regex.Match(
+                hints,
+                @":\s*([A-Za-z0-9_'\""\-]+(?:\s*,\s*[A-Za-z0-9_'\""\-]+)+)(?:[.!;\s]|$)",
+                RegexOptions.None,
+                TimeSpan.FromMilliseconds(100));
+            if (colonList.Success)
+            {
+                foreach (string part in colonList.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    AddToken(part);
+                }
+            }
+        }
+
         return results;
     }
 
@@ -14888,10 +15075,12 @@ public sealed partial class StatefulCrudAttackRunner
             return false;
         }
 
-        // e.g. "must be 12 digits", "12-digit", "9 or 12 digits", "between 10 and 12 digits"
+        // B-3: Language-independent digit-count hints across English, Vietnamese, and symbolic forms:
+        // e.g. "must be 12 digits", "12-digit", "9 or 12 digits", "12 chữ số", "9 hoặc 12 chữ số",
+        // "từ 10 đến 12 số", "12 dígitos", "12 chiffres", "12 Ziffern", "12桁", "12位数字", "12자리".
         MatchCollection matches = Regex.Matches(
             hints,
-            @"\b(\d{1,2})\s*(?:-\s*)?(?:digits?|numeric\s+characters?)\b|\b(?:between|from)\s+(\d{1,2})\s+(?:and|to)\s+(\d{1,2})\s+digits?\b|\b(\d{1,2})\s+or\s+(\d{1,2})\s+digits?\b",
+            @"(?<!\d)(\d{1,2})\s*(?:-\s*)?(?:digits?|numeric\s+characters?|chữ\s+số|ký\s+tự\s+số|số|dígitos?|chiffres?|Ziffern?|桁|位数字|자리)(?!\p{L})|(?:between|from|từ)\s+(\d{1,2})\s+(?:and|to|đến|tới|-)\s+(\d{1,2})\s+(?:digits?|chữ\s+số|số)|(?<!\d)(\d{1,2})\s+(?:or|hoặc)\s+(\d{1,2})\s+(?:digits?|chữ\s+số|số)",
             RegexOptions.IgnoreCase,
             TimeSpan.FromMilliseconds(100));
 
@@ -14925,6 +15114,22 @@ public sealed partial class StatefulCrudAttackRunner
                 && exactD is >= 1 and <= 32)
             {
                 targetLengths.Add(exactD);
+            }
+        }
+
+        // B-3 Fallback: Language-independent standalone exact-length integer (4..24) in a message that has
+        // neither a date format nor an allowed-value list (e.g. non-English message containing "12").
+        if (targetLengths.Count == 0
+            && !TryFormatDateFromValidationHints(hints, attemptIndex: 0, out _)
+            && ExtractAllowedValuesFromValidationHints(hints).Count == 0)
+        {
+            foreach (Match numMatch in Regex.Matches(hints, @"(?<![A-Za-z0-9\-/.:])(\d{1,2})(?![A-Za-z0-9\-/.:])", RegexOptions.None, TimeSpan.FromMilliseconds(100)))
+            {
+                if (int.TryParse(numMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
+                    && n is >= 4 and <= 24)
+                {
+                    targetLengths.Add(n);
+                }
             }
         }
 
@@ -15133,14 +15338,27 @@ public sealed partial class StatefulCrudAttackRunner
         Type? bodyType,
         JsonObject? baselinePayload,
         MApiSecurityEndpointNode endpoint,
-        Dictionary<string, List<string>> failedFields)
+        Dictionary<string, List<string>> failedFields,
+        string? rawResponseBody = null,
+        int attemptIndex = 0,
+        ValidationDifferentialTracker? differentialTracker = null)
     {
+        List<string> orderedFields = [];
         HashSet<string> knownFields = new(StringComparer.OrdinalIgnoreCase);
+
+        void RegisterField(string? fieldName)
+        {
+            if (!string.IsNullOrWhiteSpace(fieldName) && knownFields.Add(fieldName))
+            {
+                orderedFields.Add(fieldName);
+            }
+        }
+
         if (baselinePayload is not null)
         {
             foreach (KeyValuePair<string, JsonNode?> kvp in baselinePayload)
             {
-                knownFields.Add(kvp.Key);
+                RegisterField(kvp.Key);
             }
         }
 
@@ -15148,27 +15366,132 @@ public sealed partial class StatefulCrudAttackRunner
         {
             foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
-                knownFields.Add(prop.Name);
+                if (prop.CanWrite)
+                {
+                    RegisterField(prop.Name);
+                }
             }
         }
 
         foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
         {
             string leaf = constraint.FieldPath.Split('.').Last();
-            if (!string.IsNullOrWhiteSpace(leaf))
-            {
-                knownFields.Add(leaf);
-            }
+            RegisterField(leaf);
         }
 
         string joined = string.Join(" ", globalHints);
-        foreach (string field in knownFields)
+        foreach (string field in orderedFields)
         {
             if (field.Length >= 2 && joined.Contains(field, StringComparison.OrdinalIgnoreCase))
             {
                 AddValidationFieldEntry(failedFields, field, joined);
             }
         }
+
+        if (failedFields.Count > 0 || orderedFields.Count == 0)
+        {
+            return;
+        }
+
+        // B-3: Language-independent signal-to-field mapping with differential single-field probing.
+        // Extract language-independent constraint signals (date format token, digit/exact length, allowed list, numeric bound)
+        // and select ONE untried candidate DTO field whose current value violates that signal.
+        bool hasDateSignal = TryFormatDateFromValidationHints(joined, attemptIndex: 0, out string sampleDate);
+        bool hasAllowedSignal = !hasDateSignal && ExtractAllowedValuesFromValidationHints(joined).Count > 0;
+        string sampleDigits = string.Empty;
+        bool hasDigitSignal = !hasDateSignal && TryBuildDigitsFromValidationHints(joined, previousValue: null, attemptIndex: 0, out sampleDigits);
+        bool hasNumericBoundSignal = !hasDateSignal && !hasDigitSignal && !hasAllowedSignal
+            && TryResolveNumericValueFromHintsOrConstraint(joined, constraint: null, previousValue: null, attemptIndex: 0, out _);
+
+        if (!hasDateSignal && !hasAllowedSignal && !hasDigitSignal && !hasNumericBoundSignal)
+        {
+            return;
+        }
+
+        List<(string Field, int Priority)> candidates = [];
+        foreach (string field in orderedFields)
+        {
+            if (differentialTracker is not null
+                && (differentialTracker.IsFieldRejectedForError(rawResponseBody, field)
+                    || differentialTracker.IsFieldConfirmed(field)))
+            {
+                continue;
+            }
+
+            (ValidationFieldKind kind, string? currentVal) = ResolveValidationFieldMetadata(field, endpoint, bodyType, baselinePayload);
+
+            if (hasDateSignal)
+            {
+                if (kind is ValidationFieldKind.Date or ValidationFieldKind.String or ValidationFieldKind.Unknown)
+                {
+                    if (!string.IsNullOrEmpty(currentVal) && string.Equals(currentVal, sampleDate, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    int priority = kind == ValidationFieldKind.Date ? 0
+                        : (field.Contains("date", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("birth", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("dob", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("time", StringComparison.OrdinalIgnoreCase) ? 1 : 2);
+                    candidates.Add((field, priority));
+                }
+            }
+            else if (hasAllowedSignal)
+            {
+                if (kind is ValidationFieldKind.String or ValidationFieldKind.Numeric or ValidationFieldKind.Unknown)
+                {
+                    IReadOnlyList<string> allowed = ExtractAllowedValuesFromValidationHints(joined);
+                    if (!string.IsNullOrEmpty(currentVal) && allowed.Contains(currentVal, StringComparer.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add((field, 1));
+                }
+            }
+            else if (hasDigitSignal)
+            {
+                if (kind is ValidationFieldKind.String or ValidationFieldKind.Unknown)
+                {
+                    if (!string.IsNullOrEmpty(currentVal)
+                        && currentVal.Length == sampleDigits.Length
+                        && currentVal.All(char.IsAsciiDigit))
+                    {
+                        continue;
+                    }
+
+                    int priority = (field.Contains("id", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("code", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("num", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("phone", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("tax", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("card", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("cccd", StringComparison.OrdinalIgnoreCase)) ? 1 : 2;
+                    candidates.Add((field, priority));
+                }
+            }
+            else if (hasNumericBoundSignal && kind == ValidationFieldKind.Numeric)
+            {
+                candidates.Add((field, 1));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        string chosenField = candidates
+            .OrderBy(static c => c.Priority)
+            .First()
+            .Field;
+        if (differentialTracker is not null)
+        {
+            differentialTracker.PendingSpeculativeField = chosenField;
+        }
+
+        AddValidationFieldEntry(failedFields, chosenField, joined);
     }
 
     private enum ValidationFieldKind
@@ -16474,6 +16797,15 @@ public sealed partial class StatefulCrudAttackRunner
                     : string.Empty;
                 return $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({fieldDiagnostics}{fieldsSegment})";
             }
+
+            // B-2: Surface plain-text / JSON-string 400/422 error bodies (e.g. BadRequest("user-already-confirmed"))
+            // with their refined sub-reason (FeatureGated / BusinessRuleRejected / ValidationRejected).
+            string subCategory = ClassifyOwnerClientMissSubReason(statusCode, responseBody);
+            string? plainSnippet = TryExtractPlainTextClientErrorSnippet(responseBody);
+            if (!string.IsNullOrWhiteSpace(plainSnippet))
+            {
+                return $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({subCategory}: {SanitizeEnvelopeSummary(plainSnippet)})";
+            }
         }
 
         return string.IsNullOrWhiteSpace(rejectionCode)
@@ -16764,7 +17096,7 @@ public sealed partial class StatefulCrudAttackRunner
             {
                 other4xxCount++;
                 representativeStatus = (int)other4xxCapture.StatusCode;
-                string clientMissReason = ClassifyOwnerClientMissSubReason(representativeStatus);
+                string clientMissReason = ClassifyOwnerClientMissSubReason(representativeStatus, other4xxCapture.ResponseBody);
                 IncrementMissReason(ownerReachMisses, clientMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, other4xxCapture.ResponseBody, _logger);
             }
@@ -20816,15 +21148,163 @@ public sealed partial class StatefulCrudAttackRunner
         return "OwnerAuthRefused";
     }
 
-    private static string ClassifyOwnerClientMissSubReason(int statusCode) => statusCode switch
+    internal static string ClassifyOwnerClientMissSubReason(int statusCode, string? responseBody = null)
     {
-        404 => "UnresolvedId",
-        400 or 422 => "ValidationRejected",
-        406 or 415 => "MediaTypeMismatch",
-        408 => "EndpointTimedOut",
-        409 or 412 => "ConflictOrPrecondition",
-        _ => "OtherNon2xx"
-    };
+        if (statusCode == 404)
+        {
+            return "UnresolvedId";
+        }
+
+        if (statusCode is 406 or 415)
+        {
+            return "MediaTypeMismatch";
+        }
+
+        if (statusCode == 408)
+        {
+            return "EndpointTimedOut";
+        }
+
+        if (statusCode is 409 or 412)
+        {
+            return "ConflictOrPrecondition";
+        }
+
+        if (statusCode is 400 or 422)
+        {
+            return Classify400Or422SubReason(responseBody);
+        }
+
+        return "OtherNon2xx";
+    }
+
+    private static string Classify400Or422SubReason(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return "ValidationRejected";
+        }
+
+        string trimmed = responseBody.Trim();
+        // Structured ProblemDetails with explicit field validation errors always stays ValidationRejected.
+        if (trimmed.StartsWith('{')
+            && (trimmed.Contains("\"errors\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("One or more validation errors occurred", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "ValidationRejected";
+        }
+
+        string normalized = trimmed
+            .Trim('"', '\'')
+            .ToLowerInvariant()
+            .Replace('_', '-')
+            .Replace(' ', '-');
+
+        // B-2 (1): Feature / license / subscription / tier gated refusals.
+        if (normalized.Contains("not-licensed", StringComparison.Ordinal)
+            || normalized.Contains("requires-license", StringComparison.Ordinal)
+            || normalized.Contains("license-required", StringComparison.Ordinal)
+            || normalized.Contains("license-invalid", StringComparison.Ordinal)
+            || normalized.Contains("invalid-license", StringComparison.Ordinal)
+            || normalized.Contains("no-license", StringComparison.Ordinal)
+            || normalized.Contains("license-expired", StringComparison.Ordinal)
+            || normalized.Contains("subscription-required", StringComparison.Ordinal)
+            || normalized.Contains("requires-subscription", StringComparison.Ordinal)
+            || normalized.Contains("feature-disabled", StringComparison.Ordinal)
+            || normalized.Contains("feature-not-enabled", StringComparison.Ordinal)
+            || normalized.Contains("feature-not-available", StringComparison.Ordinal)
+            || normalized.Contains("feature-gated", StringComparison.Ordinal)
+            || normalized.Contains("plan-does-not-include", StringComparison.Ordinal)
+            || normalized.Contains("upgrade-required", StringComparison.Ordinal)
+            || normalized.Contains("paid-feature", StringComparison.Ordinal)
+            || normalized.Contains("plus-only", StringComparison.Ordinal)
+            || normalized.Contains("pro-only", StringComparison.Ordinal)
+            || normalized.Contains("enterprise-only", StringComparison.Ordinal)
+            || normalized.Contains("requires-plus", StringComparison.Ordinal)
+            || normalized.Contains("kavita-plus", StringComparison.Ordinal)
+            || normalized.Contains("kavita+", StringComparison.Ordinal))
+        {
+            return "FeatureGated";
+        }
+
+        // Never misclassify explicit field-format/input-validation errors as BusinessRuleRejected.
+        if (normalized.Contains("required", StringComparison.Ordinal)
+            || normalized.Contains("invalid-format", StringComparison.Ordinal)
+            || normalized.Contains("must-be", StringComparison.Ordinal)
+            || normalized.Contains("digits", StringComparison.Ordinal)
+            || normalized.Contains("chữ-số", StringComparison.Ordinal)
+            || normalized.Contains("định-dạng", StringComparison.Ordinal)
+            || normalized.Contains("characters", StringComparison.Ordinal)
+            || normalized.Contains("length", StringComparison.Ordinal)
+            || normalized.Contains("parse", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-empty", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-null", StringComparison.Ordinal))
+        {
+            return "ValidationRejected";
+        }
+
+        // B-2 (2): Business-state / lifecycle / configuration precondition refusals (e.g. "user-already-confirmed").
+        if (normalized.Contains("already-confirmed", StringComparison.Ordinal)
+            || normalized.Contains("already-exists", StringComparison.Ordinal)
+            || normalized.Contains("already-active", StringComparison.Ordinal)
+            || normalized.Contains("already-completed", StringComparison.Ordinal)
+            || normalized.Contains("already-approved", StringComparison.Ordinal)
+            || normalized.Contains("already-cancelled", StringComparison.Ordinal)
+            || normalized.Contains("already-invited", StringComparison.Ordinal)
+            || normalized.Contains("already-sent", StringComparison.Ordinal)
+            || normalized.Contains("already-linked", StringComparison.Ordinal)
+            || normalized.Contains("already-verified", StringComparison.Ordinal)
+            || normalized.Contains("already-enabled", StringComparison.Ordinal)
+            || normalized.Contains("already-disabled", StringComparison.Ordinal)
+            || normalized.Contains("cannot-delete", StringComparison.Ordinal)
+            || normalized.Contains("can-not-delete", StringComparison.Ordinal)
+            || normalized.Contains("cant-delete", StringComparison.Ordinal)
+            || normalized.Contains("self-delete", StringComparison.Ordinal)
+            || normalized.Contains("invalid-state", StringComparison.Ordinal)
+            || normalized.Contains("wrong-state", StringComparison.Ordinal)
+            || normalized.Contains("not-configured", StringComparison.Ordinal)
+            || normalized.Contains("not-enabled", StringComparison.Ordinal)
+            || normalized.Contains("is-disabled", StringComparison.Ordinal)
+            || normalized.Contains("is-locked", StringComparison.Ordinal)
+            || normalized.Contains("nothing-to-", StringComparison.Ordinal)
+            || normalized.Contains("no-changes", StringComparison.Ordinal)
+            || normalized.Contains("in-use", StringComparison.Ordinal)
+            || normalized.Contains("not-allowed", StringComparison.Ordinal)
+            || normalized.Contains("does-not-allow", StringComparison.Ordinal)
+            || normalized.Contains("must-be-enabled", StringComparison.Ordinal)
+            || normalized.Contains("not-supported", StringComparison.Ordinal)
+            || normalized.Contains("oidc-", StringComparison.Ordinal)
+            || normalized.Contains("smtp-", StringComparison.Ordinal))
+        {
+            return "BusinessRuleRejected";
+        }
+
+        return "ValidationRejected";
+    }
+
+    private static string? TryExtractPlainTextClientErrorSnippet(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith('{'))
+        {
+            return null;
+        }
+
+        string unquoted = trimmed.Trim('"', '\'', ' ', '\r', '\n', '\t');
+        if (string.IsNullOrWhiteSpace(unquoted))
+        {
+            return null;
+        }
+
+        return unquoted.Length > 100 ? unquoted[..100] : unquoted;
+    }
 
     private static string ClassifyOwnerServerMissSubReason(int statusCode, OwnerBaselineCapture capture)
     {
@@ -22054,7 +22534,7 @@ public sealed partial class StatefulCrudAttackRunner
         }
 
         IReadOnlyDictionary<string, string>? effectiveDisposableTargets = BuildEffectiveDisposableTargetIdMap(runState);
-        JsonObject? synthesized = EndpointPayloadSynthesizer.BuildJsonPayload(
+        JsonNode? synthesizedNode = EndpointPayloadSynthesizer.BuildJsonPayloadNode(
             endpoint,
             cfg,
             _sensitiveLeakSpy,
@@ -22068,7 +22548,7 @@ public sealed partial class StatefulCrudAttackRunner
 
         // Route-to-body ID sync: when a synthesized body DTO echoes an entity route parameter (e.g. {featureId}, {roleId}),
         // ensure the body property matches the exact resolved route parameter unless explicitly overridden.
-        if (synthesized is not null && resolvedRouteParameters is { Count: > 0 })
+        if (synthesizedNode is JsonObject synthesized && resolvedRouteParameters is { Count: > 0 })
         {
             foreach (KeyValuePair<string, string> routeParam in resolvedRouteParameters)
             {
@@ -22097,7 +22577,7 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        return synthesized?.ToJsonString();
+        return synthesizedNode?.ToJsonString();
     }
 
     private JsonObject? TryBuildConfiguredOrCachedJsonObject(

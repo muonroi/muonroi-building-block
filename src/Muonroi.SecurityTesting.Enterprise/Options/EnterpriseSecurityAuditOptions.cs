@@ -42,7 +42,7 @@ public sealed class EnterpriseSecurityAuditOptions
 
     /// <summary>
     /// Gets or sets the fallback symmetric signing key (minimum 32 ASCII bytes for HS256) used only when the target host
-    /// exposes neither an <see cref="IRsaKeyStore"/> nor a configured <see cref="JwtBearerOptions"/> signing key.
+    /// exposes neither an <c>IRsaKeyStore</c> nor a configured <see cref="JwtBearerOptions"/> signing key.
     /// </summary>
     public string FallbackSymmetricKey { get; set; } = "MuonroiEnterpriseSecurityAuditFallbackSigningKey_2026!";
 
