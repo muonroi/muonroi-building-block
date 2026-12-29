@@ -286,6 +286,14 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             mergedOracleVerifications.AddRange(scenarioOracles);
         }
 
+        if (hostContext.Properties.TryGetValue(
+                WorkflowStateMachineSkippingPack.ScenarioOracleVerificationsPropertyKey,
+                out object? workflowOraclesObj) &&
+            workflowOraclesObj is IEnumerable<SecurityOracleVerificationRecord> workflowOracles)
+        {
+            mergedOracleVerifications.AddRange(workflowOracles);
+        }
+
         if (iastProbeOracleVerifications.Count > 0)
         {
             mergedOracleVerifications.AddRange(iastProbeOracleVerifications);

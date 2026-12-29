@@ -549,10 +549,113 @@ public sealed class MExternalSinkDescriptor
 }
 
 /// <summary>
+/// Developer-facing category classifying whether a finding represents an actionable security defect,
+/// a resilience/availability defect, or a hygiene/hardening recommendation (DR-5).
+/// </summary>
+public enum MSecurityFindingCategory
+{
+    /// <summary>Actionable security vulnerability (authentication, authorization, injection, SSRF, traversal, state bypass).</summary>
+    Security = 0,
+
+    /// <summary>Resilience, crash handling, idempotency, or downstream fault-handling defect.</summary>
+    Resilience = 1,
+
+    /// <summary>Security hygiene or defense-in-depth hardening recommendation (e.g. Swagger exposure, response headers).</summary>
+    Hygiene = 2
+}
+
+/// <summary>
+/// Canonical rule-to-category classifier used across SARIF, HTML executive/dev reports, and summary exports (DR-5).
+/// </summary>
+public static class MSecurityRuleCategories
+{
+    /// <summary>
+    /// Resolves the canonical <see cref="MSecurityFindingCategory"/> for a rule identifier and optional finding context.
+    /// </summary>
+    public static MSecurityFindingCategory Resolve(
+        string? ruleId,
+        MSecuritySeverity severity = MSecuritySeverity.Medium,
+        string? message = null,
+        string? evidence = null)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return MSecurityFindingCategory.Security;
+        }
+
+        string id = ruleId.Trim().ToUpperInvariant();
+        string combined = $"{message} {evidence}";
+
+        return id switch
+        {
+            MSecurityRuleIds.MSEC001
+                or MSecurityRuleIds.MSEC002
+                or MSecurityRuleIds.MSEC101
+                or MSecurityRuleIds.MSEC102
+                or MSecurityRuleIds.MSEC103
+                or MSecurityRuleIds.MSEC104
+                or MSecurityRuleIds.MSEC105
+                or MSecurityRuleIds.MSEC106
+                or MSecurityRuleIds.MSEC107
+                or MSecurityRuleIds.MSEC108
+                or MSecurityRuleIds.MSEC109
+                or MSecurityRuleIds.MSEC110
+                or MSecurityRuleIds.MSEC112
+                or MSecurityRuleIds.MSEC201
+                or MSecurityRuleIds.MSEC202
+                or MSecurityRuleIds.MSEC203
+                or MSecurityRuleIds.MSEC204
+                or MSecurityRuleIds.MSEC303
+                or MSecurityRuleIds.MSEC305
+                or MSecurityRuleIds.MSEC308
+                or MSecurityRuleIds.MSEC309 => MSecurityFindingCategory.Security,
+
+            MSecurityRuleIds.MSEC111 =>
+                combined.Contains("UnboundNullBodyCrash", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("DeepNesting", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("CWE-476", StringComparison.OrdinalIgnoreCase)
+                    ? MSecurityFindingCategory.Resilience
+                    : MSecurityFindingCategory.Security,
+
+            MSecurityRuleIds.MSEC113 =>
+                combined.Contains("Open Redirect", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("CWE-601", StringComparison.OrdinalIgnoreCase)
+                    ? MSecurityFindingCategory.Security
+                    : MSecurityFindingCategory.Hygiene,
+
+            MSecurityRuleIds.MSEC311 or MSecurityRuleIds.MSEC313 =>
+                combined.Contains("tenant", StringComparison.OrdinalIgnoreCase)
+                && (combined.Contains("isolation", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("violation", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("cross-tenant", StringComparison.OrdinalIgnoreCase))
+                    ? MSecurityFindingCategory.Security
+                    : MSecurityFindingCategory.Resilience,
+
+            MSecurityRuleIds.MSEC004 => MSecurityFindingCategory.Hygiene,
+
+            MSecurityRuleIds.MSEC003
+                or MSecurityRuleIds.MSEC205
+                or MSecurityRuleIds.MSEC301
+                or MSecurityRuleIds.MSEC302
+                or MSecurityRuleIds.MSEC304
+                or MSecurityRuleIds.MSEC306
+                or MSecurityRuleIds.MSEC307
+                or MSecurityRuleIds.MSEC310
+                or MSecurityRuleIds.MSEC312 => MSecurityFindingCategory.Resilience,
+
+            _ => severity >= MSecuritySeverity.High
+                ? MSecurityFindingCategory.Security
+                : MSecurityFindingCategory.Resilience
+        };
+    }
+}
+
+/// <summary>
 /// Represents an actionable security or validation coverage finding mapped to OWASP and CWE taxonomies.
 /// </summary>
 public sealed class MSecurityFinding
 {
+    private MSecurityFindingCategory? _category;
     /// <summary>Gets or sets the canonical rule identifier (for example <c>MSEC001</c> or <c>MSEC103</c>).</summary>
     public string RuleId { get; set; } = string.Empty;
 
@@ -596,6 +699,38 @@ public sealed class MSecurityFinding
     /// Confirmed runtime vulnerabilities always keep <see langword="false"/> here so they remain blocking.
     /// </summary>
     public bool IsBehavioralVerified { get; set; }
+
+    /// <summary>
+    /// Gets or sets the developer-facing category (<see cref="MSecurityFindingCategory.Security"/>,
+    /// <see cref="MSecurityFindingCategory.Resilience"/>, or <see cref="MSecurityFindingCategory.Hygiene"/>) (DR-5).
+    /// Automatically resolved from <see cref="RuleId"/>, <see cref="Severity"/>, <see cref="Message"/>, and <see cref="Evidence"/>
+    /// when not explicitly assigned.
+    /// </summary>
+    public MSecurityFindingCategory Category
+    {
+        get => _category ?? MSecurityRuleCategories.Resolve(RuleId, Severity, Message, Evidence);
+        set => _category = value;
+    }
+
+    /// <summary>
+    /// Gets or sets the full list of affected endpoints when multiple findings are grouped by shared root cause (DR-3).
+    /// </summary>
+    public IReadOnlyList<string> AffectedEndpoints { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the full list of affected personas when authentication findings (<c>MSEC101</c>) are grouped by shared root cause (DR-3).
+    /// </summary>
+    public IReadOnlyList<string> AffectedPersonas { get; set; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether this finding belongs in the default developer-ready Security view
+    /// (unsuppressed, non-behavioral-verified, <see cref="MSecurityFindingCategory.Security"/>, severity Low or higher) (DR-5).
+    /// </summary>
+    public bool IsDevViewIncluded =>
+        !IsSuppressedByBaseline
+        && !IsBehavioralVerified
+        && Category == MSecurityFindingCategory.Security
+        && Severity >= MSecuritySeverity.Low;
 }
 
 /// <summary>
@@ -833,6 +968,73 @@ public sealed class MSecurityCoverageAxisReport
     /// Gets a value indicating whether any scan-quality fidelity violations were recorded.
     /// </summary>
     public bool HasFidelityViolations => FidelityViolations.Count > 0;
+
+    /// <summary>
+    /// Gets or sets the developer-facing coverage disclosure block summarizing owner reach,
+    /// unreached endpoints by sub-reason, unsupported personas, and fidelity violations (DR-4).
+    /// </summary>
+    public MSecurityCoverageDisclosure? Disclosure { get; set; }
+
+    /// <summary>Gets or sets the count of actionable findings in the default developer Security view (DR-5).</summary>
+    public int DevViewFindingsCount { get; set; }
+
+    /// <summary>Gets or sets the count of unsuppressed Resilience findings separated from the default Security view (DR-5).</summary>
+    public int ResilienceFindingsCount { get; set; }
+
+    /// <summary>Gets or sets the count of unsuppressed Hygiene findings separated from the default Security view (DR-5).</summary>
+    public int HygieneFindingsCount { get; set; }
+}
+
+/// <summary>
+/// Structured coverage disclosure rendered prominently in HTML, SARIF, and summary artifacts so developers
+/// see exactly what the scan did and did not exercise (DR-4).
+/// </summary>
+public sealed class MSecurityCoverageDisclosure
+{
+    /// <summary>Gets or sets the canonical owner reach ratio over evaluated non-public endpoints (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the number of non-public endpoints reached cleanly by an authenticated owner.</summary>
+    public int OwnerEndpointsReached { get; set; }
+
+    /// <summary>Gets or sets the complete evaluated non-public endpoint denominator.</summary>
+    public int OwnerEndpointsEvaluatedTotal { get; set; }
+
+    /// <summary>Gets or sets the pre-self-healing probed non-public endpoint denominator.</summary>
+    public int PhaseProbedEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against <see cref="PhaseProbedEndpointsTotal"/>.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the invariant graph non-public endpoint denominator.</summary>
+    public int GraphNonPublicEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against <see cref="GraphNonPublicEndpointsTotal"/>.</summary>
+    public double GraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the count of endpoints not exercised cleanly by an authenticated owner.</summary>
+    public int UnreachedEndpointsCount { get; set; }
+
+    /// <summary>Gets or sets the denominator used in <see cref="PlainSummary"/>.</summary>
+    public int TotalEndpointsCount { get; set; }
+
+    /// <summary>Gets or sets unreached endpoint counts grouped by miss sub-reason.</summary>
+    public Dictionary<string, int> UnreachedEndpointsByReason { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets unreached endpoint identifiers grouped by miss sub-reason.</summary>
+    public Dictionary<string, IReadOnlyList<string>> UnreachedEndpointIdsByReason { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets security personas unsupported by the active authentication adapter.</summary>
+    public IReadOnlyList<string> UnsupportedPersonas { get; set; } = [];
+
+    /// <summary>Gets or sets scan-quality dependency fidelity violations observed during the run.</summary>
+    public IReadOnlyList<MFidelityViolationRecord> FidelityViolations { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the plain-language coverage disclosure sentence:
+    /// <c>"{N} of {M} endpoints were not exercised by an authenticated owner; absence of findings there is not evidence of safety."</c>
+    /// </summary>
+    public string PlainSummary { get; set; } = string.Empty;
 }
 
 /// <summary>

@@ -270,7 +270,18 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
                             return new BurstProbeOutcome(null, null);
                         }
 
-                        return new BurstProbeOutcome((int)response.StatusCode, null);
+                        int status = (int)response.StatusCode;
+                        if (status is >= 200 and < 300)
+                        {
+                            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                            if (StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(body, out _, _logger))
+                            {
+                                // DR-7: Structured error envelope (e.g. {"isSuccess":false}) inside HTTP 200 is a business refusal, not acceptance.
+                                return new BurstProbeOutcome(422, null);
+                            }
+                        }
+
+                        return new BurstProbeOutcome(status, null);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

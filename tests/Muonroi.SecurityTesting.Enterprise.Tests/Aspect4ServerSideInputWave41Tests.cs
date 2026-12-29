@@ -229,7 +229,7 @@ public sealed class Aspect4ServerSideInputWave41Tests
     public async Task A4_2_3_4_PolymorphicActionUrlAndDelayedBackgroundWebhook_AttributedToOriginEndpointAndField()
     {
         ConcurrentQueue<Uri> storedWebhookUrls = new();
-        TaskCompletionSource<bool> backgroundWebhookCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConcurrentQueue<Task> backgroundWebhookTasks = new();
 
         SecurityProbeCaptureContext captureContext = new();
         SecurityTaintMarkerRegistry markerRegistry = new();
@@ -277,13 +277,13 @@ public sealed class Aspect4ServerSideInputWave41Tests
                             if (storedWebhookUrls.TryDequeue(out Uri? targetUrl))
                             {
                                 // Simulate an asynchronous background pipeline firing AFTER the HTTP trigger returns.
-                                _ = Task.Run(async () =>
+                                Task backgroundTask = Task.Run(async () =>
                                 {
                                     await Task.Delay(25);
                                     using HttpClient outbound = httpFactory.CreateClient("Rules");
                                     using HttpResponseMessage _ = await outbound.GetAsync(targetUrl);
-                                    backgroundWebhookCompleted.TrySetResult(true);
                                 });
+                                backgroundWebhookTasks.Enqueue(backgroundTask);
                             }
 
                             ctx.Response.StatusCode = StatusCodes.Status202Accepted;
@@ -360,8 +360,12 @@ public sealed class Aspect4ServerSideInputWave41Tests
 
         StatefulCrudAttackRunSummary summary = await runner.RunAsync(hostContext, graph);
 
-        bool completedInTime = await Task.WhenAny(backgroundWebhookCompleted.Task, Task.Delay(3000)) == backgroundWebhookCompleted.Task;
-        Assert.True(completedInTime, "Expected post-write trigger to fire delayed background webhook.");
+        Task[] spawnedTasks = backgroundWebhookTasks.ToArray();
+        Assert.NotEmpty(spawnedTasks);
+        Task allWebhooksTask = Task.WhenAll(spawnedTasks);
+        bool completedInTime = await Task.WhenAny(allWebhooksTask, Task.Delay(5000)) == allWebhooksTask;
+        Assert.True(completedInTime, "Expected all post-write triggered delayed background webhooks to complete.");
+        await allWebhooksTask;
 
         // Drain delayed findings from ssrfStore (just as EnterpriseSecuritySuitePlugin does post-run).
         List<MSecurityFinding> allFindings = [.. summary.Findings, .. ssrfStore.Findings];
