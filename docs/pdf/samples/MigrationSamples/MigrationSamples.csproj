@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- Standalone sample: opt out if copied into a Central Package Management repo. -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <!-- Default assumes this folder sits at <repo>/docs/pdf/samples/MigrationSamples.
+         Override for any other layout:
+           dotnet build -p:MuonroiPdfProject=/pa../../../../src/Muonroi.Pdf/Muonroi.Pdf.csproj
+         Or replace the ProjectReference with:
+           <PackageReference Include="Muonroi.Pdf" Version="1.2.1" /> -->
+    <MuonroiPdfProject Condition="'$(MuonroiPdfProject)' == ''">../../../../src/Muonroi.Pdf/Muonroi.Pdf.csproj</MuonroiPdfProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(MuonroiPdfProject)" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
+  </ItemGroup>
+</Project>

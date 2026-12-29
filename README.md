@@ -12,6 +12,7 @@ Muonroi Building Block is the .NET foundation of the Muonroi open-core ecosystem
 ```bash
 dotnet add package Muonroi.RuleEngine.Core
 dotnet add package Muonroi.RuleEngine.SourceGenerators
+dotnet add package Muonroi.Pdf
 ```
 
 ## Quick Example
@@ -43,6 +44,87 @@ builder.Services.AddGeneratedRules();
 ```
 
 Result: the rule enters the DI graph without a handwritten registration block, and `muonroi-rule verify` can catch dependency and rule-code mistakes before runtime.
+
+## Muonroi.Pdf — governed documents from HTML/CSS
+
+A pure-managed .NET PDF engine: HTML/CSS in, PDF out — no Chromium, no
+wkhtmltopdf, no native binaries. The community engine is **Apache-2.0,
+unconditionally** (no revenue cap, no seat cap, no watermark).
+Enterprise adds the governance layer: a visual template designer bound
+to rule-engine decisions, a versioned template registry, canary
+rollout, metering and document trace.
+
+[![Muonroi Studio demo](docs/releases/assets/demo-1.0.0.png)](https://demo.muonroi.com)
+
+**Try it live:** [demo.muonroi.com](https://demo.muonroi.com) — open
+Studio → PDF tab for the designer, the 18-template Vietnamese gallery
+(invoices, quotations, decision reports, …) and the agent API.
+
+### What's in the bundle
+
+| Capability | Community (Apache-2.0) | Enterprise |
+|---|:---:|:---:|
+| HTML/CSS → PDF (flex/grid, `var()`/`calc()`, paged media) | ✅ | ✅ |
+| Vietnamese + font fallback/subsetting (Arabic, CJK, emoji packages) | ✅ | ✅ |
+| Barcode / QR, PDF/A-3 (Factur-X) | ✅ | ✅ |
+| Existing PDFs: inspect, merge, split, extract text, redact, stamp | ✅ | ✅ |
+| Digital signing (incl. VN diacritic stamps, HSM/LTA) | ✅ | ✅ |
+| Searchable OCR + rasterizer | ✅ | ✅ |
+| Template designer (Studio) bound to rule decisions | — | ✅ |
+| Template registry, versioning, canary rollout | — | ✅ |
+| Governance/approval, metering, document trace, agent API | — | ✅ |
+
+<!-- CONFIRM the community/enterprise split row-by-row against
+     OSS-BOUNDARY.md before publishing. -->
+
+No JavaScript is executed — by design. Rendering is deterministic and
+safe for untrusted templates; render JS-driven state server-side first.
+
+### Benchmark headline (2026-12-29, same templates, Docker-isolated)
+
+| Case | Muonroi.Pdf | QuestPDF | Chromium headless | iText pdfHTML | WeasyPrint |
+|---|---:|---:|---:|---:|---:|
+| Vietnamese invoice (median) | **5.4 ms** | 5.5 ms | 118.9 ms | 199.3 ms | 108.2 ms |
+| 1,000-row table (median) | **414 ms** / 18 pp | 324 ms / 39 pp | 1,016 ms / 18 pp | 6,278 ms / 19 pp | 8,853 ms / 20 pp |
+
+Methodology, file sizes, allocations, signing/merge/decrypt numbers and
+the cases where Muonroi is *not* fastest: [docs/pdf/benchmarks.md](docs/pdf/benchmarks.md).
+
+### Quickstart
+
+```bash
+dotnet add package Muonroi.Pdf
+```
+
+```csharp
+// Program.cs — verified against samples/Quickstart.Pdf on develop
+builder.Services.AddPdf(builder.Configuration);
+
+app.MapGet("/pdf/invoice", async (IMPdfService pdfService, CancellationToken ct) =>
+{
+    var html = "<h1>Invoice #INV-2026-001</h1><p>Total: $1,250.00</p>";
+    var options = new PdfRenderOptions
+    {
+        TemplateId = "Invoice-INV-2026-001",
+        Margins = PdfMargins.Default10mm
+    };
+    var (bytes, metadata) = await pdfService.RenderToBytesAsync(html, options, ct);
+    return Results.File(bytes, "application/pdf", "invoice.pdf");
+});
+```
+
+Runnable samples: [Quickstart.Pdf](./samples/Quickstart.Pdf/README.md) ·
+[Quickstart.Pdf.Advanced](./samples/Quickstart.Pdf.Advanced) ·
+[Quickstart.Pdf.Governance](./samples/Quickstart.Pdf.Governance/README.md) ·
+[Muonroi.Pdf.Samples](./samples/Muonroi.Pdf.Samples/README.md)
+
+### Pdf documentation
+
+- Benchmarks & methodology — [docs/pdf/benchmarks.md](docs/pdf/benchmarks.md)
+- CSS support matrix — [docs/pdf/css-support.md](docs/pdf/css-support.md)
+- Migrating from iText — [docs/pdf/migrate-from-itext.md](docs/pdf/migrate-from-itext.md)
+- Migrating from DinkToPdf / wkhtmltopdf — [docs/pdf/migrate-from-dinktopdf.md](docs/pdf/migrate-from-dinktopdf.md)
+- Enterprise editions — [COMMERCIAL-EDITIONS.md](./COMMERCIAL-EDITIONS.md) · pricing/SLA draft — [docs/pdf/enterprise-pricing-draft.md](docs/pdf/enterprise-pricing-draft.md)
 
 ## Packages
 
