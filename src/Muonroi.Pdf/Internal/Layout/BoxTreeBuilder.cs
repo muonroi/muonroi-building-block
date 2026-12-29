@@ -1,4 +1,5 @@
 using Muonroi.Pdf.Governance.Cascade;
+using Muonroi.Pdf.Internal.Barcode;
 
 namespace Muonroi.Pdf.Internal.Layout;
 
@@ -84,6 +85,9 @@ internal sealed class BoxTreeBuilder
 
         BoxNode box = CreateBox(node);
         ResolveCssProperties(node.Style, box);
+        if (box is BlockBox barcodeBox &&
+            string.Equals(node.LocalName, "mr-barcode", StringComparison.OrdinalIgnoreCase))
+            BarcodeBoxBuilder.ReapplyAfterCssResolve(barcodeBox);
 
         // Mark body element (when built as a child of <html>) so ResolveWidth can clamp
         // its explicit width and G8 suppression in BlockLayoutEngine can skip emitting
@@ -115,8 +119,13 @@ internal sealed class BoxTreeBuilder
         switch (box)
         {
             case BlockBox blockBox:
+                // <mr-barcode> children (symbol + human-readable text) are prebuilt by
+                // BarcodeBoxBuilder; DOM children of the element are not rendered.
+                if (string.Equals(node.LocalName, "mr-barcode", StringComparison.OrdinalIgnoreCase))
+                {
+                }
                 // List item handling: prepend a synthetic marker inline box
-                if (string.Equals(node.LocalName, "li", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(node.LocalName, "li", StringComparison.OrdinalIgnoreCase))
                 {
                     BuildChildrenWithListMarker(node, blockBox);
                 }
@@ -210,6 +219,9 @@ internal sealed class BoxTreeBuilder
 
         if (string.Equals(node.LocalName, "svg", StringComparison.OrdinalIgnoreCase))
             return SvgBox.Parse(node);
+
+        if (string.Equals(node.LocalName, "mr-barcode", StringComparison.OrdinalIgnoreCase))
+            return BarcodeBoxBuilder.Build(node);
 
         // HTML5 semantic element dispatch — before display-based dispatch
         string localName = node.LocalName?.ToLowerInvariant() ?? string.Empty;
@@ -471,6 +483,18 @@ internal sealed class BoxTreeBuilder
         var textAlignVal = style.GetValue("text-align");
         if (!string.IsNullOrWhiteSpace(textAlignVal))
             box.TextAlign = textAlignVal.Trim().ToLowerInvariant();
+
+        // dir attribute / CSS direction: establishes the paragraph base
+        // direction. Without an author text-align, rtl content aligns right
+        // (HTML UA stylesheet); text-align:start/end resolve against it.
+        string? dirVal = box.Source?.GetAttribute("dir")?.Trim().ToLowerInvariant();
+        string? directionVal = style.GetValue("direction")?.Trim().ToLowerInvariant();
+        bool isRtl = directionVal == "rtl" || (directionVal != "ltr" && dirVal == "rtl");
+        bool isLtr = directionVal == "ltr" || (directionVal != "rtl" && dirVal == "ltr");
+        if (box.TextAlign is "start" or "end")
+            box.TextAlign = (box.TextAlign == "start") == isRtl ? "right" : "left";
+        else if (string.IsNullOrWhiteSpace(box.TextAlign) && (isRtl || isLtr))
+            box.TextAlign = isRtl ? "right" : "left";
 
         // background-color / background-image
         var bgColor = style.GetValue("background-color");

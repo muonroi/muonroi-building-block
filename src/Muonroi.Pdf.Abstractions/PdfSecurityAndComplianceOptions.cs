@@ -77,7 +77,21 @@ public enum PdfAConformance
     None = 0,
 
     /// <summary>ISO 19005-2 (PDF/A-2b): XMP metadata, sRGB OutputIntent ICC profile, embedded subset fonts, no encryption.</summary>
-    PdfA2b = 1
+    PdfA2b = 1,
+
+    /// <summary>
+    /// ISO 19005-3 (PDF/A-3b): like <see cref="PdfA2b"/> plus arbitrary embedded associated
+    /// files (<see cref="PdfRenderOptions.Attachments"/> / Factur-X). XMP declares
+    /// <c>pdfaid:part=3</c>, <c>pdfaid:conformance=B</c>.
+    /// </summary>
+    PdfA3b = 2,
+
+    /// <summary>
+    /// ISO 19005-3 (PDF/A-3u): like <see cref="PdfA3b"/> with Unicode mapping
+    /// (<c>/ToUnicode</c> CMaps, always emitted by this writer) for all text.
+    /// XMP declares <c>pdfaid:part=3</c>, <c>pdfaid:conformance=U</c>.
+    /// </summary>
+    PdfA3u = 3
 }
 
 /// <summary>

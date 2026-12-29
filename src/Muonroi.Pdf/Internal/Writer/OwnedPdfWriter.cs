@@ -1,7 +1,9 @@
 // Phase 8.5 "Owned PDF Writer" — production implementation
 //
 // Security invariants (SEC-02):
-// This writer NEVER emits /JavaScript, /Launch, /OpenAction, or /EmbeddedFile entries.
+// This writer NEVER emits /JavaScript, /Launch, or /OpenAction entries, and emits
+// /EmbeddedFile entries only for caller-supplied PdfRenderOptions.Attachments /
+// FacturX XML (PdfEmbeddedFilesBuilder), never from document content.
 // The absence of such calls IS the enforcement.
 //
 // Determinism (DET-01/02/03):
@@ -69,11 +71,29 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         Stream destination,
         CancellationToken ct)
     {
-        bool isPdfA2b = options.Conformance == PdfAConformance.PdfA2b;
+        // Factur-X implies PDF/A-3: upgrade None -> PdfA3b, keep PdfA3b/PdfA3u,
+        // reject PdfA2b (ISO 19005-2 does not permit the Factur-X attachment).
+        PdfAConformance conformance = options.Conformance;
+        if (conformance is not (PdfAConformance.None or PdfAConformance.PdfA2b
+                or PdfAConformance.PdfA3b or PdfAConformance.PdfA3u))
+            throw new PdfFormatException("PDFA-CONFORMANCE-INVALID",
+                $"Unknown PDF/A conformance value {(int)conformance}.");
+        if (options.FacturX is not null)
+        {
+            if (conformance == PdfAConformance.None)
+                conformance = PdfAConformance.PdfA3b;
+            else if (conformance == PdfAConformance.PdfA2b)
+                throw new PdfFormatException("FACTURX-PDFA-CONFLICT",
+                    "Factur-X requires PDF/A-3 (ISO 19005-3); PdfA2b cannot carry the factur-x.xml attachment.");
+        }
+        bool isPdfA = conformance != PdfAConformance.None;
         bool isTagged = options.EnableTaggedPdf;
-        if (isPdfA2b && options.Encryption is not null)
+        if (isPdfA && options.Encryption is not null)
             throw new PdfFormatException("PDFA-ENCRYPT-CONFLICT",
-                "PDF/A-2b forbids encryption (ISO 19005-2 §6.1.12).");
+                $"PDF/A ({conformance}) forbids encryption (ISO 19005-2 §6.1.12 / ISO 19005-3 §6.1.12).");
+        if (conformance == PdfAConformance.PdfA2b && options.Attachments is { Count: > 0 })
+            throw new PdfFormatException("PDFA-ATTACHMENT-CONFLICT",
+                "PDF/A-2b only permits embedded files that are themselves PDF/A-2 conformant (ISO 19005-2 §6.8); use PdfA3b/PdfA3u for arbitrary attachments.");
 
         // Encryption key material must never be deterministic: a fresh random
         // file ID per document (determinism sentinels apply only to plaintext
@@ -155,10 +175,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
         }
 
-        // Optional XMP Metadata + PDF/A-2b ICC OutputIntent object IDs (reserved ONLY when enabled).
-        bool emitXmp = isPdfA2b || isTagged;
+        // Optional XMP Metadata + PDF/A ICC OutputIntent object IDs (reserved ONLY when enabled).
+        bool emitXmp = isPdfA || isTagged;
         int xmpId = emitXmp ? store.ReserveId() : -1;
-        int iccProfileId = isPdfA2b ? store.ReserveId() : -1;
+        int iccProfileId = isPdfA ? store.ReserveId() : -1;
 
         // Optional PAdES / PKCS#7 digital signature object IDs (reserved ONLY when Signature enabled).
         int sigObjId = options.Signature is not null ? store.ReserveId() : -1;
@@ -176,6 +196,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             options.Signature is { } sigForName
                 ? (string.IsNullOrWhiteSpace(sigForName.FieldName) ? "Signature1" : sigForName.FieldName)
                 : null);
+
+        // Optional embedded associated files (Attachments + Factur-X). Prepared (validated +
+        // ids reserved) up front; null when absent, keeping attachment-free output byte-identical.
+        PdfEmbeddedFilesBuilder? embeddedFiles = PdfEmbeddedFilesBuilder.Prepare(
+            options.Attachments, options.FacturX, store.ReserveId);
 
         PdfStructureTreeBuilder? structTree = isTagged ? new PdfStructureTreeBuilder() : null;
 
@@ -451,14 +476,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             EmitImageXObject(store, objectId, image, encryptor);
         }
 
-        // XMP Metadata (PDF/A-2b and/or PDF/UA-1) + ICC sRGB OutputIntent profile (PDF/A-2b)
+        // XMP Metadata (PDF/A and/or PDF/UA-1) + ICC sRGB OutputIntent profile (PDF/A)
         if (emitXmp)
         {
             byte[] xmpBytes = PdfAConformanceHelper.BuildXmpMetadata(
                 options.Metadata,
                 "2000-01-01T00:00:00Z",
-                includePdfA2b: isPdfA2b,
-                includePdfUa1: isTagged);
+                conformance,
+                includePdfUa1: isTagged,
+                facturX: options.FacturX);
             byte[] xmpPayload = (encryptor is not null && encryptor.EncryptMetadata)
                 ? encryptor.EncryptData(xmpBytes, xmpId)
                 : xmpBytes;
@@ -471,7 +497,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }, isStreamObject: true);
         }
 
-        if (isPdfA2b)
+        if (isPdfA)
         {
             byte[] iccCompressed = CompressFlateDecode(PdfAConformanceHelper.GetSrgbIccProfile());
             store.WriteObject(iccProfileId, w =>
@@ -583,6 +609,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             cpToNewGidMap,
             (text, objId) => FormatPdfString(text, encryptor, objId));
 
+        // Embedded associated files (Filespec + EmbeddedFile streams + EmbeddedFiles name tree).
+        embeddedFiles?.Emit(
+            store, encryptor,
+            static data => CompressFlateDecode(data),
+            (text, objId) => FormatPdfString(text, encryptor, objId),
+            SentinelDateString);
+
         // Object 1: Catalog (emitted after structTree / DSS are known; sorted to ID 1 in Buffered mode)
         store.WriteObject(catalogId, w =>
         {
@@ -591,9 +624,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($" /Metadata {xmpId} 0 R");
             }
-            if (isPdfA2b)
+            if (isPdfA)
             {
                 w.WriteRaw($" /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {iccProfileId} 0 R >> ]");
+            }
+            if (embeddedFiles is not null)
+            {
+                w.WriteRaw(embeddedFiles.CatalogFragment());
             }
             string? lang = options.Metadata?.Language ?? (isTagged ? "en-US" : null);
             if (!string.IsNullOrWhiteSpace(lang))
@@ -621,11 +658,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             w.WriteRawLine(" >>");
         });
 
-        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA2b & !isTagged)
+        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA & !isTagged)
         int infoId = store.ReserveId();
         store.WriteObject(infoId, w =>
         {
-            string producer = (isPdfA2b || isTagged || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
+            string producer = (isPdfA || isTagged || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
             w.WriteRaw($"<< /Producer {FormatPdfString(producer, encryptor, infoId)}");
             if (options.Metadata is { } meta)
             {
@@ -642,7 +679,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (!string.IsNullOrEmpty(meta.Creator))
                     w.WriteRaw($" /Creator {FormatPdfString(meta.Creator, encryptor, infoId)}");
             }
-            else if (isPdfA2b || isTagged)
+            else if (isPdfA || isTagged)
             {
                 if (isTagged)
                     w.WriteRaw($" /Title {FormatPdfString("Document", encryptor, infoId)}");

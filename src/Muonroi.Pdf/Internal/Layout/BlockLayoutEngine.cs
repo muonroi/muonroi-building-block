@@ -612,14 +612,30 @@ internal sealed class BlockLayoutEngine
             {
                 // Mirror the TableBox case: FlexEngine.Layout emits the per-item PositionedElements
                 // into `output`; here we emit the CONTAINER element and advance CurrentY.
-                float h = FlexEngine != null
-                    ? FlexEngine.Layout(flexChild, ctx, output, pageIndex)
-                    : (flexChild.Height > 0f ? flexChild.Height : 0f);
+                // The engine lays items inside the container CONTENT box: auto width
+                // stretches to the containing block (childWidth already resolved
+                // margins/padding/border), origin at the content edge.
                 float flexOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                float savedFlexOriginX = ctx.ContentOriginX;
+                float savedFlexAvailable = ctx.AvailableWidth;
+                ctx.ContentOriginX = flexOriginX + flexChild.MarginLeft + flexChild.BorderLeft + flexChild.PaddingLeft;
+                ctx.AvailableWidth = childWidth;
+                float h;
+                try
+                {
+                    h = FlexEngine != null
+                        ? FlexEngine.Layout(flexChild, ctx, output, pageIndex)
+                        : (flexChild.Height > 0f ? flexChild.Height : 0f);
+                }
+                finally
+                {
+                    ctx.ContentOriginX = savedFlexOriginX;
+                    ctx.AvailableWidth = savedFlexAvailable;
+                }
                 output.Add(new PositionedElement
                 {
                     Source = flexChild,
-                    Position = new Rect(flexOriginX + flexChild.MarginLeft, startY, childWidth, h),
+                    Position = new Rect(flexOriginX + flexChild.MarginLeft, startY, childWidth + flexChild.PaddingLeft + flexChild.PaddingRight + flexChild.BorderLeft + flexChild.BorderRight, h),
                     PageIndex = pageIndex
                 });
                 ctx.CurrentY = startY + h;
@@ -630,14 +646,29 @@ internal sealed class BlockLayoutEngine
             {
                 // Mirror the FlexContainerBox case: GridEngine.Layout emits the per-item
                 // PositionedElements into `output`; here we emit the CONTAINER element and advance CurrentY.
-                float h = GridEngine != null
-                    ? GridEngine.Layout(gridChild, ctx, output, pageIndex)
-                    : (gridChild.Height > 0f ? gridChild.Height : 0f);
+                // Auto width stretches to the containing block: childWidth is the
+                // resolved content width, origin at the content edge.
                 float gridOriginX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : ctx.PageMarginLeftPt;
+                float savedGridOriginX = ctx.ContentOriginX;
+                float savedGridAvailable = ctx.AvailableWidth;
+                ctx.ContentOriginX = gridOriginX + gridChild.MarginLeft + gridChild.BorderLeft + gridChild.PaddingLeft;
+                ctx.AvailableWidth = childWidth;
+                float h;
+                try
+                {
+                    h = GridEngine != null
+                        ? GridEngine.Layout(gridChild, ctx, output, pageIndex)
+                        : (gridChild.Height > 0f ? gridChild.Height : 0f);
+                }
+                finally
+                {
+                    ctx.ContentOriginX = savedGridOriginX;
+                    ctx.AvailableWidth = savedGridAvailable;
+                }
                 output.Add(new PositionedElement
                 {
                     Source = gridChild,
-                    Position = new Rect(gridOriginX + gridChild.MarginLeft, startY, childWidth, h),
+                    Position = new Rect(gridOriginX + gridChild.MarginLeft, startY, childWidth + gridChild.PaddingLeft + gridChild.PaddingRight + gridChild.BorderLeft + gridChild.BorderRight, h),
                     PageIndex = pageIndex
                 });
                 ctx.CurrentY = startY + h;
@@ -646,7 +677,8 @@ internal sealed class BlockLayoutEngine
 
             case SvgBox svgChild:
             {
-                float w = svgChild.Width > 0f ? svgChild.Width
+                float w = svgChild.StretchToContainer ? childWidth
+                    : svgChild.Width > 0f ? svgChild.Width
                     : (svgChild.IntrinsicWidthPt > 0f ? MathF.Min(svgChild.IntrinsicWidthPt, childWidth) : childWidth);
                 float h = svgChild.Height > 0f ? svgChild.Height
                     : (svgChild.IntrinsicHeightPt > 0f && svgChild.IntrinsicWidthPt > 0f

@@ -282,6 +282,9 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
                     SuggestedAlternative: "Use an http or https URI."));
             }
         }
+
+        // <mr-barcode> is whitelisted with a fixed attribute set (see MrBarcodePolicyCheck).
+        MrBarcodePolicyCheck.Check(document, violations);
     }
 
     private static readonly HashSet<string> AllowedAffineFunctions =

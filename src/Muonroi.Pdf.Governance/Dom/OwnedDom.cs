@@ -93,6 +93,9 @@ internal sealed class OwnedElement : OwnedNode
     internal bool HasAttribute(string name) =>
         _attributes?.ContainsKey(name) == true;
 
+    internal IEnumerable<string> AttributeNames =>
+        _attributes?.Keys ?? Enumerable.Empty<string>();
+
     internal void AppendChild(OwnedNode child)
     {
         child.ParentElement = this;

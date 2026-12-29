@@ -49,6 +49,13 @@ internal sealed class SvgBox : BoxNode
     public float ViewBoxHeight { get; set; }
     public float IntrinsicWidthPt { get; set; }
     public float IntrinsicHeightPt { get; set; }
+
+    /// <summary>
+    /// Stretch to the containing block content width (height follows the intrinsic ratio).
+    /// Set for <c>&lt;mr-barcode&gt;</c> symbols with a symbolic CSS width (e.g. <c>width:100%</c>);
+    /// plain inline SVG keeps its intrinsic size.
+    /// </summary>
+    public bool StretchToContainer { get; set; }
     public List<SvgPrimitive> Primitives { get; } = new();
 
     internal static SvgBox Parse(IStyledNode svgNode)

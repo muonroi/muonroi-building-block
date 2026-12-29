@@ -49,7 +49,9 @@ internal sealed class MPdfService(
         ArgumentNullException.ThrowIfNull(options);
 
         // T-06-04: size-gate untrusted HTML before parsing — early exit.
-        int htmlBytes = Encoding.UTF8.GetByteCount(html);
+        // DefaultEncoding declares the source encoding: validate it and use
+        // it for the byte-size gate (the string itself is already decoded).
+        int htmlBytes = ResolveEncoding(options).GetByteCount(html);
         if (htmlBytes > _configs.Limits.MaxHtmlBytes)
         {
             throw new PdfInputLimitException(
@@ -57,13 +59,16 @@ internal sealed class MPdfService(
         }
 
         // T-06-03 / PIPE-08: linked CTS + timeout. Threaded through every downstream await.
+        IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs));
+        cts.CancelAfter(EffectiveTimeout(effectivePolicy, fragments: 1));
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render", ActivityKind.Internal);
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
+        if (!string.IsNullOrWhiteSpace(options.CorrelationId))
+            activity?.SetTag("pdf.correlation_id", options.CorrelationId);
 
         var sw = Stopwatch.StartNew();
         try
@@ -77,7 +82,6 @@ internal sealed class MPdfService(
                     "Styled document must implement IPdfDocumentContext for policy validation.");
             }
 
-            IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
             PolicyValidationResult policy = await effectivePolicy
                 .ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
@@ -130,8 +134,38 @@ internal sealed class MPdfService(
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             PdfMetrics.OperationCounter.Add(
                 1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "error" } });
-            _log.LogError(ex, "PDF render failed for template {TemplateId}", options.TemplateId ?? string.Empty);
+            _log.LogError(ex, "PDF render failed for template {TemplateId} correlation {CorrelationId}",
+                options.TemplateId ?? string.Empty, options.CorrelationId ?? string.Empty);
             throw;
+        }
+    }
+
+    // Render deadline: the tighter of the host config cap and the effective
+    // policy RenderTimeout (per fragment for multi-page renders). A
+    // non-positive policy timeout means the policy sets no deadline.
+    private TimeSpan EffectiveTimeout(IPdfCssPolicy policy, int fragments)
+    {
+        int count = Math.Max(1, fragments);
+        TimeSpan configCap = TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs * count);
+        TimeSpan policyCap = policy.Limits?.RenderTimeout ?? TimeSpan.Zero;
+        if (policyCap <= TimeSpan.Zero)
+            return configCap;
+        policyCap = TimeSpan.FromTicks(policyCap.Ticks * count);
+        return policyCap < configCap ? policyCap : configCap;
+    }
+
+    private static Encoding ResolveEncoding(PdfRenderOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.DefaultEncoding))
+            return Encoding.UTF8;
+        try
+        {
+            return Encoding.GetEncoding(options.DefaultEncoding.Trim());
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException(
+                $"Unknown DefaultEncoding '{options.DefaultEncoding}'.", nameof(options), ex);
         }
     }
 
@@ -288,7 +322,7 @@ internal sealed class MPdfService(
         TimeSpan totalElapsed = TimeSpan.Zero;
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs * htmlPages.Count));
+        cts.CancelAfter(EffectiveTimeout(effectivePolicy, htmlPages.Count));
 
         var sw = Stopwatch.StartNew();
 
@@ -297,7 +331,7 @@ internal sealed class MPdfService(
         var prepared = new List<(IStyledDocument Styled, RunningContentSpec? Running)>(htmlPages.Count);
         foreach (string fragmentHtml in htmlPages)
         {
-            int htmlBytes = Encoding.UTF8.GetByteCount(fragmentHtml);
+            int htmlBytes = ResolveEncoding(options).GetByteCount(fragmentHtml);
             if (htmlBytes > _configs.Limits.MaxHtmlBytes)
                 throw new PdfInputLimitException("HTML-MAX-BYTES", "MaxHtmlBytes", htmlBytes, _configs.Limits.MaxHtmlBytes);
 
@@ -413,6 +447,8 @@ internal sealed class MPdfService(
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
+        if (!string.IsNullOrWhiteSpace(options.CorrelationId))
+            activity?.SetTag("pdf.correlation_id", options.CorrelationId);
 
         PdfRenderOptions effectiveOptions = FormFieldAnchorResolver.Resolve(options, allPages);
         long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cts.Token).ConfigureAwait(false);

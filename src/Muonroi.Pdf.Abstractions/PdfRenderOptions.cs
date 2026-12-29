@@ -119,6 +119,22 @@ public sealed record PdfRenderOptions
     public PdfAConformance Conformance { get; init; } = PdfAConformance.None;
 
     /// <summary>
+    /// Optional files embedded as associated files (catalog <c>/AF</c> +
+    /// <c>/Names /EmbeddedFiles</c>). Requires <see cref="PdfAConformance.PdfA3b"/>/
+    /// <see cref="PdfAConformance.PdfA3u"/> or no PDF/A claim;
+    /// <see cref="PdfAConformance.PdfA2b"/> rejects attachments. Empty/null = none.
+    /// </summary>
+    public IReadOnlyList<PdfAttachment>? Attachments { get; init; }
+
+    /// <summary>
+    /// Optional Factur-X 1.0 / ZUGFeRD 2.x hybrid e-invoice packaging: embeds the
+    /// caller-supplied invoice XML as <c>factur-x.xml</c> in a PDF/A-3 document.
+    /// Implies PDF/A-3 (upgrades <see cref="PdfAConformance.None"/> to
+    /// <see cref="PdfAConformance.PdfA3b"/>; rejects <see cref="PdfAConformance.PdfA2b"/>).
+    /// </summary>
+    public PdfFacturXOptions? FacturX { get; init; }
+
+    /// <summary>
     /// When <see langword="true"/>, emits PDF/UA-1 tagged structure (<c>/StructTreeRoot</c>, <c>/MarkInfo</c>,
     /// <c>/ParentTree</c>, <c>BDC</c>/<c>EMC</c> marked content, and <c>pdfuaid:part=1</c> XMP metadata).
     /// </summary>

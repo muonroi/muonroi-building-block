@@ -799,7 +799,23 @@ internal sealed class GridLayoutEngine
 
         var measureOut = new List<PositionedElement>();
         var savedWidthRaw = box.WidthRaw;
-        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        float measuredHeight;
+        if (box is InlineBox { Children.Count: 0 } inlineItem)
+        {
+            var (inlineWidth, inlineHeight) =
+                InlineLayoutEngine.MeasureInlineText(inlineItem, context.TextMetrics);
+            measuredHeight = inlineHeight;
+            measureOut.Add(new PositionedElement
+            {
+                Source = box,
+                Position = new Rect(originX, startY, inlineWidth, inlineHeight),
+                PageIndex = 0
+            });
+        }
+        else
+        {
+            measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        }
         box.WidthRaw = savedWidthRaw;
 
         float maxRight = originX;
@@ -922,13 +938,14 @@ internal sealed class GridLayoutEngine
         {
             PageWidth = context.PageWidth,
             PageHeight = context.PageHeight,
-            AvailableWidth = itemWidth,
+            AvailableWidth = MathF.Max(0f, itemWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight),
             CurrentY = itemY,
             CurrentPageIndex = context.CurrentPageIndex,
             TotalPages = context.TotalPages,
             TextMetrics = context.TextMetrics,
             PageMargins = context.PageMargins,
-            ContentOriginX = itemX,
+            // Content edge, not border edge: item padding/border inset the content.
+            ContentOriginX = itemX + box.BorderLeft + box.PaddingLeft,
             ContainingBlockRect = new Rect(itemX, itemY, itemWidth, itemHeight),
             TextAlign = box.TextAlign ?? context.TextAlign,
         };

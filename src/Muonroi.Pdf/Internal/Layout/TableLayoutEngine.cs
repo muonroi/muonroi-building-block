@@ -752,6 +752,14 @@ internal sealed class TableLayoutEngine
                 w += HorizontalExtras(img) + img.MarginLeft + img.MarginRight;
                 return (w, w);
             }
+            case SvgBox svg:
+            {
+                // Atomic like an image: contributes its used/intrinsic width.
+                float w = svg.Width > 0f ? svg.Width : svg.IntrinsicWidthPt;
+                if (svg.MaxWidth >= 0f && w > svg.MaxWidth) w = svg.MaxWidth;
+                w += HorizontalExtras(svg) + svg.MarginLeft + svg.MarginRight;
+                return (w, w);
+            }
             case TableRowBox row:
             {
                 // Cells of a nested table's row sit side by side.

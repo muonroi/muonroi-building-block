@@ -40,6 +40,29 @@ internal sealed class InlineLayoutEngine
     internal static float SingleLineHeight(InlineBox run, ITextMetrics metrics) =>
         MathF.Max(0f, metrics.GetLineHeight(run.FontFamily, run.FontSize)) * run.LineHeightFactor;
 
+    // Intrinsic size of a leaf InlineBox (flex/grid item whose text lives in
+    // Text, not Children): BlockLayout.Layout sees an empty block and emits
+    // nothing, so measure passes must size the text directly. Width is the
+    // max-content single-line advance with per-codepoint fallback families.
+    internal static (float Width, float Height) MeasureInlineText(InlineBox box, ITextMetrics metrics)
+    {
+        float width = 0f;
+        if (!string.IsNullOrEmpty(box.Text))
+        {
+            foreach (Rune rune in box.Text.EnumerateRunes())
+            {
+                string family = box.FontFamily;
+                if (metrics.TryResolveFontFamily(box.FontFamilies, box.FontStackKey,
+                        rune.Value, box.Bold, box.Italic, out string resolved))
+                    family = resolved;
+                width += metrics.GetCodepointWidth(rune.Value, family, box.FontSize, box.Bold, box.Italic);
+            }
+        }
+        float height = metrics.GetLineHeight(box.FontFamily, box.FontSize) * box.LineHeightFactor;
+        return (width + box.PaddingLeft + box.PaddingRight + box.BorderLeft + box.BorderRight,
+                height + box.PaddingTop + box.PaddingBottom + box.BorderTop + box.BorderBottom);
+    }
+
     private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text) =>
         MeasureCharacters(box, metrics, text, box.FontFamily);
 
