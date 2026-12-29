@@ -44,11 +44,13 @@ public sealed class TesseractOcrEngine(TesseractOcrOptions? options = null) : IP
     {
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(options);
-        string languages = LanguageCodes(options.Languages);
+        string languages = string.Join("+", options.ResolveLanguageCodes());
+        int psm = options.PageSegmentationMode is { } mode
+            ? (int)mode : _options.PageSegmentationMode;
         var args = new List<string>
         {
             "stdin", "stdout",
-            "--psm", _options.PageSegmentationMode.ToString(CultureInfo.InvariantCulture),
+            "--psm", psm.ToString(CultureInfo.InvariantCulture),
             "-l", languages,
             "--dpi", ((int)Math.Round(image.Dpi)).ToString(CultureInfo.InvariantCulture),
         };
@@ -90,14 +92,6 @@ public sealed class TesseractOcrEngine(TesseractOcrOptions? options = null) : IP
         {
             return (false, []);
         }
-    }
-
-    internal static string LanguageCodes(PdfOcrLanguages languages)
-    {
-        var codes = new List<string>();
-        if (languages.HasFlag(PdfOcrLanguages.Vietnamese)) codes.Add("vie");
-        if (languages.HasFlag(PdfOcrLanguages.English)) codes.Add("eng");
-        return codes.Count == 0 ? "eng" : string.Join("+", codes);
     }
 
     internal static PdfOcrResult ParseTsv(string tsv)

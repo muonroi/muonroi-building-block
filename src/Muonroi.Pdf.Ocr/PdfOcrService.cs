@@ -31,10 +31,16 @@ public sealed class PdfOcrService(IPdfRasterizer rasterizer, IPdfOcrEngine engin
             RasterizedPage page = await rasterizer.RasterizePageAsync(pdf, index,
                 new PdfRasterizeOptions { Dpi = options.Dpi }, cancellationToken)
                 .ConfigureAwait(false);
-            PdfOcrResult result = await Recognize(page.ToPng(), page.Width,
-                page.Height, options, cancellationToken).ConfigureAwait(false);
+            (PdfOcrResult result, PdfOcrPreprocessedImage preprocessed) =
+                await Recognize(page.Rgba, page.Width, page.Height, options,
+                    cancellationToken).ConfigureAwait(false);
             results.Add(new PdfOcrPageResult(index, page.PageWidthPoints,
-                page.PageHeightPoints, page.Width, page.Height, options.Dpi, result));
+                page.PageHeightPoints, page.Width, page.Height, options.Dpi, result)
+            {
+                DeskewAngleDegrees = preprocessed.DeskewAngleDegrees,
+                PreprocessedWidth = preprocessed.Width,
+                PreprocessedHeight = preprocessed.Height,
+            });
         }
         return results;
     }
@@ -74,45 +80,53 @@ public sealed class PdfOcrService(IPdfRasterizer rasterizer, IPdfOcrEngine engin
         foreach ((byte[] image, double dpi) in images)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            (int width, int height, byte[] png) = PrepareImage(image);
-            PdfOcrResult result = await Recognize(png, width, height, options,
-                cancellationToken).ConfigureAwait(false);
-            pages.Add((image, dpi <= 0 ? options.Dpi : dpi, result));
+            (byte[] rgba, int width, int height) = DecodeImage(image);
+            double effectiveDpi = dpi <= 0 ? options.Dpi : dpi;
+            (PdfOcrResult result, _) = await Recognize(rgba, width, height,
+                options with { Dpi = effectiveDpi }, cancellationToken)
+                .ConfigureAwait(false);
+            pages.Add((image, effectiveDpi, result));
         }
         return SearchablePdfBuilder.BuildImagePdf(pages);
     }
 
-    private async Task<PdfOcrResult> Recognize(byte[] png, int width, int height,
-        PdfOcrOptions options, CancellationToken cancellationToken)
+    private async Task<(PdfOcrResult Result, PdfOcrPreprocessedImage Preprocessed)>
+        Recognize(byte[] rgba, int width, int height, PdfOcrOptions options,
+            CancellationToken cancellationToken)
     {
+        PdfOcrPreprocessedImage preprocessed = PdfOcrPreprocessor.Process(
+            rgba, width, height, options.Dpi, options.Preprocessing);
         PdfOcrResult result = await engine.RecognizeAsync(
-            new PdfOcrImage(png, width, height, options.Dpi), options, cancellationToken)
-            .ConfigureAwait(false);
-        if (options.MinConfidence > 0)
+            new PdfOcrImage(preprocessed.ToPng(), preprocessed.Width,
+                preprocessed.Height, preprocessed.Dpi),
+            options, cancellationToken).ConfigureAwait(false);
+        // Map boxes back to original page-image coordinates and gate confidence.
+        double flagThreshold = Math.Max(options.LowConfidenceThreshold,
+            options.ConfidenceMode == PdfOcrConfidenceMode.Flag
+                ? options.MinConfidence : 0);
+        var words = new List<PdfOcrWord>(result.Words.Count);
+        foreach (PdfOcrWord word in result.Words)
         {
-            result = new PdfOcrResult(result.Words
-                .Where(w => w.Confidence >= options.MinConfidence).ToArray());
+            if (options.ConfidenceMode == PdfOcrConfidenceMode.Drop
+                && word.Confidence < options.MinConfidence)
+                continue;
+            words.Add(word with
+            {
+                Box = preprocessed.MapBoxToOriginal(word.Box),
+                IsLowConfidence = options.ConfidenceMode != PdfOcrConfidenceMode.Keep
+                    && word.Confidence < flagThreshold,
+            });
         }
-        return result;
+        return (new PdfOcrResult(words), preprocessed);
     }
 
-    private static (int Width, int Height, byte[] Png) PrepareImage(byte[] image)
+    private static (byte[] Rgba, int Width, int Height) DecodeImage(byte[] image)
     {
         if (image.Length >= 8 && image.AsSpan(0, 8).SequenceEqual(
                 new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
-        {
-            // PNG: read IHDR dimensions without a full decode.
-            int width = (image[16] << 24) | (image[17] << 16) | (image[18] << 8) | image[19];
-            int height = (image[20] << 24) | (image[21] << 16) | (image[22] << 8) | image[23];
-            return (width, height, image);
-        }
+            return PdfPngCodec.Decode(image);
         if (image.Length >= 2 && image[0] == 0xFF && image[1] == 0xD8)
-        {
-            // JPEG: decode to PNG for the engine; the original JPEG bytes are
-            // embedded unchanged in the searchable PDF.
-            (byte[] rgba, int w, int h) = PdfJpegCodec.Decode(image);
-            return (w, h, PdfPngCodec.Encode(rgba, w, h));
-        }
+            return PdfJpegCodec.Decode(image);
         throw new PdfFormatException("ocr.image-format",
             "Unsupported page image format; PNG or JPEG expected.");
     }
