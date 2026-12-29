@@ -457,8 +457,13 @@ public sealed class PdfSignerTests
         req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, critical: false));
         if (issuer is null)
             return req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2));
+        // Clamp to issuer expiry: UtcNow+2y computed after the issuer was
+        // created can exceed issuer.NotAfter by seconds and throw.
+        DateTimeOffset notAfter = DateTimeOffset.UtcNow.AddYears(2);
+        DateTimeOffset issuerEnd = new(issuer.NotAfter.ToUniversalTime(), TimeSpan.Zero);
+        if (notAfter > issuerEnd) notAfter = issuerEnd.AddMinutes(-1);
         X509Certificate2 publicCert = req.Create(issuer,
-            DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(2),
+            DateTimeOffset.UtcNow.AddDays(-1), notAfter,
             RandomNumberGenerator.GetBytes(8));
         X509Certificate2 withKey = publicCert.CopyWithPrivateKey(key);
         publicCert.Dispose();
