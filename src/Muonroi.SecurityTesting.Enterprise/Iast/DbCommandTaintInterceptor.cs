@@ -31,7 +31,8 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     private static readonly long EfInFlightStaleTicks = Stopwatch.Frequency * 30;
 
     private readonly SecurityProbeCaptureContext? _captureContext;
-    private readonly IMLog? _logger;
+    private readonly ILogger? _logger;
+    private readonly SecurityTaintMarkerRegistry? _markerRegistry;
     private readonly ConcurrentQueue<SqlCommandObservation> _observations = new();
     private readonly ConcurrentQueue<MSecurityFinding> _findings = new();
     private readonly ConcurrentDictionary<Guid, byte> _seenTaintCommandIds = new();
@@ -50,10 +51,15 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     /// </summary>
     /// <param name="captureContext">Optional ambient probe capture coordinator.</param>
     /// <param name="logger">Optional diagnostic logger.</param>
-    public DbCommandTaintInterceptor(SecurityProbeCaptureContext? captureContext = null, IMLog? logger = null)
+    /// <param name="markerRegistry">Optional per-probe taint marker registry for delayed/background SQL sink attribution.</param>
+    public DbCommandTaintInterceptor(
+        SecurityProbeCaptureContext? captureContext = null,
+        ILogger? logger = null,
+        SecurityTaintMarkerRegistry? markerRegistry = null)
     {
         _captureContext = captureContext;
         _logger = logger;
+        _markerRegistry = markerRegistry;
     }
 
     /// <summary>Gets all SQL command observations recorded by this interceptor.</summary>
@@ -95,6 +101,30 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
         }
 
         return $"{TaintPrefix}{sanitized}__";
+    }
+
+    /// <summary>
+    /// Builds a deterministic per-probe taint canary string carrying both field name and unique probe ID
+    /// (<c>__MUONROI_TAINT_{fieldName}__{probeId}__</c>, preserving <c>__MUONROI_TAINT_{fieldName}__</c> as a prefix)
+    /// so delayed/background sinks can be mapped back to their originating endpoint and field (Aspect 4 / A4-3 &amp; A4-4).
+    /// </summary>
+    public static string CreateProbeCanary(string fieldName, string probeId)
+    {
+        string rawField = string.IsNullOrWhiteSpace(fieldName) ? "input" : fieldName.Trim();
+        StringBuilder sanitizedField = new(rawField.Length);
+        foreach (char ch in rawField)
+        {
+            sanitizedField.Append(char.IsLetterOrDigit(ch) || ch == '_' ? ch : '_');
+        }
+
+        string rawProbe = string.IsNullOrWhiteSpace(probeId) ? "p0" : probeId.Trim();
+        StringBuilder sanitizedProbe = new(rawProbe.Length);
+        foreach (char ch in rawProbe)
+        {
+            sanitizedProbe.Append(char.IsLetterOrDigit(ch) ? ch : '_');
+        }
+
+        return $"{TaintPrefix}{sanitizedField}__{sanitizedProbe}__";
     }
 
     /// <summary>
@@ -1282,7 +1312,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     /// so database-per-tenant architectures can distinguish writes targeting Tenant A vs Tenant B
     /// even when the SQL command text contains no tenant identifier column (Wave 35 Y1).
     /// </summary>
-    internal static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection, IMLog? logger = null)
+    internal static string? ComputeConnectionDatabaseIsolationKey(DbConnection? connection, ILogger? logger = null)
     {
         if (connection is null)
         {
@@ -1385,6 +1415,21 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
         }
 
         string extractedCanary = ExtractCanaryToken(sql);
+        PlantedTaintMarker? plantedMarker = null;
+        _markerRegistry?.TryResolveMarkerInText(sql, out plantedMarker);
+
+        string resolvedEndpointId = plantedMarker?.EndpointId
+            ?? scope?.Endpoint.EndpointId
+            ?? "db-command-sink";
+        string? resolvedLocationType = plantedMarker?.ControllerTypeName
+            ?? scope?.Endpoint.Transport.ControllerTypeName;
+        string? resolvedLocationMember = plantedMarker?.ActionMethodName
+            ?? scope?.Endpoint.Transport.ActionMethodName;
+
+        string markerEvidenceSuffix = plantedMarker is not null
+            ? $"; OriginEndpointId={plantedMarker.EndpointId}; OriginField={plantedMarker.FieldPath}; ProbeId={plantedMarker.ProbeId}{(plantedMarker.SubtypeName is not null ? $"; OriginSubtype={plantedMarker.SubtypeName}" : string.Empty)}; DelayedSink={(scope is null || !string.Equals(scope.Endpoint.EndpointId, plantedMarker.EndpointId, StringComparison.OrdinalIgnoreCase))}"
+            : string.Empty;
+
         MSecurityFinding finding = new()
         {
             RuleId = MSecurityRuleIds.MSEC105,
@@ -1392,11 +1437,11 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
             OwaspApiCategory = "API8:2023",
             OwaspTop10Category = "A05:2025",
             CweId = "CWE-89",
-            EndpointId = scope?.Endpoint.EndpointId ?? "db-command-sink",
-            LocationType = scope?.Endpoint.Transport.ControllerTypeName,
-            LocationMember = scope?.Endpoint.Transport.ActionMethodName,
+            EndpointId = resolvedEndpointId,
+            LocationType = resolvedLocationType,
+            LocationMember = resolvedLocationMember,
             Message = $"Unparameterized SQL sink detected: canary token '{extractedCanary}' was concatenated directly into SQL CommandText instead of a DbParameter.",
-            Evidence = $"SQL CommandText: {sql}",
+            Evidence = $"SQL CommandText: {sql}{markerEvidenceSuffix}",
             IsRuntimeFinding = true
         };
 
@@ -1628,7 +1673,22 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
 
         int suffixStart = start + TaintPrefix.Length;
         int end = text.IndexOf("__", suffixStart, StringComparison.Ordinal);
-        return end > start ? text[start..(end + 2)] : text[start..Math.Min(text.Length, start + 48)];
+        if (end <= start)
+        {
+            return text[start..Math.Min(text.Length, start + 48)];
+        }
+
+        int probeEnd = end + 2;
+        if (probeEnd < text.Length && text[probeEnd] == 'p')
+        {
+            int nextEnd = text.IndexOf("__", probeEnd, StringComparison.Ordinal);
+            if (nextEnd > probeEnd && nextEnd - probeEnd <= 16)
+            {
+                return text[start..(nextEnd + 2)];
+            }
+        }
+
+        return text[start..probeEnd];
     }
 }
 
@@ -1643,15 +1703,15 @@ internal sealed class EfDiagnosticTaintBridge : IObserver<DiagnosticListener>, I
     private static readonly ConcurrentDictionary<Type, SqlClientPayloadAccessors> PayloadAccessorsCache = new();
 
     private readonly DbCommandTaintInterceptor _interceptor;
-    private readonly IMLog<EfDiagnosticTaintBridge>? _logger;
+    private readonly ILogger<EfDiagnosticTaintBridge>? _logger;
     private readonly ConcurrentBag<IDisposable> _subscriptions = [];
     private IDisposable? _rootSubscription;
 
     public EfDiagnosticTaintBridge(
         DbCommandTaintInterceptor interceptor,
-        IMLog<EfDiagnosticTaintBridge>? logger = null)
+        ILogger<EfDiagnosticTaintBridge>? logger = null)
     {
-        _interceptor = MGuard.NotNull(interceptor);
+        _interceptor = SecurityGuard.NotNull(interceptor);
         _logger = logger;
         _rootSubscription = DiagnosticListener.AllListeners.Subscribe(this);
     }

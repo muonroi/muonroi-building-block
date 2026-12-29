@@ -27,7 +27,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
     private const string DefaultWorkflowProbeJson = "{\"reason\":\"security-audit-duplicate-transition-probe\"}";
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<WorkflowStateMachineSkippingPack>? _logger;
+    private readonly ILogger<WorkflowStateMachineSkippingPack>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WorkflowStateMachineSkippingPack"/> class.
@@ -36,7 +36,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public WorkflowStateMachineSkippingPack(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<WorkflowStateMachineSkippingPack>? logger = null)
+        ILogger<WorkflowStateMachineSkippingPack>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -53,7 +53,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
@@ -295,7 +295,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         int statementsBefore,
         MApiSecurityEndpointNode endpoint,
         IServiceProvider? hostServices,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (dbInterceptor is null)
         {
@@ -333,7 +333,7 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
     private static IReadOnlyList<Muonroi.SecurityTesting.Simulation.EntityTableSchemaInfo> ExtractLocalSchemaInfos(
         IServiceProvider? hostServices,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (hostServices is null)
         {

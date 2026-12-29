@@ -24,7 +24,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     private readonly SecurityComplianceEvidenceExporter _evidenceExporter;
     private readonly DbCommandTaintInterceptor _dbInterceptor;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<EnterpriseSecuritySuitePlugin>? _logger;
+    private readonly ILogger<EnterpriseSecuritySuitePlugin>? _logger;
     private readonly IReadOnlyList<ISecurityAttackScenario> _businessLogicPacks;
     private readonly ExpressionAndTemplateInjectionProbe _expressionInjectionProbe;
     private readonly FileUploadPathTraversalProbe _fileUploadPathTraversalProbe;
@@ -51,7 +51,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         SecurityComplianceEvidenceExporter evidenceExporter,
         DbCommandTaintInterceptor dbInterceptor,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<EnterpriseSecuritySuitePlugin>? logger = null,
+        ILogger<EnterpriseSecuritySuitePlugin>? logger = null,
         ConcurrencyRaceConditionPack? raceConditionPack = null,
         PrivilegeEscalationAndImpersonationPack? privilegeEscalationPack = null,
         WorkflowStateMachineSkippingPack? workflowStateMachinePack = null,
@@ -59,10 +59,10 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         FileUploadPathTraversalProbe? fileUploadPathTraversalProbe = null,
         PdfAndHtmlRenderingSsrfProbe? pdfAndHtmlRenderingSsrfProbe = null)
     {
-        _licenseGate = MGuard.NotNull(licenseGate);
-        _attackRunner = MGuard.NotNull(attackRunner);
-        _evidenceExporter = MGuard.NotNull(evidenceExporter);
-        _dbInterceptor = MGuard.NotNull(dbInterceptor);
+        _licenseGate = SecurityGuard.NotNull(licenseGate);
+        _attackRunner = SecurityGuard.NotNull(attackRunner);
+        _evidenceExporter = SecurityGuard.NotNull(evidenceExporter);
+        _dbInterceptor = SecurityGuard.NotNull(dbInterceptor);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
         _businessLogicPacks =
@@ -82,14 +82,14 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         IServiceScopeFactory? scopeFactory = hostContext.Services.GetService<IServiceScopeFactory>();
         if (scopeFactory is not null)
         {
             using IServiceScope licenseScope = scopeFactory.CreateScope();
-            ILicenseGuard? hostLicenseGuard = licenseScope.ServiceProvider.GetService<ILicenseGuard>();
+            object? hostLicenseGuard = SecurityEnterpriseLicenseGate.ResolveAnyGuardFromProvider(licenseScope.ServiceProvider);
             if (_licenseGate is SecurityEnterpriseLicenseGate concreteGate)
             {
                 concreteGate.EnsureLicensed(hostLicenseGuard, licenseScope.ServiceProvider);
@@ -101,7 +101,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
         else
         {
-            ILicenseGuard? hostLicenseGuard = hostContext.Services.GetService<ILicenseGuard>();
+            object? hostLicenseGuard = SecurityEnterpriseLicenseGate.ResolveAnyGuardFromProvider(hostContext.Services);
             if (_licenseGate is SecurityEnterpriseLicenseGate concreteGate)
             {
                 concreteGate.EnsureLicensed(hostLicenseGuard, hostContext.Services);
@@ -138,6 +138,8 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         List<MSecurityFinding> allFindings = [.. summary.Findings];
         int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
+
+        int ssrfOracleCountAfterAttackRunner = hostContext.Services.GetService<SsrfHttpSpyStore>()?.OracleVerifications.Count ?? 0;
 
         List<SecurityOracleVerificationRecord> iastProbeOracleVerifications = [];
         if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
@@ -204,6 +206,33 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         iastProbeOracleVerifications.AddRange(probeResult.OracleVerifications);
                     }
                 }
+            }
+        }
+
+        // Aspect 4 (A4-3): Keep outbound/SQL spies active after probes and drain any delayed/background
+        // hits (e.g. rule pipelines, webhooks, restore jobs) that completed asynchronously after Phase 5.
+        SecurityTaintMarkerRegistry? markerRegistry = hostContext.Services.GetService<SecurityTaintMarkerRegistry>();
+        SsrfHttpSpyStore? liveSsrfStore = hostContext.Services.GetService<SsrfHttpSpyStore>();
+        if (markerRegistry is { Count: > 0 })
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_dbInterceptor.Findings.Count > 0)
+        {
+            allFindings.AddRange(_dbInterceptor.Findings);
+        }
+
+        if (liveSsrfStore is not null)
+        {
+            if (liveSsrfStore.Findings.Count > 0)
+            {
+                allFindings.AddRange(liveSsrfStore.Findings);
+            }
+
+            if (liveSsrfStore.OracleVerifications.Count > ssrfOracleCountAfterAttackRunner)
+            {
+                iastProbeOracleVerifications.AddRange(liveSsrfStore.OracleVerifications.Skip(ssrfOracleCountAfterAttackRunner));
             }
         }
 
@@ -324,8 +353,8 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         IReadOnlyList<MSecurityFinding> priorFindings,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         if (!cfg.EnableRuntimeRoleMatrix)
@@ -358,7 +387,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         MSecurityAuditReport report,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(report);
+        SecurityGuard.NotNull(report);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         if (!cfg.ExportComplianceEvidencePack && string.IsNullOrWhiteSpace(report.EvidencePackFilePath))
@@ -486,7 +515,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         IServiceProvider hostServices,
         string? routeTemplate,
         string? targetEntityId,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (hostServices is null || string.IsNullOrWhiteSpace(routeTemplate))
         {
@@ -857,7 +886,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         IReadOnlyList<MSecurityFinding> findings,
         MApiSecurityGraph graph,
         IServiceProvider hostServices,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (findings.Count <= 1)
         {

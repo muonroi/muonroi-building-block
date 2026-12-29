@@ -15,7 +15,7 @@ public static class EnterpriseSecurityAutoWire
     /// <param name="services">The host <see cref="IServiceCollection"/> under configuration.</param>
     public static void TryConfigureServices(IServiceCollection services)
     {
-        MGuard.NotNull(services);
+        SecurityGuard.NotNull(services);
         _ = services.AddMuonroiSecurityTestingEnterprise();
     }
 }

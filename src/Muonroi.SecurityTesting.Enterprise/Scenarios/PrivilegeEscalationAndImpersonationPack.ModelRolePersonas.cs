@@ -100,7 +100,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
         MApiSecurityGraph graph,
         MuonroiSecurityTestOptions? securityOptions = null,
         IReadOnlyDictionary<string, HashSet<string>>? dbRoleIdToNames = null,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         AppAuthorizationModel model = new();
 
@@ -476,7 +476,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
 
     internal static bool IsPlainScalarBoolOrStringJson(
         string? responseBody,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -619,7 +619,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
         HashSet<string>? callerTokens,
         DiscoveredIdentityCatalog catalog,
         SecurityScenarioContext context,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -1168,7 +1168,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack
 
     private static string? TryReadJwtHeaderAlgorithm(
         string? rawJwt,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         if (string.IsNullOrWhiteSpace(rawJwt))
         {

@@ -12,9 +12,9 @@ namespace Muonroi.SecurityTesting.Enterprise.Execution;
 /// by <c>TenantA</c>/<c>UserA</c> into empty tables so downstream BOLA (<c>MSEC103</c>), Update, Delete, and
 /// Flow Matrix probes operate against genuine persisted rows rather than empty-table 404s.
 /// </summary>
-internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? logger = null) : ISecurityDataSeeder
+internal sealed class AutoEntityDatabaseSeeder(ILogger<AutoEntityDatabaseSeeder>? logger = null) : ISecurityDataSeeder
 {
-    private readonly IMLog<AutoEntityDatabaseSeeder>? _logger = logger;
+    private readonly ILogger<AutoEntityDatabaseSeeder>? _logger = logger;
     private readonly object _diagnosticSync = new();
     private readonly List<string> _lastUnavailableDbContexts = [];
     private readonly Dictionary<string, int> _lastConstraintFailureCountsByTable = new(StringComparer.OrdinalIgnoreCase);
@@ -74,7 +74,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         string userAId,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(serviceProvider);
+        SecurityGuard.NotNull(serviceProvider);
 
         lock (_diagnosticSync)
         {
@@ -224,8 +224,8 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         CancellationToken cancellationToken,
         HashSet<string>? failedTables = null)
     {
-        MGuard.NotNull(db);
-        MGuard.NotNull(entityType);
+        SecurityGuard.NotNull(db);
+        SecurityGuard.NotNull(entityType);
 
         if (!ShouldAttemptSeed(entityType, allowNonParameterlessConstructor: true))
         {

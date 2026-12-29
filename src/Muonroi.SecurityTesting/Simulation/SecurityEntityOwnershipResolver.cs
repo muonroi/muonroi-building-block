@@ -519,6 +519,70 @@ public sealed partial class SecurityEntityOwnershipResolver
     }
 
     /// <summary>
+    /// Returns <see langword="true"/> only when <paramref name="resolvedOwner"/> proves row ownership via an
+    /// EF Core FK chain of at least 1 hop (<c>HopCount &gt;= 1</c>) starting at a non-primary-key column of
+    /// <paramref name="tableOrEntityName"/>. A row's own primary key (<c>EfModelUserTable:&lt;Table&gt;.&lt;PK&gt;</c>
+    /// or a shared-PK FK) is never accepted as row-scope evidence.
+    /// </summary>
+    public bool IsValidNonPkScopeFkResolution(
+        string? tableOrEntityName,
+        EntityRowOwnerResolution? resolvedOwner)
+    {
+        if (resolvedOwner is not { Kind: EntityRowOwnerKind.UserOwned, HopCount: >= 1 }
+            || string.IsNullOrWhiteSpace(resolvedOwner.OwnerUserId)
+            || resolvedOwner.ResolutionPath.StartsWith("EfModelUserTable:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        TableUserOwnershipInfo? info = GetTableOwnership(tableOrEntityName);
+        if (info is null || info.IsUserTable)
+        {
+            return false;
+        }
+
+        if (resolvedOwner.ResolutionPath.StartsWith("EfModelMembershipJoin:", StringComparison.OrdinalIgnoreCase))
+        {
+            MembershipTableOwnershipInfo? membership = GetMembershipTableInfo(tableOrEntityName);
+            if (membership is null)
+            {
+                return false;
+            }
+
+            if (membership.DepthFromMembershipRoot > 0 && membership.ChainToMembershipRoot.Count > 0)
+            {
+                string firstMembershipFk = membership.ChainToMembershipRoot[0].ForeignKeyColumn;
+                return !string.IsNullOrWhiteSpace(firstMembershipFk)
+                    && !info.PrimaryKeyColumns.Contains(firstMembershipFk, StringComparer.OrdinalIgnoreCase);
+            }
+
+            // Depth 0 membership root (e.g. Library governed by explicit/implicit AppUserLibrary join table).
+            return true;
+        }
+
+        string? startFkCol = null;
+        if (resolvedOwner.ResolutionPath.StartsWith("EfModelDirectFk:", StringComparison.OrdinalIgnoreCase))
+        {
+            int dotIdx = resolvedOwner.ResolutionPath.LastIndexOf('.');
+            if (dotIdx >= 0 && dotIdx + 1 < resolvedOwner.ResolutionPath.Length)
+            {
+                startFkCol = resolvedOwner.ResolutionPath[(dotIdx + 1)..];
+            }
+        }
+        else if (info.OwnershipChainToUser.Count > 0)
+        {
+            startFkCol = info.OwnershipChainToUser[0].ForeignKeyColumn;
+        }
+
+        if (string.IsNullOrWhiteSpace(startFkCol))
+        {
+            return false;
+        }
+
+        return !info.PrimaryKeyColumns.Contains(startFkCol, StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Returns <see langword="true"/> when <paramref name="tableOrEntityName"/> is mapped in the host's EF Core
     /// <see cref="IModel"/> and has NO structural FK path (hops 0..4) to any discovered user entity.
     /// </summary>
@@ -4340,6 +4404,8 @@ public sealed partial class SecurityEntityOwnershipResolver
         HashSet<IEntityType> userEntities = [];
         HashSet<IEntityType> rbacEntities = [];
 
+        // Pass 1: Authoritative user/principal discovery (explicit UserManager<TUser>, IdentityUser inheritance,
+        // or caller-supplied user table names).
         foreach (IEntityType entity in mappedEntities)
         {
             Type clr = entity.ClrType;
@@ -4347,8 +4413,27 @@ public sealed partial class SecurityEntityOwnershipResolver
 
             if ((registeredUserClrType is not null && clr == registeredUserClrType)
                 || InheritsIdentityType(clr, "IdentityUser")
-                || (extraUserTableNames is not null && extraUserTableNames.Contains(normTable))
-                || HasStructuralUserEntityProperties(entity))
+                || (extraUserTableNames is not null && extraUserTableNames.Contains(normTable)))
+            {
+                userEntities.Add(entity);
+            }
+        }
+
+        // Pass 2: Structural fallback for custom non-Identity user tables and RBAC tables.
+        // When an authoritative user table already exists in the model (e.g. AspNetUsers), require credential
+        // columns (PasswordHash / SecurityStamp) before structurally tagging another table as a user table so
+        // configuration tables that happen to store UserName + Email (e.g. SMTP settings) are never misclassified
+        // as user tables.
+        bool hasAuthoritativeUserEntity = userEntities.Count > 0;
+        foreach (IEntityType entity in mappedEntities)
+        {
+            if (userEntities.Contains(entity))
+            {
+                continue;
+            }
+
+            Type clr = entity.ClrType;
+            if (HasStructuralUserEntityProperties(entity, requireCredentialProperty: hasAuthoritativeUserEntity))
             {
                 userEntities.Add(entity);
                 continue;
@@ -4556,6 +4641,12 @@ public sealed partial class SecurityEntityOwnershipResolver
                         }
 
                         string fkCol = fk.Properties[0].GetColumnName(storeId) ?? fk.Properties[0].Name;
+                        if (pkCols.Contains(fkCol, StringComparer.OrdinalIgnoreCase))
+                        {
+                            // A row's own primary key is never scope evidence; an ownership FK chain must start at a non-PK column.
+                            continue;
+                        }
+
                         string principalTable = fk.PrincipalEntityType.GetTableName() ?? fk.PrincipalEntityType.Name;
                         string? principalSchema = fk.PrincipalEntityType.GetSchema();
                         StoreObjectIdentifier principalStore = StoreObjectIdentifier.Table(principalTable, principalSchema);
@@ -4991,6 +5082,12 @@ public sealed partial class SecurityEntityOwnershipResolver
                     continue;
                 }
 
+                if (chain.Count == 0 && curPks.Contains(fkCol, StringComparer.OrdinalIgnoreCase))
+                {
+                    // An ownership FK chain must start at a non-PK column of the target row.
+                    continue;
+                }
+
                 string? principalSchema = principal.GetSchema();
                 StoreObjectIdentifier principalStore = StoreObjectIdentifier.Table(principalTable, principalSchema);
                 string principalPkCol = fk.PrincipalKey.Properties[0].GetColumnName(principalStore) ?? fk.PrincipalKey.Properties[0].Name;
@@ -5035,10 +5132,11 @@ public sealed partial class SecurityEntityOwnershipResolver
         return false;
     }
 
-    private static bool HasStructuralUserEntityProperties(IEntityType entity)
+    private static bool HasStructuralUserEntityProperties(IEntityType entity, bool requireCredentialProperty = false)
     {
         bool hasUserHandle = false;
         bool hasEmailOrCredential = false;
+        bool hasCredentialProperty = false;
         foreach (IProperty prop in entity.GetProperties())
         {
             string name = prop.Name;
@@ -5050,18 +5148,24 @@ public sealed partial class SecurityEntityOwnershipResolver
                 hasUserHandle = true;
             }
 
-            if (name.Equals("Email", StringComparison.OrdinalIgnoreCase)
+            if (name.Equals("PasswordHash", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("SecurityStamp", StringComparison.OrdinalIgnoreCase))
+            {
+                hasCredentialProperty = true;
+                hasEmailOrCredential = true;
+            }
+            else if (name.Equals("Email", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("EmailAddress", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("NormalizedEmail", StringComparison.OrdinalIgnoreCase)
-                || name.Equals("PasswordHash", StringComparison.OrdinalIgnoreCase)
-                || name.Equals("SecurityStamp", StringComparison.OrdinalIgnoreCase)
                 || name.Equals("UserGuid", StringComparison.OrdinalIgnoreCase))
             {
                 hasEmailOrCredential = true;
             }
         }
 
-        return hasUserHandle && hasEmailOrCredential;
+        return requireCredentialProperty
+            ? hasUserHandle && hasCredentialProperty
+            : hasUserHandle && hasEmailOrCredential;
     }
 
     private static bool HasStructuralRbacEntityShape(IEntityType entity)

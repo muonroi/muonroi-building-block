@@ -6149,7 +6149,7 @@ public sealed partial class StatefulCrudAttackRunner
             string? requestUri,
             string? requestBody,
             IReadOnlyList<string>? requestHeaderValues,
-            IMLog<StatefulCrudAttackRunner>? logger = null)
+            ILogger<StatefulCrudAttackRunner>? logger = null)
         {
             RequestUri = string.IsNullOrWhiteSpace(requestUri) ? null : requestUri;
             DecodedRequestUri = RequestUri is not null ? SafeUrlDecode(RequestUri, logger) : null;
@@ -6188,7 +6188,7 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        private static string SafeUrlDecode(string input, IMLog<StatefulCrudAttackRunner>? logger)
+        private static string SafeUrlDecode(string input, ILogger<StatefulCrudAttackRunner>? logger)
         {
             try
             {
@@ -6209,7 +6209,7 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        private static HashSet<string> ExtractRequestBodyScalarLeaves(string? body, IMLog<StatefulCrudAttackRunner>? logger)
+        private static HashSet<string> ExtractRequestBodyScalarLeaves(string? body, ILogger<StatefulCrudAttackRunner>? logger)
         {
             HashSet<string> leaves = new(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrWhiteSpace(body))
@@ -6282,7 +6282,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static RequestEchoContext CreateRequestEchoContext(
         ProbeExecutionOutcome outcome,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         string? uri = !string.IsNullOrWhiteSpace(outcome.SentRequestUri)
             ? outcome.SentRequestUri

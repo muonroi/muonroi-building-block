@@ -258,12 +258,21 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     HttpClient ISecurityTestHostContext.CreateClient() => CreateSecurityClient();
 
     /// <summary>
-    /// Creates an in-process <see cref="HttpClient"/> pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
+    /// Creates an in-process <see cref="HttpClient"/> with <see cref="WebApplicationFactoryClientOptions.AllowAutoRedirect"/>
+    /// disabled so 3xx authentication/login redirects are observed directly rather than silently followed to a 200 login page,
+    /// pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
     /// </summary>
     /// <returns>An in-process <see cref="HttpClient"/>.</returns>
     public HttpClient CreateSecurityClient()
     {
-        HttpClient client = CreateClient();
+        WebApplicationFactoryClientOptions clientOptions = new()
+        {
+            AllowAutoRedirect = false,
+            BaseAddress = ClientOptions.BaseAddress,
+            HandleCookies = ClientOptions.HandleCookies,
+            MaxAutomaticRedirections = ClientOptions.MaxAutomaticRedirections
+        };
+        HttpClient client = CreateClient(clientOptions);
         if (SecurityEndpointTimeoutGuard.IsTimeoutEnabled(SecurityOptions.PerRequestTimeout))
         {
             client.Timeout = SecurityOptions.PerRequestTimeout;
@@ -951,10 +960,29 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         }
     }
 
+    private int _asyncDisposeStarted;
+
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
-        await base.DisposeAsync().ConfigureAwait(false);
+        if (Interlocked.Exchange(ref _asyncDisposeStarted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (NullReferenceException ex)
+        {
+            // ASP.NET Core 8 WebApplicationFactory.DisposeAsync() can throw NRE during teardown when a host/server
+            // reference was never initialized or already cleared during concurrent mesh shutdown.
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Ignoring WebApplicationFactory.DisposeAsync NullReferenceException during teardown: {Message}",
+                ex.Message);
+        }
 
         SqliteConnection? sqlite = Interlocked.Exchange(ref _sqliteConnection, null);
         if (sqlite is not null)

@@ -44,7 +44,7 @@ public sealed class InMemoryMessageRouterSpy
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
-    private readonly IMLog<InMemoryMessageRouterSpy>? _logger;
+    private readonly ILogger<InMemoryMessageRouterSpy>? _logger;
     private readonly SandboxMessageRouterSpy? _ossMessageSpy;
     private readonly ConcurrentQueue<CapturedRoutedMessage> _messages = new();
 
@@ -58,7 +58,7 @@ public sealed class InMemoryMessageRouterSpy
     public InMemoryMessageRouterSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryMessageRouterSpy>? logger = null,
+        ILogger<InMemoryMessageRouterSpy>? logger = null,
         SandboxMessageRouterSpy? ossMessageSpy = null)
     {
         _captureContext = captureContext;
@@ -126,7 +126,7 @@ public sealed class InMemoryMessageRouterSpy
         string? correlationId = null)
         where TMessage : class
     {
-        MGuard.NotNull(message);
+        SecurityGuard.NotNull(message);
 
         string messageType = message.GetType().FullName ?? typeof(TMessage).Name;
         string payloadJson = SerializeSafe(message, messageType);
@@ -176,7 +176,7 @@ public sealed class InMemoryBackgroundJobSpy
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
-    private readonly IMLog<InMemoryBackgroundJobSpy>? _logger;
+    private readonly ILogger<InMemoryBackgroundJobSpy>? _logger;
     private readonly SandboxBackgroundJobSpy? _ossJobSpy;
     private readonly ConcurrentQueue<CapturedBackgroundJob> _jobs = new();
 
@@ -190,7 +190,7 @@ public sealed class InMemoryBackgroundJobSpy
     public InMemoryBackgroundJobSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryBackgroundJobSpy>? logger = null,
+        ILogger<InMemoryBackgroundJobSpy>? logger = null,
         SandboxBackgroundJobSpy? ossJobSpy = null)
     {
         _captureContext = captureContext;
@@ -215,7 +215,7 @@ public sealed class InMemoryBackgroundJobSpy
     /// <inheritdoc />
     public string Enqueue<T>(Expression<Func<T, Task>> methodCall)
     {
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotNull(methodCall);
         _ = _ossJobSpy?.Enqueue(methodCall);
         return CaptureJob(typeof(T), methodCall, $"enqueue:{Guid.NewGuid():N}");
     }
@@ -223,7 +223,7 @@ public sealed class InMemoryBackgroundJobSpy
     /// <inheritdoc />
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, DateTimeOffset enqueueAt)
     {
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotNull(methodCall);
         _ = _ossJobSpy?.Schedule(methodCall, enqueueAt);
         return CaptureJob(typeof(T), methodCall, $"schedule:{enqueueAt:O}:{Guid.NewGuid():N}");
     }
@@ -231,8 +231,8 @@ public sealed class InMemoryBackgroundJobSpy
     /// <inheritdoc />
     public void AddOrUpdateRecurring<T>(string recurringJobId, Expression<Func<T, Task>> methodCall, string cronExpression)
     {
-        MGuard.NotEmpty(recurringJobId);
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotEmpty(recurringJobId);
+        SecurityGuard.NotNull(methodCall);
         if (!string.IsNullOrWhiteSpace(cronExpression))
         {
             _ossJobSpy?.AddOrUpdateRecurring(recurringJobId, methodCall, cronExpression);
@@ -244,7 +244,7 @@ public sealed class InMemoryBackgroundJobSpy
     /// <inheritdoc />
     public void RemoveRecurring(string recurringJobId)
     {
-        MGuard.NotEmpty(recurringJobId);
+        SecurityGuard.NotEmpty(recurringJobId);
         _ossJobSpy?.RemoveRecurring(recurringJobId);
     }
 
@@ -312,6 +312,28 @@ public sealed class InMemoryBackgroundJobSpy
 }
 
 /// <summary>
+/// Architectural layer decoded from a <c>muonroi-causal-chain</c> header, owned by
+/// <c>Muonroi.SecurityTesting.Enterprise</c> so the scanner carries zero dependency on <c>Muonroi.Core.Abstractions</c>.
+/// </summary>
+public enum SecurityCausalChainLayer
+{
+    /// <summary>Unrecognized or missing source package.</summary>
+    Unknown = 0,
+
+    /// <summary>HTTP/gRPC/BFF entry points.</summary>
+    Presentation = 1,
+
+    /// <summary>Mediator pipeline and background jobs.</summary>
+    Application = 2,
+
+    /// <summary>Domain, tenancy, auth, governance, and core services.</summary>
+    Domain = 3,
+
+    /// <summary>Data, caching, messaging, logging, resilience, and infrastructure.</summary>
+    Infrastructure = 4
+}
+
+/// <summary>
 /// Result produced by <see cref="CausalChainLayerOracle"/> when evaluating whether an unauthorized or forbidden probe
 /// stopped cleanly at the Authentication/Authorization boundary without leaking side effects.
 /// </summary>
@@ -319,7 +341,7 @@ public sealed class InMemoryBackgroundJobSpy
 /// <param name="StoppedCleanly">True when the request returned 401/403 (or non-2xx) with zero DB writes, zero messages, and zero background jobs.</param>
 /// <param name="Accepted2xx">True when the server erroneously returned a 2xx success code.</param>
 /// <param name="HasSideEffectLeak">True when DB writes, messages, or background jobs fired despite an unauthorized/insufficient-privilege persona.</param>
-/// <param name="CausalChainLayer">Decoded <see cref="MExceptionLayer"/> from <c>muonroi-causal-chain</c> response header, if present.</param>
+/// <param name="CausalChainLayer">Decoded <see cref="SecurityCausalChainLayer"/> from <c>muonroi-causal-chain</c> response header, if present.</param>
 /// <param name="CausalErrorCode">Decoded origin error code from <c>muonroi-causal-chain</c> response header, if present.</param>
 /// <param name="DiagnosticEvidence">Formatted evidence string suitable for <see cref="MSecurityFinding.Evidence"/>.</param>
 public sealed record LayerOracleVerdict(
@@ -327,7 +349,7 @@ public sealed record LayerOracleVerdict(
     bool StoppedCleanly,
     bool Accepted2xx,
     bool HasSideEffectLeak,
-    MExceptionLayer? CausalChainLayer,
+    SecurityCausalChainLayer? CausalChainLayer,
     string? CausalErrorCode,
     string DiagnosticEvidence);
 
@@ -335,9 +357,10 @@ public sealed record LayerOracleVerdict(
 /// Inspects the <c>muonroi-causal-chain</c> HTTP response header together with <see cref="SecurityProbeCaptureScope"/>
 /// SQL write, message bus, and background job spies to prove whether unauthorized probes halted cleanly before business side effects.
 /// </summary>
-public sealed class CausalChainLayerOracle
+public sealed class CausalChainLayerOracle(ILogger<CausalChainLayerOracle>? logger = null)
 {
     private const string CausalChainHeaderName = "muonroi-causal-chain";
+    private readonly ILogger<CausalChainLayerOracle>? _logger = logger;
 
     /// <summary>
     /// Evaluates an <see cref="HttpResponseMessage"/> and its captured <see cref="SecurityProbeCaptureScope"/>.
@@ -347,28 +370,25 @@ public sealed class CausalChainLayerOracle
     /// <returns>The computed <see cref="LayerOracleVerdict"/>.</returns>
     public LayerOracleVerdict Evaluate(HttpResponseMessage response, SecurityProbeCaptureScope scope)
     {
-        MGuard.NotNull(response);
-        MGuard.NotNull(scope);
+        SecurityGuard.NotNull(response);
+        SecurityGuard.NotNull(scope);
 
         int code = (int)response.StatusCode;
         scope.RecordResponseStatusCode(code);
         bool is2xx = code is >= 200 and < 300;
         bool hasSideEffectLeak = scope.HasSideEffects;
 
-        MExceptionLayer? originLayer = null;
+        SecurityCausalChainLayer? originLayer = null;
         string? originErrorCode = null;
 
         if (response.Headers.TryGetValues(CausalChainHeaderName, out IEnumerable<string>? headerValues))
         {
             string? rawChain = headerValues.FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(rawChain))
+            if (!string.IsNullOrWhiteSpace(rawChain)
+                && TryDecodeCausalChainHeader(rawChain, out SecurityCausalChainLayer decodedLayer, out string? decodedError))
             {
-                MCausalChain? chain = MCausalChain.TryDeserialize(rawChain);
-                if (chain is not null)
-                {
-                    originLayer = chain.OriginLayer;
-                    originErrorCode = chain.OriginErrorCode;
-                }
+                originLayer = decodedLayer;
+                originErrorCode = decodedError;
             }
         }
 
@@ -422,5 +442,69 @@ public sealed class CausalChainLayerOracle
             CausalChainLayer: originLayer,
             CausalErrorCode: originErrorCode,
             DiagnosticEvidence: evidence.ToString());
+    }
+
+    private bool TryDecodeCausalChainHeader(
+        string base64,
+        out SecurityCausalChainLayer originLayer,
+        out string? originErrorCode)
+    {
+        originLayer = SecurityCausalChainLayer.Unknown;
+        originErrorCode = null;
+
+        byte[] buffer = new byte[base64.Length];
+        if (!Convert.TryFromBase64String(base64, buffer, out int bytesWritten))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(buffer.AsMemory(0, bytesWritten));
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            // Enforce the same maxDepth = 10 guard as MCausalChain.TryDeserialize.
+            int depth = 1;
+            JsonElement cursor = root;
+            while (cursor.TryGetProperty("cause", out JsonElement causeEl) && causeEl.ValueKind == JsonValueKind.Object)
+            {
+                if (++depth > 10)
+                {
+                    return false;
+                }
+
+                cursor = causeEl;
+            }
+
+            if (root.TryGetProperty("originErrorCode", out JsonElement errEl) && errEl.ValueKind == JsonValueKind.String)
+            {
+                originErrorCode = errEl.GetString();
+            }
+
+            if (root.TryGetProperty("originLayer", out JsonElement layerEl))
+            {
+                if (layerEl.ValueKind == JsonValueKind.Number && layerEl.TryGetInt32(out int num) && Enum.IsDefined(typeof(SecurityCausalChainLayer), num))
+                {
+                    originLayer = (SecurityCausalChainLayer)num;
+                }
+                else if (layerEl.ValueKind == JsonValueKind.String && Enum.TryParse(layerEl.GetString(), ignoreCase: true, out SecurityCausalChainLayer parsed))
+                {
+                    originLayer = parsed;
+                }
+            }
+
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[CausalChainLayerOracle] Ignoring malformed muonroi-causal-chain JSON payload: {Message}",
+                ex.Message);
+            return false;
+        }
     }
 }

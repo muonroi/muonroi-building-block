@@ -47,7 +47,7 @@ public sealed class EnterpriseSecurityAuditOptions
     public string FallbackSymmetricKey { get; set; } = "MuonroiEnterpriseSecurityAuditFallbackSigningKey_2026!";
 
     /// <summary>
-    /// Gets or sets the deterministic canary value injected into <see cref="MTraceSensitiveAttribute"/> properties
+    /// Gets or sets the deterministic canary value injected into <c>[MTraceSensitive]</c> properties
     /// to detect <c>MSEC107</c> sensitive data leaks across HTTP responses, logs, traces, and message sinks.
     /// </summary>
     public string SensitiveCanaryValue { get; set; } = "__MUONROI_SENSITIVE_SECRET_991__";
@@ -60,7 +60,7 @@ public sealed class EnterpriseSecurityAuditOptions
 
     /// <summary>
     /// Gets or sets an optional explicit directory path for writing security compliance evidence packs.
-    /// When <see langword="null"/>, defaults to the directory configured in <see cref="LicenseConfigs.Compliance"/>.
+    /// When <see langword="null"/>, defaults to the directory configured in <c>LicenseConfigs.Compliance</c>.
     /// </summary>
     public string? EvidenceOutputDirectory { get; set; }
 

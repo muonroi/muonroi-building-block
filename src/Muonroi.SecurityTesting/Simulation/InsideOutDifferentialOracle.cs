@@ -518,7 +518,19 @@ public sealed class InsideOutDifferentialOracle(
                     continue;
                 }
 
-                // Existing-row mutations (UPDATE / DELETE) with attributed SQL count as substantive.
+                // GAP 135-1(b): Check per-request pipeline write BEFORE treating an UPDATE/INSERT as substantive.
+                // Middleware writes (e.g. host/tenant resolution, visitor/request audit row) fire on most endpoints
+                // of the run regardless of route and must remain passive (PerRequestPipelineWrite).
+                bool isPipelineWrite = matchingSql.All(cmd =>
+                    writeSinkTracker.IsPerRequestPipelineWriteCommand(cmd)
+                    || writeSinkTracker.ClassifyWrite("AuthorizedOwner", cmd) == WriteSinkPassiveReason.PerRequestPipelineWrite);
+                if (isPipelineWrite)
+                {
+                    passiveReasons.Add(WriteSinkPassiveReason.PerRequestPipelineWrite);
+                    continue;
+                }
+
+                // Existing-row mutations (UPDATE / DELETE) with attributed non-pipeline SQL count as substantive.
                 if (!change.IsPureInsert)
                 {
                     substantiveChanges.Add(change.Description);
@@ -527,16 +539,6 @@ public sealed class InsideOutDifferentialOracle(
                         attributedSqlSummaries.Add(FormatAttributedSqlSummary(sqlCmd));
                     }
 
-                    continue;
-                }
-
-                // Check SQL-level PerRequestPipelineWrite for pure INSERTs on this table.
-                bool isPipelineInsert = matchingSql.All(cmd =>
-                    string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                    && writeSinkTracker.ClassifyWrite("AuthorizedOwner", cmd) == WriteSinkPassiveReason.PerRequestPipelineWrite);
-                if (isPipelineInsert)
-                {
-                    passiveReasons.Add(WriteSinkPassiveReason.PerRequestPipelineWrite);
                     continue;
                 }
 
@@ -560,12 +562,18 @@ public sealed class InsideOutDifferentialOracle(
                 }
             }
 
-            // Also catch handlers that executed an attributed non-passive UPDATE/DELETE/MERGE directly
+            // Also catch handlers that executed an attributed non-passive UPDATE/DELETE/MERGE/INSERT directly
             // (e.g. ExecuteDeleteAsync / Dapper) even if DbContext snapshot did not map that table.
             if (substantiveChanges.Count == 0 && attributedMutatingSql.Count > 0)
             {
                 foreach (ObservedSqlCommand sqlCmd in attributedMutatingSql)
                 {
+                    if (writeSinkTracker.IsPerRequestPipelineWriteCommand(sqlCmd))
+                    {
+                        passiveReasons.Add(WriteSinkPassiveReason.PerRequestPipelineWrite);
+                        continue;
+                    }
+
                     bool isPureInsert = string.Equals(sqlCmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase);
                     if (isPureInsert)
                     {

@@ -9,7 +9,7 @@ namespace Muonroi.SecurityTesting.Enterprise.Iast;
 /// </summary>
 public sealed class EnterpriseSqlSecondOrderSinkMonitor(DbCommandTaintInterceptor interceptor) : ISecondOrderTaintSinkMonitor
 {
-    private readonly DbCommandTaintInterceptor _interceptor = MGuard.NotNull(interceptor);
+    private readonly DbCommandTaintInterceptor _interceptor = SecurityGuard.NotNull(interceptor);
 
     /// <inheritdoc />
     public string SinkKind => "Sql";
@@ -57,7 +57,7 @@ public sealed class EnterpriseSqlSecondOrderSinkMonitor(DbCommandTaintIntercepto
 /// </summary>
 public sealed class EnterpriseLogSecondOrderSinkMonitor(SensitiveLeakLogSpy logSpy) : ISecondOrderTaintSinkMonitor
 {
-    private readonly SensitiveLeakLogSpy _logSpy = MGuard.NotNull(logSpy);
+    private readonly SensitiveLeakLogSpy _logSpy = SecurityGuard.NotNull(logSpy);
 
     /// <inheritdoc />
     public string SinkKind => "Log";

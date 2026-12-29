@@ -672,9 +672,9 @@ public sealed class Wave16BolaCoverageTests
 
     private sealed class AllowAllLicenseGate : ISecurityEnterpriseLicenseGate
     {
-        public bool IsLicensed(ILicenseGuard? overrideGuard = null) => true;
+        public bool IsLicensed(object? overrideGuard = null) => true;
 
-        public void EnsureLicensed(ILicenseGuard? overrideGuard = null)
+        public void EnsureLicensed(object? overrideGuard = null)
         {
         }
     }

@@ -17,7 +17,7 @@ internal static class HostAuthServiceBridge
 
     internal static SigningCredentials? TryGetCurrentRsaSigningCredentials(
         IServiceProvider hostServices,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         try
         {
@@ -50,7 +50,7 @@ internal static class HostAuthServiceBridge
         IServiceProvider hostServices,
         string jti,
         DateTime expiresUtc,
-        IMLog? logger,
+        ILogger? logger,
         out string? storeEvidence)
     {
         storeEvidence = null;
@@ -104,7 +104,7 @@ internal static class HostAuthServiceBridge
     internal static bool TryIsTokenRevoked(
         IServiceProvider hostServices,
         string jti,
-        IMLog? logger,
+        ILogger? logger,
         out string? storeTypeName)
     {
         storeTypeName = null;

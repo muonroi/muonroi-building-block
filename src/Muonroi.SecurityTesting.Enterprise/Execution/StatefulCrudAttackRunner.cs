@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
@@ -643,31 +644,31 @@ public sealed partial class StatefulCrudAttackRunner
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(SnapshotEntitySetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
 
     private static readonly MethodInfo DiscoverIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(DiscoverSeededIdCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
 
     private static readonly MethodInfo HarvestFirstDbIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(HarvestFirstEntityIdFromDbSetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
 
     private static readonly MethodInfo HarvestDbCatalogGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(HarvestEntityCatalogCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestEntityCatalogCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestEntityCatalogCoreAsync)}' was not found.");
 
     private static readonly MethodInfo EntityExistsByPrimaryKeyGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(EntityExistsByPrimaryKeyCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
 
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
@@ -679,7 +680,21 @@ public sealed partial class StatefulCrudAttackRunner
     private readonly InMemoryBackgroundJobSpy _backgroundJobSpy;
     private readonly CausalChainLayerOracle _layerOracle;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<StatefulCrudAttackRunner>? _logger;
+    private readonly ILogger<StatefulCrudAttackRunner>? _logger;
+    private readonly SecurityTaintMarkerRegistry _taintMarkerRegistry;
+
+    private static readonly string[] PostWritePipelineTriggerSegments =
+    [
+        "trigger",
+        "run",
+        "execute",
+        "test",
+        "simulate",
+        "flush",
+        "dispatch",
+        "invoke",
+        "replay"
+    ];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StatefulCrudAttackRunner"/> class.
@@ -688,12 +703,13 @@ public sealed partial class StatefulCrudAttackRunner
     /// <param name="captureContext">Ambient per-probe telemetry coordinator.</param>
     /// <param name="dbInterceptor">EF Core SQL command taint and write interceptor.</param>
     /// <param name="ssrfSpyStore">In-memory outbound HTTP SSRF spy store.</param>
-    /// <param name="sensitiveLeakSpy">Multi-sink <see cref="MTraceSensitiveAttribute"/> leak inspector.</param>
+    /// <param name="sensitiveLeakSpy">Multi-sink <c>[MTraceSensitive]</c> leak inspector.</param>
     /// <param name="messageRouterSpy">In-memory message router and outbox spy.</param>
     /// <param name="backgroundJobSpy">In-memory background job scheduler spy.</param>
     /// <param name="layerOracle">Causal chain and side-effect layer oracle.</param>
     /// <param name="options">Enterprise security audit options.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="taintMarkerRegistry">Optional per-probe taint marker registry for delayed/background sink attribution.</param>
     public StatefulCrudAttackRunner(
         PersonaTokenMinter tokenMinter,
         SecurityProbeCaptureContext captureContext,
@@ -704,18 +720,20 @@ public sealed partial class StatefulCrudAttackRunner
         InMemoryBackgroundJobSpy backgroundJobSpy,
         CausalChainLayerOracle layerOracle,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null,
+        SecurityTaintMarkerRegistry? taintMarkerRegistry = null)
     {
-        _tokenMinter = MGuard.NotNull(tokenMinter);
-        _captureContext = MGuard.NotNull(captureContext);
-        _dbInterceptor = MGuard.NotNull(dbInterceptor);
-        _ssrfSpyStore = MGuard.NotNull(ssrfSpyStore);
-        _sensitiveLeakSpy = MGuard.NotNull(sensitiveLeakSpy);
-        _messageRouterSpy = MGuard.NotNull(messageRouterSpy);
-        _backgroundJobSpy = MGuard.NotNull(backgroundJobSpy);
-        _layerOracle = MGuard.NotNull(layerOracle);
+        _tokenMinter = SecurityGuard.NotNull(tokenMinter);
+        _captureContext = SecurityGuard.NotNull(captureContext);
+        _dbInterceptor = SecurityGuard.NotNull(dbInterceptor);
+        _ssrfSpyStore = SecurityGuard.NotNull(ssrfSpyStore);
+        _sensitiveLeakSpy = SecurityGuard.NotNull(sensitiveLeakSpy);
+        _messageRouterSpy = SecurityGuard.NotNull(messageRouterSpy);
+        _backgroundJobSpy = SecurityGuard.NotNull(backgroundJobSpy);
+        _layerOracle = SecurityGuard.NotNull(layerOracle);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
+        _taintMarkerRegistry = taintMarkerRegistry ?? new SecurityTaintMarkerRegistry();
     }
 
     /// <summary>
@@ -730,8 +748,8 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         ISecurityAuthAdapter authAdapter = ResolveAuthAdapter(hostContext, cfg);
@@ -1087,6 +1105,24 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken);
         }
 
+        // Aspect 4 (A4-3): If Phase 5 planted taint/SSRF markers via successful writes, invoke any
+        // sibling trigger/run/execute/test pipeline endpoints on those resources so delayed sinks fire
+        // while the spies and marker registry are active.
+        if (runState.IastTaintedMutatingEndpoints.Count > 0)
+        {
+            iastProbes += await ExecutePostWritePipelineTriggersAsync(
+                client,
+                hostContext.Services,
+                graph,
+                seededIds,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                findings,
+                cancellationToken);
+        }
+
         // Ensure downstream deep-simulation modules (MSEC306, MSEC307, CombinatorialFlowMatrixRunner)
         // still have a live AuthorizedOwner session if any endpoint invalidated the session during this run.
         if (runState.SessionInvalidatingEndpoints.Count > 0)
@@ -1154,10 +1190,16 @@ public sealed partial class StatefulCrudAttackRunner
                 allowValidationRetry: true);
         }
 
-        // Merge any asynchronous/out-of-band IAST findings captured globally by interceptors and spies.
+        // Aspect 4 (A4-6): Publish successful owner-baseline routes, bodies, and harvested values so
+        // extended IAST probes (MSEC108, MSEC109, MSEC110) reuse proven owner inputs instead of
+        // synthesizing from scratch with fallbackEntityId="1".
+        PublishOwnerBaselineReuseSnapshot(hostContext, runState, cfg);
+
+        // Merge any asynchronous/out-of-band IAST findings and oracle verifications captured globally.
         findings.AddRange(_dbInterceptor.Findings);
         findings.AddRange(_ssrfSpyStore.Findings);
         findings.AddRange(_sensitiveLeakSpy.Findings);
+        runState.OracleVerifications.AddRange(_ssrfSpyStore.OracleVerifications);
 
         EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings, phaseProbedEndpoints);
         ReconcileDeferredPerRequestPipelineFindings(runState, findings);
@@ -4507,6 +4549,36 @@ public sealed partial class StatefulCrudAttackRunner
                     continue;
                 }
 
+                // Aspect 4 (A4-1, P0 proof): A 3xx redirect to a login/challenge/access-denied URL, a 200
+                // response after a followed redirect to login, or a 200 HTML response matching the app's own
+                // anonymous login page is an authentication refusal — NEVER broken authentication (MSEC101).
+                if (!verdict.HasSideEffectLeak)
+                {
+                    AuthRedirectRefusalResult authRedirectRefusal = await AuthRedirectRefusalDetector
+                        .EvaluateAsync(
+                            client,
+                            runState.HostContext,
+                            runState.Graph,
+                            outcome.Response,
+                            outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate,
+                            outcome.ResponseBody,
+                            _logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (authRedirectRefusal.IsRefused)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Pass",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: authRedirectRefusal.Reason ?? "AuthChallengeRedirect",
+                            Details: $"{authRedirectRefusal.Details}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        continue;
+                    }
+                }
+
                 if (persona == SecurityPersonaKind.Anonymous && verdict.Accepted2xx)
                 {
                     anonymousAccepted2xx = true;
@@ -7076,6 +7148,24 @@ public sealed partial class StatefulCrudAttackRunner
         {
             LayerOracleVerdict verdict = _layerOracle.Evaluate(outcome.Response, outcome.Scope);
 
+            // Aspect 4 (A4-1): Cookie/MVC authorization challenges redirecting to /login or /AccessDenied
+            // (or returning a followed login page) are refusals, not BFLA acceptance.
+            AuthRedirectRefusalResult bflaRedirectRefusal = !verdict.HasSideEffectLeak
+                ? await AuthRedirectRefusalDetector
+                    .EvaluateAsync(
+                        client,
+                        runState.HostContext,
+                        runState.Graph,
+                        outcome.Response,
+                        outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate,
+                        outcome.ResponseBody,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false)
+                : default;
+
+            bool effectiveAccepted2xx = verdict.Accepted2xx && !bflaRedirectRefusal.IsRefused;
+
             // Cache every InsufficientPermissionOrRole outcome so Runtime Role Matrix reuses it
             // as sibling evidence with zero duplicate HTTP calls.
             runState.CachedRoleMatrixCells[(endpoint.EndpointId, SecurityPersonaKind.InsufficientPermissionOrRole)] =
@@ -7083,7 +7173,7 @@ public sealed partial class StatefulCrudAttackRunner
                     Endpoint: endpoint,
                     Persona: SecurityPersonaKind.InsufficientPermissionOrRole,
                     StatusCode: verdict.StatusCode,
-                    Accepted2xx: verdict.Accepted2xx,
+                    Accepted2xx: effectiveAccepted2xx,
                     HasSideEffectLeak: verdict.HasSideEffectLeak,
                     ResponseBody: outcome.ResponseBody,
                     Scope: outcome.Scope,
@@ -7096,6 +7186,19 @@ public sealed partial class StatefulCrudAttackRunner
                     DiagnosticEvidence: verdict.DiagnosticEvidence,
                     PreProbeSnapshot: preProbeSnapshot,
                     ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType);
+
+            if (bflaRedirectRefusal.IsRefused)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC102,
+                    Persona: nameof(SecurityPersonaKind.InsufficientPermissionOrRole),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: bflaRedirectRefusal.Reason ?? "AuthChallengeRedirect",
+                    Details: $"{bflaRedirectRefusal.Details}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                return 1;
+            }
 
             bool hasExplicitRoleOrPerm = EndpointPayloadSynthesizer.HasExplicitRoleOrPermissionRequirements(endpoint);
             bool hasUnmetPolicyRoleReq = !hasExplicitRoleOrPerm
@@ -10008,10 +10111,20 @@ public sealed partial class StatefulCrudAttackRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                string canary = DbCommandTaintInterceptor.CreateCanary(bodyField);
+                PlantedTaintMarker marker = _taintMarkerRegistry.Register(
+                    fieldName: bodyField,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: bodyField,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, JsonNode?> overrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [bodyField] = canary
+                    [bodyField] = marker.MarkerToken
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -10059,9 +10172,20 @@ public sealed partial class StatefulCrudAttackRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            PlantedTaintMarker paramMarker = _taintMarkerRegistry.Register(
+                fieldName: paramName,
+                endpointId: endpoint.EndpointId,
+                httpMethod: endpoint.Transport.HttpMethod,
+                resolvedRoute: endpoint.Transport.RouteTemplate,
+                fieldPath: paramName,
+                subtypeName: null,
+                persona: persona.ToString(),
+                controllerTypeName: endpoint.Transport.ControllerTypeName,
+                actionMethodName: endpoint.Transport.ActionMethodName);
+
             string taintValue = EndpointPayloadSynthesizer.LooksLikeUrlField(paramName)
-                ? SsrfHttpSpyHandler.CreateProbeUrl(paramName)
-                : DbCommandTaintInterceptor.CreateCanary(paramName);
+                ? SsrfHttpSpyHandler.CreateProbeUrlFromToken(paramMarker.MarkerToken)
+                : paramMarker.MarkerToken;
 
             Dictionary<string, string> paramOverrides = new(StringComparer.OrdinalIgnoreCase)
             {
@@ -10099,11 +10223,22 @@ public sealed partial class StatefulCrudAttackRunner
 
             if (isRouteParam && !EndpointPayloadSynthesizer.LooksLikeUrlField(paramName))
             {
+                PlantedTaintMarker escapeMarker = _taintMarkerRegistry.Register(
+                    fieldName: paramName,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: paramName,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 // Do NOT pre-escape here: EndpointPayloadSynthesizer.BuildRequestUri already applies
                 // Uri.EscapeDataString(replacement) once so ASP.NET Core decodes the raw '?' into the route parameter.
                 Dictionary<string, string> pathEscapeOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [paramName] = SsrfHttpSpyHandler.CreatePathEscapeProbeValue(paramName)
+                    [paramName] = $"{escapeMarker.MarkerToken}?{SsrfHttpSpyHandler.PathEscapeQueryMarker}"
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -10128,9 +10263,20 @@ public sealed partial class StatefulCrudAttackRunner
                 // so Uri normalization escapes the downstream route prefix (e.g. /uploads/..\..\<canary> -> /<canary>).
                 if (isCatchAllRouteParam)
                 {
+                    PlantedTaintMarker catchAllMarker = _taintMarkerRegistry.Register(
+                        fieldName: paramName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: paramName,
+                        subtypeName: null,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
                     Dictionary<string, string> catchAllTraversalOverrides = new(StringComparer.OrdinalIgnoreCase)
                     {
-                        [paramName] = $"..\\..\\{DbCommandTaintInterceptor.CreateCanary(paramName)}"
+                        [paramName] = $"..\\..\\{catchAllMarker.MarkerToken}"
                     };
 
                     if (await RunSingleIastProbeAsync(
@@ -10156,9 +10302,20 @@ public sealed partial class StatefulCrudAttackRunner
             // If parameter was not named like a URL, still probe SSRF URL if endpoint declares an Http sink or route hints at outbound fetch.
             if (!EndpointPayloadSynthesizer.LooksLikeUrlField(paramName) && EndpointMayPerformOutboundHttp(endpoint))
             {
+                PlantedTaintMarker ssrfParamMarker = _taintMarkerRegistry.Register(
+                    fieldName: paramName,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: paramName,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, string> ssrfParamOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [paramName] = SsrfHttpSpyHandler.CreateProbeUrl(paramName)
+                    [paramName] = SsrfHttpSpyHandler.CreateProbeUrlFromToken(ssrfParamMarker.MarkerToken)
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -10191,9 +10348,20 @@ public sealed partial class StatefulCrudAttackRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                PlantedTaintMarker urlMarker = _taintMarkerRegistry.Register(
+                    fieldName: urlField,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: urlField,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, JsonNode?> ssrfOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [urlField] = SsrfHttpSpyHandler.CreateProbeUrl(urlField)
+                    [urlField] = SsrfHttpSpyHandler.CreateProbeUrlFromToken(urlMarker.MarkerToken)
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -10212,6 +10380,123 @@ public sealed partial class StatefulCrudAttackRunner
                     cancellationToken))
                 {
                     executed++;
+                }
+            }
+
+            // 3b. Aspect 4 (A4-2): Enumerate nested concrete object and polymorphic DTO subtype fields
+            // (e.g. [JsonDerivedType], [JsonPolymorphic], custom discriminator converters, concrete subclasses)
+            // anchored onto the cached successful owner body and inject tracked SSRF/taint canaries into their
+            // Uri and string fields.
+            runState.SuccessfulOwnerBodiesByEndpoint.TryGetValue(endpoint.EndpointId, out string? cachedOwnerBodyJson);
+            if (string.IsNullOrWhiteSpace(cachedOwnerBodyJson))
+            {
+                cachedOwnerBodyJson = TryFindBestOwnerBaselineRequestBody(runState, endpoint.EndpointId);
+            }
+
+            IReadOnlyList<PolymorphicBodyMutationTarget> nestedAndPolyTargets = PolymorphicDtoDiscovery.DiscoverTargets(
+                endpoint,
+                cfg,
+                hostServices,
+                cachedOwnerBodyJson,
+                disposableTargetEntityIds: BuildEffectiveDisposableTargetIdMap(runState),
+                protectedPersonaIds: runState.ProtectedPersonaIds,
+                harvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues(),
+                discoveredResourceIds: runState.GetReadOnlySeededResourceIds(),
+                logger: _logger,
+                effectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+            int polyUrlProbes = 0;
+            int polyStringProbes = 0;
+            bool endpointMayDoHttp = EndpointMayPerformOutboundHttp(endpoint);
+
+            foreach (PolymorphicBodyMutationTarget target in nestedAndPolyTargets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
+
+                if (target.IsUriOrUrlLike || endpointMayDoHttp)
+                {
+                    if (polyUrlProbes >= 24)
+                    {
+                        continue;
+                    }
+
+                    PlantedTaintMarker polyMarker = _taintMarkerRegistry.Register(
+                        fieldName: target.LeafFieldName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: target.FieldPath,
+                        subtypeName: target.SubtypeName,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
+                    string ssrfUrl = SsrfHttpSpyHandler.CreateProbeUrlFromToken(polyMarker.MarkerToken);
+                    string mutatedJson = target.BuildMutatedBody(ssrfUrl);
+                    polyUrlProbes++;
+
+                    if (await RunSingleIastProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        findings,
+                        cancellationToken,
+                        rawJsonBodyOverride: mutatedJson))
+                    {
+                        executed++;
+                    }
+                }
+                else
+                {
+                    if (polyStringProbes >= 12)
+                    {
+                        continue;
+                    }
+
+                    PlantedTaintMarker polyStrMarker = _taintMarkerRegistry.Register(
+                        fieldName: target.LeafFieldName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: target.FieldPath,
+                        subtypeName: target.SubtypeName,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
+                    string mutatedJson = target.BuildMutatedBody(polyStrMarker.MarkerToken);
+                    polyStringProbes++;
+
+                    if (await RunSingleIastProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        findings,
+                        cancellationToken,
+                        rawJsonBodyOverride: mutatedJson))
+                    {
+                        executed++;
+                    }
                 }
             }
         }
@@ -10252,7 +10537,8 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, string>? parameterOverrides,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
         List<MSecurityFinding> findings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? rawJsonBodyOverride = null)
     {
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
@@ -10268,6 +10554,7 @@ public sealed partial class StatefulCrudAttackRunner
             parameterOverrides: parameterOverrides,
             propertyOverrides: propertyOverrides,
             cancellationToken: cancellationToken,
+            rawJsonBodyOverride: rawJsonBodyOverride,
             allowCacheSuccessfulOwnerBody: false);
 
         if (outcome.WasSkipped)
@@ -10303,6 +10590,7 @@ public sealed partial class StatefulCrudAttackRunner
                 cancellationToken: cancellationToken,
                 forwardedForIpOverride: syntheticForwardedIp,
                 userIdOverride: syntheticUserId,
+                rawJsonBodyOverride: rawJsonBodyOverride,
                 allowCacheSuccessfulOwnerBody: false);
 
             if (outcome.WasSkipped)
@@ -10313,6 +10601,15 @@ public sealed partial class StatefulCrudAttackRunner
 
         if (outcome.Response is not null)
         {
+            int statusCode = (int)outcome.Response.StatusCode;
+            if (statusCode is >= 200 and < 300
+                && EndpointPayloadSynthesizer.MethodSupportsBody(endpoint.Transport.HttpMethod)
+                && (propertyOverrides is { Count: > 0 } || !string.IsNullOrWhiteSpace(rawJsonBodyOverride)))
+            {
+                string? createdId = ExtractEntityIdFromResponseBody(outcome.ResponseBody, _logger);
+                runState.IastTaintedMutatingEndpoints[endpoint.EndpointId] = (endpoint, createdId ?? targetEntityId);
+            }
+
             using (outcome.Response)
             {
                 _sensitiveLeakSpy.InspectHttpResponseBody(outcome.ResponseBody, endpoint.EndpointId);
@@ -10321,6 +10618,270 @@ public sealed partial class StatefulCrudAttackRunner
 
         findings.AddRange(outcome.CapturedFindings);
         return true;
+    }
+
+    private static string? TryFindBestOwnerBaselineRequestBody(RunTrackingState runState, string endpointId)
+    {
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.Equals(capture.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)
+                && (int)capture.StatusCode is >= 200 and < 300
+                && string.IsNullOrWhiteSpace(capture.StructuredErrorEnvelopeSummary)
+                && !string.IsNullOrWhiteSpace(capture.RequestBody))
+            {
+                return capture.RequestBody;
+            }
+        }
+
+        return null;
+    }
+
+    private void PublishOwnerBaselineReuseSnapshot(
+        ISecurityTestHostContext hostContext,
+        RunTrackingState runState,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        Dictionary<string, string> resolvedRoutes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> requestBodies = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, string> kvp in runState.SuccessfulOwnerBodiesByEndpoint)
+        {
+            if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrWhiteSpace(kvp.Value))
+            {
+                requestBodies[kvp.Key] = kvp.Value;
+            }
+        }
+
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.IsNullOrWhiteSpace(capture.EndpointId)
+                || (int)capture.StatusCode is not (>= 200 and < 300)
+                || !string.IsNullOrWhiteSpace(capture.StructuredErrorEnvelopeSummary))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(capture.ResolvedRoute)
+                && !resolvedRoutes.ContainsKey(capture.EndpointId))
+            {
+                resolvedRoutes[capture.EndpointId] = capture.ResolvedRoute;
+            }
+
+            if (!string.IsNullOrWhiteSpace(capture.RequestBody)
+                && !requestBodies.ContainsKey(capture.EndpointId))
+            {
+                requestBodies[capture.EndpointId] = capture.RequestBody;
+            }
+        }
+
+        OwnerBaselineReuseSnapshot snapshot = new(
+            ResolvedRoutesByEndpoint: resolvedRoutes,
+            RequestBodiesByEndpoint: requestBodies,
+            HarvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues()
+                ?? new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase),
+            DiscoveredResourceIds: runState.GetReadOnlySeededResourceIds()
+                ?? new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase),
+            EffectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+        hostContext.Properties[BusinessLogicScenarioHelper.OwnerBaselineReusePropertyKey] = snapshot;
+    }
+
+    private async Task<int> ExecutePostWritePipelineTriggersAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        Dictionary<string, string> seededIds,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        const int MaxTriggerInvocations = 16;
+        int executed = 0;
+        HashSet<string> invokedTriggerIds = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((MApiSecurityEndpointNode writer, string? resourceId) in runState.IastTaintedMutatingEndpoints.Values)
+        {
+            if (executed >= MaxTriggerInvocations)
+            {
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(writer.Transport.RouteTemplate))
+            {
+                continue;
+            }
+
+            foreach (MApiSecurityEndpointNode candidate in graph.Endpoints)
+            {
+                if (executed >= MaxTriggerInvocations)
+                {
+                    break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (string.Equals(candidate.EndpointId, writer.EndpointId, StringComparison.OrdinalIgnoreCase)
+                    || invokedTriggerIds.Contains(candidate.EndpointId))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(candidate.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(candidate.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!IsSiblingPipelineTriggerRoute(writer.Transport.RouteTemplate, candidate.Transport.RouteTemplate))
+                {
+                    continue;
+                }
+
+                invokedTriggerIds.Add(candidate.EndpointId);
+                SecurityPersonaKind triggerPersona = EndpointPayloadSynthesizer.IsPublicEndpoint(candidate)
+                    ? SecurityPersonaKind.Anonymous
+                    : SecurityPersonaKind.AuthorizedOwner;
+
+                string? triggerTargetId = !string.IsNullOrWhiteSpace(resourceId)
+                    ? resourceId
+                    : await ResolveTargetEntityIdAsync(candidate, seededIds, runState, hostServices, cfg, cancellationToken);
+
+                if (await RunSingleIastProbeAsync(
+                    client,
+                    hostServices,
+                    candidate,
+                    triggerPersona,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    triggerTargetId,
+                    parameterOverrides: null,
+                    propertyOverrides: null,
+                    findings,
+                    cancellationToken))
+                {
+                    executed++;
+                }
+            }
+        }
+
+        return executed;
+    }
+
+    private static bool IsSiblingPipelineTriggerRoute(string? writerTemplate, string? candidateTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(writerTemplate) || string.IsNullOrWhiteSpace(candidateTemplate))
+        {
+            return false;
+        }
+
+        string[] writerSegs = writerTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string[] candidateSegs = candidateTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (writerSegs.Length == 0 || candidateSegs.Length <= writerSegs.Length)
+        {
+            return false;
+        }
+
+        // Match the full writer resource prefix (ignoring trailing {id} placeholder on PUT/PATCH writers).
+        int writerPrefixLen = writerSegs.Length;
+        if (writerPrefixLen > 1 && writerSegs[writerPrefixLen - 1].StartsWith('{') && writerSegs[writerPrefixLen - 1].EndsWith('}'))
+        {
+            writerPrefixLen--;
+        }
+
+        if (candidateSegs.Length <= writerPrefixLen)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < writerPrefixLen; i++)
+        {
+            bool wParam = writerSegs[i].StartsWith('{') && writerSegs[i].EndsWith('}');
+            bool cParam = candidateSegs[i].StartsWith('{') && candidateSegs[i].EndsWith('}');
+            if (wParam && cParam)
+            {
+                continue;
+            }
+
+            if (!string.Equals(writerSegs[i], candidateSegs[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        // Candidate must end in a trigger/run/execute/test/simulate/flush/dispatch/invoke segment.
+        for (int i = candidateSegs.Length - 1; i >= writerPrefixLen; i--)
+        {
+            string seg = candidateSegs[i].Trim();
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            return PostWritePipelineTriggerSegments.Any(t =>
+                string.Equals(seg, t, StringComparison.OrdinalIgnoreCase)
+                || seg.EndsWith("-" + t, StringComparison.OrdinalIgnoreCase)
+                || seg.EndsWith("_" + t, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
+    private static string? ExtractEntityIdFromResponseBody(string? responseBody, ILogger? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{'))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
+            JsonElement target = unwrapped ?? doc.RootElement;
+            if (target.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            foreach (JsonProperty prop in target.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "entityId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "ruleId", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        string? s = prop.Value.GetString();
+                        if (!string.IsNullOrWhiteSpace(s))
+                        {
+                            return s.Trim();
+                        }
+                    }
+                    else if (prop.Value.ValueKind == JsonValueKind.Number)
+                    {
+                        return prop.Value.GetRawText();
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not extract entity ID from Phase 5 write response: {Message}",
+                ex.Message);
+        }
+
+        return null;
     }
 
     private async Task<ProbeExecutionOutcome> SendProbeAsync(
@@ -10901,13 +11462,13 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal ISecurityAuthAdapter ResolveActiveAuthAdapter(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuthAdapter(hostContext, _options.Value);
     }
 
     internal SecurityAuditProfile ResolveEffectiveAuditProfile(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuditProfile(hostContext, _options.Value);
     }
 
@@ -12827,7 +13388,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string? TryHarvestFirstEntityIdFromCollectionResponse(
         string? responseBody,
         string? resourceSegmentHint = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -13213,7 +13774,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? resourceFamily,
         Dictionary<string, string> seededIds,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -14759,7 +15320,7 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlySet<string>? protectedPersonaIds,
         RunTrackingState? runState,
         int attemptIndex,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         // Workstream B-8: When error middleware masks field validation messages with a uniform generic phrase
         // (e.g. "The request is invalid." for every field), messages carry no constraint signal — prioritize
@@ -16347,7 +16908,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool TryDetectStructuredErrorEnvelope(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (string.IsNullOrWhiteSpace(responseBody))
@@ -16634,7 +17195,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string ClassifyOwnerResponseDataState(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (TryDetectStructuredErrorEnvelope(responseBody, out errorCodeSummary, logger))
         {
@@ -16648,7 +17209,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool IsOwnerBaselineStructuredErrorEnvelope(
         OwnerBaselineCapture? ownerBaseline,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (ownerBaseline is null)
@@ -16727,7 +17288,7 @@ public sealed partial class StatefulCrudAttackRunner
         int ownerStatusCode,
         string? responseBody,
         SecurityProbeCaptureScope scope,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (ownerStatusCode is 401 or 403)
         {
@@ -17107,7 +17668,7 @@ public sealed partial class StatefulCrudAttackRunner
         return trimmed.Length > 2 && trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, IMLog<StatefulCrudAttackRunner>? logger)
+    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, ILogger<StatefulCrudAttackRunner>? logger)
     {
         string category = statusCode switch
         {
@@ -17155,7 +17716,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal static string? FormatValidationFieldDiagnostics(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -17858,7 +18419,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     internal static IReadOnlyList<string> DiscoverOptimisticConcurrencyQueryParameters(
         MApiSecurityEndpointNode endpoint,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (!IsMutatingResourceMethod(endpoint.Transport.HttpMethod))
         {
@@ -18286,12 +18847,12 @@ public sealed partial class StatefulCrudAttackRunner
     {
         HashSet<string> excludedEchoKeys = new(StringComparer.OrdinalIgnoreCase)
         {
-            nameof(MEntity.IsDeleted),
-            nameof(MEntity.DeletionTime),
-            nameof(MEntity.DeletedDateTs),
-            nameof(MEntity.DeletedUserId),
-            nameof(MEntity.DomainEvents),
-            nameof(MEntity.CreatorUserId),
+            "IsDeleted",
+            "DeletionTime",
+            "DeletedDateTs",
+            "DeletedUserId",
+            "DomainEvents",
+            "CreatorUserId",
             "tenantId"
         };
 
@@ -18912,7 +19473,7 @@ public sealed partial class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode != (int)HttpStatusCode.BadRequest)
         {
@@ -19000,7 +19561,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    private static string? ExtractRejectionCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    private static string? ExtractRejectionCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -19117,7 +19678,7 @@ public sealed partial class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode is < 400 or >= 500)
         {
@@ -19144,7 +19705,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool HasRecognizedBusinessErrorPayload(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -19617,7 +20178,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? tenantIdentifier,
         IReadOnlyList<IDisposable> disposables,
         Action? cleanupAction,
-        IMLog<StatefulCrudAttackRunner>? logger) : IDisposable
+        ILogger<StatefulCrudAttackRunner>? logger) : IDisposable
     {
         public bool IsBootstrapped { get; } = isBootstrapped;
 
@@ -19982,7 +20543,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static CachedTenantServiceTypes ScanAssemblyForTenantServiceTypes(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         HashSet<Type> stores = [];
         HashSet<Type> setters = [];
@@ -20504,7 +21065,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static CachedTenantExtensions ScanAssemblyForTenantExtensions(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         List<MethodInfo> resolveMethods = [];
         List<MethodInfo> applyMethods = [];
@@ -21174,6 +21735,9 @@ public sealed partial class StatefulCrudAttackRunner
 
         public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public Dictionary<string, (MApiSecurityEndpointNode Endpoint, string? ResourceId)> IastTaintedMutatingEndpoints { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
         public ResolvedTenantCandidate? HostTenantCandidateA { get; set; }
 
         public ResolvedTenantCandidate? HostTenantCandidateB { get; set; }
@@ -21574,7 +22138,7 @@ public sealed partial class StatefulCrudAttackRunner
             || string.Equals(trimmed, "Invalid input", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string Classify400Or422SubReason(string? responseBody, IMLog? logger = null)
+    private static string Classify400Or422SubReason(string? responseBody, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -21704,7 +22268,7 @@ public sealed partial class StatefulCrudAttackRunner
         return hasStructuredErrors ? "ValidationRejected" : "ValidationRejected";
     }
 
-    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, IMLog? logger = null)
+    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, ILogger? logger = null)
     {
         extracted = string.Empty;
         try
@@ -21894,7 +22458,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? envelope,
         IServiceProvider hostServices,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         if (envelope is null)
@@ -22180,7 +22744,7 @@ public sealed partial class StatefulCrudAttackRunner
         HashSet<string> permissions,
         HashSet<string> tokenPermissionClaims,
         HashSet<long> numericBitmasks,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         try
         {
@@ -22312,7 +22876,7 @@ public sealed partial class StatefulCrudAttackRunner
         string subjectUserId,
         HashSet<string> roles,
         HashSet<string> permissions,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         try
@@ -22469,7 +23033,7 @@ public sealed partial class StatefulCrudAttackRunner
         string filterColumn,
         IReadOnlyCollection<string> filterValues,
         HashSet<string> target,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         CancellationToken cancellationToken)
     {
         if (filterValues.Count == 0)
@@ -22604,7 +23168,7 @@ public sealed partial class StatefulCrudAttackRunner
         ISecurityTestHostContext hostContext,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
         {
@@ -22706,7 +23270,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static void RegisterEntityIdsFromOverrideJson(
         string overrideJson,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(overrideJson))
         {
@@ -22904,7 +23468,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool TryExtractTenantIdFromJwtPayload(
         string bearerToken,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string tenantId)
     {
         tenantId = string.Empty;
@@ -23165,7 +23729,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static JsonObject? TryParseJsonObject(
         string? json,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         string endpointId)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -23218,7 +23782,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static List<string> ExtractFailingValidationFieldNames(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -23251,7 +23815,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool TryExtractConcreteBodyEntityIdentifier(
         string? requestBodyJson,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string entityId,
         IReadOnlySet<string>? knownRealEntityIds = null)
@@ -23360,7 +23924,7 @@ public sealed partial class StatefulCrudAttackRunner
         string? ownerRequestBody,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string targetEntityId,
         out string mutatedRequestBody)
@@ -23613,7 +24177,7 @@ public sealed partial class StatefulCrudAttackRunner
         OwnerBaselineCapture ownerBaseline,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         // Priority 0: Strict typed EnterpriseSecurityAuditOptions.SeededResourceIds resolution.
@@ -23650,7 +24214,7 @@ public sealed partial class StatefulCrudAttackRunner
         IReadOnlySet<string> protectedPersonaIds,
         IReadOnlyDictionary<string, string>? ownerBaselinePayloadOverrides,
         IReadOnlyDictionary<string, string>? successfulOwnerBodiesByEndpoint,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -23752,7 +24316,7 @@ public sealed partial class StatefulCrudAttackRunner
         string targetIdFieldName,
         IReadOnlyList<string> resourceSegments,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -23900,7 +24464,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool TryExtractHarvestedIdFromResponseBody(
         string? responseBody,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string harvestedId)
     {
         harvestedId = string.Empty;
@@ -24072,7 +24636,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool IsDuplicateOrCollisionErrorEnvelope(
         string? responseBody,
         string? errorSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         List<string> candidates = [];
         if (!string.IsNullOrWhiteSpace(errorSummary))
@@ -25624,7 +26188,7 @@ public sealed partial class StatefulCrudAttackRunner
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
         bool isReadMethod,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (outcome.Scope is not null)
         {
@@ -25705,7 +26269,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static IReadOnlySet<string>? ExtractScannerWrittenColumns(
         string? rawJsonBody,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         HashSet<string> cols = new(StringComparer.OrdinalIgnoreCase);
 
@@ -26261,7 +26825,7 @@ public sealed partial class StatefulCrudAttackRunner
         FlowEntityRowSnapshot beforeSnapshot,
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (!string.IsNullOrWhiteSpace(responseBody))
         {
@@ -26309,7 +26873,7 @@ public sealed partial class StatefulCrudAttackRunner
         MApiSecurityEndpointNode endpoint,
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out bool isActionOnlyPeerHit,
         bool hasVerifiedCrossTenantDbGate = false)
     {
@@ -26730,7 +27294,7 @@ public sealed partial class StatefulCrudAttackRunner
         string responseBody,
         string targetToken,
         IReadOnlySet<string> routeParamHints,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(targetToken))
         {
@@ -26929,7 +27493,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static bool ResponseExposesEntityData(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -27015,7 +27579,7 @@ public sealed partial class StatefulCrudAttackRunner
     private static bool HasEmptyOrOmittedPrimaryEntityIdProperty(
         MApiSecurityEndpointNode endpoint,
         string? requestBodyJson,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(requestBodyJson))
         {
@@ -27406,7 +27970,7 @@ public sealed partial class StatefulCrudAttackRunner
             || responseBody.Contains("PredicateValidator", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) ||
             IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
@@ -27466,7 +28030,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool ContainsNotFoundErrorMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool ContainsNotFoundErrorMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -27514,7 +28078,7 @@ public sealed partial class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
         {
@@ -27886,7 +28450,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static string? TryDetectEndpointTestDouble(
         MApiSecurityEndpointNode endpoint,
         IServiceProvider? services,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (services is null || string.IsNullOrWhiteSpace(endpoint.Transport.ControllerTypeName))
         {
@@ -28042,7 +28606,7 @@ public sealed partial class StatefulCrudAttackRunner
         {
             Type genericDef = paramType.GetGenericTypeDefinition();
             if (genericDef == typeof(ILogger<>) ||
-                genericDef == typeof(IMLog<>) ||
+                genericDef == typeof(ILogger<>) ||
                 genericDef == typeof(IOptions<>) ||
                 genericDef == typeof(IOptionsSnapshot<>) ||
                 genericDef == typeof(IOptionsMonitor<>) ||
@@ -28052,7 +28616,8 @@ public sealed partial class StatefulCrudAttackRunner
             }
         }
 
-        return paramType == typeof(ILogger) || paramType == typeof(IMLog);
+        return paramType == typeof(ILogger)
+            || string.Equals(paramType.FullName, "Muonroi.Logging.Abstractions.IMLog", StringComparison.Ordinal);
     }
 
     private static bool IsHardSystemOrMicrosoftAssembly(string assemblyName) =>
@@ -28105,7 +28670,7 @@ public sealed partial class StatefulCrudAttackRunner
     internal static bool IsEchoedRequestOnlyEmptyCollectionResponse(
         string? responseBody,
         string? echoedValue,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(echoedValue))
         {
@@ -28211,7 +28776,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? ownerEnvelope,
         SecurityAuthEnvelope? fallbackOwnerEnvelope,
         EnterpriseSecurityAuditOptions cfg,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? primaryTenant, string? primaryUser) = TryExtractIdentityFromEnvelope(ownerEnvelope, logger);
         (string? fallbackTenant, string? fallbackUser) = TryExtractIdentityFromEnvelope(fallbackOwnerEnvelope, logger);
@@ -28225,7 +28790,7 @@ public sealed partial class StatefulCrudAttackRunner
         SecurityAuthEnvelope? envelope,
         string fallbackTenantId,
         string fallbackUserId,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? extractedTenant, string? extractedUser) = TryExtractIdentityFromEnvelope(envelope, logger);
         string resolvedTenant = FirstNonEmpty(extractedTenant, fallbackTenantId) ?? fallbackTenantId;
@@ -28235,7 +28800,7 @@ public sealed partial class StatefulCrudAttackRunner
 
     private static (string? TenantId, string? UserId) TryExtractIdentityFromEnvelope(
         SecurityAuthEnvelope? envelope,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (envelope is null)
         {
@@ -28277,7 +28842,7 @@ public sealed partial class StatefulCrudAttackRunner
         return (tenantId, userId);
     }
 
-    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, IMLog? logger)
+    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, ILogger? logger)
     {
         try
         {

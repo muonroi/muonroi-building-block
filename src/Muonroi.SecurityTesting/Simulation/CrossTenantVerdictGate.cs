@@ -430,8 +430,10 @@ public static class CrossTenantVerdictGate
                     excludedTenantValue: normalizedVictimTenant,
                     scannerWrittenColumns: scannerWrittenColumns,
                     entityOwnershipResolver: entityOwnershipResolver);
-                bool hasModelOwner = resolvedModelOwner is { Kind: EntityRowOwnerKind.UserOwned }
-                    && !string.IsNullOrWhiteSpace(resolvedModelOwner.OwnerUserId);
+                bool hasModelOwner = entityOwnershipResolver is not null
+                    && entityOwnershipResolver.IsValidNonPkScopeFkResolution(
+                        ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                        resolvedModelOwner);
                 bool hasRowTenantScope = !string.IsNullOrWhiteSpace(rowTenantCol)
                     && ownerSnapshot.ColumnValues.TryGetValue(rowTenantCol, out string? rawTenantVal)
                     && !string.IsNullOrWhiteSpace(rawTenantVal);
@@ -462,9 +464,14 @@ public static class CrossTenantVerdictGate
                 GateEvidence: $"SameTenantGate=Approved; Operation={operationKind}; ProofSource=DeclaredEndpointScope");
         }
 
-        // Proof (a2): EF Core IModel FK chain (hops 1..4) positively resolved row ownership to victimUserId != attackerUserId
-        // (and passed all shared-visibility & attacker-mismatch guards above).
-        if (resolvedModelOwner is { Kind: EntityRowOwnerKind.UserOwned, HopCount: >= 1 and <= 4 }
+        // Proof (a2): EF Core IModel FK chain (hops 1..4) starting at a non-PK column positively resolved row ownership
+        // to victimUserId != attackerUserId (and passed all shared-visibility & attacker-mismatch guards above).
+        if (entityOwnershipResolver is not null
+            && ownerSnapshot is not null
+            && entityOwnershipResolver.IsValidNonPkScopeFkResolution(
+                ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                resolvedModelOwner)
+            && resolvedModelOwner is { Kind: EntityRowOwnerKind.UserOwned, HopCount: >= 1 and <= 4 }
             && !string.IsNullOrWhiteSpace(resolvedModelOwner.OwnerUserId)
             && !string.IsNullOrWhiteSpace(normalizedVictimUser)
             && string.Equals(resolvedModelOwner.OwnerUserId, normalizedVictimUser, StringComparison.OrdinalIgnoreCase)

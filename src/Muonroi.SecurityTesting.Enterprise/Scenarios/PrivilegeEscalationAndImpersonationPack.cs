@@ -215,7 +215,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<PrivilegeEscalationAndImpersonationPack>? _logger;
+    private readonly ILogger<PrivilegeEscalationAndImpersonationPack>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PrivilegeEscalationAndImpersonationPack"/> class.
@@ -224,7 +224,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public PrivilegeEscalationAndImpersonationPack(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -241,7 +241,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
@@ -2011,7 +2011,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         HttpRequestMessage request,
         SecurityEntityOwnershipResolver ownershipResolver,
         Dictionary<SecurityPersonaDescriptor, HashSet<string>> cache,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger,
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger,
         CancellationToken cancellationToken)
     {
         if (cache.TryGetValue(persona, out HashSet<string>? existing))
@@ -2051,7 +2051,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     private static void ExtractJwtCallerIdentityClaims(
         string jwt,
         HashSet<string> tokens,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         string[] parts = jwt.Split('.');
         if (parts.Length < 2)
@@ -2257,7 +2257,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     internal static string MutateUniqueFieldsForPostCreateProbe(
         string payloadJson,
         MApiSecurityEndpointNode endpoint,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(payloadJson))
         {
@@ -2416,7 +2416,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
 
     internal static string? BuildMinimalChangePayload(
         string payloadJson,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(payloadJson))
         {
@@ -2977,7 +2977,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         IReadOnlyDictionary<string, string> disposableTargetEntityIds,
         string? overridePayloadJson,
         SeedResolutionTracker seedTracker,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null)
     {
         string route = endpoint.Transport.RouteTemplate ?? string.Empty;
         string? selectedUserId = catalog.PrimaryUserId;
@@ -3175,7 +3175,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         DiscoveredIdentityCatalog catalog,
         string? overridePayloadJson,
         SeedResolutionTracker seedTracker,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger = null,
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger = null,
         IReadOnlyDictionary<string, object>? preferSharedMembershipPks = null)
     {
         string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
@@ -5086,7 +5086,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                 {
                     AddCommaSeparatedValues(roles, claim.Value);
                 }
-                else if (string.Equals(claim.Type, ClaimConstants.Permission, StringComparison.OrdinalIgnoreCase)
+                else if (string.Equals(claim.Type, SecurityClaimConstants.Permission, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(claim.Type, "permission", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(claim.Type, "permissions", StringComparison.OrdinalIgnoreCase)
                     || (customPermClaim is not null && string.Equals(claim.Type, customPermClaim, StringComparison.OrdinalIgnoreCase)))
@@ -5370,7 +5370,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         bool dbTableObservable,
         IReadOnlySet<string> postTablePrimaryKeys,
         IReadOnlySet<string> peerInsertedIds,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         // Behavioral proof 1 (T3): when the target DB table is observable (or peer SQL INSERT IDs were captured),
         // an ID that does not exist in the DB table's primary keys and was not inserted by peer SQL is a volatile
@@ -5627,8 +5627,8 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
                         if (string.Equals(claim.Type, JwtRegisteredClaimNames.Sub, StringComparison.OrdinalIgnoreCase)
                             || string.Equals(claim.Type, ClaimTypes.NameIdentifier, StringComparison.OrdinalIgnoreCase)
                             || string.Equals(claim.Type, "nameid", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(claim.Type, ClaimConstants.UserIdentifier, StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(claim.Type, ClaimConstants.Username, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, SecurityClaimConstants.UserIdentifier, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(claim.Type, SecurityClaimConstants.Username, StringComparison.OrdinalIgnoreCase)
                             || string.Equals(claim.Type, "Username", StringComparison.OrdinalIgnoreCase)
                             || string.Equals(claim.Type, "unique_name", StringComparison.OrdinalIgnoreCase)
                             || string.Equals(claim.Type, "preferred_username", StringComparison.OrdinalIgnoreCase)
@@ -6991,7 +6991,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     private static bool TryExtractIdFromOverrideJson(
         string? overridePayloadJson,
         IReadOnlyList<string> propertyNames,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger,
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger,
         out string? extractedId)
     {
         extractedId = null;
@@ -8808,7 +8808,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         DiscoveredIdentityCatalog catalog,
         EnterpriseSecurityAuditOptions options,
         IReadOnlyDictionary<string, string> ownerBaselinePayloadOverrides,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         foreach (string key in new[] { "username", "usernames", "userName", "session", "sessions" })
         {
@@ -8872,7 +8872,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         IReadOnlyDictionary<string, string> disposableTargetEntityIds,
         string? overridePayloadJson,
         SeedResolutionTracker seedTracker,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         if (TryExtractIdFromOverrideJson(overridePayloadJson, ["username", "userName", "targetUsername", "targetUserName"], logger, out string? fromOverride)
             && !string.IsNullOrWhiteSpace(fromOverride)
@@ -8938,7 +8938,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     private static bool HasAnyCorrelatedMeshPeerCall(
         IServiceProvider hostServices,
         string correlationId,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         try
         {
@@ -8958,7 +8958,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
     private static IReadOnlyList<MeshHttpCallRecord> ReadCorrelatedPeerCalls(
         IServiceProvider hostServices,
         string correlationId,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         try
         {
@@ -9035,7 +9035,7 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         string relativeUri,
         ResolvedTargetIds targetIds,
         string? requestBody,
-        IMLog<PrivilegeEscalationAndImpersonationPack>? logger)
+        ILogger<PrivilegeEscalationAndImpersonationPack>? logger)
     {
         string routeTemplate = endpoint.Transport.RouteTemplate ?? string.Empty;
         List<string> resourceSegments = ExtractRouteResourceSegments(routeTemplate);

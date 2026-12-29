@@ -143,6 +143,19 @@ internal sealed class ProcessOutboundEscapeMonitor : EventListener
             ip = ip.MapToIPv4();
         }
 
+        string formatted = ip.AddressFamily == AddressFamily.InterNetworkV6
+            ? $"[{ip}]:{port}"
+            : $"{ip}:{port}";
+
+        // Aspect 4 (A4-5): If we are inside an intentional SSRF ConnectCallback verification probe,
+        // record that the app's ConnectCallback permitted execution to reach Socket.ConnectStart
+        // without flagging the verification probe itself as an OutboundEscaped abort.
+        if (ProcessOutboundHttpGuard.TryConsumeConnectVerificationSocketAttempt(formatted))
+        {
+            MarkActivePendingHttpAsRecordedEscape(eventData.ActivityId);
+            return;
+        }
+
         if (IPAddress.IsLoopback(ip) || ProcessOutboundHttpGuard.IsAllowedOutboundAddress(ip, port))
         {
             return;
@@ -151,9 +164,6 @@ internal sealed class ProcessOutboundEscapeMonitor : EventListener
         // Prevent duplicate HTTP escape reporting when both ConnectStart and RequestHeadersStart fire for the same call.
         MarkActivePendingHttpAsRecordedEscape(eventData.ActivityId);
 
-        string formatted = ip.AddressFamily == AddressFamily.InterNetworkV6
-            ? $"[{ip}]:{port}"
-            : $"{ip}:{port}";
         ProcessOutboundHttpGuard.RecordEscape(formatted, transport: "SocketConnect");
     }
 
@@ -195,6 +205,11 @@ internal sealed class ProcessOutboundEscapeMonitor : EventListener
 
         if (string.Equals(eventName, "RequestHeadersStart", StringComparison.Ordinal))
         {
+            if (ProcessOutboundHttpGuard.IsInsideConnectCallbackVerification)
+            {
+                return;
+            }
+
             PendingHttpRequest? pending = ResolvePendingHttp(eventData.ActivityId);
             if (pending is not null
                 && !pending.IsBlockedByProxy

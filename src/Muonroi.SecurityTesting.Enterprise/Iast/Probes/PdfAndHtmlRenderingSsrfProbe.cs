@@ -66,7 +66,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
     private readonly SsrfHttpSpyStore _ssrfSpyStore;
     private readonly SecurityProbeCaptureContext _captureContext;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<PdfAndHtmlRenderingSsrfProbe>? _logger;
+    private readonly ILogger<PdfAndHtmlRenderingSsrfProbe>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PdfAndHtmlRenderingSsrfProbe"/> class.
@@ -79,10 +79,10 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
         SsrfHttpSpyStore ssrfSpyStore,
         SecurityProbeCaptureContext captureContext,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<PdfAndHtmlRenderingSsrfProbe>? logger = null)
+        ILogger<PdfAndHtmlRenderingSsrfProbe>? logger = null)
     {
-        _ssrfSpyStore = MGuard.NotNull(ssrfSpyStore);
-        _captureContext = MGuard.NotNull(captureContext);
+        _ssrfSpyStore = SecurityGuard.NotNull(ssrfSpyStore);
+        _captureContext = SecurityGuard.NotNull(captureContext);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
     }
@@ -98,7 +98,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
@@ -165,7 +165,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
                 stringQueryParams);
 
             string? jsonBody = !isGet
-                ? BuildProbeJsonBody(endpoint, cfg, matchingBodyProps, stringBodyProps)
+                ? BuildProbeJsonBody(endpoint, context, cfg, matchingBodyProps, stringBodyProps)
                 : null;
 
             HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
@@ -346,19 +346,17 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
                 : RenderingCanaryPayload;
         }
 
-        string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
-        string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : "1";
-
-        return EndpointPayloadSynthesizer.BuildRequestUri(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
+            context,
             cfg,
-            targetEntityId: effectiveId,
-            tenantRouteOverride: context.TenantAId,
-            parameterOverrides: overrides.Count > 0 ? overrides : null);
+            parameterOverrides: overrides.Count > 0 ? overrides : null,
+            fallbackEntityId: "1");
     }
 
     private static string BuildProbeJsonBody(
         MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
         EnterpriseSecurityAuditOptions cfg,
         IReadOnlyList<string> matchingBodyProps,
         IReadOnlyList<string> stringBodyProps)
@@ -388,8 +386,9 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
             ["url"] = SsrfCanaryUrl
         };
 
-        return BusinessLogicScenarioHelper.BuildDefaultMutatingPayload(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedJsonBody(
             endpoint,
+            context,
             cfg,
             overrides.Count > 0 ? overrides : null,
             fallbackObj.ToJsonString());

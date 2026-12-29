@@ -180,18 +180,18 @@ public sealed class IastSpiesExtendedTests
         await fallbackStore.SaveAsync(s3);
 
         Assert.Single(leakSpy.Findings);
-        MTraceSessionRecord? loadedGlobal = await fallbackStore.GetAsync("s1", null);
+        MTraceSessionRecord? loadedGlobal = (MTraceSessionRecord?)await fallbackStore.GetAsync("s1", null);
         Assert.NotNull(loadedGlobal);
         Assert.Equal("s1", loadedGlobal.SessionId);
         Assert.Null(await fallbackStore.GetAsync("missing", "tenant-a"));
 
-        IReadOnlyList<MTraceSessionRecord> queried = await fallbackStore.QueryByTenantAsync(
+        IReadOnlyList<object> queried = await fallbackStore.QueryByTenantAsync(
             "tenant-a",
             t0,
             t0.AddHours(1),
             maxResults: 10);
         Assert.Single(queried);
-        Assert.Equal("s2", queried[0].SessionId);
+        Assert.Equal("s2", ((MTraceSessionRecord)queried[0]).SessionId);
 
         // Inner store delegation mode
         ITraceSessionStore inner = Substitute.For<ITraceSessionStore>();
@@ -204,10 +204,10 @@ public sealed class IastSpiesExtendedTests
         await wrappedStore.SaveAsync(s2, TimeSpan.FromMinutes(5));
         await inner.Received(1).SaveAsync(s2, TimeSpan.FromMinutes(5), Arg.Any<CancellationToken>());
 
-        MTraceSessionRecord? fromInner = await wrappedStore.GetAsync("s2", "tenant-a");
+        object? fromInner = await wrappedStore.GetAsync("s2", "tenant-a");
         Assert.Same(s2, fromInner);
 
-        IReadOnlyList<MTraceSessionRecord> listFromInner = await wrappedStore.QueryByTenantAsync("tenant-a", t0, t0.AddHours(3), 50);
+        IReadOnlyList<object> listFromInner = await wrappedStore.QueryByTenantAsync("tenant-a", t0, t0.AddHours(3), 50);
         Assert.Equal(2, listFromInner.Count);
     }
 
@@ -216,7 +216,8 @@ public sealed class IastSpiesExtendedTests
     {
         SecurityProbeCaptureContext captureContext = new();
         SensitiveLeakLogSpy leakSpy = new(null, captureContext);
-        IMLog<InMemoryMessageRouterSpy> msgLogger = Substitute.For<IMLog<InMemoryMessageRouterSpy>>();
+        Microsoft.Extensions.Logging.ILogger<InMemoryMessageRouterSpy> msgLogger =
+            Substitute.For<Microsoft.Extensions.Logging.ILogger<InMemoryMessageRouterSpy>>();
         SandboxMessageRouterSpy ossMsgSpy = new();
 
         InMemoryMessageRouterSpy messageSpy = new(captureContext, leakSpy, msgLogger, ossMsgSpy);
@@ -313,7 +314,7 @@ public sealed class IastSpiesExtendedTests
         Assert.False(verdict.StoppedCleanly);
         Assert.False(verdict.Accepted2xx);
         Assert.True(verdict.HasSideEffectLeak);
-        Assert.Equal(MExceptionLayer.Presentation, verdict.CausalChainLayer);
+        Assert.Equal(SecurityCausalChainLayer.Presentation, verdict.CausalChainLayer);
         Assert.Equal("AUTH_DENIED", verdict.CausalErrorCode);
         Assert.Contains("LeakedMessages=[MsgA]", verdict.DiagnosticEvidence, StringComparison.Ordinal);
         Assert.Contains("LeakedJobs=[JobA]", verdict.DiagnosticEvidence, StringComparison.Ordinal);

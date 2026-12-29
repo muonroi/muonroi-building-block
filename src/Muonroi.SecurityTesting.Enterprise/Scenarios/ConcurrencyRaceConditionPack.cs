@@ -52,7 +52,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<ConcurrencyRaceConditionPack>? _logger;
+    private readonly ILogger<ConcurrencyRaceConditionPack>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ConcurrencyRaceConditionPack"/> class.
@@ -61,7 +61,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public ConcurrencyRaceConditionPack(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<ConcurrencyRaceConditionPack>? logger = null)
+        ILogger<ConcurrencyRaceConditionPack>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -78,7 +78,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         int burstSize = Math.Max(2, cfg.RaceConditionBurstSize);

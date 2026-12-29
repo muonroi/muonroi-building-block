@@ -2577,11 +2577,12 @@ public static class FlowDataStateOracle
 
                         if (entityOwnershipResolver is { HasDiscoveredUserTables: true })
                         {
+                            string? snapshotTableOrEntity = ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName;
                             EntityRowOwnerResolution resolvedOwner = entityOwnershipResolver.ResolveRowOwnerFromSnapshot(
-                                ownerSnapshot.TableName ?? ownerSnapshot.EntityTypeName,
+                                snapshotTableOrEntity,
                                 ownerSnapshot.ColumnValues,
                                 targetEntityId ?? ownerSnapshot.KeyValue);
-                            if (resolvedOwner is { Kind: EntityRowOwnerKind.UserOwned }
+                            if (entityOwnershipResolver.IsValidNonPkScopeFkResolution(snapshotTableOrEntity, resolvedOwner)
                                 && !string.IsNullOrWhiteSpace(resolvedOwner.OwnerUserId)
                                 && (string.IsNullOrWhiteSpace(normalizedAttackerUser)
                                     || !string.Equals(resolvedOwner.OwnerUserId, normalizedAttackerUser, StringComparison.OrdinalIgnoreCase)))

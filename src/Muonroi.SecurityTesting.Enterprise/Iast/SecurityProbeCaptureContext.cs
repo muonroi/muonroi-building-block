@@ -106,10 +106,10 @@ public sealed class SecurityProbeCaptureScope : IDisposable
         Func<string, bool>? isPerRequestPipelineWrite = null,
         Func<SecurityEntityOwnershipResolver?>? getOwnershipResolver = null)
     {
-        ProbeId = MGuard.NotEmpty(probeId);
-        Endpoint = MGuard.NotNull(endpoint);
+        ProbeId = SecurityGuard.NotEmpty(probeId);
+        Endpoint = SecurityGuard.NotNull(endpoint);
         Persona = persona;
-        _onDispose = MGuard.NotNull(onDispose);
+        _onDispose = SecurityGuard.NotNull(onDispose);
         _onSqlObserved = onSqlObserved;
         _onSelectTableObserved = onSelectTableObserved;
         _hasObservedSelectByPersona = hasObservedSelectByPersona;
@@ -716,7 +716,7 @@ public sealed class SecurityProbeCaptureScope : IDisposable
     /// <param name="finding">The security finding to record.</param>
     public void RecordFinding(MSecurityFinding finding)
     {
-        MGuard.NotNull(finding);
+        SecurityGuard.NotNull(finding);
         _iastFindings.Enqueue(finding);
     }
 
@@ -771,8 +771,11 @@ public sealed class SecurityProbeCaptureContext
 
         public void MarkRefusedBeforeHandler() => Interlocked.Exchange(ref _refusedBeforeHandlerFlag, 1);
 
-        public bool IsPerRequestPipelineWrite =>
-            DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0;
+        public bool IsPerRequestPipelineWrite(int totalObservedDistinctEndpoints) =>
+            (DistinctEndpoints.Count >= 3 && Volatile.Read(ref _refusedBeforeHandlerFlag) != 0)
+            || (DistinctEndpoints.Count >= 5
+                && totalObservedDistinctEndpoints >= 5
+                && DistinctEndpoints.Count * 2 >= totalObservedDistinctEndpoints);
     }
 
     private static readonly Regex InsertTableAndColumnListRegex = new(
@@ -783,6 +786,7 @@ public sealed class SecurityProbeCaptureContext
     private readonly IReadOnlyList<string> _substantiveWriteTableNames;
     private readonly AsyncLocal<SecurityProbeCaptureScope?> _ambientScope = new();
     private readonly ConcurrentQueue<ObservedSelectEntry> _observedSelectEntries = new();
+    private readonly ConcurrentDictionary<string, byte> _observedDistinctEndpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PipelineInsertShapeTracker> _pipelineInsertShapes = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _resolverSync = new();
     private IServiceProvider? _hostServices;
@@ -900,10 +904,12 @@ public sealed class SecurityProbeCaptureContext
             return;
         }
 
+        string trimmedEp = endpointId.Trim();
+        _observedDistinctEndpoints.TryAdd(trimmedEp, 0);
         PipelineInsertShapeTracker tracker = _pipelineInsertShapes.GetOrAdd(
             shapeKey,
             static _ => new PipelineInsertShapeTracker());
-        tracker.DistinctEndpoints.TryAdd(endpointId.Trim(), 0);
+        tracker.DistinctEndpoints.TryAdd(trimmedEp, 0);
         if (refusedBeforeHandler)
         {
             tracker.MarkRefusedBeforeHandler();
@@ -918,7 +924,7 @@ public sealed class SecurityProbeCaptureContext
         }
 
         return _pipelineInsertShapes.TryGetValue(shapeKey, out PipelineInsertShapeTracker? tracker)
-            && tracker.IsPerRequestPipelineWrite;
+            && tracker.IsPerRequestPipelineWrite(_observedDistinctEndpoints.Count);
     }
 
     internal static bool TryExtractInsertStatementShape(
@@ -1270,7 +1276,12 @@ public sealed class SecurityProbeCaptureContext
         string? correlationId = null,
         string? traceId = null)
     {
-        MGuard.NotNull(endpoint);
+        SecurityGuard.NotNull(endpoint);
+        if (!string.IsNullOrWhiteSpace(endpoint.EndpointId))
+        {
+            _observedDistinctEndpoints.TryAdd(endpoint.EndpointId.Trim(), 0);
+        }
+
         string probeId = $"secprobe-{Guid.NewGuid():N}";
         SecurityProbeCaptureScope? previousAmbient = _ambientScope.Value;
 

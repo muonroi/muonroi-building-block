@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -174,6 +175,8 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     private readonly Func<DbCommand, DbContext?, bool>? _hostScopeFilter;
     private CaptureBufferState? _fallbackActiveBuffer;
     private readonly ConcurrentDictionary<string, CaptureBufferState> _activeBuffersByTraceId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<Guid, CaptureBufferState> _claimedCommandIds = new();
+    private readonly ConditionalWeakTable<DbCommand, CaptureBufferState> _claimedDbCommands = new();
     private int _disposed;
 
     public ScopedEfSqlAuditListener(Func<DbCommand, DbContext?, bool>? hostScopeFilter = null)
@@ -298,15 +301,49 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
         }
 
         CaptureBufferState? ambientState = _activeBuffer.Value;
+        string? currentTraceId = Activity.Current is { TraceId: var currentTid } && currentTid != default
+            ? currentTid.ToString()
+            : null;
         CaptureBufferState? traceMatchedState = null;
-        if (ambientState is null && Activity.Current is { TraceId: var currentTid } && currentTid != default)
+        if (!string.IsNullOrWhiteSpace(currentTraceId))
         {
-            _activeBuffersByTraceId.TryGetValue(currentTid.ToString(), out traceMatchedState);
+            _activeBuffersByTraceId.TryGetValue(currentTraceId, out traceMatchedState);
         }
 
-        bool isOffFlowFallback = ambientState is null && traceMatchedState is null;
-        CaptureBufferState? state = ambientState ?? traceMatchedState ?? Volatile.Read(ref _fallbackActiveBuffer);
-        if (state is null || value.Value is null)
+        // GAP 135-1(a): Strict single-capture ownership.
+        // 1. An exact active W3C Activity TraceId match ALWAYS identifies the unique owning capture.
+        // 2. If the ambient AsyncLocal capture is trace-bound (has CaptureTraceId), NEVER attribute SQL
+        //    executing with a missing or different Activity.Current.TraceId to it — drop the statement.
+        // 3. Off-flow fallback ONLY applies to non-trace-bound captures (never bleeds into trace-bound probes).
+        CaptureBufferState? state;
+        bool isOffFlowFallback = false;
+        if (traceMatchedState is not null)
+        {
+            state = traceMatchedState;
+        }
+        else if (ambientState is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(ambientState.CaptureTraceId)
+                && !string.Equals(ambientState.CaptureTraceId, currentTraceId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            state = ambientState;
+        }
+        else
+        {
+            CaptureBufferState? fallback = Volatile.Read(ref _fallbackActiveBuffer);
+            if (fallback is null || !string.IsNullOrWhiteSpace(fallback.CaptureTraceId))
+            {
+                return;
+            }
+
+            state = fallback;
+            isOffFlowFallback = true;
+        }
+
+        if (value.Value is null)
         {
             return;
         }
@@ -429,6 +466,30 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
             && value.Value.GetType().GetProperty("OperationId", BindingFlags.Public | BindingFlags.Instance)?.GetValue(value.Value) is Guid opId
                 ? opId
                 : Guid.Empty;
+
+        // GAP 135-1(a): Guarantee one physical SQL command execution can be attributed to AT MOST ONE capture.
+        Guid claimKey = efCommandId != Guid.Empty ? efCommandId : sqlClientOpId;
+        if (claimKey != Guid.Empty)
+        {
+            if (_claimedCommandIds.Count > 4096)
+            {
+                _claimedCommandIds.Clear();
+            }
+
+            CaptureBufferState claimedOwner = _claimedCommandIds.GetOrAdd(claimKey, state);
+            if (!ReferenceEquals(claimedOwner, state))
+            {
+                return;
+            }
+        }
+        else if (isEfCoreEvent)
+        {
+            CaptureBufferState claimedCmdOwner = _claimedDbCommands.GetValue(dbCommand, _ => state);
+            if (!ReferenceEquals(claimedCmdOwner, state))
+            {
+                return;
+            }
+        }
         string? dbIsolationKey = ComputeConnectionDatabaseIsolationKey(dbCommand.Connection);
         DateTimeOffset observedAtUtc = DateTimeOffset.UtcNow;
 

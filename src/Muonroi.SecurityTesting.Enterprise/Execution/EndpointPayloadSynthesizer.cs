@@ -736,7 +736,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlySet<string>? protectedPersonaIds = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
-        IMLog? logger = null,
+        ILogger? logger = null,
         string? effectiveTenantAId = null)
     {
         if (!MethodSupportsBody(endpoint.Transport.HttpMethod))
@@ -1017,6 +1017,34 @@ internal static class EndpointPayloadSynthesizer
         return 1L;
     }
 
+    internal static JsonObject BuildJsonObjectForSubtype(
+        Type subtype,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        ILogger? logger = null,
+        string? effectiveTenantAId = null)
+    {
+        HashSet<string> sensitiveNames = CollectSensitivePropertyNames(endpoint, subtype);
+        return BuildJsonObjectForType(
+            subtype,
+            endpoint,
+            options,
+            leakSpy,
+            sensitiveNames,
+            depth: 1,
+            disposableTargetEntityIds,
+            protectedPersonaIds,
+            harvestedFieldValues,
+            discoveredResourceIds,
+            logger,
+            effectiveTenantAId);
+    }
+
     public static JsonObject? BuildJsonPayload(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions options,
@@ -1026,7 +1054,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlySet<string>? protectedPersonaIds = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
-        IMLog? logger = null,
+        ILogger? logger = null,
         string? effectiveTenantAId = null)
     {
         if (!MethodSupportsBody(endpoint.Transport.HttpMethod))
@@ -1508,14 +1536,28 @@ internal static class EndpointPayloadSynthesizer
             return;
         }
 
-        bool classSensitive = type.GetCustomAttribute<MTraceSensitiveAttribute>(inherit: true) is not null;
+        bool classSensitive = HasTraceSensitiveAttribute(type);
         foreach (PropertyInfo prop in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
-            if (classSensitive || prop.GetCustomAttribute<MTraceSensitiveAttribute>(inherit: true) is not null)
+            if (classSensitive || HasTraceSensitiveAttribute(prop))
             {
                 target.Add(prop.Name);
             }
         }
+    }
+
+    private static bool HasTraceSensitiveAttribute(MemberInfo member)
+    {
+        foreach (object attr in member.GetCustomAttributes(inherit: true))
+        {
+            string attrName = attr.GetType().Name;
+            if (string.Equals(attrName, "MTraceSensitiveAttribute", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private enum RangeBoundKind
@@ -1556,7 +1598,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlySet<string>? protectedPersonaIds,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
-        IMLog? logger = null,
+        ILogger? logger = null,
         string? effectiveTenantAId = null)
     {
         JsonObject obj = new();
@@ -1588,11 +1630,11 @@ internal static class EndpointPayloadSynthesizer
             }
 
             // Skip auto-generated audit/soft-delete columns during normal valid baseline seeding.
-            if (string.Equals(prop.Name, nameof(MEntity.IsDeleted), StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(prop.Name, nameof(MEntity.DeletionTime), StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(prop.Name, nameof(MEntity.DeletedDateTs), StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(prop.Name, nameof(MEntity.DeletedUserId), StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(prop.Name, nameof(MEntity.DomainEvents), StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(prop.Name, "IsDeleted", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, "DeletionTime", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, "DeletedDateTs", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, "DeletedUserId", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, "DomainEvents", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -1652,7 +1694,7 @@ internal static class EndpointPayloadSynthesizer
         return obj;
     }
 
-    private static object? TryCreateDefaultDtoInstance(Type type, IMLog? logger)
+    private static object? TryCreateDefaultDtoInstance(Type type, ILogger? logger)
     {
         if (type.IsAbstract || type.IsInterface || type.ContainsGenericParameters)
         {
@@ -1678,7 +1720,7 @@ internal static class EndpointPayloadSynthesizer
         }
     }
 
-    private static object? TryReadDefaultPropertyValue(object? defaultInstance, PropertyInfo prop, IMLog? logger)
+    private static object? TryReadDefaultPropertyValue(object? defaultInstance, PropertyInfo prop, ILogger? logger)
     {
         if (defaultInstance is null || !prop.CanRead)
         {
@@ -1764,7 +1806,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
         object? dtoDefaultVal = null,
-        IMLog? logger = null,
+        ILogger? logger = null,
         string? effectiveTenantAId = null)
     {
         Type propType = Nullable.GetUnderlyingType(rawType) ?? rawType;
@@ -1823,7 +1865,7 @@ internal static class EndpointPayloadSynthesizer
 
         if (propType == typeof(Guid))
         {
-            if (string.Equals(propName, nameof(MEntity.CreatorUserId), StringComparison.OrdinalIgnoreCase) &&
+            if (string.Equals(propName, "CreatorUserId", StringComparison.OrdinalIgnoreCase) &&
                 Guid.TryParse(options.UserAId, out Guid ownerGuid))
             {
                 return ownerGuid.ToString();
@@ -2099,7 +2141,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlySet<string>? protectedPersonaIds,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds,
-        IMLog? logger,
+        ILogger? logger,
         string? effectiveTenantAId = null)
     {
         JsonArray arr = [];
@@ -3341,7 +3383,7 @@ internal static class EndpointPayloadSynthesizer
         IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
         string? httpMethod = null,
         int depth = 0,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         string candidate;
         bool isSemanticValue = true;
@@ -3685,7 +3727,7 @@ internal static class EndpointPayloadSynthesizer
         string regexPattern,
         int? minLength,
         int? maxLength,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (MatchesRegexSafe(currentCandidate, regexPattern, logger) && SatisfiesLengthBounds(currentCandidate, minLength, maxLength))
         {
@@ -4143,7 +4185,7 @@ internal static class EndpointPayloadSynthesizer
         return 1;
     }
 
-    private static bool MatchesRegexSafe(string value, string pattern, IMLog? logger)
+    private static bool MatchesRegexSafe(string value, string pattern, ILogger? logger)
     {
         try
         {
@@ -4151,13 +4193,13 @@ internal static class EndpointPayloadSynthesizer
         }
         catch (ArgumentException ex)
         {
-            // Invalid regex metadata on DTO/validator cannot match synthesized probes; log via IMLog when available.
+            // Invalid regex metadata on DTO/validator cannot match synthesized probes; log via ILogger when available.
             logger?.Debug("[EndpointPayloadSynthesizer] Invalid regex pattern '{Pattern}': {Message}", pattern, ex.Message);
             return false;
         }
         catch (RegexMatchTimeoutException ex)
         {
-            // Regex evaluation exceeded bounded safety timeout; log via IMLog when available and skip this candidate.
+            // Regex evaluation exceeded bounded safety timeout; log via ILogger when available and skip this candidate.
             logger?.Debug("[EndpointPayloadSynthesizer] Regex evaluation timed out for pattern '{Pattern}': {Message}", pattern, ex.Message);
             return false;
         }
