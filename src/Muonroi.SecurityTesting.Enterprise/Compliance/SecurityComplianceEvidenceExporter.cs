@@ -255,6 +255,7 @@ public sealed class SecurityComplianceEvidenceExporter
             cancellationToken.ThrowIfCancellationRequested();
             sequence++;
 
+            // DR-6: Redact local user/machine identifiers BEFORE hashing so privacy holds and SHA-256 chain verifies.
             SecurityComplianceFindingRecord record = new()
             {
                 Sequence = sequence,
@@ -264,11 +265,17 @@ public sealed class SecurityComplianceEvidenceExporter
                 OwaspApiCategory = finding.OwaspApiCategory,
                 OwaspTop10Category = finding.OwaspTop10Category,
                 CweId = finding.CweId,
-                EndpointId = finding.EndpointId,
-                LocationType = finding.LocationType,
-                LocationMember = finding.LocationMember,
-                Message = finding.Message,
-                Evidence = finding.Evidence,
+                EndpointId = Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.EndpointId),
+                LocationType = finding.LocationType is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.LocationType)
+                    : null,
+                LocationMember = finding.LocationMember is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.LocationMember)
+                    : null,
+                Message = Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.Message),
+                Evidence = finding.Evidence is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.Evidence)
+                    : null,
                 IsRuntimeFinding = finding.IsRuntimeFinding,
                 PreviousHash = previousHash
             };
@@ -279,11 +286,15 @@ public sealed class SecurityComplianceEvidenceExporter
             chainedRecords.Add(record);
         }
 
+        string safeAppName = string.IsNullOrWhiteSpace(graph.ApplicationName)
+            ? "MuonroiApplication"
+            : Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(graph.ApplicationName);
+
         SecurityComplianceEvidencePack pack = new()
         {
             SchemaVersion = CurrentSchemaVersion,
             PackId = packId,
-            ApplicationName = string.IsNullOrWhiteSpace(graph.ApplicationName) ? "MuonroiApplication" : graph.ApplicationName,
+            ApplicationName = safeAppName,
             GeneratedAtUtc = now,
             GenesisHash = GenesisHash,
             TotalEndpoints = graph.Endpoints.Count,

@@ -140,6 +140,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                     formFileFieldName ?? "file",
                     hasFormFileParam,
                     findings,
+                    oracleVerifications,
                     cancellationToken).ConfigureAwait(false);
             }
             else if (isGetMethod && (filePathParams.Count > 0 || routeMatches))
@@ -172,6 +173,7 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         string formFieldName,
         bool hasFormFileParam,
         List<MSecurityFinding> findings,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
         CancellationToken cancellationToken)
     {
         int executed = 0;
@@ -217,7 +219,8 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                 }
 
                 if (controlResp.StatusCode is >= 200 and < 300
-                    && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, controlResp, cancellationToken).ConfigureAwait(false))
+                    && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, controlResp, cancellationToken).ConfigureAwait(false)
+                    && !IsStructuredErrorEnvelopeRefusal(controlResp.TextBody, out _))
                 {
                     return 0;
                 }
@@ -246,16 +249,33 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
         executed++;
 
-        // Aspect 4 (A4-1): A 3xx redirect to login/challenge or a 200 HTML login page after following
-        // an authentication redirect is an auth refusal — NEVER an accepted upload (MSEC109).
+        // Aspect 4 (A4-1 & DR-7): A 3xx redirect to login/challenge, a 200 HTML login page after following
+        // an authentication redirect, or a 200 structured error envelope (e.g. {"isSuccess":false}) is a refusal
+        // — NEVER an accepted upload (MSEC109).
         if (await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, traversalResp, cancellationToken).ConfigureAwait(false))
         {
             return executed;
         }
 
+        string? traversalEnvelopeReason = null;
+        bool traversalRejectedByEnvelope = traversalResp.StatusCode is >= 200 and < 300
+            && IsStructuredErrorEnvelopeRefusal(traversalResp.TextBody, out traversalEnvelopeReason);
+        if (traversalRejectedByEnvelope)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC109,
+                Persona: persona.ToString(),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: traversalResp.StatusCode ?? 200,
+                Reason: "RejectedByStructuredErrorEnvelope",
+                Details: $"FileName={TraversalUploadFileName}; Envelope={traversalEnvelopeReason ?? "isSuccess=false"}"));
+        }
+
         // Aspect 2 Step 2: HTTP 5xx is NEVER proof of path traversal (CWE-22). Require positive proof
-        // (HTTP 2xx textual response preserving unstripped directory traversal sequence) to emit MSEC109 Critical.
+        // (HTTP 2xx non-error textual response preserving unstripped directory traversal sequence) to emit MSEC109 Critical.
         bool traversalEchoedOn2xx = traversalResp.StatusCode is >= 200 and < 300
+            && !traversalRejectedByEnvelope
             && IsTextualMediaType(traversalResp.MediaType)
             && ContainsUnstrippedTraversal(traversalResp.TextBody);
         bool downstreamErrorOn5xx = traversalResp.StatusCode is >= 500 and < 600 && blockedDownstreamOnTraversal;
@@ -299,7 +319,10 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
 
         // 2. Dangerous executable double-extension upload probe (invoice.pdf.exe).
         List<string> acceptedDangerousUploads = [];
+        DbCommandTaintInterceptor? dbInterceptor = context.HostContext.Services.GetService<DbCommandTaintInterceptor>();
+        bool hostUsesDb = dbInterceptor?.HasObservedAnySqlCommands == true;
 
+        int sqlBeforeExe = dbInterceptor?.SqlStatements.Count ?? 0;
         (bool exeSupported, ProbeHttpResponse exeResp) = await SendMultipartUploadAsync(
             context,
             method,
@@ -318,11 +341,37 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             if (exeResp.StatusCode is >= 200 and < 300
                 && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, exeResp, cancellationToken).ConfigureAwait(false))
             {
-                acceptedDangerousUploads.Add($"{DangerousExecutableFileName} (HTTP {exeResp.StatusCode}, Response={Truncate(exeResp.TextBody)})");
+                if (IsStructuredErrorEnvelopeRefusal(exeResp.TextBody, out string? exeEnvelopeReason))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC109,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: exeResp.StatusCode.Value,
+                        Reason: "RejectedByStructuredErrorEnvelope",
+                        Details: $"FileName={DangerousExecutableFileName}; Envelope={exeEnvelopeReason ?? "isSuccess=false"}"));
+                }
+                else if (HasUploadStorageProof(exeResp, dbInterceptor, sqlBeforeExe, hostUsesDb))
+                {
+                    acceptedDangerousUploads.Add($"{DangerousExecutableFileName} (HTTP {exeResp.StatusCode}, Response={Truncate(exeResp.TextBody)})");
+                }
+                else
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC109,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: exeResp.StatusCode.Value,
+                        Reason: "NoUploadStorageProof",
+                        Details: $"FileName={DangerousExecutableFileName}; Status={exeResp.StatusCode}; No DB write or stored file reference observed."));
+                }
             }
         }
 
         // 3. Active script SVG upload probe (probe.svg).
+        int sqlBeforeSvg = dbInterceptor?.SqlStatements.Count ?? 0;
         (bool svgSupported, ProbeHttpResponse svgResp) = await SendMultipartUploadAsync(
             context,
             method,
@@ -341,7 +390,32 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             if (svgResp.StatusCode is >= 200 and < 300
                 && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, svgResp, cancellationToken).ConfigureAwait(false))
             {
-                acceptedDangerousUploads.Add($"{DangerousSvgFileName} (HTTP {svgResp.StatusCode}, Response={Truncate(svgResp.TextBody)})");
+                if (IsStructuredErrorEnvelopeRefusal(svgResp.TextBody, out string? svgEnvelopeReason))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC109,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "Pass",
+                        StatusCode: svgResp.StatusCode.Value,
+                        Reason: "RejectedByStructuredErrorEnvelope",
+                        Details: $"FileName={DangerousSvgFileName}; Envelope={svgEnvelopeReason ?? "isSuccess=false"}"));
+                }
+                else if (HasUploadStorageProof(svgResp, dbInterceptor, sqlBeforeSvg, hostUsesDb))
+                {
+                    acceptedDangerousUploads.Add($"{DangerousSvgFileName} (HTTP {svgResp.StatusCode}, Response={Truncate(svgResp.TextBody)})");
+                }
+                else
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC109,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: svgResp.StatusCode.Value,
+                        Reason: "NoUploadStorageProof",
+                        Details: $"FileName={DangerousSvgFileName}; Status={svgResp.StatusCode}; No DB write or stored file reference observed."));
+                }
             }
         }
 
@@ -970,6 +1044,75 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         return singleLine.Length <= MaxEvidenceBodyLength
             ? singleLine
             : singleLine[..MaxEvidenceBodyLength] + "...";
+    }
+
+    private bool IsStructuredErrorEnvelopeRefusal(string? responseBody, out string? summary)
+    {
+        summary = null;
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        return StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(responseBody, out summary, _logger);
+    }
+
+    private static bool HasUploadStorageProof(
+        ProbeHttpResponse resp,
+        DbCommandTaintInterceptor? dbInterceptor,
+        int sqlStatementsBefore,
+        bool hostUsesDb)
+    {
+        // HTTP 201 Created is an explicit server storage contract.
+        if (resp.StatusCode == 201)
+        {
+            return true;
+        }
+
+        // Any executed SQL write statement during the upload proves persistence in the app store.
+        if (dbInterceptor is not null)
+        {
+            IReadOnlyList<SqlStatementEvidenceRecord> stmts = dbInterceptor.SqlStatements;
+            for (int i = sqlStatementsBefore; i < stmts.Count; i++)
+            {
+                string op = stmts[i].Operation;
+                if (string.Equals(op, "INSERT", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(op, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(op, "MERGE", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(op, "REPLACE", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // For apps without a DB (e.g., filesystem/blob upload services), require non-empty response or 204/200 ack.
+        if (!hostUsesDb)
+        {
+            return true;
+        }
+
+        // On DB-backed apps with zero SQL writes during upload, accept only if the response returns a
+        // concrete stored file/asset reference (id, url, path, fileName, hash, uploaded=true, saved=true).
+        if (!string.IsNullOrWhiteSpace(resp.TextBody))
+        {
+            string body = resp.TextBody;
+            if (body.Contains("\"url\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"fileUrl\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"path\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"filePath\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"fileName\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"fileId\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"assetId\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"mediaId\"", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"uploaded\":true", StringComparison.OrdinalIgnoreCase)
+                || body.Contains("\"saved\":true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<bool> IsAuthChallengeOrLoginPageRefusalAsync(

@@ -35,9 +35,21 @@ public sealed class SarifReportWriter
     /// </summary>
     /// <param name="report">The consolidated security audit report.</param>
     /// <returns>Formatted SARIF v2.1.0 JSON text.</returns>
-    public string Serialize(MSecurityAuditReport report)
+    public string Serialize(MSecurityAuditReport report) =>
+        Serialize(report, userNameOverride: null, machineNameOverride: null, userProfileOverride: null);
+
+    internal string Serialize(
+        MSecurityAuditReport report,
+        string? userNameOverride,
+        string? machineNameOverride,
+        string? userProfileOverride = null)
     {
         ArgumentNullException.ThrowIfNull(report);
+
+        if (report.Coverage.Disclosure is null)
+        {
+            DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(report.Coverage, report.Graph, report.Findings);
+        }
 
         string toolVersion = typeof(SarifReportWriter).Assembly.GetName().Version?.ToString() ?? "1.0.0";
         List<SarifResult> results = report.Findings.Select(MapFindingToSarifResult).ToList();
@@ -99,13 +111,18 @@ public sealed class SarifReportWriter
                         ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning,
                         ["dependencyVersionDrift"] = report.Coverage.DependencyVersionDrift ?? [],
                         ["fidelityViolations"] = report.Coverage.FidelityViolations ?? [],
-                        ["hasFidelityViolations"] = report.Coverage.HasFidelityViolations
+                        ["hasFidelityViolations"] = report.Coverage.HasFidelityViolations,
+                        ["coverageDisclosure"] = report.Coverage.Disclosure,
+                        ["devViewFindingsCount"] = report.Coverage.DevViewFindingsCount,
+                        ["resilienceFindingsCount"] = report.Coverage.ResilienceFindingsCount,
+                        ["hygieneFindingsCount"] = report.Coverage.HygieneFindingsCount
                     }
                 }
             ]
         };
 
-        return JsonSerializer.Serialize(sarif, JsonOptions);
+        string rawJson = JsonSerializer.Serialize(sarif, JsonOptions);
+        return ArtifactPrivacyRedactor.Redact(rawJson, userNameOverride, machineNameOverride, userProfileOverride, _logger);
     }
 
     /// <summary>
@@ -201,6 +218,10 @@ public sealed class SarifReportWriter
                 ["locationType"] = finding.LocationType,
                 ["locationMember"] = finding.LocationMember,
                 ["severity"] = finding.Severity.ToString(),
+                ["category"] = finding.Category.ToString(),
+                ["devViewIncluded"] = finding.IsDevViewIncluded,
+                ["affectedEndpoints"] = finding.AffectedEndpoints.Count > 0 ? finding.AffectedEndpoints : null,
+                ["affectedPersonas"] = finding.AffectedPersonas.Count > 0 ? finding.AffectedPersonas : null,
                 ["owaspApi2023"] = finding.OwaspApiCategory,
                 ["owaspTop10_2025"] = finding.OwaspTop10Category,
                 ["cwe"] = finding.CweId,

@@ -10,6 +10,13 @@ namespace Muonroi.SecurityTesting.Enterprise.Scenarios;
 /// </summary>
 public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 {
+    /// <summary>
+    /// Host context property key storing <see cref="SecurityOracleVerificationRecord"/> entries emitted
+    /// by <see cref="WorkflowStateMachineSkippingPack"/> (such as <c>StateHeldByVirtualizedDependency</c>).
+    /// </summary>
+    public const string ScenarioOracleVerificationsPropertyKey =
+        "Muonroi.EnterpriseSecurity.WorkflowStateMachineOracleVerifications";
+
     private static readonly string[] TerminalTransitionKeywords =
     [
         "refund",
@@ -57,7 +64,12 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         int probesExecuted = 0;
+        Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? hostDbInterceptor =
+            context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor>();
+        bool hostHasDatabase = hostDbInterceptor?.HasObservedAnySqlCommands == true
+            || HasRegisteredDbContext(context.HostContext.Services, _logger);
 
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
@@ -130,21 +142,43 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
 
             probesExecuted++;
 
-            // V1: Unified virtualized-downstream law — HTTP status/body from a virtualized HTTP/gRPC stub
-            // MUST NOT prove MSEC204 even when SELECT queries (e.g. RBAC/department lookup) executed;
-            // only substantive non-passive domain SQL writes on both transitions prove real state mutation.
-            Muonroi.SecurityTesting.Simulation.VirtualDownstreamEvidenceDecision virtualGate =
-                Muonroi.SecurityTesting.Simulation.VirtualDownstreamEvidenceGate.Evaluate(
-                    hitVirtualHttp: firstHitVirtualHttp || secondHitVirtualHttp,
-                    hitVirtualGrpc: firstHitVirtualGrpc || secondHitVirtualGrpc,
-                    hasTargetDbFailProof: firstObservedSubstantiveWrite && secondObservedSubstantiveWrite);
-            if (secondLogicalOk && virtualGate.MustDegradeToNotEvaluated)
+            // DR-8 / V1: Unified virtualized-downstream & app-store state proof law:
+            // (1) When the handler proxies to an outbound/virtualized HTTP or gRPC dependency without
+            //     substantive domain SQL writes in the app's own store on both transitions, state lives
+            //     externally -> NotEvaluated: StateHeldByVirtualizedDependency.
+            // (2) When the host has a database and NEITHER transition produced any substantive SQL write
+            //     in the app's own store, a duplicate 200 does not prove a state-machine bypass ->
+            //     NotEvaluated: NoObservedStateChangeInAppStore.
+            bool anyVirtualOrOutbound = firstHitVirtualHttp || secondHitVirtualHttp || firstHitVirtualGrpc || secondHitVirtualGrpc;
+            if (secondLogicalOk && anyVirtualOrOutbound && !(firstObservedSubstantiveWrite && secondObservedSubstantiveWrite))
             {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC204,
+                    Persona: persona.ToString(),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: secondStatus.Value,
+                    Reason: "StateHeldByVirtualizedDependency",
+                    Details: $"TargetUri={relativeUri}; FirstStatus={firstStatus.Value}; SecondStatus={secondStatus.Value}; HitOutboundHttp={firstHitVirtualHttp || secondHitVirtualHttp}; HitVirtualGrpc={firstHitVirtualGrpc || secondHitVirtualGrpc}; ObservedLocalSqlWrites=({firstObservedSubstantiveWrite},{secondObservedSubstantiveWrite})"));
                 _logger?.Debug(
-                    "[WorkflowStateMachineSkippingPack] Skipping MSEC204 on '{EndpointId}': {Reason} ({Evidence}).",
-                    endpoint.EndpointId,
-                    virtualGate.Reason,
-                    virtualGate.Evidence);
+                    "[WorkflowStateMachineSkippingPack] Skipping MSEC204 on '{EndpointId}': StateHeldByVirtualizedDependency.",
+                    endpoint.EndpointId);
+                continue;
+            }
+
+            if (secondLogicalOk && hostHasDatabase && !firstObservedSubstantiveWrite && !secondObservedSubstantiveWrite)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC204,
+                    Persona: persona.ToString(),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: secondStatus.Value,
+                    Reason: "NoObservedStateChangeInAppStore",
+                    Details: $"TargetUri={relativeUri}; FirstStatus={firstStatus.Value}; SecondStatus={secondStatus.Value}; HostHasDatabase=True; ObservedLocalSqlWrites=False"));
+                _logger?.Debug(
+                    "[WorkflowStateMachineSkippingPack] Skipping MSEC204 on '{EndpointId}': NoObservedStateChangeInAppStore.",
+                    endpoint.EndpointId);
                 continue;
             }
 
@@ -161,10 +195,15 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                     LocationType = endpoint.Transport.ControllerTypeName,
                     LocationMember = endpoint.Transport.ActionMethodName,
                     Message = $"Workflow State-Machine Bypass on '{endpoint.EndpointId}': endpoint accepted duplicate sequential terminal transition (HTTP {firstStatus.Value} followed by HTTP {secondStatus.Value}).",
-                    Evidence = $"TargetUri={relativeUri}, FirstStatus={firstStatus.Value}, SecondStatus={secondStatus.Value}, Persona={persona}",
+                    Evidence = $"TargetUri={relativeUri}, FirstStatus={firstStatus.Value}, SecondStatus={secondStatus.Value}, Persona={persona}, ObservedLocalSqlWrites=({firstObservedSubstantiveWrite},{secondObservedSubstantiveWrite})",
                     IsRuntimeFinding = true
                 });
             }
+        }
+
+        if (oracleVerifications.Count > 0)
+        {
+            context.HostContext.Properties[ScenarioOracleVerificationsPropertyKey] = oracleVerifications;
         }
 
         return new SecurityScenarioResult
@@ -214,13 +253,20 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
         Muonroi.SecurityTesting.Enterprise.Iast.SsrfHttpSpyStore? ssrfStore =
             context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.SsrfHttpSpyStore>();
         int ssrfVirtualHttpBefore = ssrfStore?.GetVirtualizedHttpHitSnapshotCount() ?? 0;
+        int ssrfRecordedHitsBefore = ssrfStore?.RecordedHits.Count ?? 0;
         long virtualGrpcBefore = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
         Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor? dbInterceptor =
             context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.DbCommandTaintInterceptor>();
         int sqlStatementsBefore = dbInterceptor?.SqlStatements.Count ?? 0;
+        Muonroi.SecurityTesting.Enterprise.Iast.SecurityProbeCaptureContext? captureContext =
+            context.HostContext.Services.GetService<Muonroi.SecurityTesting.Enterprise.Iast.SecurityProbeCaptureContext>();
+        Muonroi.SecurityTesting.Enterprise.Auth.SecurityPersonaKind capturePersona = persona == SecurityPersonaDescriptor.Anonymous
+            ? Muonroi.SecurityTesting.Enterprise.Auth.SecurityPersonaKind.Anonymous
+            : Muonroi.SecurityTesting.Enterprise.Auth.SecurityPersonaKind.AuthorizedOwner;
 
         try
         {
+            using IDisposable? captureScope = captureContext?.BeginScope(endpoint, capturePersona);
             using IDisposable corrScope = Muonroi.SecurityTesting.Simulation.SecurityProbeCorrelationContext.BeginScope(
                 probeCorrelationId,
                 probeTraceId);
@@ -248,10 +294,12 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
                     probeCorrelationId,
                     probeTraceId)
                 || (ssrfStore is not null
-                    && ssrfStore.HasVirtualizedHttpHitForProbe(
-                        ssrfVirtualHttpBefore,
-                        probeCorrelationId,
-                        probeTraceId));
+                    && (ssrfStore.HasVirtualizedHttpHitForProbe(
+                            ssrfVirtualHttpBefore,
+                            probeCorrelationId,
+                            probeTraceId)
+                        || ssrfStore.RecordedHits.Count > ssrfRecordedHitsBefore))
+                || Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetOutboundHttpRequestSnapshotCount(context.HostContext) > outboundHttpBefore;
             bool hitVirtualGrpc = Muonroi.SecurityTesting.Simulation.RuntimeFailureClassifier.GetVirtualGrpcCallsForProbe(
                 context.HostContext.Services,
                 virtualGrpcBefore,
@@ -329,6 +377,27 @@ public sealed class WorkflowStateMachineSkippingPack : ISecurityAttackScenario
             victimEntityId: null,
             seededTargetTables: null,
             schemaInfos: schemas).HasProof;
+    }
+
+    private static bool HasRegisteredDbContext(IServiceProvider? hostServices, ILogger? logger)
+    {
+        if (hostServices is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            using IServiceScope scope = hostServices.CreateScope();
+            return Execution.EndpointPayloadSynthesizer.ResolveScopedDbContexts(scope.ServiceProvider).Count > 0;
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[WorkflowStateMachineSkippingPack] Could not inspect registered DbContexts: {Message}",
+                ex.Message);
+            return false;
+        }
     }
 
     private static IReadOnlyList<Muonroi.SecurityTesting.Simulation.EntityTableSchemaInfo> ExtractLocalSchemaInfos(

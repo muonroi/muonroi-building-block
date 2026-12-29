@@ -726,6 +726,13 @@ public sealed class SecurityAuditOrchestrator
         // persona or input during the run (proving per-row/in-code authorization) without a proven private-row leak.
         ReconcileMsec001WithRuntimeAuthorizationEvidence(allFindings, oracleVerifications, flowTranscripts, graph);
 
+        // Dev-Ready Report reconciliation (DR-1, DR-2, DR-3):
+        // - DR-1: drop static-only authorization findings contradicted by runtime 401/403 refusal.
+        // - DR-2: convert scan-environment MSEC307 5xx into NotEvaluated: DependencyUnavailableInScan and
+        //         collapse systemic host failures (>=50% of endpoints) into one environment warning.
+        // - DR-3: group MSEC101, MSEC306, and MSEC307 findings by shared root cause.
+        DevReadyReportReconciler.Reconcile(allFindings, oracleVerifications, graph, hostContext);
+
         // Count unhandled application 5xx crashes observed across deep simulation modules as well as boundary probes
         // so Coverage.UnhandledServerErrors stays consistent with reported runtime crash findings.
         int simulationUnhandled5xx = CountSimulationUnhandledServerErrors(allFindings);
@@ -798,6 +805,9 @@ public sealed class SecurityAuditOrchestrator
             _logger);
         coverage.FidelityViolations = DependencyVersionDriftDetector.ToFidelityViolations(
             coverage.DependencyVersionDrift);
+
+        // DR-4 & DR-5: Populate coverage disclosure and dev-view / resilience / hygiene counts.
+        DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(coverage, graph, allFindings);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -1854,7 +1864,7 @@ public sealed class SecurityAuditOrchestrator
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(graph, GraphJsonOptions);
+        string json = ArtifactPrivacyRedactor.Redact(JsonSerializer.Serialize(graph, GraphJsonOptions), logger: _logger);
         await File.WriteAllTextAsync(fullPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation(
