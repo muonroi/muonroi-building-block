@@ -3,8 +3,6 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
     <PackageId>Muonroi.Mapper</PackageId>
     <Description>Standalone zero-dependency object mapper for .NET: compile-time NativeAOT Roslyn source generation ([MMapper]) and lightweight runtime expression-tree mapping.</Description>
     <PackageLicenseFile></PackageLicenseFile>

@@ -4,8 +4,6 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
     <PackageLicenseFile></PackageLicenseFile>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <Description>Zero-dependency pure-managed CSS policy enforcement and HTML/CSS parsing engine for Muonroi PDF rendering.</Description>
@@ -23,6 +21,5 @@
        Muonroi.Pdf reuses the owned DOM for Excel/Word export from the same model. -->
   <ItemGroup>
     <InternalsVisibleTo Include="Muonroi.Pdf.Tests" />
-    <InternalsVisibleTo Include="Muonroi.Pdf" />
   </ItemGroup>
 </Project>

@@ -7,9 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.1\" />
 <!--#if (isService || isTos) -->
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" Version="1.0.1\" />
 <!--#endif -->
 <!--#if (isEf) -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="8.0.*" />

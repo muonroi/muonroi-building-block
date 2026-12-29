@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Text;
 using Muonroi.SecurityTesting.Mesh;
 
@@ -1195,7 +1197,7 @@ public static class SqlStatementProofOracle
         }
     }
 
-    internal static HashSet<string> ExtractNormalizedRouteResourceTokens(string? routeTemplate, string? controllerTypeName)
+    public static HashSet<string> ExtractNormalizedRouteResourceTokens(string? routeTemplate, string? controllerTypeName)
     {
         HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
         List<string> literalNormalizedSegments = [];
@@ -1261,7 +1263,7 @@ public static class SqlStatementProofOracle
         return tokens;
     }
 
-    internal static string StripSchemaAndQuotes(string? rawTable)
+    public static string StripSchemaAndQuotes(string? rawTable)
     {
         if (string.IsNullOrWhiteSpace(rawTable))
         {
@@ -1281,7 +1283,7 @@ public static class SqlStatementProofOracle
             : unquoted.Trim();
     }
 
-    internal static string StripLegacyTablePrefix(string bareTableName)
+    public static string StripLegacyTablePrefix(string bareTableName)
     {
         if (bareTableName.StartsWith("tbl_", StringComparison.OrdinalIgnoreCase) && bareTableName.Length > 4)
         {
@@ -1301,7 +1303,7 @@ public static class SqlStatementProofOracle
         return bareTableName;
     }
 
-    internal static string NormalizeResourceToken(string? raw)
+    public static string NormalizeResourceToken(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {

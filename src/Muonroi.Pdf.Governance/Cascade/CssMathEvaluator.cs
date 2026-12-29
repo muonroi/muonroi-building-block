@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Globalization;
 
 namespace Muonroi.Pdf.Governance.Cascade;
@@ -36,7 +38,8 @@ internal enum CssMathFoldResult
 /// templates in the wild write it both ways and accepting it cannot change
 /// the meaning of any spec-valid input).</para>
 /// </summary>
-internal static class CssMathEvaluator
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class CssMathEvaluator
 {
     private const int MaxValueLength = 4096;
     private const int MaxDepth = 32;
@@ -61,7 +64,7 @@ internal static class CssMathEvaluator
         internal static MathValue Num(double n) => new() { Number = n };
     }
 
-    internal static bool ContainsMathFunction(string value) =>
+    public static bool ContainsMathFunction(string value) =>
         value.Contains("calc(", StringComparison.OrdinalIgnoreCase)
         || value.Contains("min(", StringComparison.OrdinalIgnoreCase)
         || value.Contains("max(", StringComparison.OrdinalIgnoreCase)
@@ -145,7 +148,7 @@ internal static class CssMathEvaluator
     /// Returns the length in px, or the plain number when <paramref name="isLength"/>
     /// is false.
     /// </summary>
-    internal static bool TryEvaluate(
+    public static bool TryEvaluate(
         string value, double emBasePx, double? percentBasePx,
         out double result, out bool isLength)
     {

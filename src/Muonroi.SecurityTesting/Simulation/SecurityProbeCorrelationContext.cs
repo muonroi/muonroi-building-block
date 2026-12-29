@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Diagnostics;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -15,7 +17,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// attributed to an active probe and background outbound escapes are attributed strictly to <c>"background"</c>.
 /// </para>
 /// </summary>
-internal static class SecurityProbeCorrelationContext
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class SecurityProbeCorrelationContext
 {
     internal const string CorrelationHeaderName = "X-Correlation-Id";
     internal const string ProbeEndpointHeaderName = "X-Muonroi-Probe-Endpoint";
@@ -30,13 +33,13 @@ internal static class SecurityProbeCorrelationContext
     private static readonly AsyncLocal<ProbeScopeState?> CurrentState = new();
 
     /// <summary>Gets the active probe's correlation ID in the current async flow, or <see langword="null"/>.</summary>
-    internal static string? CurrentProbeCorrelationId => CurrentState.Value?.CorrelationId;
+    public static string? CurrentProbeCorrelationId => CurrentState.Value?.CorrelationId;
 
     /// <summary>Gets the active probe's W3C trace ID in the current async flow, or <see langword="null"/>.</summary>
-    internal static string? CurrentProbeTraceId => CurrentState.Value?.TraceId;
+    public static string? CurrentProbeTraceId => CurrentState.Value?.TraceId;
 
     /// <summary>Gets the active probe's endpoint identifier (<c>METHOD /route</c>) in the current async flow, or <see langword="null"/>.</summary>
-    internal static string? CurrentProbeEndpointId => CurrentState.Value?.EndpointId;
+    public static string? CurrentProbeEndpointId => CurrentState.Value?.EndpointId;
 
     /// <summary>Gets the active probe's persona name in the current async flow, or <see langword="null"/>.</summary>
     internal static string? CurrentProbePersona => CurrentState.Value?.Persona;
@@ -45,7 +48,7 @@ internal static class SecurityProbeCorrelationContext
     /// Opens an ambient correlation scope for the duration of a single probe's HTTP/gRPC execution,
     /// preserving outer scope fields when any parameter is <see langword="null"/>.
     /// </summary>
-    internal static IDisposable BeginScope(
+    public static IDisposable BeginScope(
         string? correlationId,
         string? traceId = null,
         string? endpointId = null,
@@ -120,7 +123,8 @@ internal static class SecurityProbeCorrelationContext
 /// (which never traverse HTTP middleware) remain strictly unattributed (<see langword="null"/> -> <c>"background"</c>).
 /// </para>
 /// </summary>
-internal sealed class SecurityProbeCorrelationStartupFilter : IStartupFilter
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class SecurityProbeCorrelationStartupFilter : IStartupFilter
 {
     public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next)
     {

@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Text.RegularExpressions;
 
 namespace Muonroi.SecurityTesting.Simulation;
@@ -8,7 +10,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// exclusively by <see cref="WriteSinkClassifier"/> using SQL statement semantics, EF Core
 /// <c>DbContext</c> model structure, per-request pipeline observation, and caller-scoped reads).
 /// </summary>
-internal static class PassiveWriteTableClassifier
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class PassiveWriteTableClassifier
 {
     /// <summary>SQL keywords that must never be mistaken for a mutated table name (for example <c>ON CONFLICT DO UPDATE SET</c> upserts).</summary>
     private static readonly HashSet<string> NonTableKeywords = new(StringComparer.OrdinalIgnoreCase)
@@ -32,7 +35,7 @@ internal static class PassiveWriteTableClassifier
     /// True when <paramref name="tableName"/> is explicitly forced substantive via user-configured
     /// <c>SubstantiveWriteTableNames</c> (exact compacted-name match).
     /// </summary>
-    internal static bool IsForcedSubstantive(
+    public static bool IsForcedSubstantive(
         string? tableName,
         IEnumerable<string>? substantiveTableNames) =>
         WriteSinkClassifier.IsForcedSubstantive(tableName, substantiveTableNames);
@@ -43,7 +46,7 @@ internal static class PassiveWriteTableClassifier
     /// </summary>
     /// <param name="sql">The SQL command text.</param>
     /// <returns>All extracted unquoted table names; empty when none could be parsed.</returns>
-    internal static IReadOnlyList<string> ExtractMutatedTableNames(string? sql)
+    public static IReadOnlyList<string> ExtractMutatedTableNames(string? sql)
     {
         if (string.IsNullOrWhiteSpace(sql))
         {

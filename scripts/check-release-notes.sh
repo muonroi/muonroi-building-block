@@ -19,29 +19,34 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 VERSION=""
-if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+NOTES_FILE=""
+if [[ "${GITHUB_REF:-}" == refs/tags/release/* ]]; then
+  VERSION="${GITHUB_REF#refs/tags/release/}"
+  NOTES_FILE="docs/releases/release-${VERSION}.md"
+elif [[ "${GITHUB_REF:-}" == refs/tags/*@* ]]; then
+  TAG="${GITHUB_REF#refs/tags/}"
+  VERSION="${TAG##*@}"
+  NOTES_FILE="docs/releases/${TAG}.md"
+elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
   VERSION="${GITHUB_REF#refs/tags/v}"
 elif [[ -n "${VERSION_OVERRIDE:-}" ]]; then
   VERSION="$VERSION_OVERRIDE"
 else
-  PREFIX="$(sed -n 's:.*<VersionPrefix>\([^<]*\)</VersionPrefix>.*:\1:p' Directory.Build.props | head -n1)"
-  SUFFIX="$(sed -n 's:.*<VersionSuffix>\([^<]*\)</VersionSuffix>.*:\1:p' Directory.Build.props | head -n1)"
-  if [[ -n "$PREFIX" && -n "$SUFFIX" ]]; then
-    VERSION="$PREFIX-$SUFFIX"
-  else
-    VERSION="$PREFIX"
-  fi
+  # Manual dispatch without override: delta batch from PackageVersions.props;
+  # notes live in PackageReleaseNotes + docs/releases/README.md policy.
+  echo "Release notes gate OK: per-package delta dispatch (no single version)."
+  exit 0
 fi
 
 # Strict SemVer shape. This also rejects path traversal ("../") in tags or
 # inputs before the version is ever used as a file path.
-if [[ ! "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+if [[ ! "$VERSION" =~ ^([0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?|[0-9]{4}-[0-9]{2}-[0-9]{2})$ ]]; then
   echo "::error::Could not resolve a valid release version (got '${VERSION}')." >&2
   echo "Trigger from a v<version> tag or pass version_override." >&2
   exit 1
 fi
 
-NOTES_FILE="docs/releases/${VERSION}.md"
+NOTES_FILE="${NOTES_FILE:-docs/releases/${VERSION}.md}"
 if [[ ! -s "$NOTES_FILE" ]]; then
   echo "::error::Release notes missing: ${NOTES_FILE}" >&2
   echo "Since 1.0.0 every published version must have release notes." >&2

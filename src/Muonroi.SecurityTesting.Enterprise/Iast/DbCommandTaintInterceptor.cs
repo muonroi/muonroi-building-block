@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast;
@@ -144,7 +146,7 @@ public sealed class DbCommandTaintInterceptor : DbCommandInterceptor, IDbTransac
     /// </summary>
     /// <param name="sql">The SQL command text.</param>
     /// <returns>All extracted unquoted table names in statement order.</returns>
-    internal static IReadOnlyList<string> ExtractMutatedTableNames(string sql)
+    public static IReadOnlyList<string> ExtractMutatedTableNames(string sql)
     {
         // Wave 15: shared extractor/classifier with the OSS simulation oracles.
         return PassiveWriteTableClassifier.ExtractMutatedTableNames(sql);

@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -227,7 +229,7 @@ internal static class WriteSinkClassifier
     internal static bool IsExistingRowUpsertSql(string? statementSql) =>
         !string.IsNullOrWhiteSpace(statementSql) && UpsertUpdateClauseRegex.IsMatch(statementSql);
 
-    internal static bool IsForcedSubstantive(
+    public static bool IsForcedSubstantive(
         string? tableName,
         IEnumerable<string>? substantiveTableNames)
     {

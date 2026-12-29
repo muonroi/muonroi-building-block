@@ -7,10 +7,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.0-alpha.7" />
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.SourceGenerators" Version="1.0.0-alpha.7" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.1\" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile.SourceGenerators" Version="1.0.1\" />
 <!--#if (isEf) -->
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Web" Version="1.0.0-alpha.7" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Web" Version="1.0.1\" />
 <!--#endif -->
   </ItemGroup>
 

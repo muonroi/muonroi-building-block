@@ -7,7 +7,7 @@
 
   <ItemGroup>
     <PackageReference Include="Swashbuckle.AspNetCore" />
-    <PackageReference Include="Muonroi.RuleEngine.DecisionTable.Web" />
-    <PackageReference Include="Muonroi.Rules" />
+    <ProjectReference Include="../../../../src/Muonroi.RuleEngine.DecisionTable.Web/Muonroi.RuleEngine.DecisionTable.Web.csproj" />
+    <ProjectReference Include="../../../../src/Muonroi.Rules/Muonroi.Rules.csproj" />
   </ItemGroup>
 </Project>

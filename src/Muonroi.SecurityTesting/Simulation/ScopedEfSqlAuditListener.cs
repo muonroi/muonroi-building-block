@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
@@ -15,7 +17,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// Captured SQL read/write command observed in-process via EF Core and ADO.NET/SqlClient
 /// <see cref="DiagnosticListener"/> sources without requiring provider-specific package references.
 /// </summary>
-internal sealed record ObservedSqlCommand(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record ObservedSqlCommand(
     string Operation,
     string TableName,
     string CommandText,
@@ -58,7 +61,8 @@ internal sealed record ScopedSqlCommandSummary(
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
-internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
 {
     private const string EfCoreListenerName = "Microsoft.EntityFrameworkCore";
     private static readonly string EfCoreCommandExecutingEvent = RelationalEventId.CommandExecuting.Name ?? "Microsoft.EntityFrameworkCore.Database.Command.CommandExecuting";
@@ -144,13 +148,13 @@ internal sealed class ScopedEfSqlAuditListener : IObserver<DiagnosticListener>, 
     /// Gets a value indicating whether scanner-internal database maintenance SQL (for example persona
     /// snapshot restoration) is currently executing on this async flow and must be excluded from audit listeners.
     /// </summary>
-    internal static bool IsSuppressed => s_suppressionDepth.Value > 0;
+    public static bool IsSuppressed => s_suppressionDepth.Value > 0;
 
     /// <summary>
     /// Temporarily suppresses SQL capture on the current async flow while scanner infrastructure
     /// restores snapshotted persona rows, preventing restore statements from polluting probe evidence.
     /// </summary>
-    internal static IDisposable BeginSuppression()
+    public static IDisposable BeginSuppression()
     {
         s_suppressionDepth.Value++;
         return new SuppressionScope();

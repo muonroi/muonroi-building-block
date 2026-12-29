@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Security.Cryptography;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
@@ -2885,7 +2887,7 @@ public sealed class SecurityAuditOrchestrator
     /// strictly by comparing it verbatim against the cached anonymous <c>GET /</c> body or the cached
     /// anonymous nonexistent-path fallback body (<see cref="PublicFallbackProbePath"/>). Zero HTML marker lists.
     /// </summary>
-    internal static async Task<bool> IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+    public static async Task<bool> IsPublicHtmlShellMatchingAnonymousBaselineAsync(
         HttpClient client,
         ISecurityTestHostContext? hostContext,
         string? mediaType,

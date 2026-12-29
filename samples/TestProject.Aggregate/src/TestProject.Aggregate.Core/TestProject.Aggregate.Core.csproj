@@ -8,8 +8,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile" />
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" />
+    <ProjectReference Include="../../../../src/Muonroi.Tenancy.SiteProfile/Muonroi.Tenancy.SiteProfile.csproj" />
+    <ProjectReference Include="../../../../src/Muonroi.Tenancy.SiteProfile.Grpc/Muonroi.Tenancy.SiteProfile.Grpc.csproj" />
   </ItemGroup>
 
   <ItemGroup>

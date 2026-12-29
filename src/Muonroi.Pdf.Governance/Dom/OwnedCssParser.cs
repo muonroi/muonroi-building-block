@@ -1,33 +1,42 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 namespace Muonroi.Pdf.Governance.Dom;
 
 /// <summary>Base type for CSS rules parsed by <see cref="OwnedCssParser"/>.</summary>
-internal abstract record OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public abstract record OwnedCssRule;
 
-internal sealed record OwnedStyleRule(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedStyleRule(
     string SelectorText,
     IReadOnlyList<CssDeclaration> Declarations) : OwnedCssRule;
 
-internal sealed record OwnedImportRule(string Href) : OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedImportRule(string Href) : OwnedCssRule;
 
-internal sealed record OwnedKeyframesRule(string Name) : OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedKeyframesRule(string Name) : OwnedCssRule;
 
-internal sealed record OwnedFontFaceRule(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedFontFaceRule(
     string Family,
     string Weight,
     string Style,
     string? Src,
     string? UnicodeRange = null) : OwnedCssRule;
 
-internal sealed record OwnedPageRuleAst(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedPageRuleAst(
     IReadOnlyList<CssDeclaration> Declarations,
     IReadOnlyDictionary<string, IReadOnlyList<CssDeclaration>> MarginBoxes) : OwnedCssRule;
 
-internal sealed class OwnedStyleSheet
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class OwnedStyleSheet
 {
-    internal string RawCss { get; }
-    internal IReadOnlyList<OwnedCssRule> Rules { get; }
+    public string RawCss { get; }
+    public IReadOnlyList<OwnedCssRule> Rules { get; }
 
-    internal OwnedStyleSheet(string rawCss, IReadOnlyList<OwnedCssRule> rules)
+    public OwnedStyleSheet(string rawCss, IReadOnlyList<OwnedCssRule> rules)
     {
         RawCss = rawCss;
         Rules = rules;
