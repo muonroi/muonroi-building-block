@@ -1,0 +1,16 @@
+global using System;
+global using System.Linq;
+global using System.Threading.Tasks;
+global using Microsoft.AspNetCore.Builder;
+global using Microsoft.AspNetCore.Hosting;
+global using Microsoft.AspNetCore.Http;
+global using Microsoft.AspNetCore.Mvc;
+global using Microsoft.Extensions.DependencyInjection;
+global using Microsoft.Extensions.DependencyInjection.Extensions;
+global using Microsoft.Extensions.Logging;
+global using Muonroi.Core.Abstractions.Ecosystem;
+global using Muonroi.Core.Abstractions.Interfaces;
+global using Muonroi.Core.Abstractions.Models;
+global using Muonroi.Core.Abstractions.Response;
+global using Muonroi.Core.Abstractions.Guards;
+global using System.Diagnostics.CodeAnalysis;

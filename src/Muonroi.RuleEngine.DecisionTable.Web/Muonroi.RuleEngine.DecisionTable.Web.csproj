@@ -15,6 +15,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.AspNetCore.Abstractions\Muonroi.AspNetCore.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.RuleEngine.DecisionTable\Muonroi.RuleEngine.DecisionTable.csproj" />
   </ItemGroup>
 </Project>

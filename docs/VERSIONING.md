@@ -155,21 +155,39 @@ and always call it out in the release notes' Breaking changes section.
 - Every release-notes file states Breaking changes explicitly, or "None.",
   and lists every new `[Obsolete]` with its replacement and removal version.
 
-## Core purity split plan (P4, not yet executed)
+## Core purity split (P4, executed in Core 1.1.0)
 
-Audit (2026-12-29): `Muonroi.Core.Abstractions` references
+Audit (2026-12-29): `Muonroi.Core.Abstractions` referenced
 Microsoft.AspNetCore.App, Microsoft.IdentityModel.Tokens,
 System.IdentityModel.Tokens.Jwt, Muonroi.Logging.Abstractions and
-Muonroi.SecurityTesting.Abstractions; `Muonroi.Core` references
-Microsoft.AspNetCore.App and Muonroi.Logging (implementation). This makes
-the core packages change often, raises minimum versions for every
-dependent, and blocks non-web consumers (worker/CLI) from taking a light
-core. Planned split, each step binary-compatible via [Obsolete] forwarding:
+Muonroi.SecurityTesting.Abstractions; `Muonroi.Core` referenced
+Microsoft.AspNetCore.App and Muonroi.Logging (implementation).
 
-1. Move JWT/token types to `Muonroi.Auth.Abstractions` (new), forward old.
-2. Move ASP.NET Core-coupled abstractions to `Muonroi.AspNetCore.Abstractions`.
-3. Invert SecurityTesting.Abstractions dependency (bridge package).
-4. `Muonroi.Core` depends on Logging.Abstractions only; implementation
-   wiring moves to a bridge/`Muonroi.Core.Hosting` package.
-5. Target end state: Core.Abstractions = BCL + Logging.Abstractions only,
-   multi-target where feasible, near-zero bump frequency.
+Executed split (branch `muse/core-purity`, Core/Core.Abstractions 1.1.0):
+
+1. JWT/token types (`ITokenSigner`, `MAuthenticateTokenHelper<T>`) moved to
+   new `Muonroi.Auth.Abstractions` 1.0.0, namespaces unchanged.
+2. ASP.NET Core-coupled abstractions (`IRefreshTokenValidator`,
+   `IMControllerExecutionContextResolver`, `GetActionResult()` as extension
+   methods, ecosystem startup filter / `AddEcosystemStartupLog()`) moved to
+   new `Muonroi.AspNetCore.Abstractions` 1.0.0, namespaces unchanged.
+3. SecurityTesting dependency inverted: core no longer references or
+   type-forwards `Muonroi.SecurityTesting.Abstractions`; consumers reference
+   it directly.
+4. `Muonroi.Core` no longer references the Muonroi.Logging implementation or
+   ASP.NET Core; `AddCoreServices()` registers host-agnostic services only,
+   web wiring lives in `Muonroi.AspNetCore` / `AddMuonroiCoreAspNetCore()`.
+5. End state: Core.Abstractions = BCL + Microsoft.Extensions abstractions
+   (Caching/Configuration/DependencyInjection/Logging) + Configuration.Binder
+   + Muonroi.Logging.Abstractions; `net8.0` only (netstandard2.0 assessed
+   infeasible without large polyfill churn).
+
+Compatibility honesty: type forwards / [Obsolete] shims in the core are
+impossible without re-introducing the removed dependencies (bridges depend
+on the core), so this is binary-breaking and source-breaking only in that
+consumers must add the bridge package references and recompile. It ships as
+a MINOR (1.1.0) as a deliberate, documented exception to the MAJOR rule
+above, recorded in `docs/releases/Muonroi.Core.Abstractions@1.1.0.md` with
+explicit ApiCompat suppressions against the 1.0.1 baseline; without explicit
+approval of that exception the batch must be renumbered 2.0.0 before
+publishing.

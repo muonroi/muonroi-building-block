@@ -14,7 +14,7 @@ global using Muonroi.Core.Abstractions.Context;
 global using Muonroi.Core.Abstractions.Guards;
 global using Muonroi.Core.Abstractions.Models.Common;
 global using Muonroi.Core.Abstractions.SeedWorks;
-global using Muonroi.Logging;
+global using Microsoft.Extensions.Logging;
 global using Muonroi.Core.Abstractions.Exceptions;
 global using System.Text;
 global using System.Globalization;

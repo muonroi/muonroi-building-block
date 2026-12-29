@@ -46,6 +46,13 @@ public static class InfrastructureExtensions
         {
             services.EnforceArchitecture(assembly);
         }
+        // Pre-core-purity-split AddCoreServices()/GetOrCreateRegistry() side effects,
+        // now explicit web-host wiring: Muonroi.Logging implementation, HTTP context
+        // accessor, ProblemDetails and the ecosystem startup-capability log.
+        _ = services.AddLogging(builder => builder.AddMuonroiLogging());
+        _ = services.AddHttpContextAccessor();
+        _ = services.AddProblemDetails();
+        _ = services.AddEcosystemStartupLog();
         _ = services.AddControllerConfiguration(assemblies)
             .AddLicenseProtection(configuration)
             .AddCoreServices(configuration, isSecretDefault, secreteKey, paginationConfigs, tokenConfig)

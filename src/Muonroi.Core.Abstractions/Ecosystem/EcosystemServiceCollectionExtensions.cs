@@ -10,10 +10,12 @@ public static class EcosystemServiceCollectionExtensions
     /// instance that will be used at runtime.
     /// Uses <c>TryAddSingleton</c> so the first registration wins — subsequent calls from
     /// other packages are no-ops.
-    /// Also automatically registers <see cref="MEcosystemStartupFilter"/> for startup capability logging.
+    /// Host-agnostic: it does not register any ASP.NET Core startup filter. Web hosts that
+    /// want the startup capability log call <c>AddEcosystemStartupLog()</c> from
+    /// <c>Muonroi.AspNetCore.Abstractions</c>.
     /// </summary>
     /// <param name="services">The service collection to configure.</param>
-    /// <returns>The <see cref="IMEcosystemRegistry"/> singleton resolved from a temporary provider.</returns>
+    /// <returns>The <see cref="IMEcosystemRegistry"/> singleton instance.</returns>
     public static IMEcosystemRegistry GetOrCreateRegistry(this IServiceCollection services)
     {
         // Check if IMEcosystemRegistry is already registered.
@@ -29,7 +31,6 @@ public static class EcosystemServiceCollectionExtensions
         {
             MEcosystemRegistry registry = new();
             services.AddSingleton<IMEcosystemRegistry>(registry);
-            services.AddEcosystemStartupLog();
             return registry;
         }
 
@@ -43,22 +44,13 @@ public static class EcosystemServiceCollectionExtensions
         }
 
         // Fallback (rare): registry was registered via a factory/type rather than an instance.
-        // Resolve from a temporary provider as a last resort.
-        using var sp = services.BuildServiceProvider(
-            new ServiceProviderOptions { ValidateOnBuild = false, ValidateScopes = false });
-
-        return sp.GetRequiredService<IMEcosystemRegistry>();
+        // The core must not build a temporary service provider during registration
+        // (and no longer references the DI implementation package), so fail loudly
+        // with the supported registration shape instead of resolving eagerly.
+        return MGuard.Fail<IMEcosystemRegistry>(
+            "IMEcosystemRegistry is already registered without an instance. " +
+            "Register it as an instance singleton (services.AddSingleton<IMEcosystemRegistry>(new MEcosystemRegistry())) " +
+            "or let GetOrCreateRegistry() create it.");
     }
 
-    /// <summary>
-    /// Registers <see cref="MEcosystemStartupFilter"/> as an <see cref="IStartupFilter"/> singleton.
-    /// Idempotent — uses <c>TryAddEnumerable</c> so multiple calls are safe.
-    /// </summary>
-    /// <param name="services">The service collection to configure.</param>
-    /// <returns>The same <see cref="IServiceCollection"/> instance.</returns>
-    public static IServiceCollection AddEcosystemStartupLog(this IServiceCollection services)
-    {
-        services.TryAddEnumerable(ServiceDescriptor.Singleton<IStartupFilter, MEcosystemStartupFilter>());
-        return services;
-    }
 }
