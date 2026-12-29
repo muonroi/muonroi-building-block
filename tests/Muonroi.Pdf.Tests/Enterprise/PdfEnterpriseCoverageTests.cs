@@ -170,16 +170,14 @@ public sealed class PdfEnterpriseCoverageTests
     // ── PdfEnterpriseServiceExtensions ────────────────────────────────────────
 
     [Fact]
-    public void AddPdfEnterprise_WithoutPriorPdfService_RegistersGateAndSkipsWrapper()
+    public void AddPdfEnterprise_WithoutPriorPdfService_FailsFast()
     {
         var services = new ServiceCollection();
         services.AddSingleton(Substitute.For<ILicenseGuard>());
 
-        services.AddPdfEnterprise();
+        Action act = () => services.AddPdfEnterprise();
 
-        using ServiceProvider sp = services.BuildServiceProvider();
-        sp.GetRequiredService<IFeatureGate>().Should().BeOfType<LicenseFeatureGate>();
-        sp.GetService<IMPdfService>().Should().BeNull();
+        act.Should().Throw<InvalidOperationException>().WithMessage("*AddPdf()*");
     }
 
     [Fact]
@@ -458,52 +456,43 @@ public sealed class PdfEnterpriseCoverageTests
         };
         var registry = new HttpPdfTemplateRegistry(new FactoryStub(client), options);
 
-        TemplateDescriptor? desc = await registry.LookupAsync("t1");
-
+        // Null JSON body is a malformed payload, not "not found".
+        Func<Task> act = async () => await registry.LookupAsync("t1");
+        await act.Should().ThrowAsync<PdfTemplateRegistryException>();
         capturedAuth.Should().BeNull();
-        desc.Should().BeNull();
     }
 
     [Fact]
     public async Task HttpPdfTemplateRegistry_ResolveAsync_HandlesNotFound_NullDto_NullContent_AndInvalidBase64()
     {
-        // 404
+        // 404 -> null (not found is not an error)
         var notFoundRegistry = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.NotFound));
         (await notFoundRegistry.ResolveAsync("t1", "v1")).Should().BeNull();
 
-        // null JSON body
+        // null JSON body -> typed registry exception (malformed, not not-found)
         var nullDtoRegistry = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent("null", Encoding.UTF8, "application/json")
         });
-        (await nullDtoRegistry.ResolveAsync("t1", "v1")).Should().BeNull();
+        Func<Task> nullAct = async () => await nullDtoRegistry.ResolveAsync("t1", "v1");
+        await nullAct.Should().ThrowAsync<PdfTemplateRegistryException>();
 
-        // null ContentBase64 -> empty bytes + verify TemplateVersion record properties
+        // null ContentBase64 -> typed exception; empty templates must never render
         DateTimeOffset published = DateTimeOffset.UtcNow;
         var emptyContentRegistry = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = JsonContent.Create(new HttpPdfTemplateRegistry.TemplateVersionDto("t1", "v1", "text/html", null, published))
         });
-        TemplateVersion? tv = await emptyContentRegistry.ResolveAsync("t1", "v1");
-        tv.Should().NotBeNull();
-        tv!.TemplateId.Should().Be("t1");
-        tv.PublishedAt.Should().Be(published);
-        tv.Content.IsEmpty.Should().BeTrue();
+        Func<Task> emptyAct = async () => await emptyContentRegistry.ResolveAsync("t1", "v1");
+        await emptyAct.Should().ThrowAsync<PdfTemplateRegistryException>();
 
-        // invalid base64 with and without logger
-        IMLog<HttpPdfTemplateRegistry> logger = Substitute.For<IMLog<HttpPdfTemplateRegistry>>();
-        var badBase64WithLogger = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = JsonContent.Create(new HttpPdfTemplateRegistry.TemplateVersionDto("t1", "v1", "text/html", "!!!not-base64!!!", published))
-        }, logger);
-        (await badBase64WithLogger.ResolveAsync("t1", "v1")).Should().BeNull();
-        logger.Received(1).Error(Arg.Any<Exception>(), Arg.Any<string>(), Arg.Any<object?[]>());
-
-        var badBase64NoLogger = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        // invalid base64 -> typed exception
+        var badBase64 = CreateRegistry((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = JsonContent.Create(new HttpPdfTemplateRegistry.TemplateVersionDto("t1", "v1", "text/html", "!!!not-base64!!!", published))
         });
-        (await badBase64NoLogger.ResolveAsync("t1", "v1")).Should().BeNull();
+        Func<Task> badAct = async () => await badBase64.ResolveAsync("t1", "v1");
+        await badAct.Should().ThrowAsync<PdfTemplateRegistryException>();
     }
 
     // ── PdfTemplateHotReload additional branches ──────────────────────────────
@@ -525,7 +514,7 @@ public sealed class PdfEnterpriseCoverageTests
 
         var observer = new CaptureObserver();
         var hot = new PdfTemplateHotReload(registry, observer,
-            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.Zero, TemplateIds = ["t1"] });
+            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.FromMilliseconds(1), TemplateIds = ["t1"] });
 
         await hot.StartAsync(cts.Token);
 
@@ -564,7 +553,7 @@ public sealed class PdfEnterpriseCoverageTests
 
         IMLog<PdfTemplateHotReload>? logger = withLogger ? Substitute.For<IMLog<PdfTemplateHotReload>>() : null;
         var hot = new PdfTemplateHotReload(registry, observer,
-            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.Zero, TemplateIds = ["t1"] },
+            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.FromMilliseconds(1), TemplateIds = ["t1"] },
             logger);
 
         await hot.StartAsync(cts.Token);

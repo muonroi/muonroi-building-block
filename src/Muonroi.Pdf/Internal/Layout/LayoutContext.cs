@@ -5,6 +5,13 @@ internal sealed class LayoutContext
     public float PageWidth { get; set; }
     public float PageHeight { get; set; }
     public float AvailableWidth { get; set; }
+
+    /// <summary>
+    /// Containing-block height in points for percentage heights, or -1 when
+    /// the containing block height is not definite (CSS 2.1 §10.5: a %
+    /// height then computes to auto).
+    /// </summary>
+    public float ContainingHeight { get; set; } = -1f;
     public float CurrentY { get; set; }
     public int CurrentPageIndex { get; set; }
     public int TotalPages { get; set; }

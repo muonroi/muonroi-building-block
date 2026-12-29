@@ -50,6 +50,10 @@ internal sealed class FlexContainerBox : BoxNode
     /// <summary>CSS <c>column-gap</c> (resolved from <c>gap</c>/<c>column-gap</c>) in points. Default 0.</summary>
     public float ColumnGap { get; set; }
 
+    /// <summary>Symbolic gap (calc with %) resolved against the container size at layout.</summary>
+    public string? RowGapRaw { get; set; }
+    public string? ColumnGapRaw { get; set; }
+
     /// <summary>
     /// True for <c>display:inline-flex</c>. First-cut treats the inline-flex container as an atomic
     /// block-level box for outer layout (D-05 discretion); the inner flex layout is identical.

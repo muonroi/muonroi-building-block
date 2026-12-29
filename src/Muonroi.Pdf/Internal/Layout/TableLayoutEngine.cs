@@ -752,6 +752,14 @@ internal sealed class TableLayoutEngine
                 w += HorizontalExtras(img) + img.MarginLeft + img.MarginRight;
                 return (w, w);
             }
+            case SvgBox svg:
+            {
+                // Atomic like an image: contributes its used/intrinsic width.
+                float w = svg.Width > 0f ? svg.Width : svg.IntrinsicWidthPt;
+                if (svg.MaxWidth >= 0f && w > svg.MaxWidth) w = svg.MaxWidth;
+                w += HorizontalExtras(svg) + svg.MarginLeft + svg.MarginRight;
+                return (w, w);
+            }
             case TableRowBox row:
             {
                 // Cells of a nested table's row sit side by side.
@@ -836,8 +844,9 @@ internal sealed class TableLayoutEngine
         float min = 0f, wordW = 0f, lineW = 0f;
         bool prevSpace = true; // leading whitespace collapses away (CSS 2.1 §16.6.1)
         bool pendingSpace = false; // trailing whitespace collapses away too
-        foreach (char c in inline.Text)
+        foreach (Rune rune in inline.Text.EnumerateRunes())
         {
+            int c = rune.Value;
             if (c is ' ' or '\t' or '\n' or '\r')
             {
                 if (wordW > min) min = wordW;
@@ -858,7 +867,13 @@ internal sealed class TableLayoutEngine
                 pendingSpace = false;
             }
             prevSpace = false;
-            float cw = metrics.GetCharWidth(c, inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
+            // Intrinsic widths must match inline layout: measure with the family the
+            // codepoint itemizes to, not always the stack head.
+            string family = metrics.TryResolveFontFamily(inline.FontFamilies, inline.FontStackKey,
+                    c, inline.Bold, inline.Italic, out string resolved)
+                ? resolved
+                : inline.FontFamily;
+            float cw = metrics.GetCodepointWidth(c, family, inline.FontSize, inline.Bold, inline.Italic);
             wordW += cw;
             lineW += cw;
         }

@@ -1,13 +1,16 @@
 // Phase 8.5 "Owned PDF Writer" — production implementation
 //
 // Security invariants (SEC-02):
-// This writer NEVER emits /JavaScript, /Launch, /OpenAction, or /EmbeddedFile entries.
+// This writer NEVER emits /JavaScript, /Launch, or /OpenAction entries, and emits
+// /EmbeddedFile entries only for caller-supplied PdfRenderOptions.Attachments /
+// FacturX XML (PdfEmbeddedFilesBuilder), never from document content.
 // The absence of such calls IS the enforcement.
 //
 // Determinism (DET-01/02/03):
 // Fixed sentinel timestamp, fixed subset-prefix, fixed /ID — identical to PdfSharpCoreWriter.
 
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 
 namespace Muonroi.Pdf.Internal.Writer;
 
@@ -68,20 +71,50 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         Stream destination,
         CancellationToken ct)
     {
-        bool isPdfA2b = options.Conformance == PdfAConformance.PdfA2b;
+        // Factur-X implies PDF/A-3: upgrade None -> PdfA3b, keep PdfA3b/PdfA3u,
+        // reject PdfA2b (ISO 19005-2 does not permit the Factur-X attachment).
+        PdfAConformance conformance = options.Conformance;
+        if (conformance is not (PdfAConformance.None or PdfAConformance.PdfA2b
+                or PdfAConformance.PdfA3b or PdfAConformance.PdfA3u))
+            throw new PdfFormatException("PDFA-CONFORMANCE-INVALID",
+                $"Unknown PDF/A conformance value {(int)conformance}.");
+        if (options.FacturX is not null)
+        {
+            if (conformance == PdfAConformance.None)
+                conformance = PdfAConformance.PdfA3b;
+            else if (conformance == PdfAConformance.PdfA2b)
+                throw new PdfFormatException("FACTURX-PDFA-CONFLICT",
+                    "Factur-X requires PDF/A-3 (ISO 19005-3); PdfA2b cannot carry the factur-x.xml attachment.");
+        }
+        bool isPdfA = conformance != PdfAConformance.None;
         bool isTagged = options.EnableTaggedPdf;
-        if (isPdfA2b && options.Encryption is not null)
+        if (isPdfA && options.Encryption is not null)
             throw new PdfFormatException("PDFA-ENCRYPT-CONFLICT",
-                "PDF/A-2b forbids encryption (ISO 19005-2 §6.1.12).");
+                $"PDF/A ({conformance}) forbids encryption (ISO 19005-2 §6.1.12 / ISO 19005-3 §6.1.12).");
+        if (conformance == PdfAConformance.PdfA2b && options.Attachments is { Count: > 0 })
+            throw new PdfFormatException("PDFA-ATTACHMENT-CONFLICT",
+                "PDF/A-2b only permits embedded files that are themselves PDF/A-2 conformant (ISO 19005-2 §6.8); use PdfA3b/PdfA3u for arbitrary attachments.");
+
+        // Encryption key material must never be deterministic: a fresh random
+        // file ID per document (determinism sentinels apply only to plaintext
+        // output). Encrypted output also forces Buffered mode — object streams
+        // must be encrypted whole (ISO 32000-1 §7.5.7), which the compressed
+        // store does not do, so CompressedObjectStreams/Streaming would corrupt.
+        byte[] fileId = options.Encryption is not null
+            ? RandomNumberGenerator.GetBytes(16)
+            : FixedFileIdBytes;
+        string trailerId = options.Encryption is not null
+            ? $"/ID [<{Convert.ToHexString(fileId)}><{Convert.ToHexString(fileId)}>]"
+            : FixedTrailerId;
 
         IPdfStreamEncryptor? encryptor = options.Encryption is not null
             ? options.Encryption.Algorithm == PdfEncryptionAlgorithm.Aes256
-                ? new PdfAes256Encryptor(options.Encryption, FixedFileIdBytes)
-                : new PdfEncryptor(options.Encryption, FixedFileIdBytes)
+                ? new PdfAes256Encryptor(options.Encryption, fileId)
+                : new PdfEncryptor(options.Encryption, fileId)
             : null;
 
         string pdfVersion = encryptor?.RequiredPdfHeader ?? "1.7";
-        PdfWriterMode effectiveMode = options.Signature is not null
+        PdfWriterMode effectiveMode = options.Signature is not null || encryptor is not null
             ? PdfWriterMode.Buffered
             : options.WriterMode;
 
@@ -95,7 +128,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             mode: effectiveMode,
             streamingTarget: effectiveMode == PdfWriterMode.Streaming ? destination : null,
             pdfVersion: pdfVersion,
-            trailerId: FixedTrailerId);
+            trailerId: trailerId);
 
         int catalogId = store.ReserveId();   // 1
         int pagesRootId = store.ReserveId(); // 2
@@ -142,10 +175,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
         }
 
-        // Optional XMP Metadata + PDF/A-2b ICC OutputIntent object IDs (reserved ONLY when enabled).
-        bool emitXmp = isPdfA2b || isTagged;
+        // Optional XMP Metadata + PDF/A ICC OutputIntent object IDs (reserved ONLY when enabled).
+        bool emitXmp = isPdfA || isTagged;
         int xmpId = emitXmp ? store.ReserveId() : -1;
-        int iccProfileId = isPdfA2b ? store.ReserveId() : -1;
+        int iccProfileId = isPdfA ? store.ReserveId() : -1;
 
         // Optional PAdES / PKCS#7 digital signature object IDs (reserved ONLY when Signature enabled).
         int sigObjId = options.Signature is not null ? store.ReserveId() : -1;
@@ -163,6 +196,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             options.Signature is { } sigForName
                 ? (string.IsNullOrWhiteSpace(sigForName.FieldName) ? "Signature1" : sigForName.FieldName)
                 : null);
+
+        // Optional embedded associated files (Attachments + Factur-X). Prepared (validated +
+        // ids reserved) up front; null when absent, keeping attachment-free output byte-identical.
+        PdfEmbeddedFilesBuilder? embeddedFiles = PdfEmbeddedFilesBuilder.Prepare(
+            options.Attachments, options.FacturX, store.ReserveId);
 
         PdfStructureTreeBuilder? structTree = isTagged ? new PdfStructureTreeBuilder() : null;
 
@@ -212,7 +250,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             var pageFonts = new List<(string ResourceName, FontObjectIds Ids)>();
             foreach (var (rn, ids, fi) in fontResources)
             {
-                if (page.Elements.Any(e => e.Source is InlineBox ib && ib.FontFamily == fi.Family))
+                if (page.Elements.Any(e => e.Source is InlineBox ib && e.ResolvedFontFamily(ib) == fi.Family))
                     pageFonts.Add((rn, ids));
             }
 
@@ -438,14 +476,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             EmitImageXObject(store, objectId, image, encryptor);
         }
 
-        // XMP Metadata (PDF/A-2b and/or PDF/UA-1) + ICC sRGB OutputIntent profile (PDF/A-2b)
+        // XMP Metadata (PDF/A and/or PDF/UA-1) + ICC sRGB OutputIntent profile (PDF/A)
         if (emitXmp)
         {
             byte[] xmpBytes = PdfAConformanceHelper.BuildXmpMetadata(
                 options.Metadata,
                 "2000-01-01T00:00:00Z",
-                includePdfA2b: isPdfA2b,
-                includePdfUa1: isTagged);
+                conformance,
+                includePdfUa1: isTagged,
+                facturX: options.FacturX);
             byte[] xmpPayload = (encryptor is not null && encryptor.EncryptMetadata)
                 ? encryptor.EncryptData(xmpBytes, xmpId)
                 : xmpBytes;
@@ -458,7 +497,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }, isStreamObject: true);
         }
 
-        if (isPdfA2b)
+        if (isPdfA)
         {
             byte[] iccCompressed = CompressFlateDecode(PdfAConformanceHelper.GetSrgbIccProfile());
             store.WriteObject(iccProfileId, w =>
@@ -570,6 +609,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             cpToNewGidMap,
             (text, objId) => FormatPdfString(text, encryptor, objId));
 
+        // Embedded associated files (Filespec + EmbeddedFile streams + EmbeddedFiles name tree).
+        embeddedFiles?.Emit(
+            store, encryptor,
+            static data => CompressFlateDecode(data),
+            (text, objId) => FormatPdfString(text, encryptor, objId),
+            SentinelDateString);
+
         // Object 1: Catalog (emitted after structTree / DSS are known; sorted to ID 1 in Buffered mode)
         store.WriteObject(catalogId, w =>
         {
@@ -578,9 +624,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($" /Metadata {xmpId} 0 R");
             }
-            if (isPdfA2b)
+            if (isPdfA)
             {
                 w.WriteRaw($" /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {iccProfileId} 0 R >> ]");
+            }
+            if (embeddedFiles is not null)
+            {
+                w.WriteRaw(embeddedFiles.CatalogFragment());
             }
             string? lang = options.Metadata?.Language ?? (isTagged ? "en-US" : null);
             if (!string.IsNullOrWhiteSpace(lang))
@@ -608,11 +658,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             w.WriteRawLine(" >>");
         });
 
-        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA2b & !isTagged)
+        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA & !isTagged)
         int infoId = store.ReserveId();
         store.WriteObject(infoId, w =>
         {
-            string producer = (isPdfA2b || isTagged || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
+            string producer = (isPdfA || isTagged || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
             w.WriteRaw($"<< /Producer {FormatPdfString(producer, encryptor, infoId)}");
             if (options.Metadata is { } meta)
             {
@@ -629,7 +679,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (!string.IsNullOrEmpty(meta.Creator))
                     w.WriteRaw($" /Creator {FormatPdfString(meta.Creator, encryptor, infoId)}");
             }
-            else if (isPdfA2b || isTagged)
+            else if (isPdfA || isTagged)
             {
                 if (isTagged)
                     w.WriteRaw($" /Title {FormatPdfString("Document", encryptor, infoId)}");
@@ -765,14 +815,16 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         EmbeddedFontInfo fi,
         Dictionary<int, ushort>? cpToNewGid)
     {
-        // Build bfchar entries: newGid → Unicode codepoint
+        // Build bfchar entries: newGid → Unicode codepoint(s)
         var entries = new List<(ushort NewGid, int Cp)>();
 
         if (cpToNewGid != null && cpToNewGid.Count > 0)
         {
             // Build reverse map newGid → cp from the authoritative cp→newGid mapping.
+            // Sorted by codepoint so a glyph shared by several codepoints resolves
+            // deterministically to the smallest one.
             var newGidToCp = new Dictionary<ushort, int>();
-            foreach ((int cp, ushort newGid) in cpToNewGid)
+            foreach ((int cp, ushort newGid) in cpToNewGid.OrderBy(kvp => kvp.Key))
             {
                 if (!newGidToCp.ContainsKey(newGid))
                     newGidToCp[newGid] = cp;
@@ -808,7 +860,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             for (int k = 0; k < count; k++)
             {
                 (ushort newGid, int cp) = entries[offset + k];
-                sb.AppendLine($"<{newGid:X4}> <{cp:X4}>");
+                sb.AppendLine($"<{newGid:X4}> <{ToUnicodeHex(cp)}>");
             }
             sb.AppendLine("endbfchar");
         }
@@ -821,6 +873,28 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         return AsciiBytesLf(sb);
     }
 
+    // UTF-16BE hex for a ToUnicode bfchar value. Arabic presentation forms map back to their
+    // logical codepoint(s) (lam-alef ligatures to two), and astral codepoints encode as a
+    // surrogate pair, so text extraction yields the author's logical text.
+    private static string ToUnicodeHex(int codepoint)
+    {
+        IReadOnlyList<int> logical = BidiReorderer.TryGetLogicalCodepoints(codepoint, out var mapped)
+            ? mapped
+            : [codepoint];
+
+        var sb = new StringBuilder(logical.Count * 4);
+        Span<char> utf16 = stackalloc char[2];
+        foreach (int cp in logical)
+        {
+            if (!Rune.TryCreate(cp, out Rune rune))
+                continue;
+            int written = rune.EncodeToUtf16(utf16);
+            for (int i = 0; i < written; i++)
+                sb.Append(CultureInfo.InvariantCulture, $"{(int)utf16[i]:X4}");
+        }
+        return sb.ToString();
+    }
+
     // PDF content & CMap streams MUST use a fixed LF newline. StringBuilder.AppendLine emits
     // Environment.NewLine — CRLF on Windows, LF on Linux — which made the rendered PDF bytes
     // platform-dependent and broke cross-platform golden snapshots (baselines generated on
@@ -831,6 +905,32 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         => Encoding.ASCII.GetBytes(sb.ToString().Replace("\r\n", "\n"));
 
     // ── Image XObject emission ────────────────────────────────────────────────
+
+    private static (int Components, bool AdobeCmyk) JpegInfo(byte[] data)
+    {
+        int components = 3;
+        bool adobe = false;
+        int pos = 2;
+        while (pos + 4 <= data.Length && data[pos] == 0xFF)
+        {
+            byte marker = data[pos + 1];
+            if (marker == 0xDA) break; // SOS: scan data follows
+            int segLen = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(pos + 2, 2));
+            if (segLen < 2 || pos + 2 + segLen > data.Length) break;
+            if (marker is 0xC0 or 0xC1 or 0xC2 or 0xC3)
+            {
+                if (pos + 10 <= data.Length)
+                    components = data[pos + 9];
+            }
+            else if (marker == 0xEE && segLen >= 14
+                     && data.AsSpan(pos + 4, 5).SequenceEqual("Adobe"u8))
+            {
+                adobe = true;
+            }
+            pos += 2 + segLen;
+        }
+        return (components, adobe && components == 4);
+    }
 
     private static void EmitImageXObject(IPdfObjectStore store, int objectId, DecodedImage image, IPdfStreamEncryptor? encryptor)
     {
@@ -845,12 +945,22 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             byte[] jpegPayload = encryptor is not null
                 ? encryptor.EncryptData(data, objectId)
                 : data;
-            // JPEG: passthrough as /DCTDecode
+            // JPEG: passthrough as /DCTDecode. Color space follows the SOF
+            // component count: 1=gray, 3=RGB/YCbCr, 4=CMYK/YCCK (Adobe APP14
+            // CMYK is stored inverted and needs an inverting /Decode array).
+            (int components, bool adobeCmyk) = JpegInfo(data);
+            string colorSpace = components switch
+            {
+                1 => "/DeviceGray",
+                4 => "/DeviceCMYK",
+                _ => "/DeviceRGB"
+            };
+            string decode = components == 4 && adobeCmyk ? " /Decode [1 0 1 0 1 0 1 0]" : "";
             store.WriteObject(objectId, w =>
             {
                 w.WriteRaw($"<< /Type /XObject /Subtype /Image");
                 w.WriteRaw($" /Width {image.Width} /Height {image.Height}");
-                w.WriteRaw(" /ColorSpace /DeviceRGB /BitsPerComponent 8");
+                w.WriteRaw($" /ColorSpace {colorSpace} /BitsPerComponent 8{decode}");
                 w.WriteRaw($" /Filter /DCTDecode /Length {jpegPayload.Length}");
                 w.WriteRawLine(" >>");
                 w.WriteRawLine("stream");
@@ -917,6 +1027,17 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
         byte bitDepth = pngData[24];
         byte colorType = pngData[25];
+        byte interlace = pngData[28];
+
+        if (interlace != 0)
+            throw new PdfFormatException("PNG-INTERLACED",
+                "Interlaced (Adam7) PNG is not supported. Convert to a non-interlaced PNG.");
+        if (colorType == 3 && bitDepth != 8)
+            throw new PdfFormatException("PNG-PALETTE-DEPTH",
+                $"Palette PNG with bit_depth={bitDepth} is not supported; convert to 8-bit palette or RGB.");
+        if (width <= 0 || height <= 0 || (long)width * height > 64L * 1024 * 1024)
+            throw new PdfFormatException("IMAGE-FORMAT",
+                $"PNG dimensions {width}x{height} are outside the supported range.");
 
         if (colorType != 0 && colorType != 2 && colorType != 3 && colorType != 4 && colorType != 6)
             throw new PdfFormatException("IMAGE-FORMAT",
@@ -929,11 +1050,16 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         int pos = 8;
         while (pos + 8 <= pngData.Length)
         {
-            int chunkLen = (int)BinaryPrimitives.ReadUInt32BigEndian(pngData.AsSpan(pos, 4));
+            uint chunkLenRaw = BinaryPrimitives.ReadUInt32BigEndian(pngData.AsSpan(pos, 4));
             string chunkType = Encoding.ASCII.GetString(pngData, pos + 4, 4);
             int dataStart = pos + 8;
+            // Bounds-check as unsigned: a crafted length near 2^32 must not wrap
+            // negative and stall the loop (pos would never advance).
+            if (chunkLenRaw > (uint)(pngData.Length - dataStart))
+                throw new PdfFormatException("IMAGE-FORMAT",
+                    $"PNG chunk '{chunkType}' length {chunkLenRaw} exceeds remaining data.");
+            int chunkLen = (int)chunkLenRaw;
             int dataEnd = dataStart + chunkLen;
-            if (dataEnd > pngData.Length) break;
 
             switch (chunkType)
             {
@@ -944,8 +1070,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     trnsData = pngData[dataStart..dataEnd];
                     break;
                 case "IDAT":
-                    for (int i = dataStart; i < dataEnd; i++)
-                        idatPayload.Add(pngData[i]);
+                    idatPayload.AddRange(pngData.AsSpan(dataStart, chunkLen));
                     break;
                 case "IEND":
                     goto doneChunks;
@@ -960,12 +1085,24 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             throw new PdfFormatException("IMAGE-FORMAT", "PNG has no IDAT chunks");
 
         byte[] idatBytes = idatPayload.ToArray();
+        // Cap decompression at the expected scanline size (+1 sentinel) so a
+        // crafted IDAT (zip bomb) cannot expand unboundedly.
+        int bytesPerPixel = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 4 };
+        long expectedScanlines = (long)height * (1 + (long)width * bytesPerPixel);
         byte[] filteredScanlines;
         using (var idatStream = new MemoryStream(idatBytes))
         using (var zlib = new ZLibStream(idatStream, CompressionMode.Decompress))
         using (var outMs = new MemoryStream())
         {
-            zlib.CopyTo(outMs);
+            byte[] buffer = new byte[81920];
+            int read;
+            while ((read = zlib.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (outMs.Length + read > expectedScanlines + 1)
+                    throw new PdfFormatException("IMAGE-FORMAT",
+                        $"PNG decompressed data exceeds expected {expectedScanlines} bytes for {width}x{height}.");
+                outMs.Write(buffer, 0, read);
+            }
             filteredScanlines = outMs.ToArray();
         }
 
@@ -1547,6 +1684,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                         BoxShadowLayer sh = boxShadows[si];
                         if (sh.Inset) continue;
                         (float sr, float sg, float sbCol, float sa) = ParseColorWithAlpha(sh.Color);
+                        if (sa <= 0f) continue;
                         float baseAlpha = sa * el.Source.Opacity;
                         int steps = sh.BlurRadiusPt > 0.5f ? 3 : 1;
                         for (int step = 0; step < steps; step++)
@@ -1663,7 +1801,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             // background-color: fill a solid rectangle (or rounded rect when BorderRadius > 0) before any content.
             if (el.Source?.BackgroundGradient is null
                 && el.Source?.BackgroundRadialGradient is null
-                && el.Source?.BackgroundColor is { Length: > 0 } bgColorVal)
+                && el.Source?.BackgroundColor is { Length: > 0 } bgColorVal
+                && ParseColorWithAlpha(bgColorVal).A > 0f)
             {
                 sb.AppendLine("ET");
                 (float bgR, float bgG, float bgB, float bgA) = ParseColorWithAlpha(bgColorVal);
@@ -1701,7 +1840,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             // Rounded block border stroke when BorderRadius > 0 and borders are declared on a non-table-cell box.
             if (el.Source is { BorderRadius: > 0f } roundedBox
                 && el.Source is not TableCellBox
-                && (roundedBox.BorderTop > 0f || roundedBox.BorderRight > 0f || roundedBox.BorderBottom > 0f || roundedBox.BorderLeft > 0f))
+                && (roundedBox.BorderTop > 0f || roundedBox.BorderRight > 0f || roundedBox.BorderBottom > 0f || roundedBox.BorderLeft > 0f)
+                && ParseColorWithAlpha(roundedBox.Source?.Style?.GetValue("border-top-color")
+                                       ?? roundedBox.Source?.Style?.GetValue("border-color")
+                                       ?? "black").A > 0f)
             {
                 sb.AppendLine("ET");
                 string? bColorCss = roundedBox.Source?.Style?.GetValue("border-top-color")
@@ -1906,7 +2048,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                                           ?? tcb.Source?.Style?.GetValue("border-left-color")
                                           ?? tcb.Source?.Style?.GetValue("border-color")
                                           ?? "black";
-                    (float cellR, float cellG, float cellB) = ParseColor(borderColorCss);
+                    (float cellR, float cellG, float cellB, float cellA) = ParseColorWithAlpha(borderColorCss);
 
                     float cellX = el.Position.X;
                     float cellY = el.Position.Y;
@@ -1921,13 +2063,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                                          MathF.Max(tcb.BorderLeft, tcb.BorderRight));
                     if (lw <= 0f) lw = 0.75f;
 
-                    sb.AppendLine("q");
-                    sb.Append(CultureInfo.InvariantCulture, $"{cellR:F4} {cellG:F4} {cellB:F4} RG").AppendLine();
-                    sb.Append(CultureInfo.InvariantCulture, $"{lw:F4} w").AppendLine();
-                    AppendCellEdges(sb, cellX, cellX + cellW, pdfTop, pdfBottom,
-                        drawTop, drawBottom, drawLeft, drawRight);
-
-                    sb.AppendLine("Q");
+                    if (cellA > 0f) // transparent/unparseable border colour paints nothing
+                    {
+                        sb.AppendLine("q");
+                        sb.Append(CultureInfo.InvariantCulture, $"{cellR:F4} {cellG:F4} {cellB:F4} RG").AppendLine();
+                        sb.Append(CultureInfo.InvariantCulture, $"{lw:F4} w").AppendLine();
+                        AppendCellEdges(sb, cellX, cellX + cellW, pdfTop, pdfBottom,
+                            drawTop, drawBottom, drawLeft, drawRight);
+                        sb.AppendLine("Q");
+                    }
                     sb.AppendLine("BT");
                     currentFamily = null;
                     currentSize = 0f;
@@ -1935,19 +2079,22 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 continue; // TableCellBox: no inline text content at this node level
             }
 
-            if (el.Source is not InlineBox inline || string.IsNullOrEmpty(inline.FontFamily))
+            if (el.Source is not InlineBox inline || string.IsNullOrEmpty(el.ResolvedFontFamily(inline)))
                 continue;
+            string elementFamily = el.ResolvedFontFamily(inline);
 
             // Use the per-word text stored by InlineLayoutEngine (Bug A fix).
             // InlineLayoutEngine word-splits each InlineBox and stores the individual word in
             // RenderedText. Falling back to inline.Text would draw the FULL source text (entire
             // line) at every word position, producing overlapping duplicate text.
-            string renderText = el.RenderedText ?? inline.Text ?? string.Empty;
+            string renderText = FontTextShaping.RenderText(el, inline);
             if (string.IsNullOrEmpty(renderText))
                 continue;
 
-            // Pure-managed BiDi UAX #9 visual reordering + Arabic contextual shaping (zero-alloc no-op for LTR/Vietnamese).
-            string visualText = BidiReorderer.ReorderForVisualDisplay(renderText);
+            // Pure-managed BiDi UAX #9 visual reordering + Arabic contextual shaping (zero-alloc
+            // no-op for LTR/Vietnamese). GlyphCollector applies the identical shaping via
+            // FontTextShaping, so the subset contains the presentation forms emitted here.
+            string visualText = FontTextShaping.Shape(el, inline);
 
             int textMcid = -1;
             if (structTree is not null)
@@ -1958,9 +2105,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
 
             // Switch font if needed
-            if (inline.FontFamily != currentFamily || inline.FontSize != currentSize)
+            if (elementFamily != currentFamily || inline.FontSize != currentSize)
             {
-                currentFamily = inline.FontFamily;
+                currentFamily = elementFamily;
                 currentSize = inline.FontSize;
 
                 string resName = familyToResName.TryGetValue(currentFamily, out string? rn) ? rn : "F0";
@@ -1973,7 +2120,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
             // Synthetic bold: set stroke color = fill color and stroke width scaled to font size.
             // Only applied when font size >= 8pt to avoid noisy artifacts at tiny sizes.
-            bool syntheticBold = inline.Bold && inline.FontSize >= 8f;
+            bool syntheticBold = (el.Bold ?? inline.Bold) && inline.FontSize >= 8f;
             if (syntheticBold)
             {
                 // Stroke color equals fill color (RG = stroke counterpart of rg)
@@ -2011,7 +2158,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
             else
             {
-                if (inline.Italic)
+                if (el.Italic ?? inline.Italic)
                 {
                     sb.Append("1 0 0.2 1 ");
                 }
@@ -2028,27 +2175,31 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
             // Text as 2-byte GID hex string using CID encoding.
             // Use visualText (BiDi-reordered per-word segment), NOT inline.Text (the full source line).
-            if (cpToNewGidMap.TryGetValue(inline.FontFamily, out Dictionary<int, ushort>? cpMap) && cpMap.Count > 0)
+            // An embedded font whose subset maps none of this text (every glyph missing) still
+            // renders: each codepoint emits .notdef and font.missing-glyph warned about it.
+            // Only a family with no embedded font at all is a hard failure below.
+            if (cpToNewGidMap.TryGetValue(elementFamily, out Dictionary<int, ushort>? cpMap))
             {
                 sb.Append('<');
-                foreach (char c in visualText)
+                // Iterate scalar values: an astral character is one glyph, not two surrogates.
+                foreach (Rune rune in visualText.EnumerateRunes())
                 {
-                    if (cpMap.TryGetValue((int)c, out ushort newGid))
+                    if (cpMap.TryGetValue(rune.Value, out ushort newGid))
                         sb.Append(CultureInfo.InvariantCulture, $"{newGid:X4}");
                     else
-                        sb.Append("0000"); // .notdef for unmapped glyphs
+                        sb.Append("0000"); // .notdef for unmapped glyphs (see font.missing-glyph)
                 }
                 sb.AppendLine("> Tj");
             }
             else
             {
-                // A missing or empty cpMap means the subsetter did not produce a cp→newGid mapping
-                // for this font family. Under Identity-H encoding, emitting a Latin-1 literal would
+                // No cpMap at all means no embedded font exists for this family. Under
+                // Identity-H encoding, emitting a Latin-1 literal would
                 // be interpreted as 2-byte glyph IDs and produce nothing visible (silent blank output).
                 // This violates the project's fail-loud rule — throw instead.
                 throw new PdfFormatException(
                     "FONT-GID-MAP-MISSING",
-                    $"Font GID map missing or empty for family '{inline.FontFamily}'. " +
+                    $"Font GID map missing or empty for family '{elementFamily}'. " +
                     "Ensure the font is declared in @font-face, the font file is resolvable, " +
                     "and the subsetter produced a valid cp→newGid mapping.");
             }
@@ -2275,7 +2426,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         string? color = box.Source?.Style?.GetValue(colorProperty)?.Trim();
         if (string.IsNullOrEmpty(color) || string.Equals(color, "currentcolor", StringComparison.OrdinalIgnoreCase))
             color = box.Source?.Style?.GetValue("color");
-        (float r, float g, float b, _) = ParseColorWithAlpha(string.IsNullOrEmpty(color) ? "black" : color);
+        (float r, float g, float b, float a) = ParseColorWithAlpha(string.IsNullOrEmpty(color) ? "black" : color);
+        if (a <= 0f) return;
 
         CultureInfo inv = CultureInfo.InvariantCulture;
         sb.Append(inv, $"{r:F4} {g:F4} {b:F4} RG").AppendLine();
@@ -2285,11 +2437,20 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
     // ── helper: color ─────────────────────────────────────────────────────────
 
-    private static (float R, float G, float B) ParseColor(string? cssColor)
+    /// <summary>
+    /// Text-context colour parse: an unparseable value falls back to black
+    /// (the initial value of <c>color</c>). Background/border contexts use
+    /// <see cref="ParseColorWithAlpha"/>, where unparseable means transparent.
+    /// </summary>
+    private static (float R, float G, float B) ParseColor(string? cssColor) =>
+        TryParseColor(cssColor, out (float R, float G, float B) rgb) ? rgb : (0f, 0f, 0f);
+
+    private static bool TryParseColor(string? cssColor, out (float R, float G, float B) rgb)
     {
-        if (string.IsNullOrEmpty(cssColor)) return (0f, 0f, 0f);
+        rgb = (0f, 0f, 0f);
+        if (string.IsNullOrEmpty(cssColor)) return false;
         string c = cssColor.Trim().ToLowerInvariant();
-        return c switch
+        (float R, float G, float B)? parsed = c switch
         {
             "black" => (0f, 0f, 0f),
             "white" => (1f, 1f, 1f),
@@ -2312,50 +2473,56 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             _ when c.Length == 4 && c[0] == '#' => ParseHexColorShort(c),
             _ when c.StartsWith("rgb(", StringComparison.Ordinal) => ParseRgbColor(c),
             _ when c.StartsWith("rgba(", StringComparison.Ordinal) => ParseRgbaColor(c),
-            _ => (0f, 0f, 0f)
+            _ => null
         };
+        if (parsed is null) return false;
+        rgb = parsed.Value;
+        return true;
     }
 
     /// <summary>
     /// Parses CSS 3-char shorthand hex color (#rgb → #rrggbb).
     /// </summary>
-    private static (float R, float G, float B) ParseHexColorShort(string c)
+    private static (float R, float G, float B)? ParseHexColorShort(string c)
     {
         // #abc → #aabbcc
         if (int.TryParse(c.AsSpan(1, 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int r) &&
             int.TryParse(c.AsSpan(2, 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int g) &&
             int.TryParse(c.AsSpan(3, 1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int b))
             return ((r * 17) / 255f, (g * 17) / 255f, (b * 17) / 255f);
-        return (0f, 0f, 0f);
+        return null;
     }
 
     /// <summary>
     /// Parses CSS rgb(R, G, B) where components are 0–255 integers.
     /// AngleSharp normalises all color values (including hex) to rgb/rgba format.
     /// </summary>
-    private static (float R, float G, float B) ParseRgbColor(string c)
+    private static (float R, float G, float B)? ParseRgbColor(string c)
     {
         // c = "rgb(r, g, b)" (lower-cased, trimmed)
         int open = c.IndexOf('(');
         int close = c.IndexOf(')');
-        if (open < 0 || close < 0 || close <= open) return (0f, 0f, 0f);
+        if (open < 0 || close < 0 || close <= open) return null;
         ReadOnlySpan<char> inner = c.AsSpan(open + 1, close - open - 1);
         Span<Range> parts = stackalloc Range[4];
         int count = inner.Split(parts, ',', StringSplitOptions.TrimEntries);
-        if (count < 3) return (0f, 0f, 0f);
+        if (count < 3) return null;
         if (TryParseColorComponent(inner[parts[0]], out float r) &&
             TryParseColorComponent(inner[parts[1]], out float g) &&
             TryParseColorComponent(inner[parts[2]], out float b))
             return (r, g, b);
-        return (0f, 0f, 0f);
+        return null;
     }
 
     /// <summary>
     /// Parses CSS color into (R, G, B, Alpha) with real alpha channel for rgba(...).
+    /// Background/border/shadow context: an unparseable colour is transparent,
+    /// never opaque black — a value the cascade could not resolve (e.g. an
+    /// unsupported colour function) must not paint a black box.
     /// </summary>
     private static (float R, float G, float B, float A) ParseColorWithAlpha(string? cssColor)
     {
-        if (string.IsNullOrEmpty(cssColor)) return (0f, 0f, 0f, 1f);
+        if (string.IsNullOrEmpty(cssColor)) return (0f, 0f, 0f, 0f);
         string c = cssColor.Trim().ToLowerInvariant();
         if (c == "transparent") return (0f, 0f, 0f, 0f);
         if (c.StartsWith("rgba(", StringComparison.Ordinal))
@@ -2377,28 +2544,29 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 }
             }
         }
-        (float pr, float pg, float pb) = ParseColor(c);
-        return (pr, pg, pb, 1f);
+        return TryParseColor(c, out (float R, float G, float B) rgb)
+            ? (rgb.R, rgb.G, rgb.B, 1f)
+            : (0f, 0f, 0f, 0f);
     }
 
     /// <summary>
     /// Parses CSS rgba(R, G, B, A) — returns RGB components (use <see cref="ParseColorWithAlpha"/> for alpha).
     /// </summary>
-    private static (float R, float G, float B) ParseRgbaColor(string c)
+    private static (float R, float G, float B)? ParseRgbaColor(string c)
     {
         // rgba(...) shares the same component layout; reuse rgb parser (alpha ignored in PDF)
         int open = c.IndexOf('(');
         int close = c.IndexOf(')');
-        if (open < 0 || close < 0 || close <= open) return (0f, 0f, 0f);
+        if (open < 0 || close < 0 || close <= open) return null;
         ReadOnlySpan<char> inner = c.AsSpan(open + 1, close - open - 1);
         Span<Range> parts = stackalloc Range[5];
         int count = inner.Split(parts, ',', StringSplitOptions.TrimEntries);
-        if (count < 3) return (0f, 0f, 0f);
+        if (count < 3) return null;
         if (TryParseColorComponent(inner[parts[0]], out float r) &&
             TryParseColorComponent(inner[parts[1]], out float g) &&
             TryParseColorComponent(inner[parts[2]], out float b))
             return (r, g, b);
-        return (0f, 0f, 0f);
+        return null;
     }
 
     /// <summary>
@@ -2438,13 +2606,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         return ParseColor(color);
     }
 
-    private static (float R, float G, float B) ParseHexColor(string c)
+    private static (float R, float G, float B)? ParseHexColor(string c)
     {
         if (int.TryParse(c.AsSpan(1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int r) &&
             int.TryParse(c.AsSpan(3, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int g) &&
             int.TryParse(c.AsSpan(5, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int b))
             return (r / 255f, g / 255f, b / 255f);
-        return (0f, 0f, 0f);
+        return null;
     }
 
     // ── helper: PDF name sanitization ────────────────────────────────────────

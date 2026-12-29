@@ -43,8 +43,10 @@ public sealed class ComplianceAndSecurityTests
         // Raw encrypted stream must NOT be plain zlib
         Assert.ThrowsAny<Exception>(() => InflateZlib(encryptedStream));
 
-        // Decrypt with correct user password -> inflates to valid PDF content operators
-        var decryptor = new PdfEncryptor(encOpts, new byte[16]);
+        // Decrypt with correct user password -> inflates to valid PDF content operators.
+        // File ID is random per document; read it from the trailer like a real reader.
+        byte[] fileId = ExtractTrailerFileId(pdf);
+        var decryptor = new PdfEncryptor(encOpts, fileId);
         byte[] decryptedCompressed = decryptor.DecryptData(encryptedStream, objectId: 4);
         string contentOps = Encoding.ASCII.GetString(InflateZlib(decryptedCompressed));
         Assert.Contains("BT", contentOps, StringComparison.Ordinal);
@@ -52,7 +54,7 @@ public sealed class ComplianceAndSecurityTests
         Assert.Contains("ET", contentOps, StringComparison.Ordinal);
 
         // Wrong password must fail decryption / inflate
-        var wrongDecryptor = new PdfEncryptor(encOpts with { UserPassword = "wrong-password" }, new byte[16]);
+        var wrongDecryptor = new PdfEncryptor(encOpts with { UserPassword = "wrong-password" }, fileId);
         Assert.ThrowsAny<Exception>(() =>
         {
             byte[] bad = wrongDecryptor.DecryptData(encryptedStream, objectId: 4);
@@ -285,6 +287,14 @@ public sealed class ComplianceAndSecurityTests
         byte[]? SigningCertV2Sha256,
         byte[] SignedAttrsSetDer,
         byte[] SignatureBytes);
+
+    private static byte[] ExtractTrailerFileId(byte[] pdf)
+    {
+        string ascii = Encoding.Latin1.GetString(pdf);
+        Match m = Regex.Match(ascii, @"/ID \[<([0-9A-Fa-f]{32})>");
+        Assert.True(m.Success, "trailer /ID not found");
+        return Convert.FromHexString(m.Groups[1].Value);
+    }
 
     private static ParsedCmsSignature ParseCmsSignedData(byte[] cmsDer)
     {

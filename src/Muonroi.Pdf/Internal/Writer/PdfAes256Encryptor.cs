@@ -29,6 +29,26 @@ internal sealed class PdfAes256Encryptor : IPdfStreamEncryptor
 
     public string RequiredPdfHeader => "2.0";
 
+    private PdfAes256Encryptor(byte[] fileKey)
+    {
+        _fileKey = fileKey;
+        FileId = [];
+        OwnerHash = [];
+        UserHash = [];
+        OwnerEncryptedKey = [];
+        UserEncryptedKey = [];
+        Perms = [];
+        PermissionInt = 0;
+    }
+
+    /// <summary>Creates a decryptor from a recovered file encryption key.</summary>
+    internal static PdfAes256Encryptor FromFileKey(byte[] fileKey)
+    {
+        if (fileKey is null || fileKey.Length != 32)
+            throw new PdfFormatException("PDF-ENCRYPT", "AES-256 file key must be exactly 32 bytes.");
+        return new PdfAes256Encryptor(fileKey);
+    }
+
     internal PdfAes256Encryptor(PdfEncryptionOptions options, byte[] fileId)
     {
         FileId = fileId;
@@ -39,13 +59,14 @@ internal sealed class PdfAes256Encryptor : IPdfStreamEncryptor
         byte[] ownerPwd = PreparePasswordUtf8(
             string.IsNullOrEmpty(options.OwnerPassword) ? (options.UserPassword ?? string.Empty) : options.OwnerPassword);
 
-        // Deterministically derive 32-byte FEK and distinct 8-byte salts from passwords + fileId + domain constants
-        // so repeated renders produce reproducible encrypted PDFs while remaining cryptographically domain-separated.
-        _fileKey = DeriveDeterministicMaterial("MUONROI-PDF-R6-FEK"u8, fileId, userPwd, ownerPwd, PermissionInt);
-        byte[] uValSalt = DeriveDeterministicMaterial("MUONROI-PDF-R6-UVS"u8, fileId, userPwd, ownerPwd, PermissionInt)[..8];
-        byte[] uKeySalt = DeriveDeterministicMaterial("MUONROI-PDF-R6-UKS"u8, fileId, userPwd, ownerPwd, PermissionInt)[..8];
-        byte[] oValSalt = DeriveDeterministicMaterial("MUONROI-PDF-R6-OVS"u8, fileId, userPwd, ownerPwd, PermissionInt)[..8];
-        byte[] oKeySalt = DeriveDeterministicMaterial("MUONROI-PDF-R6-OKS"u8, fileId, userPwd, ownerPwd, PermissionInt)[..8];
+        // Fresh random FEK and salts per document (ISO 32000-2 §7.6.4). Deriving
+        // them from the password would make every document with the same password
+        // share key material and allow one precomputation to attack the corpus.
+        _fileKey = RandomNumberGenerator.GetBytes(32);
+        byte[] uValSalt = RandomNumberGenerator.GetBytes(8);
+        byte[] uKeySalt = RandomNumberGenerator.GetBytes(8);
+        byte[] oValSalt = RandomNumberGenerator.GetBytes(8);
+        byte[] oKeySalt = RandomNumberGenerator.GetBytes(8);
 
         // ISO 32000-2 Algorithm 8: compute /U (48 bytes) and /UE (32 bytes)
         byte[] uValidationHash = ComputeHashR6(userPwd, uValSalt, u48: null);
@@ -78,7 +99,7 @@ internal sealed class PdfAes256Encryptor : IPdfStreamEncryptor
         permsPlain[9] = (byte)'a';
         permsPlain[10] = (byte)'d';
         permsPlain[11] = (byte)'b';
-        // Bytes 12..15 remain 0x00 for deterministic output.
+        RandomNumberGenerator.Fill(permsPlain.AsSpan(12, 4));
         Perms = EncryptAes256EcbNoPadding(_fileKey, permsPlain);
     }
 
@@ -100,7 +121,7 @@ internal sealed class PdfAes256Encryptor : IPdfStreamEncryptor
     /// </summary>
     public byte[] EncryptData(byte[] plain, int objectId, int generation = 0)
     {
-        byte[] iv = DeriveDeterministicIv(_fileKey, objectId, generation);
+        byte[] iv = RandomNumberGenerator.GetBytes(16);
 
         using Aes aes = Aes.Create();
         aes.Key = _fileKey;
@@ -261,41 +282,7 @@ internal sealed class PdfAes256Encryptor : IPdfStreamEncryptor
         return utf8[..MaxPasswordUtf8Bytes];
     }
 
-    private static byte[] DeriveDeterministicMaterial(
-        ReadOnlySpan<byte> domainTag,
-        byte[] fileId,
-        byte[] userPwd,
-        byte[] ownerPwd,
-        int permInt)
-    {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        hasher.AppendData(domainTag);
-        hasher.AppendData(fileId);
 
-        Span<byte> lenBuf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, userPwd.Length);
-        hasher.AppendData(lenBuf);
-        hasher.AppendData(userPwd);
-
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, ownerPwd.Length);
-        hasher.AppendData(lenBuf);
-        hasher.AppendData(ownerPwd);
-
-        BinaryPrimitives.WriteInt32LittleEndian(lenBuf, permInt);
-        hasher.AppendData(lenBuf);
-
-        return hasher.GetHashAndReset();
-    }
-
-    private static byte[] DeriveDeterministicIv(byte[] fileKey, int objectId, int generation)
-    {
-        byte[] seed = new byte[fileKey.Length + 8 + 5];
-        Buffer.BlockCopy(fileKey, 0, seed, 0, fileKey.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(seed.AsSpan(fileKey.Length, 4), objectId);
-        BinaryPrimitives.WriteInt32LittleEndian(seed.AsSpan(fileKey.Length + 4, 4), generation);
-        "IV256"u8.CopyTo(seed.AsSpan(fileKey.Length + 8));
-        return SHA256.HashData(seed)[..16];
-    }
 
     private static byte[] EncryptAes256CbcNoPadding(byte[] key32, byte[] iv16, byte[] plain)
     {

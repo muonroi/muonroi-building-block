@@ -1,0 +1,326 @@
+// Typed Pdf* exceptions are the public error contract for untrusted-input parsing.
+#pragma warning disable MSTD0001, MSTD0002
+using Muonroi.Pdf.Abstractions.Exceptions;
+using Muonroi.Pdf.Abstractions.Manipulation;
+
+namespace Muonroi.Pdf.Manipulation;
+
+internal sealed record PdfPageNode(
+    PdfRef Ref,
+    PdfDict Dict,
+    PdfValue? InheritedResources,
+    double[]? InheritedMediaBox,
+    double[]? InheritedCropBox,
+    int InheritedRotate);
+
+internal sealed class PdfDocumentReader
+{
+    private readonly byte[] _data;
+    private readonly PdfManipulationLimits _limits;
+    private readonly Dictionary<int, (long Offset, int Generation)> _xref = new();
+    private readonly Dictionary<int, (int ObjStmNumber, int Index)> _compressed = new();
+    private readonly Dictionary<int, PdfValue> _cache = new();
+    private PdfDict _trailer = new(new Dictionary<string, PdfValue>());
+
+    public bool IsEncrypted { get; private set; }
+    public IReadOnlyList<PdfPageNode> Pages { get; private set; } = [];
+
+    private PdfDocumentReader(byte[] data, PdfManipulationLimits limits)
+    {
+        _data = data;
+        _limits = limits;
+    }
+
+    public static PdfDocumentReader Open(byte[] data, PdfManipulationLimits limits)
+    {
+        if (data.LongLength > limits.MaxFileBytes)
+            throw new PdfInputLimitException("manipulation.file-size", "MaxFileBytes", data.LongLength, limits.MaxFileBytes);
+        if (data.Length < 8 || data.AsSpan(0, Math.Min(1024, data.Length)).IndexOf("%PDF-"u8) < 0)
+            throw new PdfFormatException("manipulation.header", "Input does not start with a %PDF- header.");
+        var reader = new PdfDocumentReader(data, limits);
+        reader.ParseXrefChain();
+        if (reader.IsEncrypted)
+            throw new PdfSecurityException("manipulation.encrypted",
+                "Encrypted PDFs are not supported for manipulation in v1; decrypt the document first.");
+        reader.LoadPages();
+        return reader;
+    }
+
+    /// <summary>Inspect-only open: reports encryption instead of throwing.</summary>
+    public static (bool Encrypted, PdfDocumentReader? Reader) TryOpenForInspect(byte[] data, PdfManipulationLimits limits)
+    {
+        try { return (false, Open(data, limits)); }
+        catch (PdfSecurityException) { return (true, null); }
+    }
+
+    private PdfParseContext Ctx => new() { Limits = _limits };
+
+    private void ParseXrefChain()
+    {
+        int startxref = FindStartXref();
+        var visited = new HashSet<long>();
+        long offset = startxref;
+        while (offset >= 0 && offset < _data.Length && visited.Add(offset))
+        {
+            PdfDict trailer = ParseXrefAt(offset);
+            foreach (var (k, v) in trailer.Entries)
+                _trailer.Entries.TryAdd(k, v);
+            if (trailer.Get("Encrypt") is not null) IsEncrypted = true;
+            if (_xref.Count + _compressed.Count > _limits.MaxObjects)
+                throw new PdfInputLimitException("manipulation.objects", "MaxObjects",
+                    _xref.Count + _compressed.Count, _limits.MaxObjects);
+            offset = (trailer.Get("Prev") as PdfNumber)?.Value is { } prev ? (long)prev : -1;
+            // Hybrid files: XRefStm points at an xref stream supplementing the table.
+            if (trailer.Get("XRefStm") is PdfNumber xrs && visited.Add((long)xrs.Value))
+                ParseXrefAt((long)xrs.Value);
+        }
+        if (_trailer.Get("Root") is null)
+        {
+            // Last resort: scan for objects (damaged xref). Find catalog by /Type /Catalog.
+            ScanObjects();
+        }
+        if (_trailer.Get("Root") is null)
+            throw new PdfFormatException("manipulation.trailer", "PDF trailer has no /Root catalog reference.");
+    }
+
+    private int FindStartXref()
+    {
+        int tail = Math.Max(0, _data.Length - 4096);
+        int idx = _data.AsSpan(tail).LastIndexOf("startxref"u8);
+        if (idx < 0) return -1;
+        var lexer = new PdfLexer(_data, tail + idx + "startxref".Length, Ctx);
+        string num = lexer.ReadKeyword();
+        return int.TryParse(num, out int v) ? v : -1;
+    }
+
+    private PdfDict ParseXrefAt(long offset)
+    {
+        var lexer = new PdfLexer(_data, (int)offset, Ctx);
+        lexer.SkipWhitespaceAndComments();
+        if (lexer.ConsumeKeyword("xref"))
+        {
+            while (true)
+            {
+                lexer.SkipWhitespaceAndComments();
+                if (lexer.PeekKeyword() == "trailer") { lexer.ReadKeyword(); break; }
+                string first = lexer.ReadKeyword();
+                string count = lexer.ReadKeyword();
+                if (!int.TryParse(first, out int start) || !int.TryParse(count, out int n))
+                    throw new PdfFormatException("manipulation.xref", $"Bad xref subsection header at {offset}.");
+                for (int i = 0; i < n; i++)
+                {
+                    lexer.SkipWhitespaceAndComments();
+                    string off = lexer.ReadKeyword();
+                    string gen = lexer.ReadKeyword();
+                    string type = lexer.ReadKeyword();
+                    if (type == "n" && long.TryParse(off, out long o) && o > 0)
+                        _xref.TryAdd(start + i, (o, int.TryParse(gen, out int g) ? g : 0));
+                }
+            }
+            return lexer.ParseValue() as PdfDict
+                ?? throw new PdfFormatException("manipulation.trailer", "Trailer is not a dictionary.");
+        }
+        // Xref stream: an indirect object whose dict has /Type /XRef.
+        string objNum = lexer.ReadKeyword();
+        lexer.ReadKeyword(); // generation
+        if (!lexer.ConsumeKeyword("obj"))
+            throw new PdfFormatException("manipulation.xref", $"Expected xref table or stream at offset {offset}.");
+        if (lexer.ParseValue() is not PdfStream stream)
+            throw new PdfFormatException("manipulation.xref", "Xref stream object is not a stream.");
+        ParseXrefStream(stream);
+        return stream.Dict;
+    }
+
+    private void ParseXrefStream(PdfStream stream)
+    {
+        byte[] decoded = PdfStreamDecoder.Decode(stream, Resolve, _limits);
+        var w = (Resolve(stream.Dict.Get("W") ?? new PdfNull()) as PdfArray)?.Items
+            .Select(v => (int)((v as PdfNumber)?.Value ?? 0)).ToArray() ?? [1, 2, 1];
+        int entrySize = w.Sum();
+        if (entrySize <= 0) return;
+        var index = new List<(int Start, int Count)>();
+        if (Resolve(stream.Dict.Get("Index") ?? new PdfNull()) is PdfArray idx)
+        {
+            for (int i = 0; i + 1 < idx.Items.Count; i += 2)
+                index.Add(((int)((idx.Items[i] as PdfNumber)?.Value ?? 0),
+                           (int)((idx.Items[i + 1] as PdfNumber)?.Value ?? 0)));
+        }
+        else
+        {
+            int size = (int)((stream.Dict.Get("Size") as PdfNumber)?.Value ?? 0);
+            index.Add((0, size));
+        }
+        int pos = 0;
+        foreach (var (start, count) in index)
+        {
+            for (int i = 0; i < count && pos + entrySize <= decoded.Length; i++, pos += entrySize)
+            {
+                long Field(int f)
+                {
+                    long val = f == 0 && w[0] == 0 ? 1 : 0;
+                    int p = pos + w.Take(f).Sum();
+                    for (int b = 0; b < w[f]; b++) val = (val << 8) | decoded[p + b];
+                    return val;
+                }
+                long type = Field(0), f2 = Field(1), f3 = Field(2);
+                int num = start + i;
+                if (type == 1 && f2 > 0) _xref.TryAdd(num, (f2, (int)f3));
+                else if (type == 2) _compressed.TryAdd(num, ((int)f2, (int)f3));
+            }
+        }
+    }
+
+    private void ScanObjects()
+    {
+        // Damaged-xref recovery: locate "n g obj" headers.
+        for (int i = 0; i < _data.Length - 4; i++)
+        {
+            if (_data[i] is >= (byte)'0' and <= (byte)'9' &&
+                (i == 0 || _data[i - 1] is (byte)'\n' or (byte)'\r'))
+            {
+                var lexer = new PdfLexer(_data, i, Ctx);
+                string num = lexer.ReadKeyword();
+                string gen = lexer.ReadKeyword();
+                if (int.TryParse(num, out int n) && int.TryParse(gen, out int g) &&
+                    lexer.ConsumeKeyword("obj"))
+                {
+                    _xref.TryAdd(n, (i, g));
+                    try
+                    {
+                        if (lexer.ParseValue() is PdfDict d && d.GetName("Type") == "Catalog")
+                            _trailer.Entries.TryAdd("Root", new PdfRef(n, g));
+                    }
+                    catch (PdfFormatException) { /* keep scanning */ }
+                }
+            }
+        }
+    }
+
+    public PdfValue Resolve(PdfValue value)
+    {
+        int guard = 0;
+        while (value is PdfRef r)
+        {
+            if (++guard > _limits.MaxRecursionDepth)
+                throw new PdfFormatException("manipulation.ref-cycle", "Indirect reference chain too deep.");
+            value = GetObject(r.Number);
+        }
+        return value;
+    }
+
+    public PdfValue GetObject(int number)
+    {
+        if (_cache.TryGetValue(number, out var cached)) return cached;
+        PdfValue result;
+        if (_xref.TryGetValue(number, out var entry))
+        {
+            var lexer = new PdfLexer(_data, (int)entry.Offset, Ctx);
+            lexer.ReadKeyword(); // number
+            lexer.ReadKeyword(); // generation
+            if (!lexer.ConsumeKeyword("obj"))
+                throw new PdfFormatException("manipulation.object",
+                    $"Object {number} not found at xref offset {entry.Offset}.");
+            result = lexer.ParseValue();
+        }
+        else if (_compressed.TryGetValue(number, out var comp))
+        {
+            result = GetCompressedObject(number, comp.ObjStmNumber, comp.Index);
+        }
+        else
+        {
+            result = new PdfNull();
+        }
+        _cache[number] = result;
+        return result;
+    }
+
+    private PdfValue GetCompressedObject(int number, int objStmNumber, int index)
+    {
+        if (GetObject(objStmNumber) is not PdfStream stm ||
+            stm.Dict.GetName("Type") != "ObjStm")
+            throw new PdfFormatException("manipulation.objstm",
+                $"Object {number} references missing object stream {objStmNumber}.");
+        byte[] decoded = PdfStreamDecoder.Decode(stm, Resolve, _limits);
+        int n = (int)((stm.Dict.Get("N") as PdfNumber)?.Value ?? 0);
+        int first = (int)((stm.Dict.Get("First") as PdfNumber)?.Value ?? 0);
+        var header = new PdfLexer(decoded, 0, Ctx);
+        int targetOffset = -1;
+        for (int i = 0; i < n; i++)
+        {
+            string num = header.ReadKeyword();
+            string off = header.ReadKeyword();
+            if (int.TryParse(num, out int on) && on == number && int.TryParse(off, out int oo))
+                targetOffset = first + oo;
+        }
+        if (targetOffset < 0 || index >= n)
+            throw new PdfFormatException("manipulation.objstm",
+                $"Object {number} not present in object stream {objStmNumber}.");
+        var lexer = new PdfLexer(decoded, targetOffset, Ctx);
+        return lexer.ParseValue();
+    }
+
+    public PdfDict Catalog =>
+        Resolve(_trailer.Get("Root") ?? new PdfNull()) as PdfDict
+        ?? throw new PdfFormatException("manipulation.catalog", "Catalog is not a dictionary.");
+
+    public PdfDict? Info =>
+        _trailer.Get("Info") is { } info ? Resolve(info) as PdfDict : null;
+
+    private void LoadPages()
+    {
+        var pages = new List<PdfPageNode>();
+        var visited = new HashSet<int>();
+        void Walk(PdfValue nodeValue, PdfValue? resources, double[]? media, double[]? crop, int rotate)
+        {
+            if (pages.Count > _limits.MaxPages)
+                throw new PdfInputLimitException("manipulation.pages", "MaxPages", pages.Count, _limits.MaxPages);
+            if (nodeValue is PdfRef r && !visited.Add(r.Number))
+                throw new PdfFormatException("manipulation.page-tree", "Cycle in page tree.");
+            if (Resolve(nodeValue) is not PdfDict dict) return;
+            resources = dict.Get("Resources") ?? resources;
+            media = ReadBox(dict.Get("MediaBox")) ?? media;
+            crop = ReadBox(dict.Get("CropBox")) ?? crop;
+            rotate = (int)((Resolve(dict.Get("Rotate") ?? new PdfNull()) as PdfNumber)?.Value ?? rotate);
+            string? type = dict.GetName("Type");
+            if (type == "Page" || (type is null && dict.Get("Contents") is not null))
+            {
+                var pageRef = nodeValue as PdfRef ?? new PdfRef(-pages.Count - 1, 0);
+                pages.Add(new PdfPageNode(pageRef, dict, resources, media, crop, rotate));
+                return;
+            }
+            if (Resolve(dict.Get("Kids") ?? new PdfNull()) is PdfArray kids)
+                foreach (var kid in kids.Items)
+                    Walk(kid, resources, media, crop, rotate);
+        }
+        Walk(Catalog.Get("Pages") ?? new PdfNull(), null, null, null, 0);
+        Pages = pages;
+    }
+
+    public double[]? ReadBox(PdfValue? value)
+    {
+        if (value is null || Resolve(value) is not PdfArray a || a.Items.Count < 4) return null;
+        var nums = a.Items.Take(4)
+            .Select(v => (Resolve(v) as PdfNumber)?.Value ?? 0).ToArray();
+        return nums;
+    }
+
+    public (double Width, double Height) PageSize(PdfPageNode page)
+    {
+        double[] box = ReadBox(page.Dict.Get("CropBox")) ?? page.InheritedCropBox
+            ?? ReadBox(page.Dict.Get("MediaBox")) ?? page.InheritedMediaBox
+            ?? [0, 0, 612, 792];
+        return (Math.Abs(box[2] - box[0]), Math.Abs(box[3] - box[1]));
+    }
+
+    public byte[] DecodeStream(PdfStream stream) => PdfStreamDecoder.Decode(stream, Resolve, _limits);
+
+    public static string DecodePdfTextString(byte[] bytes)
+    {
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        // PDFDocEncoding ≈ Latin-1 for the common range.
+        return Encoding.Latin1.GetString(bytes);
+    }
+}

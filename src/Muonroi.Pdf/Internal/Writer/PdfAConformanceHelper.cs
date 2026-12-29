@@ -1,9 +1,9 @@
 namespace Muonroi.Pdf.Internal.Writer;
 
 /// <summary>
-/// Pure-managed ISO 19005-2 (PDF/A-2b) and ISO 14289-1 (PDF/UA-1) conformance helper: builds uncompressed
-/// XMP metadata packets and a structurally valid ICC v2.1 sRGB OutputIntent profile with zero external
-/// assets or dependencies.
+/// Pure-managed ISO 19005-2/-3 (PDF/A-2b/-3b/-3u), Factur-X 1.0 and ISO 14289-1 (PDF/UA-1)
+/// conformance helper: builds uncompressed XMP metadata packets and a structurally valid
+/// ICC v2.1 sRGB OutputIntent profile with zero external assets or dependencies.
 /// </summary>
 internal static class PdfAConformanceHelper
 {
@@ -15,8 +15,27 @@ internal static class PdfAConformanceHelper
         PdfDocumentMetadata? metadata,
         string isoTimestamp,
         bool includePdfA2b = true,
-        bool includePdfUa1 = false)
+        bool includePdfUa1 = false) =>
+        BuildXmpMetadata(
+            metadata, isoTimestamp,
+            includePdfA2b ? PdfAConformance.PdfA2b : PdfAConformance.None,
+            includePdfUa1, facturX: null);
+
+    internal static byte[] BuildXmpMetadata(
+        PdfDocumentMetadata? metadata,
+        string isoTimestamp,
+        PdfAConformance conformance,
+        bool includePdfUa1 = false,
+        PdfFacturXOptions? facturX = null)
     {
+        bool includePdfA = conformance != PdfAConformance.None;
+        (string pdfaPart, string pdfaLevel) = conformance switch
+        {
+            PdfAConformance.PdfA2b => ("2", "B"),
+            PdfAConformance.PdfA3b => ("3", "B"),
+            PdfAConformance.PdfA3u => ("3", "U"),
+            _ => (string.Empty, string.Empty)
+        };
         string rawTitle = metadata?.Title ?? string.Empty;
         if (includePdfUa1 && string.IsNullOrWhiteSpace(rawTitle))
             rawTitle = "Document";
@@ -33,7 +52,7 @@ internal static class PdfAConformanceHelper
         sb.Append("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n");
         sb.Append("  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n");
         sb.Append("    <rdf:Description rdf:about=\"\"");
-        if (includePdfA2b)
+        if (includePdfA)
             sb.Append("\n        xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"");
         if (includePdfUa1)
             sb.Append("\n        xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\"");
@@ -41,10 +60,10 @@ internal static class PdfAConformanceHelper
         sb.Append("\n        xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"");
         sb.Append("\n        xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n");
 
-        if (includePdfA2b)
+        if (includePdfA)
         {
-            sb.Append("      <pdfaid:part>2</pdfaid:part>\n");
-            sb.Append("      <pdfaid:conformance>B</pdfaid:conformance>\n");
+            sb.Append("      <pdfaid:part>").Append(pdfaPart).Append("</pdfaid:part>\n");
+            sb.Append("      <pdfaid:conformance>").Append(pdfaLevel).Append("</pdfaid:conformance>\n");
         }
 
         if (includePdfUa1)
@@ -62,11 +81,65 @@ internal static class PdfAConformanceHelper
         sb.Append("      <xmp:CreateDate>").Append(timestamp).Append("</xmp:CreateDate>\n");
         sb.Append("      <xmp:ModifyDate>").Append(timestamp).Append("</xmp:ModifyDate>\n");
         sb.Append("    </rdf:Description>\n");
+        if (facturX is not null)
+            AppendFacturXXmp(sb, facturX);
         sb.Append("  </rdf:RDF>\n");
         sb.Append("</x:xmpmeta>\n");
         sb.Append("<?xpacket end=\"w\"?>");
 
         return Encoding.UTF8.GetBytes(sb.ToString());
+    }
+
+    /// <summary>
+    /// Factur-X 1.0 XMP: the <c>fx:</c> identification properties plus the
+    /// <c>pdfaExtension:schemas</c> declaration ISO 19005-3 requires for custom
+    /// XMP schemas (namespace <c>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</c>).
+    /// </summary>
+    private static void AppendFacturXXmp(StringBuilder sb, PdfFacturXOptions facturX)
+    {
+        string level = PdfEmbeddedFilesBuilder.FacturXConformanceLevel(facturX.Profile);
+        string version = EscapeXml(facturX.Version.Trim());
+
+        sb.Append("    <rdf:Description rdf:about=\"\"\n");
+        sb.Append("        xmlns:fx=\"urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#\">\n");
+        sb.Append("      <fx:DocumentType>INVOICE</fx:DocumentType>\n");
+        sb.Append("      <fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>\n");
+        sb.Append("      <fx:Version>").Append(version).Append("</fx:Version>\n");
+        sb.Append("      <fx:ConformanceLevel>").Append(level).Append("</fx:ConformanceLevel>\n");
+        sb.Append("    </rdf:Description>\n");
+
+        sb.Append("    <rdf:Description rdf:about=\"\"\n");
+        sb.Append("        xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\"\n");
+        sb.Append("        xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\"\n");
+        sb.Append("        xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n");
+        sb.Append("      <pdfaExtension:schemas>\n");
+        sb.Append("        <rdf:Bag>\n");
+        sb.Append("          <rdf:li rdf:parseType=\"Resource\">\n");
+        sb.Append("            <pdfaSchema:schema>ZUGFeRD PDFA Extension Schema</pdfaSchema:schema>\n");
+        sb.Append("            <pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>\n");
+        sb.Append("            <pdfaSchema:prefix>fx</pdfaSchema:prefix>\n");
+        sb.Append("            <pdfaSchema:property>\n");
+        sb.Append("              <rdf:Seq>\n");
+        AppendFacturXProperty(sb, "DocumentType", "INVOICE or CREDITNOTE");
+        AppendFacturXProperty(sb, "DocumentFileName", "name of the embedded XML invoice file");
+        AppendFacturXProperty(sb, "Version", "Factur-X specification version");
+        AppendFacturXProperty(sb, "ConformanceLevel", "Factur-X profile of the embedded XML invoice");
+        sb.Append("              </rdf:Seq>\n");
+        sb.Append("            </pdfaSchema:property>\n");
+        sb.Append("          </rdf:li>\n");
+        sb.Append("        </rdf:Bag>\n");
+        sb.Append("      </pdfaExtension:schemas>\n");
+        sb.Append("    </rdf:Description>\n");
+    }
+
+    private static void AppendFacturXProperty(StringBuilder sb, string name, string description)
+    {
+        sb.Append("                <rdf:li rdf:parseType=\"Resource\">\n");
+        sb.Append("                  <pdfaProperty:name>").Append(name).Append("</pdfaProperty:name>\n");
+        sb.Append("                  <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n");
+        sb.Append("                  <pdfaProperty:category>external</pdfaProperty:category>\n");
+        sb.Append("                  <pdfaProperty:description>").Append(description).Append("</pdfaProperty:description>\n");
+        sb.Append("                </rdf:li>\n");
     }
 
     /// <summary>

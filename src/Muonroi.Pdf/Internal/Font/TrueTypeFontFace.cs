@@ -161,19 +161,41 @@ internal sealed class TrueTypeFontFace
         return ((float)rawAdvance * fontSize) / UnitsPerEm;
     }
 
-    internal ushort MapCodepointToGid(int codepoint)
+    internal ushort MapCodepointToGid(int codepoint) =>
+        TryMapCodepointToGid(codepoint, out ushort gid) ? gid : (ushort)0;
+
+    /// <summary>
+    /// Maps a Unicode codepoint (BMP or astral) to a glyph id. A format 4 (BMP) miss falls
+    /// through to format 12: fonts that carry both subtables sometimes map a BMP codepoint
+    /// only in format 12 (e.g. newer Arabic/CJK coverage), and format 4 alone must not hide it.
+    /// Returns <see langword="false"/> (gid 0, <c>.notdef</c>) when no subtable maps the codepoint.
+    /// </summary>
+    internal bool TryMapCodepointToGid(int codepoint, out ushort gid)
     {
-        if (codepoint > 0xFFFF && _cmap12 is not null)
-            return _cmap12.Lookup((uint)codepoint);
+        gid = 0;
+        if (codepoint < 0 || codepoint > 0x10FFFF)
+            return false;
 
-        if (_cmap4 is not null && codepoint >= 0 && codepoint <= 0xFFFF)
-            return _cmap4.Lookup(_fontBytes.Span, (ushort)codepoint);
+        if (codepoint <= 0xFFFF && _cmap4 is not null)
+        {
+            gid = _cmap4.Lookup(_fontBytes.Span, (ushort)codepoint);
+            if (gid != 0)
+                return true;
+        }
 
-        if (_cmap12 is not null && codepoint >= 0)
-            return _cmap12.Lookup((uint)codepoint);
+        if (_cmap12 is not null)
+        {
+            gid = _cmap12.Lookup((uint)codepoint);
+            if (gid != 0)
+                return true;
+        }
 
-        return 0;
+        gid = 0;
+        return false;
     }
+
+    /// <summary>True when the font maps <paramref name="codepoint"/> to a real glyph (not <c>.notdef</c>).</summary>
+    internal bool HasGlyph(int codepoint) => TryMapCodepointToGid(codepoint, out _);
 
     private static ushort[] ParseHmtx(
         ReadOnlySpan<byte> span, int hmtxOff, int hmtxLen, ushort numberOfHMetrics, ushort unitsPerEm)
@@ -385,7 +407,11 @@ internal sealed class TrueTypeFontFace
                 var (start, end, startGlyph) = _groups[mid];
                 if (cp > end) lo = mid + 1;
                 else if (cp < start) hi = mid - 1;
-                else return (ushort)(startGlyph + (cp - start));
+                else
+                {
+                    uint gid = startGlyph + (cp - start);
+                    return gid <= 0xFFFF ? (ushort)gid : (ushort)0;
+                }
             }
             return 0;
         }

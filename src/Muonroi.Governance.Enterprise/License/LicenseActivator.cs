@@ -268,19 +268,33 @@ public sealed class LicenseActivator(
                 try
                 {
                     string content = await File.ReadAllTextAsync(filePath);
+                    string trimmed = content.Trim();
 
-                    // Try parsing as JSON (old format: { "LicenseKey": "..." })
-                    if (content.TrimStart().StartsWith("{"))
+                    // JSON license file: the license server's generate response uses camelCase
+                    // ({ "licenseKey": "...", ... }) while older files use PascalCase
+                    // ({ "LicenseKey": "..." }), so match the property name case-insensitively
+                    // and also look inside nested objects (e.g. { "license": { "licenseKey": ... } }).
+                    if (trimmed.StartsWith("{"))
                     {
-                        JsonDocument doc = JsonDocument.Parse(content);
-                        if (doc.RootElement.TryGetProperty("LicenseKey", out JsonElement keyProp))
+                        using JsonDocument doc = JsonDocument.Parse(content);
+                        string? jsonKey = FindLicenseKey(doc.RootElement);
+                        if (!string.IsNullOrWhiteSpace(jsonKey))
                         {
-                            return keyProp.GetString();
+                            return jsonKey.Trim();
                         }
-                    }
 
-                    // Otherwise, treat entire file as license key
-                    return content.Trim();
+                        // A JSON object without a license key is not itself a raw key: sending the
+                        // whole file to the server only fails activation obscurely. Fall through
+                        // to the environment variable / "not found" error instead.
+                        logger?.Warn(
+                            "[License] License file {Path} is JSON but contains no licenseKey property",
+                            filePath);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(trimmed))
+                    {
+                        // Otherwise, treat entire file as license key
+                        return trimmed;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -297,6 +311,54 @@ public sealed class LicenseActivator(
         }
 
         // 3. No license key found
+        return null;
+    }
+
+    /// <summary>
+    /// Finds a string "licenseKey" property (any casing) in a JSON value, searching
+    /// breadth-first so a top-level key wins over one nested in a wrapper object.
+    /// </summary>
+    private static string? FindLicenseKey(JsonElement root)
+    {
+        Queue<JsonElement> pending = new();
+        pending.Enqueue(root);
+
+        while (pending.Count > 0)
+        {
+            JsonElement element = pending.Dequeue();
+
+            if (element.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty property in element.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, "licenseKey", StringComparison.OrdinalIgnoreCase)
+                        && property.Value.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(property.Value.GetString()))
+                    {
+                        return property.Value.GetString();
+                    }
+                }
+
+                foreach (JsonProperty property in element.EnumerateObject())
+                {
+                    if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        pending.Enqueue(property.Value);
+                    }
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        pending.Enqueue(item);
+                    }
+                }
+            }
+        }
+
         return null;
     }
 

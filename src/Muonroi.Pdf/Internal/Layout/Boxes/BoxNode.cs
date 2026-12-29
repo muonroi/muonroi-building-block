@@ -25,11 +25,41 @@ internal abstract class BoxNode
     public string? WidthRaw { get; set; }
     public float Height { get; set; } = -1f;
 
+    /// <summary>
+    /// Symbolic lengths that need a layout percentage base: a plain % or a
+    /// calc()/min()/max()/clamp() containing %. Null when the float value is
+    /// already final. Resolved by the layout engines against the containing
+    /// block (width for width/min/max-width and margin/padding, height for
+    /// height/min/max-height).
+    /// </summary>
+    public string? HeightRaw { get; set; }
+    public string? MinHeightRaw { get; set; }
+    public string? MaxHeightRaw { get; set; }
+    public string? MaxWidthRaw { get; set; }
+    public string? MinWidthRaw { get; set; }
+    public string? MarginTopRaw { get; set; }
+    public string? MarginRightRaw { get; set; }
+    public string? MarginBottomRaw { get; set; }
+    public string? MarginLeftRaw { get; set; }
+    public string? PaddingTopRaw { get; set; }
+    public string? PaddingRightRaw { get; set; }
+    public string? PaddingBottomRaw { get; set; }
+    public string? PaddingLeftRaw { get; set; }
+
+    /// <summary>Element font size in px, the em base for symbolic calc() at layout.</summary>
+    public float FontSizePx { get; set; } = 16f;
+
     /// <summary>CSS max-width in points. -1f = not set (no upper clamp).</summary>
     public float MaxWidth { get; set; } = -1f;
 
     /// <summary>CSS min-width in points. -1f = not set (no lower clamp).</summary>
     public float MinWidth { get; set; } = -1f;
+
+    /// <summary>CSS min-height in points. -1f = not set (no lower clamp).</summary>
+    public float MinHeight { get; set; } = -1f;
+
+    /// <summary>CSS max-height in points. -1f = not set (no upper clamp).</summary>
+    public float MaxHeight { get; set; } = -1f;
 
     public float MarginTop { get; set; }
     public float MarginRight { get; set; }

@@ -37,7 +37,7 @@ public sealed class VietnameseDiacriticTests
     }
 
     [Fact]
-    public void SurrogateChar_GlyphCollector_Skipped()
+    public void AstralChar_GlyphCollector_CollectedAsSingleCodepoint()
     {
         var (_, collection) = BuildMetrics();
 
@@ -64,9 +64,10 @@ public sealed class VietnameseDiacriticTests
         var collector = new GlyphCollector();
         IReadOnlyDictionary<string, IReadOnlySet<int>> result = collector.Collect(pageList, collection);
 
-        bool hasNoSurrogates = !result.TryGetValue(FontFamily, out IReadOnlySet<int>? codepoints)
-            || codepoints.Count == 0;
-        hasNoSurrogates.Should().BeTrue(because: "surrogate chars are skipped by IsSurrogate guard");
+        // U+10000 is collected as one astral codepoint (Rune-based collection), never as
+        // two surrogate halves and never silently skipped.
+        result[FontFamily].Should().Contain(0x10000);
+        result[FontFamily].Should().NotContain(cp => cp >= 0xD800 && cp <= 0xDFFF);
     }
 
     // ── Bundled-font integration tests (font gate fix regression, Wave 6) ─────────────────────

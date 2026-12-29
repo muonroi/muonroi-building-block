@@ -132,9 +132,11 @@ public sealed class LicenseActivatorAndHeartbeatExpandedTests : IDisposable
             LicenseActivator act1 = new(http1, cfg1, new MJsonSerializeService(), Substitute.For<IAssemblyHashCollector>(), env, Substitute.For<IMLog<LicenseActivator>>());
             (await act1.ActivateAsync()).LicenseId.Should().Be("L1");
 
-            // Case 2: JSON without LicenseKey property -> falls back to trimmed content; public key returns whitespace
+            // Case 2: JSON without a licenseKey property -> not treated as a raw key,
+            // falls back to MUONROI_LICENSE_KEY; public key returns whitespace
             string jsonNoKey = Path.Combine(_tempDir, "nokey.json");
             File.WriteAllText(jsonNoKey, """{"Other":"Val"}""");
+            Environment.SetEnvironmentVariable("MUONROI_LICENSE_KEY", "ENV-FALLBACK-2");
             LicenseConfigs cfg2 = new() { LicenseFilePath = jsonNoKey };
             cfg2.Online.Endpoint = "https://license.muonroi.com";
             IHttpClientFactory http2 = Substitute.For<IHttpClientFactory>();
