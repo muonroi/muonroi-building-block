@@ -262,12 +262,6 @@ internal sealed class InlineLayoutEngine
             int start = i;
             while (i < text.Length && Array.IndexOf(WordSeparators, text[i]) < 0) i++;
             var range = new Range(start, i);
-            if (metrics.TryGetCachedWordWidth(run.FontStackKey, run.FontFamily, run.FontSize,
-                    run.Bold, run.Italic, text.AsSpan(range), out float cachedWidth))
-            {
-                words.Add((range, cachedWidth));
-                continue;
-            }
             float wordWidth = 0f;
             foreach (Rune rune in text.AsSpan(range).EnumerateRunes())
             {
@@ -279,8 +273,6 @@ internal sealed class InlineLayoutEngine
                 wordWidth += metrics.GetCodepointWidth(rune.Value, run.FontFamily,
                     run.FontSize, run.Bold, run.Italic);
             }
-            metrics.StoreCachedWordWidth(run.FontStackKey, run.FontFamily, run.FontSize,
-                run.Bold, run.Italic, text.AsSpan(range), wordWidth);
             words.Add((range, wordWidth));
         }
         if (words.Count == 0) return true;

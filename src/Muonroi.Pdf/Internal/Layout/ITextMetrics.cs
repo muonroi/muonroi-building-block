@@ -33,20 +33,6 @@ internal interface ITextMetrics
         return false;
     }
 
-    // Per-render word-width memo for the plain-text fast path. A hit also certifies the
-    // word itemizes entirely to fontFamily under stackKey (verified when stored).
-    bool TryGetCachedWordWidth(string stackKey, string fontFamily, float fontSize,
-        bool bold, bool italic, ReadOnlySpan<char> word, out float width)
-    {
-        width = 0f;
-        return false;
-    }
-
-    void StoreCachedWordWidth(string stackKey, string fontFamily, float fontSize,
-        bool bold, bool italic, ReadOnlySpan<char> word, float width)
-    {
-    }
-
     float GetLineHeight(string fontFamily, float fontSize);
     float GetAscender(string fontFamily, float fontSize);
     float GetDescender(string fontFamily, float fontSize);

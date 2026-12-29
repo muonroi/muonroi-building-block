@@ -20,7 +20,6 @@ internal sealed class TrueTypeTextMetrics(
     private readonly Dictionary<(string Family, float Size, bool Bold, bool Italic, int Codepoint), float> _charWidthCache = new();
     private readonly Dictionary<(string Family, float Size), VerticalMetrics> _verticalCache = new();
     private readonly Dictionary<(string StackKey, int Codepoint, bool Bold, bool Italic), string> _resolveCache = new();
-    private readonly Dictionary<(string StackKey, string Family, float Size, bool Bold, bool Italic, string Word), float> _wordWidthCache = new();
 
     private readonly record struct VerticalMetrics(float LineHeight, float Ascender, float Descender);
 
@@ -132,20 +131,6 @@ internal sealed class TrueTypeTextMetrics(
         return false;
     }
 
-    public bool TryGetCachedWordWidth(string stackKey, string fontFamily, float fontSize,
-        bool bold, bool italic, ReadOnlySpan<char> word, out float width)
-    {
-        width = 0f;
-        return word.Length >= 4 && _wordWidthCache.TryGetValue(
-            (stackKey, fontFamily, fontSize, bold, italic, word.ToString()), out width);
-    }
-
-    public void StoreCachedWordWidth(string stackKey, string fontFamily, float fontSize,
-        bool bold, bool italic, ReadOnlySpan<char> word, float width)
-    {
-        if (word.Length >= 4)
-            _wordWidthCache[(stackKey, fontFamily, fontSize, bold, italic, word.ToString())] = width;
-    }
 
     public float GetLineHeight(string fontFamily, float fontSize)
         => GetVerticalMetrics(fontFamily, fontSize).LineHeight;
