@@ -47,3 +47,20 @@ foreach (PdfOcrWord word in pages[0].Result.Words)
 - Encrypted PDFs must be decrypted first via `PdfManipulator`.
 
 Live demo: [demo.muonroi.com](https://demo.muonroi.com)
+
+
+## OCR deep (1.1.0)
+
+- **Preprocessing** (default on, `PdfOcrOptions.Preprocessing`): median
+  denoise, contrast stretch, projection-profile deskew, border autocrop,
+  2x upscale below 250 DPI, Auto/Otsu/Sauvola binarization — each step
+  toggleable; `PdfOcrPreprocessingOptions.None` restores raw behavior.
+  Degraded VN invoice (150 DPI, skew 3°, noise, washed contrast):
+  0% → 87.5% keyword recall with Tesseract vie; clean 300 DPI: 97.9% → 100%.
+- **Layout & tables**: `result.Lines` / `result.Blocks`;
+  `PdfOcrTableExtractor.ExtractTables(result[, rgba, w, h])` (ruling-line
+  grid + whitespace inference) with `table.ToJson()` / `table.ToCsv()`.
+- **Confidence gating**: `ConfidenceMode` Drop/Flag/Keep,
+  `word.IsLowConfidence`, `result.LowConfidenceWords`.
+- **PSM + languages**: `PageSegmentationMode` (psm 0-13),
+  `AdditionalLanguageCodes` pass-through beyond vie/eng.

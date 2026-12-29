@@ -73,8 +73,8 @@
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoCjk'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoEmoji'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Governance'">1.1.0</VersionPrefix>
-    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr'">1.0.0</VersionPrefix>
-    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr.Tesseract'">1.0.0</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr'">1.1.0</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr.Tesseract'">1.1.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Rasterizer'">1.0.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Quota.Abstractions'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Resilience'">1.0.1</VersionPrefix>
