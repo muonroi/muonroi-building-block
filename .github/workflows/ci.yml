@@ -96,6 +96,12 @@ jobs:
       - name: Build
         run: dotnet build Muonroi.BuildingBlock.sln --configuration Release --no-restore
 
+      # FileSystemWatcher-heavy tests (SecurityTesting.FlowBenchmark) exhaust the
+      # runner default fs.inotify.max_user_instances=1280 and flake with
+      # IOException at StartRaisingEvents; raise limits before tests.
+      - name: Raise inotify limits for watcher-heavy tests
+        run: sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288 || true
+
       - name: Test with Coverage
         run: >
           dotnet test Muonroi.BuildingBlock.sln
