@@ -414,6 +414,13 @@ internal sealed class PdfObjectWriter
         }
     }
 
+    internal static byte[] SerializeValue(PdfValue value)
+    {
+        using var ms = new MemoryStream();
+        WriteValue(ms, value);
+        return ms.ToArray();
+    }
+
     private static void WriteValue(Stream stream, PdfValue value)
     {
         void W(string s) => stream.Write(Encoding.Latin1.GetBytes(s));

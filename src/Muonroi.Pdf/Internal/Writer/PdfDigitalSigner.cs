@@ -7,116 +7,222 @@ namespace Muonroi.Pdf.Internal.Writer;
 /// <summary>
 /// Pure-BCL PAdES-B/T/LT (<c>ETSI.CAdES.detached</c>) and PKCS#7 (<c>adbe.pkcs7.detached</c>) PDF digital signer.
 /// Zero third-party dependencies — encodes RFC 5652 CMS <c>SignedData</c> DER directly using
-/// <see cref="AsnWriter"/> and signs with <see cref="RSA"/> or <see cref="ECDsa"/> from .NET 8 BCL.
+/// <see cref="AsnWriter"/> and signs with <see cref="RSA"/> (PKCS#1 v1.5 or PSS) or
+/// <see cref="ECDsa"/> from .NET 8 BCL. Supports SHA-256/384/512, full PFX chain
+/// loading, external (HSM/cloud) signature values and async RFC 3161 timestamping.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
     Justification = "PdfFormatException is the public PDF-contract exception type; consumers catch it directly.")]
 internal static class PdfDigitalSigner
 {
-    internal const int ContentsPlaceholderBytes = 16384; // 32768 hex chars (fits PAdES-T timestamp + cert chain)
+    internal const int ContentsPlaceholderBytes = 16384;
     internal const string ByteRangePlaceholder = "[0000000000 0000000000 0000000000 0000000000]";
     internal const string OidSignatureTimeStampToken = "1.2.840.113549.1.9.16.2.14";
+    internal const string OidRsaPss = "1.2.840.113549.1.1.10";
 
-    // Standard OIDs (RFC 5652 / RFC 5126 / ETSI EN 319 142-1)
     private const string OidData = "1.2.840.113549.1.7.1";
     private const string OidSignedData = "1.2.840.113549.1.7.2";
-    private const string OidSha256 = "2.16.840.1.101.3.4.2.1";
     private const string OidRsaEncryption = "1.2.840.113549.1.1.1";
-    private const string OidSha256WithRsa = "1.2.840.113549.1.1.11";
-    private const string OidEcdsaWithSha256 = "1.2.840.10045.4.3.2";
+    private const string OidEcPublicKey = "1.2.840.10045.2.1";
     private const string OidContentType = "1.2.840.113549.1.9.3";
     private const string OidMessageDigest = "1.2.840.113549.1.9.4";
     private const string OidSigningTime = "1.2.840.113549.1.9.5";
     private const string OidSigningCertificateV2 = "1.2.840.113549.1.9.16.2.47";
 
-    /// <summary>
-    /// Patches <c>/ByteRange</c> and <c>/Contents</c> in-place inside <paramref name="pdfBytes"/>
-    /// with a real cryptographic CMS/CAdES detached signature over the two byte ranges.
-    /// </summary>
+    internal static int PlaceholderBytes(PdfSignatureOptions options) =>
+        ValidatePlaceholder(options.ContentsPlaceholderBytes);
+
+    internal static int ValidatePlaceholder(int? requested)
+    {
+        int value = requested ?? ContentsPlaceholderBytes;
+        if (value < 1024 || value > 1024 * 1024)
+            throw new PdfFormatException("SIG-PLACEHOLDER-SIZE",
+                $"ContentsPlaceholderBytes must be between 1024 and 1048576, got {value}.");
+        return value;
+    }
+
     internal static byte[] SignInPlace(byte[] pdfBytes, PdfSignatureOptions options)
         => SignInPlaceWithCms(pdfBytes, options).SignedPdf;
 
-    /// <summary>
-    /// Patches <c>/ByteRange</c> and <c>/Contents</c> in-place inside <paramref name="pdfBytes"/>
-    /// and returns both the signed PDF bytes and the raw DER-encoded CMS <c>SignedData</c>
-    /// (needed for PAdES-LT <c>/DSS /VRI</c> SHA-1 keying).
-    /// </summary>
+    /// <summary>Synchronous in-place signing (PFX key; TSA only via custom offline provider).</summary>
     internal static (byte[] SignedPdf, byte[] SignatureCmsDer) SignInPlaceWithCms(
-        byte[] pdfBytes,
-        PdfSignatureOptions options)
+        byte[] pdfBytes, PdfSignatureOptions options)
     {
-        if (options.CertificatePfxBytes is null || options.CertificatePfxBytes.Length == 0)
-            throw new PdfFormatException("SIG-NO-CERT", "PdfSignatureOptions.CertificatePfxBytes is empty.");
-
-        using X509Certificate2 cert = LoadSigningCertificate(options);
-
-        if (!cert.HasPrivateKey)
-            throw new PdfFormatException("SIG-NO-KEY", "Signing certificate does not contain a private key.");
-
-        byte[] brNeedle = Encoding.ASCII.GetBytes(ByteRangePlaceholder);
-        int brPos = pdfBytes.AsSpan().IndexOf(brNeedle);
-        if (brPos < 0)
-            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /ByteRange placeholder not found.");
-
-        byte[] contentsPrefix = "/Contents <"u8.ToArray();
-        int contentsKeyPos = pdfBytes.AsSpan(brPos).IndexOf(contentsPrefix);
-        if (contentsKeyPos < 0)
-            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /Contents placeholder not found.");
-
-        int openAnglePos = brPos + contentsKeyPos + contentsPrefix.Length - 1; // index of '<'
-        int closeAnglePos = openAnglePos + 1 + ContentsPlaceholderBytes * 2;   // index of '>'
-        if (closeAnglePos >= pdfBytes.Length || pdfBytes[closeAnglePos] != (byte)'>')
-            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /Contents closing delimiter mismatch.");
-
-        int range1Offset = 0;
-        int range1Len = openAnglePos;
-        int range2Offset = closeAnglePos + 1;
-        int range2Len = pdfBytes.Length - range2Offset;
-
-        string actualByteRange = $"[{range1Offset} {range1Len} {range2Offset} {range2Len}]";
-        if (actualByteRange.Length > ByteRangePlaceholder.Length)
-            throw new PdfFormatException("SIG-BYTERANGE", "Formatted /ByteRange exceeds placeholder width.");
-
-        string paddedByteRange = actualByteRange.PadRight(ByteRangePlaceholder.Length, ' ');
-        Encoding.ASCII.GetBytes(paddedByteRange).CopyTo(pdfBytes.AsSpan(brPos));
-
-        // Compute SHA-256 digest over [0 .. openAnglePos) || [closeAnglePos + 1 .. end)
-        byte[] pdfHash;
-        using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+        (X509Certificate2 cert, List<X509Certificate2> chain) = LoadPfxChain(options);
+        using (cert)
         {
-            hasher.AppendData(pdfBytes, range1Offset, range1Len);
-            hasher.AppendData(pdfBytes, range2Offset, range2Len);
-            pdfHash = hasher.GetHashAndReset();
+            try
+            {
+                int placeholder = PlaceholderBytes(options);
+                (int openAngle, int closeAngle) = LocatePlaceholder(pdfBytes, placeholder);
+                PatchByteRange(pdfBytes, openAngle, closeAngle);
+                byte[] docDigest = ComputeByteRangeDigest(pdfBytes, openAngle, closeAngle, options.HashAlgorithm);
+                byte[] cmsDer = BuildCmsSignedData(
+                    cert, docDigest, options.UseCadesDetached,
+                    options.SigningTimeUtc ?? DateTimeOffset.UtcNow,
+                    MergeChainDer(chain.Select(c => c.RawData),
+                        options.AdditionalChainCertificatesDer,
+                        options.LtvValidationData?.ExtraCertificates),
+                    options.Timestamp, options.HashAlgorithm, options.RsaPadding);
+                EmbedCms(pdfBytes, openAngle, placeholder, cmsDer);
+                return (pdfBytes, cmsDer);
+            }
+            finally
+            {
+                foreach (X509Certificate2 c in chain) c.Dispose();
+            }
         }
+    }
 
-        byte[] cmsDer = BuildCmsSignedData(
-            cert,
-            pdfHash,
-            options.UseCadesDetached,
-            DateTimeOffset.UtcNow,
-            options.LtvValidationData?.ExtraCertificates,
-            options.Timestamp);
-        if (cmsDer.Length > ContentsPlaceholderBytes)
-            throw new PdfFormatException("SIG-OVERFLOW",
-                $"CMS signature ({cmsDer.Length} bytes) exceeds placeholder capacity ({ContentsPlaceholderBytes} bytes).");
+    /// <summary>Async in-place signing: PFX or external signer, async TSA.</summary>
+    internal static async Task<(byte[] SignedPdf, byte[] SignatureCmsDer)> SignInPlaceWithCmsAsync(
+        byte[] pdfBytes,
+        PdfSignatureOptions options,
+        IReadOnlyList<byte[]>? resolvedChainDer = null,
+        CancellationToken cancellationToken = default)
+    {
+        int placeholder = PlaceholderBytes(options);
+        (int openAngle, int closeAngle) = LocatePlaceholder(pdfBytes, placeholder);
+        PatchByteRange(pdfBytes, openAngle, closeAngle);
+        byte[] docDigest = ComputeByteRangeDigest(pdfBytes, openAngle, closeAngle, options.HashAlgorithm);
+        DateTimeOffset signingTime = options.SigningTimeUtc ?? DateTimeOffset.UtcNow;
 
-        string hexSig = Convert.ToHexString(cmsDer).PadRight(ContentsPlaceholderBytes * 2, '0');
-        Encoding.ASCII.GetBytes(hexSig).CopyTo(pdfBytes.AsSpan(openAnglePos + 1));
-
+        byte[] cmsDer;
+        if (options.ExternalSignature is { } external)
+        {
+            List<byte[]> chainDer = resolvedChainDer?.ToList() ?? external.CertificateChainDer.ToList();
+            if (chainDer.Count == 0)
+                throw new PdfFormatException("SIG-NO-CERT", "IExternalSignature.CertificateChainDer is empty.");
+            using X509Certificate2 cert = LoadCertificateDer(chainDer[0]);
+            byte[] signedAttrs = EncodeSignedAttributes(
+                cert, docDigest, options.UseCadesDetached, signingTime, options.HashAlgorithm);
+            byte[] signature = await external.SignAsync(
+                signedAttrs, options.HashAlgorithm, options.RsaPadding, cancellationToken).ConfigureAwait(false);
+            if (signature is null || signature.Length == 0)
+                throw new PdfFormatException("SIG-EXTERNAL-EMPTY", "External signer returned an empty signature value.");
+            byte[]? tsToken = await RequestTimestampAsync(options, signature, cancellationToken).ConfigureAwait(false);
+            cmsDer = AssembleCms(cert, chainDer, signedAttrs, signature,
+                SignatureAlgorithmOid(cert, options.HashAlgorithm, options.RsaPadding),
+                options.HashAlgorithm, options.RsaPadding, tsToken);
+        }
+        else
+        {
+            (X509Certificate2 cert, List<X509Certificate2> chain) = LoadPfxChain(options);
+            using (cert)
+            {
+                try
+                {
+                    List<byte[]> chainDer = resolvedChainDer?.ToList()
+                        ?? MergeChainDer(chain.Select(c => c.RawData),
+                            options.AdditionalChainCertificatesDer,
+                            options.LtvValidationData?.ExtraCertificates);
+                    byte[] signedAttrs = EncodeSignedAttributes(
+                        cert, docDigest, options.UseCadesDetached, signingTime, options.HashAlgorithm);
+                    byte[] signature = SignSignedAttributes(cert, signedAttrs, options.HashAlgorithm, options.RsaPadding);
+                    byte[]? tsToken = await RequestTimestampAsync(options, signature, cancellationToken).ConfigureAwait(false);
+                    cmsDer = AssembleCms(cert, chainDer, signedAttrs, signature,
+                        SignatureAlgorithmOid(cert, options.HashAlgorithm, options.RsaPadding),
+                        options.HashAlgorithm, options.RsaPadding, tsToken);
+                }
+                finally
+                {
+                    foreach (X509Certificate2 c in chain) c.Dispose();
+                }
+            }
+        }
+        EmbedCms(pdfBytes, openAngle, placeholder, cmsDer);
         return (pdfBytes, cmsDer);
     }
 
-    /// <summary>
-    /// Extracts the signer subject Common Name (CN) from <see cref="PdfSignatureOptions.CertificatePfxBytes"/>
-    /// for visible signature appearance stamps.
-    /// </summary>
+    private static async Task<byte[]?> RequestTimestampAsync(
+        PdfSignatureOptions options, byte[] signature, CancellationToken ct) =>
+        options.Timestamp is null
+            ? null
+            : await PdfTsaClient.RequestTimeStampTokenAsync(
+                options.Timestamp, signature, options.HashAlgorithm, ct).ConfigureAwait(false);
+
+    /// <summary>Finds the last signature placeholder; returns indexes of the Contents '&lt;' and '&gt;'.</summary>
+    internal static (int OpenAngle, int CloseAngle) LocatePlaceholder(byte[] pdfBytes, int placeholderBytes)
+    {
+        byte[] brNeedle = Encoding.ASCII.GetBytes(ByteRangePlaceholder);
+        int brPos = pdfBytes.AsSpan().LastIndexOf(brNeedle);
+        if (brPos < 0)
+            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /ByteRange placeholder not found.");
+        byte[] contentsPrefix = "/Contents <"u8.ToArray();
+        int rel = pdfBytes.AsSpan(brPos).IndexOf(contentsPrefix);
+        if (rel < 0)
+            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /Contents placeholder not found.");
+        int openAngle = brPos + rel + contentsPrefix.Length - 1;
+        int closeAngle = openAngle + 1 + placeholderBytes * 2;
+        if (closeAngle >= pdfBytes.Length || pdfBytes[closeAngle] != (byte)'>')
+            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /Contents closing delimiter mismatch.");
+        return (openAngle, closeAngle);
+    }
+
+    internal static void PatchByteRange(byte[] pdfBytes, int openAngle, int closeAngle)
+    {
+        byte[] brNeedle = Encoding.ASCII.GetBytes(ByteRangePlaceholder);
+        int brPos = pdfBytes.AsSpan().LastIndexOf(brNeedle);
+        if (brPos < 0 || brPos > openAngle)
+            throw new PdfFormatException("SIG-PLACEHOLDER", "Signature /ByteRange placeholder not found.");
+        int range2Offset = closeAngle + 1;
+        string actual = $"[0 {openAngle} {range2Offset} {pdfBytes.Length - range2Offset}]";
+        if (actual.Length > ByteRangePlaceholder.Length)
+            throw new PdfFormatException("SIG-BYTERANGE", "Formatted /ByteRange exceeds placeholder width.");
+        Encoding.ASCII.GetBytes(actual.PadRight(ByteRangePlaceholder.Length, ' '))
+            .CopyTo(pdfBytes.AsSpan(brPos));
+    }
+
+    internal static byte[] ComputeByteRangeDigest(
+        byte[] pdfBytes, int openAngle, int closeAngle, PdfSignatureHashAlgorithm hashAlgorithm)
+    {
+        using var hasher = IncrementalHash.CreateHash(PdfTsaClient.HashName(hashAlgorithm));
+        hasher.AppendData(pdfBytes, 0, openAngle);
+        hasher.AppendData(pdfBytes, closeAngle + 1, pdfBytes.Length - closeAngle - 1);
+        return hasher.GetHashAndReset();
+    }
+
+    internal static void EmbedCms(byte[] pdfBytes, int openAngle, int placeholderBytes, byte[] cmsDer)
+    {
+        if (cmsDer.Length > placeholderBytes)
+            throw new PdfFormatException("SIG-OVERFLOW",
+                $"CMS signature ({cmsDer.Length} bytes) exceeds placeholder capacity ({placeholderBytes} bytes). " +
+                "Increase PdfSignatureOptions.ContentsPlaceholderBytes.");
+        string hex = Convert.ToHexString(cmsDer).PadRight(placeholderBytes * 2, '0');
+        Encoding.ASCII.GetBytes(hex).CopyTo(pdfBytes.AsSpan(openAngle + 1));
+    }
+
+    internal static List<byte[]> MergeChainDer(params IEnumerable<byte[]>?[] sources)
+    {
+        var result = new List<byte[]>();
+        foreach (IEnumerable<byte[]>? source in sources)
+        {
+            if (source is null) continue;
+            foreach (byte[] der in source)
+            {
+                if (der is null || der.Length == 0) continue;
+                if (!result.Any(existing => existing.AsSpan().SequenceEqual(der)))
+                    result.Add(der);
+            }
+        }
+        return result;
+    }
+
     internal static string ExtractSignerCommonName(PdfSignatureOptions options)
     {
-        if (options.CertificatePfxBytes is null || options.CertificatePfxBytes.Length == 0)
-            throw new PdfFormatException("SIG-NO-CERT", "PdfSignatureOptions.CertificatePfxBytes is empty.");
-
-        using X509Certificate2 cert = LoadSigningCertificate(options);
-        return ExtractSignerCommonName(cert);
+        IReadOnlyList<byte[]>? externalChain =
+            options.ExternalSignature?.CertificateChainDer ?? options.ExternalCertificateChainDer;
+        if (externalChain is { Count: > 0 })
+        {
+            using X509Certificate2 extCert = LoadCertificateDer(externalChain[0]);
+            return ExtractSignerCommonName(extCert);
+        }
+        (X509Certificate2 cert, List<X509Certificate2> chain) = LoadPfxChain(options);
+        using (cert)
+        {
+            try { return ExtractSignerCommonName(cert); }
+            finally { foreach (X509Certificate2 c in chain) c.Dispose(); }
+        }
     }
 
     internal static string ExtractSignerCommonName(X509Certificate2 cert)
@@ -124,7 +230,6 @@ internal static class PdfDigitalSigner
         string simple = cert.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
         if (!string.IsNullOrWhiteSpace(simple))
             return simple.Trim();
-
         string subject = cert.Subject ?? string.Empty;
         foreach (string part in subject.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -135,9 +240,76 @@ internal static class PdfDigitalSigner
                     return value;
             }
         }
-
         return subject.Trim();
     }
+
+    internal static X509Certificate2 LoadCertificateDer(byte[] der)
+    {
+        try { return new X509Certificate2(der); }
+        catch (Exception ex)
+        {
+            throw new PdfFormatException("SIG-CERT-INVALID",
+                $"Failed to load X.509 certificate DER: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Loads the full PFX: signing certificate (private key; digitalSignature usage
+    /// preferred, CA certs deprioritised) plus every other certificate in the
+    /// container, ordered signer-first by issuer linkage. Caller disposes all.
+    /// </summary>
+    internal static (X509Certificate2 Signing, List<X509Certificate2> Chain) LoadPfxChain(
+        PdfSignatureOptions options)
+    {
+        if (options.CertificatePfxBytes is null || options.CertificatePfxBytes.Length == 0)
+            throw new PdfFormatException("SIG-NO-CERT",
+                "PdfSignatureOptions.CertificatePfxBytes is empty and no external signer is configured.");
+        var collection = new X509Certificate2Collection();
+        try
+        {
+            collection.Import(options.CertificatePfxBytes, options.CertificatePassword,
+                X509KeyStorageFlags.EphemeralKeySet);
+        }
+        catch (Exception ex)
+        {
+            throw new PdfFormatException("SIG-CERT-INVALID",
+                $"Failed to load signing certificate PFX: {ex.Message}", ex);
+        }
+        var all = collection.Cast<X509Certificate2>().ToList();
+        X509Certificate2? signing = all
+            .Where(c => c.HasPrivateKey)
+            .OrderByDescending(HasDigitalSignatureUsage)
+            .ThenBy(c => IsCa(c) ? 1 : 0)
+            .FirstOrDefault();
+        if (signing is null)
+        {
+            foreach (X509Certificate2 c in all) c.Dispose();
+            throw new PdfFormatException("SIG-NO-KEY",
+                "PFX does not contain a certificate with a private key.");
+        }
+        var ordered = new List<X509Certificate2> { signing };
+        var remaining = all.Where(c => !ReferenceEquals(c, signing)).ToList();
+        X509Certificate2 current = signing;
+        while (true)
+        {
+            X509Certificate2? issuer = remaining.FirstOrDefault(c =>
+                c.SubjectName.RawData.AsSpan().SequenceEqual(current.IssuerName.RawData)
+                && !c.SubjectName.RawData.AsSpan().SequenceEqual(current.SubjectName.RawData));
+            if (issuer is null) break;
+            ordered.Add(issuer);
+            remaining.Remove(issuer);
+            current = issuer;
+        }
+        ordered.AddRange(remaining);
+        return (signing, ordered);
+    }
+
+    private static bool HasDigitalSignatureUsage(X509Certificate2 cert) =>
+        cert.Extensions.OfType<X509KeyUsageExtension>()
+            .Any(e => e.KeyUsages.HasFlag(X509KeyUsageFlags.DigitalSignature));
+
+    private static bool IsCa(X509Certificate2 cert) =>
+        cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(e => e.CertificateAuthority);
 
     internal static byte[] BuildCmsSignedData(
         X509Certificate2 cert,
@@ -146,132 +318,140 @@ internal static class PdfDigitalSigner
         DateTimeOffset signingTimeUtc,
         IReadOnlyList<byte[]>? extraCertificates = null,
         PdfTimestampOptions? timestampOptions = null)
+        => BuildCmsSignedData(cert, contentSha256, includeCadesSigningCertV2, signingTimeUtc,
+            extraCertificates, timestampOptions,
+            PdfSignatureHashAlgorithm.Sha256, PdfRsaSignaturePadding.Pkcs1);
+
+    internal static byte[] BuildCmsSignedData(
+        X509Certificate2 cert,
+        byte[] contentDigest,
+        bool includeCadesSigningCertV2,
+        DateTimeOffset signingTimeUtc,
+        IReadOnlyList<byte[]>? chainCertificatesDer,
+        PdfTimestampOptions? timestampOptions,
+        PdfSignatureHashAlgorithm hashAlgorithm,
+        PdfRsaSignaturePadding rsaPadding)
     {
-        // Build DER-encoded SignedAttributes SET (EXPLICIT SET OF Attribute for signing)
-        byte[] signedAttrsSetDer = EncodeSignedAttributes(cert, contentSha256, includeCadesSigningCertV2, signingTimeUtc);
-
-        // Sign the DER-encoded SET of signed attributes
-        byte[] signatureBytes;
-        string sigAlgOid;
-        using (RSA? rsa = cert.GetRSAPrivateKey())
-        {
-            if (rsa is not null)
-            {
-                signatureBytes = rsa.SignData(signedAttrsSetDer, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                sigAlgOid = OidSha256WithRsa;
-            }
-            else
-            {
-                using ECDsa? ecdsa = cert.GetECDsaPrivateKey();
-                if (ecdsa is null)
-                    throw new PdfFormatException("SIG-ALG", "Only RSA and ECDSA signing keys are supported.");
-                signatureBytes = ecdsa.SignData(signedAttrsSetDer, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-                sigAlgOid = OidEcdsaWithSha256;
-            }
-        }
-
-        // Optional PAdES-T RFC 3161 timestamp token over signatureBytes
-        byte[]? timeStampTokenDer = timestampOptions is not null
-            ? PdfTsaClient.RequestTimeStampToken(timestampOptions, signatureBytes)
+        byte[] signedAttrs = EncodeSignedAttributes(
+            cert, contentDigest, includeCadesSigningCertV2, signingTimeUtc, hashAlgorithm);
+        byte[] signature = SignSignedAttributes(cert, signedAttrs, hashAlgorithm, rsaPadding);
+        byte[]? tsToken = timestampOptions is not null
+            ? PdfTsaClient.RequestTimeStampToken(timestampOptions, signature, hashAlgorithm)
             : null;
+        List<byte[]> chain = MergeChainDer(new[] { cert.RawData }, chainCertificatesDer);
+        return AssembleCms(cert, chain, signedAttrs, signature,
+            SignatureAlgorithmOid(cert, hashAlgorithm, rsaPadding),
+            hashAlgorithm, rsaPadding, tsToken);
+    }
 
-        // Convert SET tag (0x31) to context-specific IMPLICIT [0] constructed tag (0xA0) for SignerInfo.signedAttrs
+    internal static byte[] SignSignedAttributes(
+        X509Certificate2 cert, byte[] signedAttrsDer,
+        PdfSignatureHashAlgorithm hashAlgorithm, PdfRsaSignaturePadding rsaPadding)
+    {
+        HashAlgorithmName hash = PdfTsaClient.HashName(hashAlgorithm);
+        using RSA? rsa = cert.GetRSAPrivateKey();
+        if (rsa is not null)
+        {
+            return rsa.SignData(signedAttrsDer, hash,
+                rsaPadding == PdfRsaSignaturePadding.Pss
+                    ? RSASignaturePadding.Pss
+                    : RSASignaturePadding.Pkcs1);
+        }
+        using ECDsa? ecdsa = cert.GetECDsaPrivateKey();
+        if (ecdsa is null)
+            throw new PdfFormatException("SIG-ALG", "Only RSA and ECDSA signing keys are supported.");
+        return ecdsa.SignData(signedAttrsDer, hash, DSASignatureFormat.Rfc3279DerSequence);
+    }
+
+    internal static bool IsRsaCertificate(X509Certificate2 cert) =>
+        cert.PublicKey.Oid.Value == OidRsaEncryption || cert.PublicKey.Oid.Value == OidRsaPss;
+
+    internal static string SignatureAlgorithmOid(
+        X509Certificate2 cert, PdfSignatureHashAlgorithm hashAlgorithm, PdfRsaSignaturePadding rsaPadding)
+    {
+        if (IsRsaCertificate(cert))
+        {
+            if (rsaPadding == PdfRsaSignaturePadding.Pss)
+                return OidRsaPss;
+            return hashAlgorithm switch
+            {
+                PdfSignatureHashAlgorithm.Sha384 => "1.2.840.113549.1.1.12",
+                PdfSignatureHashAlgorithm.Sha512 => "1.2.840.113549.1.1.13",
+                _ => "1.2.840.113549.1.1.11"
+            };
+        }
+        if (cert.PublicKey.Oid.Value == OidEcPublicKey)
+        {
+            return hashAlgorithm switch
+            {
+                PdfSignatureHashAlgorithm.Sha384 => "1.2.840.10045.4.3.3",
+                PdfSignatureHashAlgorithm.Sha512 => "1.2.840.10045.4.3.4",
+                _ => "1.2.840.10045.4.3.2"
+            };
+        }
+        throw new PdfFormatException("SIG-ALG",
+            $"Unsupported signing key algorithm OID {cert.PublicKey.Oid.Value}; only RSA and ECDSA are supported.");
+    }
+
+    /// <summary>Assembles CMS SignedData from signed attributes + raw signature value (local or external).</summary>
+    internal static byte[] AssembleCms(
+        X509Certificate2 signerCert,
+        IReadOnlyList<byte[]> chainCertificatesDer,
+        byte[] signedAttrsSetDer,
+        byte[] signatureBytes,
+        string signatureAlgorithmOid,
+        PdfSignatureHashAlgorithm hashAlgorithm,
+        PdfRsaSignaturePadding rsaPadding,
+        byte[]? timeStampTokenDer = null)
+    {
         byte[] signedAttrsImplicit0 = (byte[])signedAttrsSetDer.Clone();
         signedAttrsImplicit0[0] = 0xA0;
+        List<byte[]> embedded = MergeChainDer(new[] { signerCert.RawData }, chainCertificatesDer);
 
         var w = new AsnWriter(AsnEncodingRules.DER);
-        using (w.PushSequence()) // ContentInfo
+        using (w.PushSequence())
         {
             w.WriteObjectIdentifier(OidSignedData);
-            using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true))) // [0] EXPLICIT SignedData
+            using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
             {
-                using (w.PushSequence()) // SignedData
+                using (w.PushSequence())
                 {
-                    w.WriteInteger(1); // version = 1
-
-                    // digestAlgorithms SET OF AlgorithmIdentifier
+                    w.WriteInteger(1);
                     using (w.PushSetOf())
-                    {
-                        WriteAlgorithmIdentifier(w, OidSha256, writeNullParam: true);
-                    }
-
-                    // encapContentInfo (detached: no eContent)
+                        WriteAlgorithmIdentifier(w, PdfTsaClient.HashOid(hashAlgorithm), writeNullParam: true);
                     using (w.PushSequence())
-                    {
                         w.WriteObjectIdentifier(OidData);
-                    }
-
-                    // certificates [0] IMPLICIT CertificateSet (signing cert + deduplicated chain certs)
                     using (w.PushSetOf(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
                     {
-                        var embeddedCerts = new List<byte[]> { cert.RawData };
-                        w.WriteEncodedValue(cert.RawData);
-
-                        if (extraCertificates is not null)
-                        {
-                            foreach (byte[] extraDer in extraCertificates)
-                            {
-                                if (extraDer is null || extraDer.Length == 0)
-                                    continue;
-                                bool duplicate = false;
-                                foreach (byte[] existing in embeddedCerts)
-                                {
-                                    if (existing.AsSpan().SequenceEqual(extraDer))
-                                    {
-                                        duplicate = true;
-                                        break;
-                                    }
-                                }
-                                if (!duplicate)
-                                {
-                                    embeddedCerts.Add(extraDer);
-                                    w.WriteEncodedValue(extraDer);
-                                }
-                            }
-                        }
+                        foreach (byte[] der in embedded)
+                            w.WriteEncodedValue(der);
                     }
-
-                    // signerInfos SET OF SignerInfo
                     using (w.PushSetOf())
                     {
-                        using (w.PushSequence()) // SignerInfo
+                        using (w.PushSequence())
                         {
-                            w.WriteInteger(1); // version = 1 (IssuerAndSerialNumber)
-
-                            // sid IssuerAndSerialNumber
+                            w.WriteInteger(1);
                             using (w.PushSequence())
                             {
-                                w.WriteEncodedValue(cert.IssuerName.RawData);
-                                // SerialNumber as positive big-endian ASN.1 INTEGER
-                                byte[] serialBe = cert.GetSerialNumber();
+                                w.WriteEncodedValue(signerCert.IssuerName.RawData);
+                                byte[] serialBe = signerCert.GetSerialNumber();
                                 Array.Reverse(serialBe);
-                                w.WriteInteger(new System.Numerics.BigInteger(serialBe, isUnsigned: true, isBigEndian: true));
+                                w.WriteInteger(new System.Numerics.BigInteger(
+                                    serialBe, isUnsigned: true, isBigEndian: true));
                             }
-
-                            // digestAlgorithm
-                            WriteAlgorithmIdentifier(w, OidSha256, writeNullParam: true);
-
-                            // signedAttrs [0] IMPLICIT SignedAttributes
+                            WriteAlgorithmIdentifier(w, PdfTsaClient.HashOid(hashAlgorithm), writeNullParam: true);
                             w.WriteEncodedValue(signedAttrsImplicit0);
-
-                            // signatureAlgorithm
-                            WriteAlgorithmIdentifier(w, sigAlgOid, writeNullParam: sigAlgOid is OidSha256WithRsa or OidRsaEncryption);
-
-                            // signature OCTET STRING
+                            WriteSignatureAlgorithmIdentifier(w, signatureAlgorithmOid, hashAlgorithm);
                             w.WriteOctetString(signatureBytes);
-
-                            // unsignedAttrs [1] IMPLICIT UnsignedAttributes (PAdES-T id-aa-signatureTimeStampToken)
                             if (timeStampTokenDer is not null)
                             {
                                 using (w.PushSetOf(new Asn1Tag(TagClass.ContextSpecific, 1, isConstructed: true)))
                                 {
-                                    using (w.PushSequence()) // Attribute
+                                    using (w.PushSequence())
                                     {
                                         w.WriteObjectIdentifier(OidSignatureTimeStampToken);
-                                        using (w.PushSetOf()) // attrValues SET OF AttributeValue
-                                        {
+                                        using (w.PushSetOf())
                                             w.WriteEncodedValue(timeStampTokenDer);
-                                        }
                                     }
                                 }
                             }
@@ -280,76 +460,86 @@ internal static class PdfDigitalSigner
                 }
             }
         }
-
         return w.Encode();
     }
 
-    private static X509Certificate2 LoadSigningCertificate(PdfSignatureOptions options)
+    private static void WriteSignatureAlgorithmIdentifier(
+        AsnWriter w, string oid, PdfSignatureHashAlgorithm hashAlgorithm)
     {
-        try
+        using (w.PushSequence())
         {
-            return new X509Certificate2(
-                options.CertificatePfxBytes,
-                options.CertificatePassword,
-                X509KeyStorageFlags.EphemeralKeySet);
-        }
-        catch (Exception ex)
-        {
-            throw new PdfFormatException(
-                "SIG-CERT-INVALID",
-                $"Failed to load signing certificate PFX: {ex.Message}",
-                ex);
+            w.WriteObjectIdentifier(oid);
+            if (oid == OidRsaPss)
+            {
+                // RSASSA-PSS-params (RFC 4055). .NET Pss = MGF1(same hash), salt = hash length.
+                using (w.PushSequence())
+                {
+                    using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true)))
+                        WriteAlgorithmIdentifier(w, PdfTsaClient.HashOid(hashAlgorithm), writeNullParam: true);
+                    using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 1, isConstructed: true)))
+                    {
+                        using (w.PushSequence())
+                        {
+                            w.WriteObjectIdentifier("1.2.840.113549.1.1.8"); // id-mgf1
+                            WriteAlgorithmIdentifier(w, PdfTsaClient.HashOid(hashAlgorithm), writeNullParam: true);
+                        }
+                    }
+                    using (w.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 2, isConstructed: true)))
+                        w.WriteInteger(PdfTsaClient.HashLength(hashAlgorithm));
+                }
+            }
+            else if (oid.StartsWith("1.2.840.113549.1.1.", StringComparison.Ordinal))
+            {
+                w.WriteNull();
+            }
         }
     }
 
-    private static byte[] EncodeSignedAttributes(
+    internal static byte[] EncodeSignedAttributes(
         X509Certificate2 cert,
-        byte[] contentSha256,
+        byte[] contentDigest,
         bool includeCadesSigningCertV2,
-        DateTimeOffset signingTimeUtc)
+        DateTimeOffset signingTimeUtc,
+        PdfSignatureHashAlgorithm hashAlgorithm = PdfSignatureHashAlgorithm.Sha256)
     {
         var w = new AsnWriter(AsnEncodingRules.DER);
         using (w.PushSetOf())
         {
-            // 1. contentType = id-data
             using (w.PushSequence())
             {
                 w.WriteObjectIdentifier(OidContentType);
                 using (w.PushSetOf())
                     w.WriteObjectIdentifier(OidData);
             }
-
-            // 2. signingTime (UTCTime)
             using (w.PushSequence())
             {
                 w.WriteObjectIdentifier(OidSigningTime);
                 using (w.PushSetOf())
                     w.WriteUtcTime(signingTimeUtc);
             }
-
-            // 3. messageDigest = SHA-256 of PDF byte ranges
             using (w.PushSequence())
             {
                 w.WriteObjectIdentifier(OidMessageDigest);
                 using (w.PushSetOf())
-                    w.WriteOctetString(contentSha256);
+                    w.WriteOctetString(contentDigest);
             }
-
-            // 4. PAdES-B ESS signing-certificate-v2 (RFC 5035 §3)
             if (includeCadesSigningCertV2)
             {
-                byte[] certHash = SHA256.HashData(cert.RawData);
+                byte[] certHash = PdfTsaClient.HashData(hashAlgorithm, cert.RawData);
                 using (w.PushSequence())
                 {
                     w.WriteObjectIdentifier(OidSigningCertificateV2);
                     using (w.PushSetOf())
                     {
-                        using (w.PushSequence()) // SigningCertificateV2
+                        using (w.PushSequence())
                         {
-                            using (w.PushSequence()) // certs SEQUENCE OF ESSCertIDv2
+                            using (w.PushSequence())
                             {
-                                using (w.PushSequence()) // ESSCertIDv2 (hashAlgorithm defaults to SHA-256)
+                                using (w.PushSequence())
                                 {
+                                    if (hashAlgorithm != PdfSignatureHashAlgorithm.Sha256)
+                                        WriteAlgorithmIdentifier(
+                                            w, PdfTsaClient.HashOid(hashAlgorithm), writeNullParam: true);
                                     w.WriteOctetString(certHash);
                                 }
                             }

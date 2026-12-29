@@ -290,7 +290,7 @@ public sealed class CryptoAndPadesTltUnitTests
     // ── Visible Signature Appearance Builder ──────────────────────────────────
 
     [Fact]
-    public void SignatureAppearanceBuilder_EmitsValidFormXObjectAndSanitizesContent()
+    public void SignatureAppearanceBuilder_EmitsUnicodeEmbeddedFontFormXObject()
     {
         var appearance = new PdfSignatureAppearance
         {
@@ -309,25 +309,33 @@ public sealed class CryptoAndPadesTltUnitTests
             Location = "Hồ Chí Minh, VN"
         };
 
-        (byte[] contentStream, string formDictPrefix) = PdfSignatureAppearanceBuilder.BuildAppearanceStream(
+        int nextId = 100;
+        AppearanceBuildResult built = PdfSignatureAppearanceBuilder.Build(
             appearance,
             sigOpts,
             signerCommonName: "Nguyễn Văn Định",
-            signedDateDisplay: "2026-06-15 12:00 UTC");
+            signedDateDisplay: "2026-06-15 12:00 UTC",
+            reserveObjectId: () => nextId++);
 
-        Assert.Contains("/Type /XObject /Subtype /Form /FormType 1", formDictPrefix, StringComparison.Ordinal);
-        Assert.Contains("/BBox [0 0 220.00 68.00]", formDictPrefix, StringComparison.Ordinal);
-        Assert.Contains("/BaseFont /Helvetica", formDictPrefix, StringComparison.Ordinal);
-        Assert.Contains("/BaseFont /Helvetica-Bold", formDictPrefix, StringComparison.Ordinal);
+        Assert.Contains("/Type /XObject /Subtype /Form /FormType 1", built.FormDictPrefix, StringComparison.Ordinal);
+        Assert.Contains("/BBox [0 0 220.00 68.00]", built.FormDictPrefix, StringComparison.Ordinal);
+        // Embedded subset TrueType (Identity-H), not Type1 Helvetica transliteration.
+        Assert.DoesNotContain("/Helvetica", built.FormDictPrefix, StringComparison.Ordinal);
+        Assert.Contains(built.ExtraObjects, o => o.DictPrefix.Contains("/Subtype /Type0", StringComparison.Ordinal)
+            && o.DictPrefix.Contains("/Encoding /Identity-H", StringComparison.Ordinal));
+        Assert.Contains(built.ExtraObjects, o => o.DictPrefix.Contains("/Subtype /CIDFontType2", StringComparison.Ordinal));
+        Assert.Contains(built.ExtraObjects, o => o.DictPrefix.Contains("/FontFile2", StringComparison.Ordinal));
+        // ToUnicode CMap maps glyphs back to Vietnamese codepoints (e.g. U+1EC5, U+0110).
+        string cmap = string.Concat(built.ExtraObjects
+            .Where(o => o.StreamBytes is not null)
+            .Select(o => Encoding.ASCII.GetString(o.StreamBytes!)));
+        Assert.Contains("beginbfchar", cmap, StringComparison.Ordinal);
 
-        string ops = Encoding.ASCII.GetString(contentStream);
+        string ops = Encoding.ASCII.GetString(built.ContentStream);
         Assert.Contains("re B", ops, StringComparison.Ordinal); // border + background fill
         Assert.Contains("re f", ops, StringComparison.Ordinal); // left accent bar
-        Assert.Contains("(Digitally Signed) Tj", ops, StringComparison.Ordinal);
-        Assert.Contains("(By: Nguyen Van Dinh) Tj", ops, StringComparison.Ordinal);
-        Assert.Contains("(Reason: Invoice \\(Approved\\)) Tj", ops, StringComparison.Ordinal);
-        Assert.Contains("(Location: Ho Chi Minh, VN) Tj", ops, StringComparison.Ordinal);
-        Assert.Contains("(Date: 2026-06-15 12:00 UTC) Tj", ops, StringComparison.Ordinal);
+        Assert.Contains("> Tj", ops, StringComparison.Ordinal); // 2-byte GID hex text
+        Assert.DoesNotContain("Nguyen Van Dinh", ops, StringComparison.Ordinal); // no ASCII transliteration
     }
 
     // ── PAdES-LT Document Security Store (/DSS) Builder ───────────────────────
