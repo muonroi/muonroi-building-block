@@ -11,7 +11,7 @@ public sealed record PdfTemplateRenderOptions
     public PdfBindingMissingMode MissingMode { get; init; } = PdfBindingMissingMode.Strict;
     public string Culture { get; init; } = "vi-VN";
     public PdfBindingLimits Limits { get; init; } = new();
-    /// <summary>Base render options; Policy is forced to strict when null (registry templates are untrusted).</summary>
+    /// <summary>Base render options; Policy defaults to DesignerPrintPolicy when null (strict limits/security, designer layout allowed).</summary>
     public PdfRenderOptions RenderOptions { get; init; } = new();
     public string? TemplateId { get; init; }
     public string? TemplateVersion { get; init; }
@@ -28,7 +28,7 @@ public sealed record PdfTemplateRenderResult(
 
 /// <summary>
 /// Enterprise designer renderer (gate <c>pdf.designer</c>): binds rule/workflow facts
-/// into a template, then renders with strict policy. Preview = same path, caller
+/// into a template, then renders with the designer policy profile. Preview = same path, caller
 /// discards bytes; bound HTML returned for debugging.
 /// </summary>
 public interface IPdfTemplateRenderer
@@ -58,7 +58,7 @@ public sealed class PdfTemplateRenderer(IMPdfService pdf, IFeatureGate gate) : I
 
         PdfRenderOptions render = options.RenderOptions with
         {
-            Policy = options.RenderOptions.Policy ?? new DefaultStrictPolicy(),
+            Policy = options.RenderOptions.Policy ?? new DesignerPrintPolicy(),
             TemplateId = options.TemplateId ?? options.RenderOptions.TemplateId,
             CorrelationId = options.TraceId ?? options.RenderOptions.CorrelationId,
             Metadata = StampMetadata(options),

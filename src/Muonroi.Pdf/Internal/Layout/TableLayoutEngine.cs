@@ -357,9 +357,11 @@ internal sealed class TableLayoutEngine
         // Match AvailableWidthAtY even when a fractional origin changes rounding.
         float origin = x > 0f ? x : context.PageMarginLeftPt;
         float bandWidth = (origin + available) - origin;
-        return InlineLayoutEngine.TryPlainLine(run, context, bandWidth > 0f ? bandWidth : available,
-            cell.TextAlign ?? context.TextAlign, origin, y + cell.PaddingTop + cell.BorderTop,
-            output, pageIndex, out height);
+        float avail = bandWidth > 0f ? bandWidth : available;
+        string? align = cell.TextAlign ?? context.TextAlign;
+        float lineY = y + cell.PaddingTop + cell.BorderTop;
+        return InlineLayoutEngine.TryEllipsis(run, context, avail, align, origin, lineY, output, pageIndex, out height)
+            || InlineLayoutEngine.TryPlainText(run, context, avail, align, origin, lineY, output, pageIndex, out height);
     }
 
     // Measure cell content height without emitting output.

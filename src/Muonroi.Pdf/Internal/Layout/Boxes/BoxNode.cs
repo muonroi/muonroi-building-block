@@ -247,6 +247,24 @@ internal abstract class BoxNode
     /// </summary>
     public string? WhiteSpace { get; set; }
 
+    /// <summary>CSS text-overflow: "ellipsis" | null. Propagated to inline descendants.</summary>
+    public string? TextOverflow { get; set; }
+
+    /// <summary>CSS orphans (explicit author value only; 0 = unset). Lines of a paragraph
+    /// that must remain at a page bottom.</summary>
+    public int Orphans { get; set; }
+
+    /// <summary>CSS widows (explicit author value only; 0 = unset). Lines of a paragraph
+    /// that must remain at a page top.</summary>
+    public int Widows { get; set; }
+
+    /// <summary>Resolved direction: "ltr" | "rtl" | null (dir attribute / CSS direction,
+    /// inherited by inline descendants).</summary>
+    public string? Direction { get; set; }
+
+    /// <summary>CSS unicode-bidi: "isolate" | "isolate-override" | "embed" | "bidi-override" | null.</summary>
+    public string? UnicodeBidi { get; set; }
+
     /// <summary>CSS border-radius in points (CSS3). Default: 0f (no rounding).</summary>
     public float BorderRadius { get; set; } = 0f;
 
