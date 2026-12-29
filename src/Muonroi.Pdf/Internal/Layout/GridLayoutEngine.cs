@@ -49,8 +49,8 @@ internal sealed class GridLayoutEngine
 
         float originX = context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt;
         float startY = context.CurrentY;
-        float containerWidth = container.Width > 0f ? container.Width : context.AvailableWidth;
-        float containerHeight = container.Height > 0f ? container.Height : -1f; // resolved after row sizing when not explicit
+        float containerWidth = container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth;
+        float containerHeight = container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : -1f;
 
         var children = container.Children;
         if (children.Count == 0)
@@ -767,7 +767,7 @@ internal sealed class GridLayoutEngine
             if (span > 1) continue;
 
             float measureWidth = isColumnAxis
-                ? (container.Width > 0f ? container.Width : context.AvailableWidth)
+                ? container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth
                 : (colSizesForRowMeasure != null && p.ColStart < colSizesForRowMeasure.Length ? colSizesForRowMeasure[p.ColStart] : context.AvailableWidth);
             if (measureWidth <= 0f) measureWidth = context.AvailableWidth > 0f ? context.AvailableWidth : 1000f;
 
@@ -829,7 +829,8 @@ internal sealed class GridLayoutEngine
         // its specified width. (Caught by GridLayoutTests.AutoPlacementColumn_WrapsToNextColumn: an
         // auto implicit column held a definite-width item but resolved to 0 px.)
         if (box.Width > 0f)
-            intrinsicWidth = MathF.Max(intrinsicWidth, box.Width);
+            intrinsicWidth = MathF.Max(intrinsicWidth,
+                box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras);
 
         return (intrinsicWidth, MathF.Max(0f, measuredHeight));
     }
@@ -912,7 +913,7 @@ internal sealed class GridLayoutEngine
         }
         else
         {
-            itemWidth = MathF.Min(box.Width, cellW);
+            itemWidth = MathF.Min(box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras, cellW);
         }
         if (string.Equals(align, "stretch", StringComparison.OrdinalIgnoreCase) || box.Height <= 0f)
         {
@@ -920,7 +921,7 @@ internal sealed class GridLayoutEngine
         }
         else
         {
-            itemHeight = MathF.Min(box.Height, cellH);
+            itemHeight = MathF.Min(box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras, cellH);
         }
 
         // Position within the cell (start/end/center; stretch already filled).
@@ -952,7 +953,7 @@ internal sealed class GridLayoutEngine
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested grid/flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true, heightIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;

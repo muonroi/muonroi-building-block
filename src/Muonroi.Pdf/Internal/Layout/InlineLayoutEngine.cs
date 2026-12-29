@@ -180,7 +180,7 @@ internal sealed class InlineLayoutEngine
         if (run.Text is not { } raw || run.VerticalAlign != "baseline" || run.LinkHref != null || !IsPlainText(run))
             return false;
 
-        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        string text = FontTextShaping.ApplyTextTransform(raw, run.TextTransform);
         if (text.Contains("counter(", StringComparison.Ordinal)) return false;
 
         const int maxWords = 8;
@@ -244,7 +244,7 @@ internal sealed class InlineLayoutEngine
         height = 0f;
         if (run.Text is not { } raw || run.VerticalAlign != "baseline" || run.LinkHref != null || !IsPlainText(run))
             return false;
-        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        string text = FontTextShaping.ApplyTextTransform(raw, run.TextTransform);
         if (text.Contains("counter(", StringComparison.Ordinal)) return false;
         var metrics = context.TextMetrics;
 
@@ -347,7 +347,7 @@ internal sealed class InlineLayoutEngine
             || run.WordBreak != null || run.Position != null
             || !string.IsNullOrEmpty(run.Source?.GetAttribute("data-mr-field")))
             return false;
-        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        string text = FontTextShaping.ApplyTextTransform(raw, run.TextTransform);
         if (text.Contains("counter(", StringComparison.Ordinal)) return false;
         text = string.Join((char)32, text.Split(CssWhitespace, StringSplitOptions.RemoveEmptyEntries));
         if (text.Length == 0) return true;
@@ -721,7 +721,7 @@ internal sealed class InlineLayoutEngine
                 string rawText = box.Text ?? string.Empty;
 
                 // text-transform: uppercase applied at measurement time (Pitfall 5 — width must match render)
-                string text = box.TextTransform == "uppercase" ? rawText.ToUpperInvariant() : rawText;
+                string text = FontTextShaping.ApplyTextTransform(rawText, box.TextTransform);
 
                 // white-space:nowrap — treat entire text as one unbreakable token. nowrap collapses
                 // whitespace exactly like 'normal' (CSS 2.1 §16.6.1): source newlines/indentation
@@ -920,11 +920,12 @@ internal sealed class InlineLayoutEngine
         string? widthRaw = box.WidthRaw?.Trim();
         if (BoxTreeBuilder.IsSymbolicLength(widthRaw))
         {
-            contentWidth = BoxTreeBuilder.ResolveSymbolic(widthRaw, box, lineWidth, available);
+            contentWidth = box.SpecifiedWidthToContent(
+                BoxTreeBuilder.ResolveSymbolic(widthRaw, box, lineWidth, available));
         }
         else if (box.Width > 0f)
         {
-            contentWidth = box.Width;
+            contentWidth = box.SpecifiedWidthToContent(box.Width);
         }
         else
         {
@@ -938,8 +939,8 @@ internal sealed class InlineLayoutEngine
             ? BoxTreeBuilder.ResolveSymbolic(box.MaxWidthRaw, box, lineWidth, -1f) : box.MaxWidth;
         float minWidth = box.MinWidthRaw is not null
             ? BoxTreeBuilder.ResolveSymbolic(box.MinWidthRaw, box, lineWidth, -1f) : box.MinWidth;
-        if (maxWidth >= 0f && contentWidth > maxWidth) contentWidth = maxWidth;
-        if (minWidth >= 0f && contentWidth < minWidth) contentWidth = minWidth;
+        if (maxWidth >= 0f) contentWidth = MathF.Min(contentWidth, box.SpecifiedWidthToContent(maxWidth));
+        if (minWidth >= 0f) contentWidth = MathF.Max(contentWidth, box.SpecifiedWidthToContent(minWidth));
         contentWidth = MathF.Max(0f, contentWidth);
 
         var elements = new List<PositionedElement>();

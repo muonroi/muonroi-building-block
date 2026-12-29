@@ -51,7 +51,7 @@ internal sealed class BlockLayoutEngine
     /// Otherwise an explicit CSS width is the content width (CSS 2.1 §10.2, content-box).
     /// </summary>
     public float Layout(BoxNode box, LayoutContext context, List<PositionedElement> output, int pageIndex,
-        bool isRoot = false, bool widthIsBorderBox = false)
+        bool isRoot = false, bool widthIsBorderBox = false, bool heightIsBorderBox = false)
     {
         // Symbolic height (plain % or calc with %): resolves only against a
         // definite containing-block height; otherwise it computes to auto.
@@ -61,12 +61,16 @@ internal sealed class BlockLayoutEngine
                 ? BoxTreeBuilder.ResolveSymbolic(box.HeightRaw, box, context.ContainingHeight, -1f)
                 : -1f;
         }
-        float resolvedWidth = ResolveWidth(box, context);
-        // The auto-width branch of ResolveWidth already removed padding + border, and an author
-        // width is the content width, so only a pre-solved border-box width still contains them.
+        // widthIsBorderBox: caller pre-solved the border-box width into box.Width
+        // (flex/grid/float/absolute/table cell). Otherwise ResolveWidth returns the
+        // content width, honouring box-sizing for author widths.
         float availableWidth = widthIsBorderBox || box is TableCellBox
-            ? resolvedWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight
-            : resolvedWidth;
+            ? box.Width > 0f
+                ? MathF.Max(0f, box.Width - box.HorizontalExtras)
+                : BoxTreeBuilder.IsSymbolicLength(box.WidthRaw)
+                    ? ResolveWidth(box, context)
+                    : MathF.Max(0f, context.AvailableWidth - box.HorizontalExtras)
+            : ResolveWidth(box, context);
 
         // context.ContentOriginX is this box's own content-left edge when the caller positioned it
         // (block children via DispatchLayout, table cells, flex/grid items); the root falls back
@@ -83,7 +87,7 @@ internal sealed class BlockLayoutEngine
         Rect? savedContainingBlock = context.ContainingBlockRect;
 
         // Empty-block collapse (CSS 2.1 §8.3.1 case 3): no children + no border/padding/min-height → height 0
-        if (box.Children.Count == 0 && box.PaddingTop + box.PaddingBottom + box.BorderTop + box.BorderBottom == 0f && box.Height <= 0f)
+        if (box.Children.Count == 0 && box.PaddingTop + box.PaddingBottom + box.BorderTop + box.BorderBottom == 0f && box.Height <= 0f && box.AspectRatio <= 0f)
             return 0f;
 
         float childY = contentY;
@@ -103,7 +107,10 @@ internal sealed class BlockLayoutEngine
             PageMargins = context.PageMargins,
             TextAlign = box.TextAlign ?? context.TextAlign,  // inherit text-align from container
             ContainingBlockRect = context.ContainingBlockRect,  // propagate from parent by default
-            ContainingHeight = box.Height > 0f ? box.Height : -1f,
+            ContainingHeight = box.Height > 0f
+                ? heightIsBorderBox ? MathF.Max(0f, box.Height - box.VerticalExtras)
+                : box.SpecifiedHeightToContent(box.Height)
+                : -1f,
             ContentOriginX = context.ContentOriginX,  // Fix A2: propagate cell origin into nested blocks
             TableHeaders = context.TableHeaders,  // Share table header list so PaginationEngine sees nested <thead> groups
             RepeatRows = context.RepeatRows
@@ -173,7 +180,13 @@ internal sealed class BlockLayoutEngine
         // If height is explicit, use it; otherwise use computed content height. Padding and
         // border are added once, in the return below.
         float contentHeight = box.Height > 0f
-            ? box.Height
+            ? heightIsBorderBox ? MathF.Max(0f, box.Height - box.VerticalExtras)
+              : box.SpecifiedHeightToContent(box.Height)
+            : box.AspectRatio > 0f && (box.Width > 0f || BoxTreeBuilder.IsSymbolicLength(box.WidthRaw) || widthIsBorderBox)
+                ? MathF.Max(childY - contentY,
+                    box.IsBorderBox
+                        ? MathF.Max(0f, (availableWidth + box.HorizontalExtras) / box.AspectRatio - box.VerticalExtras)
+                        : availableWidth / box.AspectRatio)
             : childY - contentY;
 
         // min/max-height clamps (symbolic forms resolve against the
@@ -184,8 +197,8 @@ internal sealed class BlockLayoutEngine
         float minHeight = box.MinHeightRaw is not null && context.ContainingHeight > 0f
             ? BoxTreeBuilder.ResolveSymbolic(box.MinHeightRaw, box, context.ContainingHeight, -1f)
             : box.MinHeight;
-        if (maxHeight >= 0f && contentHeight > maxHeight) contentHeight = maxHeight;
-        if (minHeight >= 0f && contentHeight < minHeight) contentHeight = minHeight;
+        if (maxHeight >= 0f) contentHeight = MathF.Min(contentHeight, box.SpecifiedHeightToContent(maxHeight));
+        if (minHeight >= 0f) contentHeight = MathF.Max(contentHeight, box.SpecifiedHeightToContent(minHeight));
 
         // Post-normal-flow: resolve deferred abs-pos children (CSS 2.1 §9.6).
         foreach (var (absChild, cb, staticX, dispatchWidth) in deferredAbsPos)
@@ -276,6 +289,32 @@ internal sealed class BlockLayoutEngine
     private float DispatchLayout(BoxNode child, LayoutContext ctx, List<PositionedElement> output, int pageIndex,
         List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>? deferredAbsPos = null)
     {
+        int startIndex = output.Count;
+        float height = DispatchLayoutInner(child, ctx, output, pageIndex, deferredAbsPos);
+        // position:relative offsets shift the painted box (and descendants) without
+        // affecting flow. left wins over right, top over bottom (LTR).
+        if (child.Position == "relative")
+        {
+            float left = ResolvePositionOffset(child.LeftRaw, ctx.AvailableWidth);
+            float right = ResolvePositionOffset(child.RightRaw, ctx.AvailableWidth);
+            float top = ResolvePositionOffset(child.TopRaw, ctx.ContainingHeight > 0f ? ctx.ContainingHeight : ctx.AvailableWidth);
+            float bottom = ResolvePositionOffset(child.BottomRaw, ctx.ContainingHeight > 0f ? ctx.ContainingHeight : ctx.AvailableWidth);
+            float dx = !float.IsNaN(left) ? left : !float.IsNaN(right) ? -right : 0f;
+            float dy = !float.IsNaN(top) ? top : !float.IsNaN(bottom) ? -bottom : 0f;
+            if (dx != 0f || dy != 0f)
+                for (int i = startIndex; i < output.Count; i++)
+                {
+                    PositionedElement el = output[i];
+                    el.Position = new Rect(el.Position.X + dx, el.Position.Y + dy,
+                        el.Position.Width, el.Position.Height);
+                }
+        }
+        return height;
+    }
+
+    private float DispatchLayoutInner(BoxNode child, LayoutContext ctx, List<PositionedElement> output, int pageIndex,
+        List<(BoxNode Child, Rect ContainingBlock, float StaticX, float Width)>? deferredAbsPos = null)
+    {
         float childWidth = ResolveWidth(child, ctx);
         float startY = ctx.CurrentY;
 
@@ -286,7 +325,10 @@ internal sealed class BlockLayoutEngine
             // Keep the static origin when neither horizontal inset is specified.
             // Replaced elements retain their intrinsic ratio and width constraints.
             float staticX = ctx.ContentOriginX > 0f ? ctx.ContentOriginX : cb.X;
-            float width = child is ReplacedBox ? childWidth : child.Width > 0f ? child.Width : cb.Width;
+            float width = child is ReplacedBox ? childWidth + child.HorizontalExtras
+                : child.Width > 0f || BoxTreeBuilder.IsSymbolicLength(child.WidthRaw)
+                    ? childWidth + child.HorizontalExtras
+                    : cb.Width;
             deferredAbsPos?.Add((child, cb, staticX, width));
             return 0f;
         }
@@ -294,7 +336,8 @@ internal sealed class BlockLayoutEngine
         // CSS 2.1 §9.5: float handling — removed from normal flow, placed at left or right edge.
         if (child.FloatValue != null && child is BlockBox floatBlock)
         {
-            float floatWidth = ResolveWidth(floatBlock, ctx);
+            float floatContentWidth = ResolveWidth(floatBlock, ctx);
+            float floatWidth = floatContentWidth + floatBlock.HorizontalExtras;
 
             // G19/G21 fix: mark the float width as already resolved so the inner Layout call
             // does NOT re-apply WidthRaw (e.g. "30%") against the narrowed measureCtx.AvailableWidth.
@@ -562,7 +605,7 @@ internal sealed class BlockLayoutEngine
                 // CSS 2.1 §10.6.2: height auto on an image with an intrinsic ratio follows its used
                 // width (author width, percentage or max-width clamp), not the natural height.
                 float h = replacedChild.Height > 0f
-                    ? replacedChild.Height
+                    ? replacedChild.SpecifiedHeightToContent(replacedChild.Height)
                     : replacedChild is { NaturalWidth: > 0f, NaturalHeight: > 0f }
                         ? childWidth * replacedChild.NaturalHeight / replacedChild.NaturalWidth
                         : ctx.TextMetrics.GetLineHeight("serif", 12f);
@@ -620,18 +663,21 @@ internal sealed class BlockLayoutEngine
                 float savedFlexAvailable = ctx.AvailableWidth;
                 ctx.ContentOriginX = flexOriginX + flexChild.MarginLeft + flexChild.BorderLeft + flexChild.PaddingLeft;
                 ctx.AvailableWidth = childWidth;
+                ctx.CurrentY = startY + flexChild.BorderTop + flexChild.PaddingTop;
                 float h;
                 try
                 {
                     h = FlexEngine != null
                         ? FlexEngine.Layout(flexChild, ctx, output, pageIndex)
-                        : (flexChild.Height > 0f ? flexChild.Height : 0f);
+                        : (flexChild.Height > 0f ? flexChild.SpecifiedHeightToContent(flexChild.Height) : 0f);
+                    h += flexChild.VerticalExtras;
                 }
                 finally
                 {
                     ctx.ContentOriginX = savedFlexOriginX;
                     ctx.AvailableWidth = savedFlexAvailable;
                 }
+                ctx.CurrentY = startY + h;
                 output.Add(new PositionedElement
                 {
                     Source = flexChild,
@@ -653,18 +699,21 @@ internal sealed class BlockLayoutEngine
                 float savedGridAvailable = ctx.AvailableWidth;
                 ctx.ContentOriginX = gridOriginX + gridChild.MarginLeft + gridChild.BorderLeft + gridChild.PaddingLeft;
                 ctx.AvailableWidth = childWidth;
+                ctx.CurrentY = startY + gridChild.BorderTop + gridChild.PaddingTop;
                 float h;
                 try
                 {
                     h = GridEngine != null
                         ? GridEngine.Layout(gridChild, ctx, output, pageIndex)
-                        : (gridChild.Height > 0f ? gridChild.Height : 0f);
+                        : (gridChild.Height > 0f ? gridChild.SpecifiedHeightToContent(gridChild.Height) : 0f);
+                    h += gridChild.VerticalExtras;
                 }
                 finally
                 {
                     ctx.ContentOriginX = savedGridOriginX;
                     ctx.AvailableWidth = savedGridAvailable;
                 }
+                ctx.CurrentY = startY + h;
                 output.Add(new PositionedElement
                 {
                     Source = gridChild,
@@ -889,6 +938,12 @@ internal sealed class BlockLayoutEngine
                 ? ctx.AvailableWidth
                 : box.Width;
         }
+        else if (box.AspectRatio > 0f && box.Height > 0f)
+        {
+            // aspect-ratio + definite height derives the specified width.
+            width = box.Height * box.AspectRatio;
+            return box.SpecifiedWidthToContent(width);
+        }
         else if (box is ReplacedBox { NaturalWidth: > 0f } replaced)
         {
             // G24: <img> with no CSS width — use intrinsic pixel→pt size instead of
@@ -908,19 +963,24 @@ internal sealed class BlockLayoutEngine
                     - box.BorderLeft - box.BorderRight;
         }
 
-        // CSS 2.1 §10.4: apply max-width / min-width clamps when explicitly set.
+        // CSS 2.1 §10.4 + box-sizing: width/min/max-width are specified sizes.
+        // Clamp in specified terms, then convert to the content width layout uses.
+        // Auto/replaced widths above are already content widths; their specified
+        // equivalent adds the extras back under border-box.
+        bool specified = BoxTreeBuilder.IsSymbolicLength(box.WidthRaw) || box.Width > 0f;
+        float specifiedWidth = specified || !box.IsBorderBox ? width : width + box.HorizontalExtras;
         float maxWidth = box.MaxWidthRaw is not null
             ? BoxTreeBuilder.ResolveSymbolic(box.MaxWidthRaw, box, ctx.AvailableWidth, -1f)
             : box.MaxWidth;
         float minWidth = box.MinWidthRaw is not null
             ? BoxTreeBuilder.ResolveSymbolic(box.MinWidthRaw, box, ctx.AvailableWidth, -1f)
             : box.MinWidth;
-        if (maxWidth >= 0f && width > maxWidth)
-            width = maxWidth;
-        if (minWidth >= 0f && width < minWidth)
-            width = minWidth;
+        if (maxWidth >= 0f && specifiedWidth > maxWidth)
+            specifiedWidth = maxWidth;
+        if (minWidth >= 0f && specifiedWidth < minWidth)
+            specifiedWidth = minWidth;
 
-        return width;
+        return box.SpecifiedWidthToContent(specifiedWidth);
     }
 
 }

@@ -413,6 +413,12 @@ internal sealed class LayoutEngine
 
         if (fixedBoxes is not null && paginated is PositionedPageList pageList)
             StampFixed(pageList, fixedBoxes, context, availableWidth, pageBodyHeight, effectiveTopPt);
+        // visibility:hidden/collapse keeps layout space but does not paint (and is
+        // not extracted/tagged). Filtering after pagination preserves page breaks;
+        // descendants that re-declared visibility:visible carry their own value.
+        if (paginated is PositionedPageList visiblePages)
+            foreach (PositionedPage page in visiblePages.Pages)
+                page.Elements.RemoveAll(e => e.Source.Visibility is "hidden" or "collapse");
         return paginated;
     }
 

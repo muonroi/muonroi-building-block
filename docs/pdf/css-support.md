@@ -1,7 +1,8 @@
 # Muonroi.Pdf CSS support matrix
 
 > **Status:** staging draft, audited against `origin/develop` at `ab60eb52`
-> (2026-12-29, PR #45 merged). Generated from engine source, policy code and
+> (2026-12-29, PR #45 merged); silently-ignored fix pass on
+> `muse/pdf-css-silently-ignored` (box-sizing, visibility, diagnostics). Generated from engine source, policy code and
 > tests — see [How this page is generated](#how-this-page-is-generated).
 > Accuracy over completeness: anything not verified in source is marked
 > **Partial** or **Not supported**, never assumed.
@@ -13,7 +14,10 @@ decide whether a declaration affects your PDF:
 1. **The engine consumes it.** The parser preserves *every* declaration, so
    "it parsed" means nothing — a property only works if layout/writer code
    reads it. ~113 properties are read by name in engine source; the rest
-   are silently ignored unless a policy rejects them (see below).
+   are ignored unless a policy rejects them (see below). Set
+   `PdfRenderOptions.EnablePrintDiagnostics = true` to get a
+   `css.unsupported-property` warning per unsupported property instead of a
+   silent ignore.
 2. **The active policy allows it.** Policies are a security/compatibility
    gate that runs before layout and can reject features the engine fully
    supports. This is the most common source of "flex doesn't work" reports.
@@ -25,7 +29,7 @@ decide whether a declaration affects your PDF:
 | ✅ Supported | Consumed by the engine with the values listed |
 | 🟡 Partial | Consumed, but only some values/forms; the rest degrade or are ignored |
 | 🔒 Policy-restricted | Engine supports it, but at least one shipped policy rejects it |
-| ❌ Not supported | Not consumed; ignored silently unless noted as policy-rejected |
+| ❌ Not supported | Not consumed; ignored (warned as `css.unsupported-property` when `EnablePrintDiagnostics` is on) unless noted as policy-rejected |
 
 ## Policies: read this first
 
@@ -60,7 +64,7 @@ tests `tests/Muonroi.Pdf.Tests/Policy/`, `tests/Muonroi.Pdf.Governance.Tests/Pol
 | Feature | Status | Notes / evidence |
 |---|---|---|
 | Specificity, source order, inline `style`, `!important` | ✅ | Author normal → inline normal → author `!important` → inline `!important` (`Cascade/CascadeResolver.cs`) |
-| Inheritance | 🟡 | Fixed inherited set only: color, font-*, line-height, letter/word-spacing, text-align/transform/indent, white-space, word-break, overflow-wrap, visibility, list-style-*, cursor, direction. Several of these are inherited but never consumed (see Text) |
+| Inheritance | 🟡 | Fixed inherited set only: color, font-*, line-height, letter/word-spacing, text-align/transform/indent, white-space, word-break, overflow-wrap, visibility, list-style-*, cursor, direction. Some are inherited but never consumed (text-indent, letter/word-spacing, cursor — see Text); visibility and list-style-type are consumed |
 | Selectors: `*`, tag, `.class`, `#id`, `[a]`, `[a=v]`, `[a~=v]`, `[a\|=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, descendant/`>`/`+`/`~`, selector lists | ✅ | `Dom/OwnedSelectorMatcher.cs` |
 | Pseudo-classes `:root :link :empty :first-child :last-child :only-child :first-of-type :last-of-type :nth-child :nth-last-child :nth-of-type :not(...)` | ✅ | `:not` takes a selector list; `odd`/`even`/`an+b` supported |
 | Other pseudo-classes (`:hover`, `:focus`, `:checked`, `:has`, `:is`, `:where`, `:lang`, …) | ❌ | Never match (no interaction state in print) |
@@ -80,7 +84,7 @@ tests `tests/Muonroi.Pdf.Tests/Policy/`, `tests/Muonroi.Pdf.Governance.Tests/Pol
 | Colors | 🟡 | `#rgb`, `#rrggbb`, `rgb()`/`rgba()` (comma syntax), `transparent`, and 17 named colors (black white red green blue gray/grey yellow teal navy maroon purple olive silver lime aqua/cyan fuchsia/magenta orange). **No** `hsl()/hsla()`, `#rgba`/`#rrggbbaa`, space/slash syntax, `oklch/lab/lch/color()`, `color-mix()`, `currentColor`, or the other ~130 named colors — unrecognized colors fall back to black (`Internal/Writer/OwnedPdfWriter.cs` `TryParseColor`) |
 | Global keywords `inherit initial unset revert` | 🟡 | Only honoured where individual code checks them (e.g. `flex: initial`, unsupported-visual scan). Not a general cascade mechanism — do not rely on them |
 | Shorthands expanded by cascade | ✅ | `border`, `border-{side}`, `border-width/style/color`, `margin`, `padding`, `background` (color/image/gradient only — see below), `font` (style/weight/size/line-height/family; `small-caps` token dropped) |
-| Shorthands **not** expanded | ❌ | `flex-flow`/`flex`/`gap` are expanded in layout code instead (✅ there); `grid`, `grid-template`, `place-*`, `inset`, `margin-inline/block`, `padding-inline/block`, `border-inline/block`, `overflow-x/y` (as shorthand), `list-style`, `text-decoration` longhands, `outline`, `columns`, `background` position/size/repeat parts |
+| Shorthands **not** expanded | ❌ | `flex-flow`/`flex`/`gap` are expanded in layout code instead (✅ there); `grid`, `grid-template`, `place-*`, `margin-inline/block`, `padding-inline/block`, `border-inline/block`, `text-decoration` longhands, `outline`, `columns`, `background` position/size/repeat parts. (`inset`, `overflow-x/y` fallback and the `list-style` type token are read in layout code) |
 
 ## Layout & box model
 
@@ -94,20 +98,21 @@ golden tests in `tests/Muonroi.Pdf.Tests/Golden/`.
 | `display` | 🟡🔒 | `block inline inline-block list-item flow-root none` ✅ (`none` removes the subtree); table values ✅ (below); `flex inline-flex grid inline-grid` ✅ engine / 🔒 policy (need `AllowModernLayout` or Designer policy); `contents` and `inline-table`/`table-column(-group)` degrade to block; unknown/vendor values ignored (UA default kept) |
 | `width height min-/max-width min-/max-height` | ✅ | Lengths, `%`, `auto`/`none` where applicable, `calc()` family. No `fit-content/min-content/max-content` sizing keywords |
 | `margin(-*)`, `padding(-*)` | ✅ | 1–4 value shorthands, `%`, `auto` left/right margins (centering). Logical properties ❌ |
-| `box-sizing` | ❌ | Never read — sizing is always the engine's box model; `border-box` templates will differ |
-| `border`, `border-{side}`, `border-width/style/color`, per-side longhands | 🟡 | Width/style/color tokens in any order. Styles parsed: none hidden dotted dashed solid double groove ridge inset outset (painting of the 3D styles is approximate). `thin/medium/thick` are recognized as width tokens but resolve to 0 — use explicit lengths |
+| `box-sizing` | ✅ | `content-box` (initial) and `border-box` for width/height/min/max across block, flex, grid, table cells, inline-block, float and absolute boxes. `* { box-sizing: border-box }` works |
+| `border`, `border-{side}`, `border-width/style/color`, per-side longhands | 🟡 | Width/style/color tokens in any order. Styles parsed: none hidden dotted dashed solid double groove ridge inset outset (painting of the 3D styles is approximate). `thin/medium/thick` resolve to 1/3/5px |
 | `border-radius` | 🟡 | Single uniform radius (first token); `border-top-left-radius` read as fallback. Per-corner radii and elliptical `/` syntax ❌ |
 | `box-shadow` | ✅ | Multiple layers, `inset`, offsets/blur/spread/color (`Internal/Layout/BoxShadowValue.cs`) |
 | `outline(-*)`, `border-image` | ❌ | Ignored |
-| `position` | 🟡🔒 | `static` (default), `relative` (containing block only — `top/left/…` offsets on relative boxes are **ignored**), `absolute` ✅, `fixed` ✅ (repeated on every page, wkhtmltopdf-style) but 🔒 rejected by DefaultStrict; `sticky` ❌🔒 rejected by all policies |
-| `top right bottom left` | ✅ | For absolute/fixed; lengths/`%`/`calc()`. `inset` shorthand ❌ |
+| `position` | 🟡🔒 | `static` (default), `relative` ✅ (containing block + `top/right/bottom/left` paint offsets; flow position unchanged), `absolute` ✅, `fixed` ✅ (repeated on every page, wkhtmltopdf-style) but 🔒 rejected by DefaultStrict; `sticky` ❌🔒 rejected by all policies |
+| `top right bottom left`, `inset` | ✅ | For absolute/fixed/relative; lengths/`%`/`calc()`. `inset` expands 1–4 values, longhands win |
 | `float`, `clear` | ✅🔒 | `left/right`, `clear: left/right/both`. 🔒 DefaultStrict rejects float. No `shape-outside` |
-| `overflow` | 🟡 | `hidden/scroll/auto` stored for containing-block/clipping behaviour; no scrollbars (print). `overflow-x/y`, `visible/clip` distinctions ❌ |
+| `overflow`, `overflow-x/y` | 🟡 | `hidden/scroll/auto` stored for containing-block/clipping behaviour; no scrollbars (print). `overflow-x` then `overflow-y` are fallbacks when `overflow` is unset; per-axis clipping distinctions ❌ |
 | `z-index` | ✅ | Integer stacking |
 | `opacity` | ✅ | 0–1, incl. group transparency via ExtGState |
 | `transform` | 🟡🔒 | 2D affine only: `translate(X/Y) scale(X/Y) rotate skew(X/Y) matrix`. 🔒 Legacy/Designer reject anything else (incl. all 3D: `translateZ`, `rotateX`, `perspective`); DefaultStrict does not check transform. `transform-origin` ❌ (pivot is box center), `transform-box` ❌ |
-| `visibility` | ❌ | Inherited by cascade but never consumed — `visibility:hidden` still paints. Use `display:none` |
-| `aspect-ratio`, `object-fit`, `object-position` | ❌ | Images size from width/height/intrinsic size only |
+| `visibility` | ✅ | `hidden`/`collapse` keep layout space but do not paint, extract or tag; a descendant with `visibility:visible` paints again. `collapse` on table rows/row-groups removes the row space (cell/column collapse is paint-suppression only) |
+| `aspect-ratio` | 🟡 | `W/H` or a number derives auto height from width (and auto width from explicit height) for block boxes, honoring box-sizing. `auto && ratio` intrinsic form ❌ |
+| `object-fit`, `object-position` | ❌ | Images size from width/height/intrinsic size only |
 
 ### Flexbox (🔒 requires `AllowModernLayout` or Designer policy)
 
@@ -127,7 +132,7 @@ golden tests in `tests/Muonroi.Pdf.Tests/Golden/`.
 |---|---|---|
 | `grid-template-columns/rows` | ✅ | Lengths, `%`, `fr`, `auto`, `minmax()`, `repeat(N, …)`, `repeat(auto-fill/auto-fit, …)` (repeat count clamped). Named lines `[name]` ❌, `fit-content()` ❌, `subgrid` ❌ |
 | `grid-template-areas`, `grid-area` | ✅ | Quoted row strings; ragged rows rejected to empty |
-| `grid-column`, `grid-row` | 🟡 | Line placement: `N`, `A / B`, `span K`, `N / span K`, negative lines. Named lines ❌. The `grid-column-start/end`, `grid-row-start/end` longhands are **not read** (policy lists them, engine doesn't) — use the shorthands |
+| `grid-column`, `grid-row` | 🟡 | Line placement: `N`, `A / B`, `span K`, `N / span K`, negative lines. Named lines ❌. The `grid-column-start/end`, `grid-row-start/end` longhands are combined into the shorthands when the shorthand is absent |
 | `grid-auto-columns/rows`, `grid-auto-flow` | 🟡 | Single track template; `row`/`column` only — `dense` token is stripped (sparse packing only) |
 | `justify-items`, `justify-self` | 🟡 | start/end/center/stretch only |
 | `align-items`, `justify-content`, `align-content` (grid) | 🟡 | start/end/center/stretch + space-between/around/evenly for content. Flex keywords (`flex-start`…) ❌ here |
@@ -166,7 +171,7 @@ golden tests in `tests/Muonroi.Pdf.Tests/Golden/`.
 | `line-height` | ✅ | Unitless factor, `px`, `%`, `normal` |
 | `color` | 🟡 | Color syntax limits above |
 | `text-align` | ✅ | left/right/center/justify + `start/end` resolved against direction |
-| `text-transform` | 🟡 | Only `uppercase` is applied; `lowercase`/`capitalize` ❌ |
+| `text-transform` | ✅ | `uppercase`, `lowercase`, `capitalize` (first letter of each word) |
 | `text-decoration` | 🟡 | `underline`, `line-through` painted. `overline`, multiple lines, and the `-line/-style/-color/-thickness` longhands ❌ |
 | `text-indent`, `letter-spacing`, `word-spacing` | ❌ | Inherited (and unit-resolved) but never consumed by layout — silently no effect |
 | `white-space` | 🟡 | `nowrap`, `pre-wrap`, `pre-line` acted on in inline layout; `pre` and `break-spaces` are not accepted as computed values and degrade to normal wrapping |
@@ -174,7 +179,7 @@ golden tests in `tests/Muonroi.Pdf.Tests/Golden/`.
 | `text-overflow` | 🟡 | `ellipsis` only |
 | `vertical-align` (inline) | 🟡 | baseline/sub/super/top/middle/bottom family for inline/inline-block alignment; length/`%` offsets ❌ |
 | `direction`, `unicode-bidi` | 🟡 | `ltr/rtl`; `isolate/isolate-override/embed/bidi-override/plaintext` stored and used in bidi reordering. Complex-script shaping (Arabic/Indic/Thai) is limited; `writing-mode`, `text-orientation` ❌ |
-| `list-style`, `list-style-type/position/image` | ❌ | Inherited but never consumed: markers are always `•` for `<ul>` and `N.` for `<ol>`, chosen by tag. `list-style:none` does **not** hide markers |
+| `list-style-type`, `list-style` (type token) | 🟡 | `none` hides markers; `disc/circle/square`, `decimal`, `decimal-leading-zero`, `lower/upper-alpha` (latin), `lower/upper-roman`. `list-style-position/image` ❌ |
 | `hyphens`, `tab-size`, `text-shadow`, `text-rendering`, `quotes`, `counter-reset/increment` | ❌ | No hyphenation, no CSS counters outside `@page` margin boxes |
 | `cursor`, `user-select`, `pointer-events`, `resize`, `appearance`, `accent-color`, `caret-color`, `scroll-behavior`, `touch-action`, `will-change`, `contain`, `container-type`, `isolation` | ❌ | Interaction/compositing properties; ignored in print |
 
@@ -191,7 +196,7 @@ golden tests in `tests/Muonroi.Pdf.Tests/Golden/`.
 | `background-clip/origin/attachment`, multiple background layers | ❌ | Single layer only |
 | `linear-gradient()`, `radial-gradient()` | ✅ | In `background`/`background-image` |
 | `conic-gradient()`, `repeating-*-gradient()` | ❌🔒 | Rejected by Legacy/Designer policy |
-| `filter`, `backdrop-filter`, `clip-path`, `mix-blend-mode` | ❌🔒 | Not rendered. DefaultStrict rejects them fail-loud; under Legacy/Designer they are **silently ignored** — pre-rasterize the element |
+| `filter`, `backdrop-filter`, `clip-path`, `mix-blend-mode` | ❌🔒 | Not rendered. DefaultStrict rejects them fail-loud; under Legacy/Designer they are ignored (warned with `EnablePrintDiagnostics`) — pre-rasterize the element |
 | `mask(-*)`, `shape-outside`, `image-rendering` | ❌ | Ignored |
 | SVG presentation: `fill`, `stroke`, `stroke-width`, `opacity` | 🟡 | Read for inline `<svg>` children (attribute or CSS); full SVG CSS cascade ❌ |
 
@@ -215,8 +220,9 @@ It extracts, from `src/Muonroi.Pdf*` and the Pdf test projects:
   accounted for;
 - property literals in policy files (the 🔒 set);
 - properties appearing in tests but never read by the engine — the
-  silently-ignored candidates (e.g. `box-sizing`, `hyphens`,
-  `aspect-ratio` at this commit).
+  silently-ignored candidates (e.g. `hyphens` at this commit;
+  `box-sizing`/`visibility`/`aspect-ratio` were consumed in the
+  silently-ignored fix pass and now warn-or-work instead of vanishing).
 
 The script proves *consumption*, not *value coverage*: every 🟡 above comes
 from reading the value handling in `BoxTreeBuilder.cs` / `CascadeResolver.cs`

@@ -64,7 +64,7 @@
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Messaging.Abstractions'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Messaging.MassTransit'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Observability'">1.0.1</VersionPrefix>
-    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf'">1.2.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf'">1.2.2</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Abstractions'">1.2.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Enterprise'">1.1.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Extensions.Muonroi'">1.0.1</VersionPrefix>

@@ -27,7 +27,33 @@ internal static class FontTextShaping
         element.RenderedText ?? ApplyTextTransform(inline.Text ?? string.Empty, inline.TextTransform);
 
     internal static string ApplyTextTransform(string text, string? textTransform) =>
-        textTransform == "uppercase" ? text.ToUpperInvariant() : text;
+        textTransform switch
+        {
+            "uppercase" => text.ToUpperInvariant(),
+            "lowercase" => text.ToLowerInvariant(),
+            "capitalize" => Capitalize(text),
+            _ => text,
+        };
+
+    // CSS capitalize: titlecase the first letter of each word; the rest is unchanged.
+    private static string Capitalize(string text)
+    {
+        char[] chars = text.ToCharArray();
+        bool wordStart = true;
+        for (int i = 0; i < chars.Length; i++)
+        {
+            if (char.IsLetter(chars[i]))
+            {
+                if (wordStart) chars[i] = char.ToUpperInvariant(chars[i]);
+                wordStart = false;
+            }
+            else if (!char.IsDigit(chars[i]) && chars[i] != '\'')
+            {
+                wordStart = true;
+            }
+        }
+        return new string(chars);
+    }
 
     /// <summary>
     /// Codepoints of <paramref name="text"/> as Unicode scalar values. Astral characters are a
