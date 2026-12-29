@@ -363,11 +363,30 @@ public sealed class Aspect4ServerSideInputWave41Tests
         bool completedInTime = await Task.WhenAny(backgroundWebhookCompleted.Task, Task.Delay(3000)) == backgroundWebhookCompleted.Task;
         Assert.True(completedInTime, "Expected post-write trigger to fire delayed background webhook.");
 
-        // Drain delayed findings from ssrfStore (just as EnterpriseSecuritySuitePlugin does post-run).
+        // The runner stores several webhook URLs (owner baseline + SSRF probe) and the trigger
+        // endpoint fires each on its own delayed background task, so the first completion signal
+        // above does not guarantee the SSRF-probe webhook has landed yet. Poll for the delayed
+        // MSEC106 finding itself (bounded) instead of racing the first background completion.
         List<MSecurityFinding> allFindings = [.. summary.Findings, .. ssrfStore.Findings];
-        MSecurityFinding ssrfFinding = Assert.Single(
-            allFindings.Where(f => f.RuleId == MSecurityRuleIds.MSEC106)
-                       .DistinctBy(f => f.Evidence));
+        DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (!allFindings.Any(f => f.RuleId == MSecurityRuleIds.MSEC106)
+               && DateTimeOffset.UtcNow < drainDeadline)
+        {
+            await Task.Delay(25);
+            allFindings = [.. summary.Findings, .. ssrfStore.Findings];
+        }
+
+        // Drain delayed findings from ssrfStore (just as EnterpriseSecuritySuitePlugin does post-run).
+        List<MSecurityFinding> ssrfFindings = allFindings
+            .Where(f => f.RuleId == MSecurityRuleIds.MSEC106)
+            .DistinctBy(f => f.Evidence)
+            .ToList();
+        Assert.True(
+            ssrfFindings.Count == 1,
+            $"Expected exactly one delayed MSEC106 finding, got {ssrfFindings.Count}. " +
+            $"Hits: {string.Join(", ", ssrfStore.RecordedHits.Select(h => h.RequestUri))}. " +
+            $"Oracle: {string.Join(", ", ssrfStore.OracleVerifications.Select(o => o.Outcome + "/" + o.Reason))}.");
+        MSecurityFinding ssrfFinding = ssrfFindings[0];
 
         Assert.Equal(MSecuritySeverity.Critical, ssrfFinding.Severity);
         Assert.Equal("POST /api/apps/{app}/rules", ssrfFinding.EndpointId);
