@@ -79,29 +79,86 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         Stream destination,
         CancellationToken ct)
     {
-        // Factur-X implies PDF/A-3: upgrade None -> PdfA3b, keep PdfA3b/PdfA3u,
-        // reject PdfA2b (ISO 19005-2 does not permit the Factur-X attachment).
+        // Resolve the three orthogonal conformance axes (PDF/A, PDF/UA, PDF/X)
+        // and reject combinations the underlying ISO profiles cannot express.
         PdfAConformance conformance = options.Conformance;
         if (conformance is not (PdfAConformance.None or PdfAConformance.PdfA2b
-                or PdfAConformance.PdfA3b or PdfAConformance.PdfA3u))
+                or PdfAConformance.PdfA3b or PdfAConformance.PdfA3u
+                or PdfAConformance.PdfA4 or PdfAConformance.PdfA4e or PdfAConformance.PdfA4f))
             throw new PdfFormatException("PDFA-CONFORMANCE-INVALID",
                 $"Unknown PDF/A conformance value {(int)conformance}.");
+        PdfUaConformance uaConformance = options.UaConformance;
+        if (uaConformance is not (PdfUaConformance.None or PdfUaConformance.PdfUa1 or PdfUaConformance.PdfUa2))
+            throw new PdfFormatException("PDFUA-CONFORMANCE-INVALID",
+                $"Unknown PDF/UA conformance value {(int)uaConformance}.");
+        if (uaConformance == PdfUaConformance.None && options.EnableTaggedPdf)
+            uaConformance = PdfUaConformance.PdfUa1; // legacy switch, backward compatible
+        PdfXConformance xConformance = options.XConformance;
+        if (xConformance is not (PdfXConformance.None or PdfXConformance.PdfX4))
+            throw new PdfFormatException("PDFX-CONFORMANCE-INVALID",
+                $"Unknown PDF/X conformance value {(int)xConformance}.");
+
+        // Factur-X implies PDF/A-3: upgrade None -> PdfA3b, keep PdfA3b/PdfA3u,
+        // reject every other level (the Factur-X specification mandates PDF/A-3).
         if (options.FacturX is not null)
         {
             if (conformance == PdfAConformance.None)
                 conformance = PdfAConformance.PdfA3b;
-            else if (conformance == PdfAConformance.PdfA2b)
+            else if (conformance is not (PdfAConformance.PdfA3b or PdfAConformance.PdfA3u))
                 throw new PdfFormatException("FACTURX-PDFA-CONFLICT",
-                    "Factur-X requires PDF/A-3 (ISO 19005-3); PdfA2b cannot carry the factur-x.xml attachment.");
+                    $"Factur-X requires PDF/A-3 (ISO 19005-3); {conformance} cannot carry the factur-x.xml attachment.");
         }
+
         bool isPdfA = conformance != PdfAConformance.None;
-        bool isTagged = options.EnableTaggedPdf;
+        bool isPdfA4 = conformance is PdfAConformance.PdfA4 or PdfAConformance.PdfA4e or PdfAConformance.PdfA4f;
+        bool isTagged = uaConformance != PdfUaConformance.None;
+        bool isUa2 = uaConformance == PdfUaConformance.PdfUa2;
+        bool isPdfX = xConformance == PdfXConformance.PdfX4;
+
         if (isPdfA && options.Encryption is not null)
             throw new PdfFormatException("PDFA-ENCRYPT-CONFLICT",
-                $"PDF/A ({conformance}) forbids encryption (ISO 19005-2 §6.1.12 / ISO 19005-3 §6.1.12).");
+                $"PDF/A ({conformance}) forbids encryption (ISO 19005-2/-3 §6.1.12, ISO 19005-4 §6.1).");
+        if (isPdfX && options.Encryption is not null)
+            throw new PdfFormatException("PDFX-ENCRYPT-CONFLICT",
+                "PDF/X-4 (ISO 15930-7) forbids encryption / access restrictions.");
+        if (isPdfX && (isPdfA || isUa2))
+            throw new PdfFormatException("PDFX-CONFORMANCE-CONFLICT",
+                "PDF/X-4 is a PDF 1.6 profile (ISO 15930-7) and cannot be combined with PDF/A or PDF/UA-2 in this writer; render separate files per profile.");
+        if (isPdfX && options.Attachments is { Count: > 0 })
+            throw new PdfFormatException("PDFX-ATTACHMENT-CONFLICT",
+                "PDF/X-4 (ISO 15930-7) does not permit embedded files; use PdfA4f for associated files.");
+        if (isPdfX && options.Signature is not null)
+            throw new PdfFormatException("PDFX-SIGNATURE-CONFLICT",
+                "PDF/X-4 (ISO 15930-7) print-exchange files must not carry signature fields in this writer.");
+        if (isPdfX && options.FormFields is { Count: > 0 })
+            throw new PdfFormatException("PDFX-FORM-CONFLICT",
+                "PDF/X-4 (ISO 15930-7) print-exchange files must not carry interactive form fields in this writer.");
+        if (isPdfX && string.IsNullOrWhiteSpace(options.Metadata?.Title))
+            throw new PdfFormatException("PDFX-TITLE-MISSING",
+                "PDF/X-4 (ISO 15930-7) requires a document title in XMP metadata; set PdfRenderOptions.Metadata.Title.");
+        if (isUa2 && conformance is PdfAConformance.PdfA2b or PdfAConformance.PdfA3b or PdfAConformance.PdfA3u)
+            throw new PdfFormatException("PDFUA2-PDFA-CONFLICT",
+                $"PDF/UA-2 (ISO 14289-2) is PDF 2.0 based and cannot be combined with {conformance} (PDF 1.7 based); use PdfA4/PdfA4e/PdfA4f for a combined archival + accessible file.");
+        if (isUa2 && string.IsNullOrWhiteSpace(options.Metadata?.Language))
+            throw new PdfFormatException("PDFUA2-LANG-MISSING",
+                "PDF/UA-2 (ISO 14289-2 §8.2.3) requires the document language; set PdfRenderOptions.Metadata.Language (e.g. \"vi-VN\"). No language is fabricated.");
+        if (isUa2 && string.IsNullOrWhiteSpace(options.Metadata?.Title))
+            throw new PdfFormatException("PDFUA2-TITLE-MISSING",
+                "PDF/UA-2 (ISO 14289-2 §8.2.2) requires a document title (XMP dc:title); set PdfRenderOptions.Metadata.Title. No title is fabricated.");
+
         if (conformance == PdfAConformance.PdfA2b && options.Attachments is { Count: > 0 })
             throw new PdfFormatException("PDFA-ATTACHMENT-CONFLICT",
-                "PDF/A-2b only permits embedded files that are themselves PDF/A-2 conformant (ISO 19005-2 §6.8); use PdfA3b/PdfA3u for arbitrary attachments.");
+                "PDF/A-2b only permits embedded files that are themselves PDF/A-2 conformant (ISO 19005-2 §6.8); use PdfA3b/PdfA3u or PdfA4f for arbitrary attachments.");
+        if (conformance is PdfAConformance.PdfA4 or PdfAConformance.PdfA4e
+            && options.Attachments is { Count: > 0 } a4Attachments)
+        {
+            foreach (PdfAttachment attachment in a4Attachments)
+            {
+                if (attachment?.Data is null || !IsPdfA4Document(attachment.Data))
+                    throw new PdfFormatException("PDFA-ATTACHMENT-CONFLICT",
+                        $"PDF/A-4{(conformance == PdfAConformance.PdfA4e ? "e" : string.Empty)} only permits embedded files that are themselves PDF/A-4 conforming (ISO 19005-4 §6.7); attachment '{attachment?.FileName}' is not. Use PdfA4f for arbitrary embedded files.");
+            }
+        }
 
         // Encryption key material must never be deterministic: a fresh random
         // file ID per document (determinism sentinels apply only to plaintext
@@ -121,7 +178,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 : new PdfEncryptor(options.Encryption, fileId)
             : null;
 
-        string pdfVersion = encryptor?.RequiredPdfHeader ?? "1.7";
+        // ISO 19005-4 / ISO 14289-2 are PDF 2.0 profiles; ISO 15930-7 (PDF/X-4) is PDF 1.6.
+        string pdfVersion = encryptor?.RequiredPdfHeader
+            ?? (isPdfA4 || isUa2 ? "2.0" : isPdfX ? "1.6" : "1.7");
         PdfWriterMode effectiveMode = options.Signature is not null || encryptor is not null
             ? PdfWriterMode.Buffered
             : options.WriterMode;
@@ -184,9 +243,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         }
 
         // Optional XMP Metadata + PDF/A ICC OutputIntent object IDs (reserved ONLY when enabled).
-        bool emitXmp = isPdfA || isTagged;
+        bool emitXmp = isPdfA || isTagged || isPdfX;
         int xmpId = emitXmp ? store.ReserveId() : -1;
-        int iccProfileId = isPdfA ? store.ReserveId() : -1;
+        int iccProfileId = isPdfA || isPdfX ? store.ReserveId() : -1;
 
         // Optional PAdES / PKCS#7 digital signature object IDs (reserved ONLY when Signature enabled).
         int sigObjId = options.Signature is not null ? store.ReserveId() : -1;
@@ -210,7 +269,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         PdfEmbeddedFilesBuilder? embeddedFiles = PdfEmbeddedFilesBuilder.Prepare(
             options.Attachments, options.FacturX, store.ReserveId);
 
-        PdfStructureTreeBuilder? structTree = isTagged ? new PdfStructureTreeBuilder() : null;
+        PdfStructureTreeBuilder? structTree = isTagged ? new PdfStructureTreeBuilder(pdfUa2: isUa2, groupRuns: true) : null;
 
         // Build cp→newGid map per family from the authoritative mapping threaded out of the subsetter.
         var cpToNewGidMap = new Dictionary<string, Dictionary<int, ushort>>(StringComparer.Ordinal);
@@ -388,6 +447,13 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($"<< /Type /Page /Parent {pagesRootId} 0 R");
                 w.WriteRaw($" /MediaBox [0 0 {pageWidthPt.ToString("F2", CultureInfo.InvariantCulture)} {pageHeightPt.ToString("F2", CultureInfo.InvariantCulture)}]");
+                if (isPdfX)
+                {
+                    // ISO 15930-7: every page defines TrimBox (finished size); no bleed
+                    // area is generated, so BleedBox coincides with TrimBox/MediaBox.
+                    string box = $"[0 0 {pageWidthPt.ToString("F2", CultureInfo.InvariantCulture)} {pageHeightPt.ToString("F2", CultureInfo.InvariantCulture)}]";
+                    w.WriteRaw($" /TrimBox {box} /BleedBox {box}");
+                }
                 w.WriteRaw($" /Contents {contentObjIds[i]} 0 R");
                 if (structTree is not null)
                     w.WriteRaw($" /StructParents {structTree.GetStructParentsKey(i)}");
@@ -484,14 +550,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             EmitImageXObject(store, objectId, image, encryptor);
         }
 
-        // XMP Metadata (PDF/A and/or PDF/UA-1) + ICC sRGB OutputIntent profile (PDF/A)
+        // XMP Metadata (PDF/A and/or PDF/UA and/or PDF/X) + ICC sRGB OutputIntent profile
         if (emitXmp)
         {
             byte[] xmpBytes = PdfAConformanceHelper.BuildXmpMetadata(
                 options.Metadata,
                 "2000-01-01T00:00:00Z",
                 conformance,
-                includePdfUa1: isTagged,
+                uaConformance,
+                xConformance,
                 facturX: options.FacturX);
             byte[] xmpPayload = (encryptor is not null && encryptor.EncryptMetadata)
                 ? encryptor.EncryptData(xmpBytes, xmpId)
@@ -505,7 +572,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }, isStreamObject: true);
         }
 
-        if (isPdfA)
+        if (isPdfA || isPdfX)
         {
             byte[] iccCompressed = CompressFlateDecode(PdfAConformanceHelper.GetSrgbIccProfile());
             store.WriteObject(iccProfileId, w =>
@@ -517,7 +584,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }, isStreamObject: true);
         }
 
-        // PDF/UA-1 Structure Tree (/StructTreeRoot + /ParentTree + /StructElem)
+        // PDF/UA Structure Tree (/StructTreeRoot + /ParentTree + /StructElem)
         int structTreeRootId = -1;
         if (structTree is not null)
         {
@@ -674,17 +741,23 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($" /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {iccProfileId} 0 R >> ]");
             }
+            else if (isPdfX)
+            {
+                w.WriteRaw($" /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {iccProfileId} 0 R >> ]");
+            }
             if (embeddedFiles is not null)
             {
                 w.WriteRaw(embeddedFiles.CatalogFragment());
             }
-            string? lang = options.Metadata?.Language ?? (isTagged ? "en-US" : null);
+            string? lang = options.Metadata?.Language ?? (isTagged && !isUa2 ? "en-US" : null);
             if (!string.IsNullOrWhiteSpace(lang))
             {
                 w.WriteRaw($" /Lang {FormatPdfString(lang, encryptor, catalogId)}");
             }
             if (structTreeRootId > 0)
             {
+                // ISO 14289-1 §7.1 and ISO 14289-2 §8.11.2 both require
+                // DisplayDocTitle true (veraPDF enforces it for UA-2 as well).
                 w.WriteRaw($" /MarkInfo << /Marked true >> /StructTreeRoot {structTreeRootId} 0 R /ViewerPreferences << /DisplayDocTitle true >>");
             }
             if (acroForm is not null)
@@ -708,11 +781,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             w.WriteRawLine(" >>");
         });
 
-        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA & !isTagged)
-        int infoId = store.ReserveId();
+        // Info dict (deterministic/sanitized; preserves byte-identical goldens when Metadata is null & !isPdfA & !isTagged).
+        // ISO 19005-4 §6.1.3 forbids the trailer /Info key unless the catalog has
+        // /PieceInfo, so PDF/A-4 files carry no Info dictionary at all and
+        // title/author/etc. live exclusively in XMP (veraPDF rule 6.1.3-4).
+        int infoId = isPdfA4 ? -1 : store.ReserveId();
+        if (infoId > 0)
         store.WriteObject(infoId, w =>
         {
-            string producer = (isPdfA || isTagged || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
+            string producer = (isPdfA || isTagged || isPdfX || options.Metadata is not null) ? "Muonroi.Pdf" : string.Empty;
             w.WriteRaw($"<< /Producer {FormatPdfString(producer, encryptor, infoId)}");
             if (options.Metadata is { } meta)
             {
@@ -729,11 +806,17 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (!string.IsNullOrEmpty(meta.Creator))
                     w.WriteRaw($" /Creator {FormatPdfString(meta.Creator, encryptor, infoId)}");
             }
-            else if (isPdfA || isTagged)
+            else if (isPdfA || isTagged || isPdfX)
             {
                 if (isTagged)
                     w.WriteRaw($" /Title {FormatPdfString("Document", encryptor, infoId)}");
                 w.WriteRaw($" /Creator {FormatPdfString("Muonroi.Pdf", encryptor, infoId)}");
+            }
+            if (isPdfX)
+            {
+                // ISO 15930-7: Info mirrors the XMP pdfxid:GTS_PDFXVersion and
+                // declares trapping (this writer never traps).
+                w.WriteRaw($" /GTS_PDFXVersion {FormatPdfString("PDF/X-4:2010", encryptor, infoId)} /Trapped /False");
             }
             w.WriteRaw($" /CreationDate {FormatPdfString(SentinelDateString, encryptor, infoId)}");
             w.WriteRaw($" /ModDate {FormatPdfString(SentinelDateString, encryptor, infoId)}");
@@ -755,6 +838,23 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         if (effectiveMode == PdfWriterMode.Buffered && destination is MemoryStream buffer)
             store.ReserveBufferedCapacity(buffer);
         return store.FinalizeToStream(destination, catalogId, infoId, encryptObjId, pdfVersion);
+    }
+
+    /// <summary>
+    /// Structural PDF/A-4 identification check for embedded files under base
+    /// PDF/A-4 / PDF/A-4e: PDF header plus XMP <c>pdfaid:part</c> = 4 (element or
+    /// attribute form). This verifies the identification claim only; full
+    /// conformance of the attachment remains the caller's responsibility
+    /// (validate it with <c>PdfValidator</c> / veraPDF).
+    /// </summary>
+    private static bool IsPdfA4Document(byte[] data)
+    {
+        if (data.Length < 8 || !data.AsSpan(0, 5).SequenceEqual("%PDF-"u8))
+            return false;
+        string text = Encoding.Latin1.GetString(data);
+        return text.Contains("<pdfaid:part>4</pdfaid:part>", StringComparison.Ordinal)
+            || text.Contains("pdfaid:part=\"4\"", StringComparison.Ordinal)
+            || text.Contains("pdfaid:part='4'", StringComparison.Ordinal);
     }
 
     // ── CID font emission ──────────────────────────────────────────────────────
@@ -1675,7 +1775,45 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
         }
 
+        // Tagged output: everything that is not real content (backgrounds, borders,
+        // shadows, decorations, running header/footer paint) must be marked as an
+        // artifact (ISO 14289-1 §7.1 / ISO 14289-2 §8.2.2). Keep an /Artifact BMC
+        // open for the whole page and close/reopen it around each real-content
+        // BDC…EMC sequence (text, Figure).
+        if (structTree is not null)
+            sb.Append(PdfStructureTreeBuilder.BeginArtifact());
         sb.AppendLine("BT");
+
+        // Table-cell geometry for structure grouping: words whose centre falls in
+        // a TableCellBox rect share that cell's group id; the cell's Y is the row id.
+        List<(float X, float Y, float W, float H)>? cellRects = null;
+        if (structTree is not null)
+        {
+            cellRects = [];
+            foreach (PositionedElement el in page.Elements)
+            {
+                if (el.Source is TableCellBox)
+                    cellRects.Add((el.Position.X, el.Position.Y, el.Position.Width, el.Position.Height));
+            }
+            if (cellRects.Count == 0)
+                cellRects = null;
+        }
+        (int GroupId, int RowId) CellGroupFor(PositionedElement el)
+        {
+            if (cellRects is null) return (-1, -1);
+            float cx = el.Position.X + el.Position.Width / 2f;
+            float cy = el.Position.Y + el.Position.Height / 2f;
+            for (int i = 0; i < cellRects.Count; i++)
+            {
+                (float x, float y, float w, float h) = cellRects[i];
+                if (cx >= x - 1f && cx <= x + w + 1f && cy >= y - 1f && cy <= y + h + 1f)
+                {
+                    int rowId = pageIndex * 1_000_000 + (int)MathF.Round(y * 10f);
+                    return (pageIndex * 1_000_000 + i, rowId);
+                }
+            }
+            return (-1, -1);
+        }
 
         // Returns the pivot-composed PDF affine matrix for an element that belongs to a transform
         // group, or null if no transform applies. The CSS-space matrix from TransformGroup is composed
@@ -1987,7 +2125,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 int svgMcid = -1;
                 if (structTree is not null)
                 {
-                    svgMcid = structTree.RegisterMarkedContent(pageIndex, "Figure", altText: svgBox.AltText ?? "Vector graphic");
+                    svgMcid = structTree.RegisterMarkedContent(pageIndex, "Figure", altText: svgBox.AltText ?? (structTree.IsPdfUa2 ? null : "Vector graphic"));
+                    sb.Append(PdfStructureTreeBuilder.EndMarkedContent()); // close /Artifact
                     sb.Append(PdfStructureTreeBuilder.BeginMarkedContent("Figure", svgMcid));
                 }
                 sb.AppendLine("q");
@@ -1998,7 +2137,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 SvgPdfEmitter.Emit(sb, svgBox, el.Position, pageHeightPt, ParseColorWithAlpha);
                 sb.AppendLine("Q");
                 if (svgMcid >= 0)
+                {
                     sb.Append(PdfStructureTreeBuilder.EndMarkedContent());
+                    sb.Append(PdfStructureTreeBuilder.BeginArtifact());
+                }
                 sb.AppendLine("BT");
                 currentFamily = null;
                 currentSize = 0f;
@@ -2059,7 +2201,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     int imgMcid = -1;
                     if (structTree is not null)
                     {
-                        imgMcid = structTree.RegisterMarkedContent(pageIndex, "Figure", altText: replaced.AltText ?? "Image");
+                        imgMcid = structTree.RegisterMarkedContent(pageIndex, "Figure", altText: replaced.AltText ?? (structTree.IsPdfUa2 ? null : "Image"));
+                        sb.Append(PdfStructureTreeBuilder.EndMarkedContent()); // close /Artifact
                         sb.Append(PdfStructureTreeBuilder.BeginMarkedContent("Figure", imgMcid));
                     }
                     sb.AppendLine("q");
@@ -2069,7 +2212,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     sb.AppendLine($"/{imgRes} Do");
                     sb.AppendLine("Q");
                     if (imgMcid >= 0)
+                    {
                         sb.Append(PdfStructureTreeBuilder.EndMarkedContent());
+                        sb.Append(PdfStructureTreeBuilder.BeginArtifact());
+                    }
                 }
 
                 sb.AppendLine("BT");
@@ -2182,7 +2328,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             if (structTree is not null)
             {
                 string structType = PdfStructureTreeBuilder.MapHtmlTagToStructureType(inline.SemanticTag ?? inline.Source?.LocalName);
-                textMcid = structTree.RegisterMarkedContent(pageIndex, structType);
+                (int groupId, int rowId) = structType is "TH" or "TD" ? CellGroupFor(el) : (-1, -1);
+                textMcid = structTree.RegisterMarkedContent(pageIndex, structType, groupId: groupId, rowId: rowId);
+                sb.Append(PdfStructureTreeBuilder.EndMarkedContent()); // close /Artifact
                 sb.Append(PdfStructureTreeBuilder.BeginMarkedContent(structType, textMcid));
             }
 
@@ -2301,7 +2449,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 sb.AppendLine("0 Tr");
 
             if (textMcid >= 0)
+            {
                 sb.Append(PdfStructureTreeBuilder.EndMarkedContent());
+                sb.Append(PdfStructureTreeBuilder.BeginArtifact());
+            }
 
             // text-decoration: draw underline or strikethrough outside BT/ET
             if (inline.TextDecoration is "underline" or "line-through")
@@ -2345,6 +2496,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         }
 
         sb.AppendLine("ET");
+        if (structTree is not null)
+            sb.Append(PdfStructureTreeBuilder.EndMarkedContent()); // close /Artifact
         WriteCommands(sb, zlib);
     }
 
