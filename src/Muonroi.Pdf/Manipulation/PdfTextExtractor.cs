@@ -128,10 +128,13 @@ internal sealed class FontDecoder
 
 internal static class FontDecoderFactory
 {
-    public static Dictionary<string, FontDecoder> ForPage(PdfDocumentReader doc, PdfPageNode page)
+    public static Dictionary<string, FontDecoder> ForPage(PdfDocumentReader doc, PdfPageNode page) =>
+        ForResources(doc, page.Dict.Get("Resources") ?? page.InheritedResources);
+
+    public static Dictionary<string, FontDecoder> ForResources(
+        PdfDocumentReader doc, PdfValue? resources)
     {
         var result = new Dictionary<string, FontDecoder>();
-        var resources = page.Dict.Get("Resources") ?? page.InheritedResources;
         if (resources is null || doc.Resolve(resources) is not PdfDict res) return result;
         if (res.Get("Font") is not { } fontValue || doc.Resolve(fontValue) is not PdfDict fonts)
             return result;
@@ -246,79 +249,155 @@ internal static class PdfTextExtractor
 {
     public static string Extract(PdfDocumentReader doc, PdfPageNode page)
     {
-        byte[] content = ContentStreamParser.PageContent(doc, page);
-        var fonts = FontDecoderFactory.ForPage(doc, page);
-        var ops = ContentStreamParser.Parse(content);
-        var sb = new StringBuilder();
-        FontDecoder? font = null;
-        double fontSize = 12, x = 0, y = 0, lineX = 0, leading = 0;
-        double lastEndX = double.NaN, lastY = double.NaN;
+        var state = new State(doc);
+        state.Process(ContentStreamParser.PageContent(doc, page),
+            page.Dict.Get("Resources") ?? page.InheritedResources, depth: 0);
+        return state.Text.Trim();
+    }
 
-        double Num(PdfValue v) => (v as PdfNumber)?.Value ?? 0;
+    /// <summary>
+    /// Extraction state. Form XObjects (Do) are recursed into with their own
+    /// resources so stamped/overlay text - including OCR invisible text
+    /// layers - is extracted; cm/form Matrix translation+scale are tracked
+    /// approximately for word/line spacing heuristics.
+    /// </summary>
+    private sealed class State(PdfDocumentReader doc)
+    {
+        private readonly StringBuilder _sb = new();
+        private FontDecoder? _font;
+        private double _fontSize = 12, _x, _y, _lineX, _leading;
+        private double _lastEndX = double.NaN, _lastY = double.NaN;
+        private double _offsetX, _offsetY, _scaleX = 1, _scaleY = 1;
+        private readonly Stack<(double, double, double, double)> _ctmStack = new();
 
-        void Show(byte[] bytes)
+        public string Text => _sb.ToString();
+
+        private static double Num(PdfValue v) => (v as PdfNumber)?.Value ?? 0;
+
+        private double DeviceX => _offsetX + _x * _scaleX;
+        private double DeviceY => _offsetY + _y * _scaleY;
+        private double DeviceFontSize => Math.Abs(_fontSize * _scaleY);
+
+        private void Show(byte[] bytes)
         {
-            font ??= new FontDecoder();
-            string text = font.Decode(bytes);
-            if (!double.IsNaN(lastY) && Math.Abs(y - lastY) > fontSize * 0.5 && x < lastEndX)
-                sb.Append('\n');
-            else if (!double.IsNaN(lastEndX) && x - lastEndX > fontSize * 0.08 &&
-                     sb.Length > 0 && sb[^1] != ' ' && sb[^1] != '\n')
-                sb.Append(' ');
-            sb.Append(text);
-            x += font.Advance(bytes, fontSize);
-            lastEndX = x;
-            lastY = y;
+            _font ??= new FontDecoder();
+            string text = _font.Decode(bytes);
+            double dx = DeviceX, dy = DeviceY;
+            if (!double.IsNaN(_lastY) && Math.Abs(dy - _lastY) > DeviceFontSize * 0.5
+                && dx < _lastEndX)
+                _sb.Append('\n');
+            else if (!double.IsNaN(_lastEndX) && dx - _lastEndX > DeviceFontSize * 0.08
+                     && _sb.Length > 0 && _sb[^1] != ' ' && _sb[^1] != '\n')
+                _sb.Append(' ');
+            _sb.Append(text);
+            _x += _font.Advance(bytes, _fontSize);
+            _lastEndX = DeviceX;
+            _lastY = dy;
         }
 
-        foreach (var op in ops)
+        public void Process(byte[] content, PdfValue? resources, int depth)
         {
-            switch (op.Operator)
+            var fonts = FontDecoderFactory.ForResources(doc, resources);
+            foreach (var op in ContentStreamParser.Parse(content))
             {
-                case "Tf" when op.Operands.Count >= 2:
-                    font = fonts.TryGetValue((op.Operands[0] as PdfName)?.Value ?? "", out var f)
-                        ? f : new FontDecoder();
-                    fontSize = Num(op.Operands[1]);
-                    break;
-                case "Tm" when op.Operands.Count >= 6:
-                    x = lineX = Num(op.Operands[4]);
-                    y = Num(op.Operands[5]);
-                    break;
-                case "Td" or "TD" when op.Operands.Count >= 2:
-                    lineX += Num(op.Operands[0]);
-                    y += Num(op.Operands[1]);
-                    x = lineX;
-                    if (op.Operator == "TD") leading = -Num(op.Operands[1]);
-                    break;
-                case "TL" when op.Operands.Count >= 1:
-                    leading = Num(op.Operands[0]);
-                    break;
-                case "T*":
-                    y -= leading; x = lineX;
-                    break;
-                case "Tj" when op.Operands.Count >= 1 && op.Operands[0] is PdfString s:
-                    Show(s.Bytes);
-                    break;
-                case "TJ" when op.Operands.Count >= 1 && op.Operands[0] is PdfArray arr:
-                    foreach (var item in arr.Items)
-                    {
-                        if (item is PdfString part) Show(part.Bytes);
-                        else if (item is PdfNumber adj)
+                switch (op.Operator)
+                {
+                    case "q":
+                        _ctmStack.Push((_offsetX, _offsetY, _scaleX, _scaleY));
+                        break;
+                    case "Q":
+                        if (_ctmStack.Count > 0)
+                            (_offsetX, _offsetY, _scaleX, _scaleY) = _ctmStack.Pop();
+                        break;
+                    case "cm" when op.Operands.Count >= 6:
+                        ApplyMatrix(Num(op.Operands[0]), Num(op.Operands[3]),
+                            Num(op.Operands[4]), Num(op.Operands[5]));
+                        break;
+                    case "Do" when depth < 12 && op.Operands.Count >= 1
+                        && op.Operands[0] is PdfName xobjectName:
+                        ProcessForm(xobjectName.Value, resources, depth);
+                        break;
+                    case "Tf" when op.Operands.Count >= 2:
+                        _font = fonts.TryGetValue(
+                            (op.Operands[0] as PdfName)?.Value ?? "", out var f)
+                            ? f : new FontDecoder();
+                        _fontSize = Num(op.Operands[1]);
+                        break;
+                    case "Tm" when op.Operands.Count >= 6:
+                        _x = _lineX = Num(op.Operands[4]);
+                        _y = Num(op.Operands[5]);
+                        break;
+                    case "Td" or "TD" when op.Operands.Count >= 2:
+                        _lineX += Num(op.Operands[0]);
+                        _y += Num(op.Operands[1]);
+                        _x = _lineX;
+                        if (op.Operator == "TD") _leading = -Num(op.Operands[1]);
+                        break;
+                    case "TL" when op.Operands.Count >= 1:
+                        _leading = Num(op.Operands[0]);
+                        break;
+                    case "T*":
+                        _y -= _leading; _x = _lineX;
+                        break;
+                    case "Tj" when op.Operands.Count >= 1 && op.Operands[0] is PdfString s:
+                        Show(s.Bytes);
+                        break;
+                    case "TJ" when op.Operands.Count >= 1 && op.Operands[0] is PdfArray arr:
+                        foreach (var item in arr.Items)
                         {
-                            double shift = -adj.Value / 1000.0 * fontSize;
-                            x += shift;
-                            if (shift > fontSize * 0.08 && sb.Length > 0 && sb[^1] != ' ')
-                                sb.Append(' ');
-                            lastEndX = x;
+                            if (item is PdfString part) Show(part.Bytes);
+                            else if (item is PdfNumber adj)
+                            {
+                                double shift = -adj.Value / 1000.0 * _fontSize;
+                                _x += shift;
+                                if (shift * Math.Abs(_scaleX) > DeviceFontSize * 0.08
+                                    && _sb.Length > 0 && _sb[^1] != ' ')
+                                    _sb.Append(' ');
+                                _lastEndX = DeviceX;
+                            }
                         }
-                    }
-                    break;
-                case "'" or "\"" when op.Operands.LastOrDefault() is PdfString str:
-                    y -= leading; x = lineX;
-                    Show(str.Bytes);
-                    break;
+                        break;
+                    case "'" or "\"" when op.Operands.LastOrDefault() is PdfString str:
+                        _y -= _leading; _x = _lineX;
+                        Show(str.Bytes);
+                        break;
+                }
             }
         }
-        return sb.ToString().Trim();
+
+        private void ApplyMatrix(double a, double d, double e, double f)
+        {
+            _offsetX += e * _scaleX;
+            _offsetY += f * _scaleY;
+            _scaleX *= a == 0 ? 1 : a;
+            _scaleY *= d == 0 ? 1 : d;
+        }
+
+        private void ProcessForm(string name, PdfValue? resources, int depth)
+        {
+            if (resources is null
+                || doc.Resolve(resources) is not PdfDict res
+                || res.Get("XObject") is not { } xobjectsValue
+                || doc.Resolve(xobjectsValue) is not PdfDict xobjects
+                || xobjects.Get(name) is not { } formValue
+                || doc.Resolve(formValue) is not PdfStream form
+                || form.Dict.GetName("Subtype") != "Form")
+                return;
+            var saved = (_offsetX, _offsetY, _scaleX, _scaleY, _font, _fontSize,
+                _x, _y, _lineX, _leading);
+            if (doc.Resolve(form.Dict.Get("Matrix") ?? new PdfNull()) is PdfArray matrix
+                && matrix.Items.Count >= 6)
+            {
+                ApplyMatrix(Num(doc.Resolve(matrix.Items[0])),
+                    Num(doc.Resolve(matrix.Items[3])),
+                    Num(doc.Resolve(matrix.Items[4])),
+                    Num(doc.Resolve(matrix.Items[5])));
+            }
+            _x = _y = _lineX = 0;
+            Process(doc.DecodeStream(form),
+                form.Dict.Get("Resources") ?? resources, depth + 1);
+            (_offsetX, _offsetY, _scaleX, _scaleY, _font, _fontSize,
+                _x, _y, _lineX, _leading) = saved;
+        }
     }
 }

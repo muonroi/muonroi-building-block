@@ -24,5 +24,7 @@
     <ProjectReference Include="..\Muonroi.Pdf.Extensions.Muonroi\Muonroi.Pdf.Extensions.Muonroi.csproj" />
     <!-- Enterprise -> Enterprise: allowed. Governance.Enterprise is also strong-named with Muonroi.snk. -->
     <ProjectReference Include="..\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
+    <!-- Canary SSIM rasterizer (pure-managed, OSS). Enterprise -> Rasterizer; no cycle. -->
+    <ProjectReference Include="..\Muonroi.Pdf.Rasterizer\Muonroi.Pdf.Rasterizer.csproj" />
   </ItemGroup>
 </Project>

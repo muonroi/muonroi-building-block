@@ -19,10 +19,11 @@ public sealed class PdfCanaryBlockedException(PdfCanaryReport report)
 }
 
 /// <summary>
-/// Optional page rasterizer supplied by host (e.g. PDFium/Poppler sidecar) enabling
-/// true SSIM comparison. Muonroi core ships no rasterizer (footprint/AOT); without
-/// one the canary falls back to structural comparison (page count + extracted-text
-/// similarity + size delta) and says so in the report.
+/// Optional page rasterizer enabling true SSIM comparison. Register the
+/// built-in pure-managed implementation with <c>AddPdfCanaryRasterizer()</c>
+/// (Muonroi.Pdf.Rasterizer) or supply a host rasterizer (PDFium/Poppler
+/// sidecar). Without one the canary falls back to structural comparison
+/// (page count + extracted-text similarity + size delta) and says so in the report.
 /// </summary>
 public interface IPdfPageRasterizer
 {

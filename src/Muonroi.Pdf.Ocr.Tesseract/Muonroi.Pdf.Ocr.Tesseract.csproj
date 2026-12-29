@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>Muonroi.Pdf.Ocr.Tesseract</PackageId>
+    <Description>Tesseract OCR adapter for Muonroi.Pdf.Ocr: invokes the tesseract CLI (vie+eng) as an external process and parses TSV word boxes/confidences. The native tesseract binary and language data are an optional host dependency, not bundled.</Description>
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>pdf;ocr;tesseract;vietnamese;muonroi</PackageTags>
+    <PackageReleaseNotes>1.0.0: first release - Tesseract CLI adapter for Muonroi.Pdf.Ocr (vie+eng, TSV word boxes and confidences, graceful typed error when tesseract is missing). No breaking changes (new package). Full notes: docs/releases/Muonroi.Pdf.Ocr.Tesseract@1.0.0.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Muonroi.Pdf.Ocr\Muonroi.Pdf.Ocr.csproj" />
+  </ItemGroup>
+</Project>
