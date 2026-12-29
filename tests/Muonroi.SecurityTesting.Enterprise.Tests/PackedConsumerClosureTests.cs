@@ -686,7 +686,15 @@ public sealed class PackedConsumerClosureTests
             string rawCoreVer = typeof(Muonroi.Core.Abstractions.Guards.MGuard).Assembly
                 .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "1.0.0-alpha.18";
             int corePlusIdx = rawCoreVer.IndexOf('+');
-            string olderAppVersion = corePlusIdx > 0 ? rawCoreVer[..corePlusIdx] : rawCoreVer;
+            string coreVersion = corePlusIdx > 0 ? rawCoreVer[..corePlusIdx] : rawCoreVer;
+            // Per-package SemVer made the compiled version stable (e.g. 1.0.1). A stable
+            // older pin makes nuspec deps ">= 1.0.1" stable-only, which the prerelease
+            // scanner packages (99.0.0-scanner.*) in the local feed cannot satisfy
+            // (NU1103). Keep the older pin a prerelease of the same version, as it was
+            // when the compiled version itself was an alpha.
+            string olderAppVersion = coreVersion.Contains('-')
+                ? coreVersion
+                : $"{coreVersion}-oldpin.{suffix}";
             string newerScannerVersion = $"99.0.0-scanner.{suffix}";
 
             // 1. Pack Muonroi.Core, Muonroi.Logging, Muonroi.Tenancy.Core (and their abstractions) at olderAppVersion.
@@ -897,7 +905,7 @@ public sealed class PackedConsumerClosureTests
                 using Muonroi.SecurityTesting.Hosting;
                 using Muonroi.SecurityTesting.Options;
 
-                const string ExpectedOlderVersion = "{{olderAppVersion}}";
+                const string ExpectedOlderVersion = "{{coreVersion}}"; // assembly InformationalVersion; package pin may carry -oldpin suffix
 
                 await using PinnedAppFactory factory = new();
 
