@@ -45,7 +45,88 @@ public static class ProcessOutboundHttpGuard
     private static readonly object Sync = new();
     private static readonly List<GuardRegistration> ActiveRegistrations = [];
     private static readonly AsyncLocal<GuardRegistration?> CurrentAsyncGuard = new();
+    private static readonly AsyncLocal<ConnectCallbackVerificationState?> CurrentConnectVerification = new();
     private static readonly ProcessOutboundProxyRouter Router = new();
+
+    /// <summary>
+    /// Scoped monitor used during SSRF connect-time verification (Aspect 4 / A4-5) to observe whether an
+    /// application's <see cref="SocketsHttpHandler.ConnectCallback"/> attempted a real TCP socket connect
+    /// before rejecting the target, without flagging the verification probe itself as an outbound escape.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public sealed class ConnectCallbackVerificationScope : IDisposable
+    {
+        private readonly ConnectCallbackVerificationState _state;
+        private readonly ConnectCallbackVerificationState? _previous;
+        private bool _disposed;
+
+        internal ConnectCallbackVerificationScope(
+            ConnectCallbackVerificationState state,
+            ConnectCallbackVerificationState? previous)
+        {
+            _state = state;
+            _previous = previous;
+        }
+
+        /// <summary>Gets a value indicating whether <c>System.Net.Sockets.ConnectStart</c> fired inside this scope.</summary>
+        public bool SocketConnectAttempted => _state.SocketConnectAttempted;
+
+        /// <summary>Gets the last target address passed to <c>ConnectStart</c> inside this scope, if any.</summary>
+        public string? LastAttemptedAddress => _state.LastAttemptedAddress;
+
+        /// <inheritdoc />
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            CurrentConnectVerification.Value = _previous;
+        }
+    }
+
+    internal sealed class ConnectCallbackVerificationState
+    {
+        private int _socketConnectAttempted;
+        private volatile string? _lastAttemptedAddress;
+
+        public bool SocketConnectAttempted => Volatile.Read(ref _socketConnectAttempted) != 0;
+        public string? LastAttemptedAddress => _lastAttemptedAddress;
+
+        public void MarkSocketConnectAttempted(string address)
+        {
+            _lastAttemptedAddress = address;
+            Interlocked.Exchange(ref _socketConnectAttempted, 1);
+        }
+    }
+
+    /// <summary>
+    /// Begins an async-local connect-callback verification scope for Aspect 4 / A4-5.
+    /// </summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public static ConnectCallbackVerificationScope BeginConnectCallbackVerificationScope()
+    {
+        ConnectCallbackVerificationState state = new();
+        ConnectCallbackVerificationState? previous = CurrentConnectVerification.Value;
+        CurrentConnectVerification.Value = state;
+        return new ConnectCallbackVerificationScope(state, previous);
+    }
+
+    internal static bool TryConsumeConnectVerificationSocketAttempt(string address)
+    {
+        ConnectCallbackVerificationState? state = CurrentConnectVerification.Value;
+        if (state is null)
+        {
+            return false;
+        }
+
+        state.MarkSocketConnectAttempted(address);
+        return true;
+    }
+
+    internal static bool IsInsideConnectCallbackVerification => CurrentConnectVerification.Value is not null;
 
     private static IWebProxy? _previousHttpClientDefaultProxy;
     private static IWebProxy? _previousWebRequestDefaultProxy;

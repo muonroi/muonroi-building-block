@@ -131,7 +131,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
                     payload);
 
                 string? jsonBody = EndpointPayloadSynthesizer.MethodSupportsBody(endpoint.Transport.HttpMethod)
-                    ? BuildProbeJsonBody(endpoint, cfg, matchingBodyProps, allStringBodyProps, payload)
+                    ? BuildProbeJsonBody(endpoint, context, cfg, matchingBodyProps, allStringBodyProps, payload)
                     : null;
 
                 HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
@@ -276,19 +276,17 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
             }
         }
 
-        string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
-        string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : "1";
-
-        return EndpointPayloadSynthesizer.BuildRequestUri(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
+            context,
             cfg,
-            targetEntityId: effectiveId,
-            tenantRouteOverride: context.TenantAId,
-            parameterOverrides: overrides.Count > 0 ? overrides : null);
+            parameterOverrides: overrides.Count > 0 ? overrides : null,
+            fallbackEntityId: "1");
     }
 
     private static string BuildProbeJsonBody(
         MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
         EnterpriseSecurityAuditOptions cfg,
         IReadOnlyList<string> matchingBodyProps,
         IReadOnlyList<string> allStringBodyProps,
@@ -314,8 +312,9 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
             fallbackObj[field] = payload;
         }
 
-        return BusinessLogicScenarioHelper.BuildDefaultMutatingPayload(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedJsonBody(
             endpoint,
+            context,
             cfg,
             overrides.Count > 0 ? overrides : null,
             fallbackObj.ToJsonString());

@@ -179,10 +179,11 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             ? HttpMethod.Put
             : HttpMethod.Post;
 
-        string relativeUri = BusinessLogicScenarioHelper.BuildScenarioRequestUri(
+        string relativeUri = BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
             context,
             cfg,
+            parameterOverrides: null,
             fallbackEntityId: "1");
 
         // Aspect 2 Step 2: When an endpoint does not declare IFormFile/IFormFileCollection and was only
@@ -215,7 +216,8 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                     return 0;
                 }
 
-                if (controlResp.StatusCode is >= 200 and < 300)
+                if (controlResp.StatusCode is >= 200 and < 300
+                    && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, controlResp, cancellationToken).ConfigureAwait(false))
                 {
                     return 0;
                 }
@@ -243,6 +245,13 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         }
 
         executed++;
+
+        // Aspect 4 (A4-1): A 3xx redirect to login/challenge or a 200 HTML login page after following
+        // an authentication redirect is an auth refusal — NEVER an accepted upload (MSEC109).
+        if (await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, traversalResp, cancellationToken).ConfigureAwait(false))
+        {
+            return executed;
+        }
 
         // Aspect 2 Step 2: HTTP 5xx is NEVER proof of path traversal (CWE-22). Require positive proof
         // (HTTP 2xx textual response preserving unstripped directory traversal sequence) to emit MSEC109 Critical.
@@ -306,7 +315,8 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         if (exeSupported)
         {
             executed++;
-            if (exeResp.StatusCode is >= 200 and < 300)
+            if (exeResp.StatusCode is >= 200 and < 300
+                && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, exeResp, cancellationToken).ConfigureAwait(false))
             {
                 acceptedDangerousUploads.Add($"{DangerousExecutableFileName} (HTTP {exeResp.StatusCode}, Response={Truncate(exeResp.TextBody)})");
             }
@@ -328,7 +338,8 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         if (svgSupported)
         {
             executed++;
-            if (svgResp.StatusCode is >= 200 and < 300)
+            if (svgResp.StatusCode is >= 200 and < 300
+                && !await IsAuthChallengeOrLoginPageRefusalAsync(context, relativeUri, svgResp, cancellationToken).ConfigureAwait(false))
             {
                 acceptedDangerousUploads.Add($"{DangerousSvgFileName} (HTTP {svgResp.StatusCode}, Response={Truncate(svgResp.TextBody)})");
             }
@@ -392,12 +403,12 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             controlOverrides[param] = ControlNonExistentFileName;
         }
 
-        string controlUri = EndpointPayloadSynthesizer.BuildRequestUri(
+        string controlUri = BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
+            context,
             cfg,
-            targetEntityId: !string.IsNullOrWhiteSpace(seededId) ? seededId : ControlNonExistentFileName,
-            tenantRouteOverride: context.TenantAId,
-            parameterOverrides: controlOverrides);
+            parameterOverrides: controlOverrides,
+            fallbackEntityId: !string.IsNullOrWhiteSpace(seededId) ? seededId : ControlNonExistentFileName);
 
         ProbeHttpResponse controlResp = default;
         HttpRequestMessage? controlReq = await context.CreateAuthenticatedRequestAsync(
@@ -451,12 +462,12 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             }
 
             string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : payload;
-            string relativeUri = EndpointPayloadSynthesizer.BuildRequestUri(
+            string relativeUri = BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
                 endpoint,
+                context,
                 cfg,
-                targetEntityId: effectiveId,
-                tenantRouteOverride: context.TenantAId,
-                parameterOverrides: overrides);
+                parameterOverrides: overrides,
+                fallbackEntityId: effectiveId);
 
             HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
                 HttpMethod.Get,
@@ -569,6 +580,29 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
         }
 
         MultipartFormDataContent multipart = new();
+
+        // Aspect 4 (A4-6): Reuse non-file sibling form fields from the successful owner baseline body
+        // so upload endpoints with required companion fields do not fail 400 validation.
+        JsonObject? baselineFormObj = BusinessLogicScenarioHelper.TryGetOwnerBaselineJsonObject(endpoint, context);
+        if (baselineFormObj is not null)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in baselineFormObj)
+            {
+                if (kvp.Value is null || string.Equals(kvp.Key, formFieldName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (kvp.Value is JsonValue scalarVal)
+                {
+                    string valText = scalarVal.TryGetValue(out string? s)
+                        ? s
+                        : scalarVal.ToJsonString().Trim('"');
+                    multipart.Add(new StringContent(valText, Encoding.UTF8), kvp.Key);
+                }
+            }
+        }
+
         ByteArrayContent filePart = new(Encoding.UTF8.GetBytes(fileContentText));
         filePart.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
         multipart.Add(filePart, formFieldName, fileName);
@@ -620,9 +654,16 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
                 using HttpResponseMessage response = maybeResponse;
                 byte[] rawBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
                 string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                string? locationHeader = response.Headers.Location?.OriginalString;
+                if (string.IsNullOrWhiteSpace(locationHeader)
+                    && response.Headers.TryGetValues("Location", out IEnumerable<string>? locValues))
+                {
+                    locationHeader = locValues.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v));
+                }
+
                 string sha256 = Convert.ToHexString(SHA256.HashData(rawBytes));
                 string textBody = rawBytes.Length > 0 ? Encoding.UTF8.GetString(rawBytes) : string.Empty;
-                return new ProbeHttpResponse((int)response.StatusCode, textBody, sha256, mediaType);
+                return new ProbeHttpResponse((int)response.StatusCode, textBody, sha256, mediaType, locationHeader, response.RequestMessage?.RequestUri);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -931,11 +972,41 @@ public sealed class FileUploadPathTraversalProbe : ISecurityIastProbe
             : singleLine[..MaxEvidenceBodyLength] + "...";
     }
 
+    private async Task<bool> IsAuthChallengeOrLoginPageRefusalAsync(
+        SecurityScenarioContext context,
+        string requestedUri,
+        ProbeHttpResponse resp,
+        CancellationToken cancellationToken)
+    {
+        if (!resp.StatusCode.HasValue)
+        {
+            return false;
+        }
+
+        AuthRedirectRefusalResult refusal = await AuthRedirectRefusalDetector
+            .EvaluateResponsePartsAsync(
+                context.Client,
+                context.HostContext,
+                context.Graph,
+                resp.StatusCode.Value,
+                resp.LocationHeader,
+                requestedUri,
+                resp.FinalRequestUri,
+                resp.MediaType,
+                resp.TextBody,
+                _logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return refusal.IsRefused;
+    }
+
     private readonly record struct ProbeHttpResponse(
         int? StatusCode,
         string TextBody,
         string? BodySha256,
-        string? MediaType);
+        string? MediaType,
+        string? LocationHeader = null,
+        Uri? FinalRequestUri = null);
 
     private sealed class PlantedTraversalCanary(
         string fullPath,

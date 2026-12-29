@@ -139,6 +139,8 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
 
+        int ssrfOracleCountAfterAttackRunner = hostContext.Services.GetService<SsrfHttpSpyStore>()?.OracleVerifications.Count ?? 0;
+
         List<SecurityOracleVerificationRecord> iastProbeOracleVerifications = [];
         if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
         {
@@ -204,6 +206,33 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         iastProbeOracleVerifications.AddRange(probeResult.OracleVerifications);
                     }
                 }
+            }
+        }
+
+        // Aspect 4 (A4-3): Keep outbound/SQL spies active after probes and drain any delayed/background
+        // hits (e.g. rule pipelines, webhooks, restore jobs) that completed asynchronously after Phase 5.
+        SecurityTaintMarkerRegistry? markerRegistry = hostContext.Services.GetService<SecurityTaintMarkerRegistry>();
+        SsrfHttpSpyStore? liveSsrfStore = hostContext.Services.GetService<SsrfHttpSpyStore>();
+        if (markerRegistry is { Count: > 0 })
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_dbInterceptor.Findings.Count > 0)
+        {
+            allFindings.AddRange(_dbInterceptor.Findings);
+        }
+
+        if (liveSsrfStore is not null)
+        {
+            if (liveSsrfStore.Findings.Count > 0)
+            {
+                allFindings.AddRange(liveSsrfStore.Findings);
+            }
+
+            if (liveSsrfStore.OracleVerifications.Count > ssrfOracleCountAfterAttackRunner)
+            {
+                iastProbeOracleVerifications.AddRange(liveSsrfStore.OracleVerifications.Skip(ssrfOracleCountAfterAttackRunner));
             }
         }
 

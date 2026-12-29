@@ -258,12 +258,21 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     HttpClient ISecurityTestHostContext.CreateClient() => CreateSecurityClient();
 
     /// <summary>
-    /// Creates an in-process <see cref="HttpClient"/> pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
+    /// Creates an in-process <see cref="HttpClient"/> with <see cref="WebApplicationFactoryClientOptions.AllowAutoRedirect"/>
+    /// disabled so 3xx authentication/login redirects are observed directly rather than silently followed to a 200 login page,
+    /// pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
     /// </summary>
     /// <returns>An in-process <see cref="HttpClient"/>.</returns>
     public HttpClient CreateSecurityClient()
     {
-        HttpClient client = CreateClient();
+        WebApplicationFactoryClientOptions clientOptions = new()
+        {
+            AllowAutoRedirect = false,
+            BaseAddress = ClientOptions.BaseAddress,
+            HandleCookies = ClientOptions.HandleCookies,
+            MaxAutomaticRedirections = ClientOptions.MaxAutomaticRedirections
+        };
+        HttpClient client = CreateClient(clientOptions);
         if (SecurityEndpointTimeoutGuard.IsTimeoutEnabled(SecurityOptions.PerRequestTimeout))
         {
             client.Timeout = SecurityOptions.PerRequestTimeout;

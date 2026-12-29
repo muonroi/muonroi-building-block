@@ -165,7 +165,7 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
                 stringQueryParams);
 
             string? jsonBody = !isGet
-                ? BuildProbeJsonBody(endpoint, cfg, matchingBodyProps, stringBodyProps)
+                ? BuildProbeJsonBody(endpoint, context, cfg, matchingBodyProps, stringBodyProps)
                 : null;
 
             HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
@@ -346,19 +346,17 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
                 : RenderingCanaryPayload;
         }
 
-        string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
-        string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : "1";
-
-        return EndpointPayloadSynthesizer.BuildRequestUri(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
+            context,
             cfg,
-            targetEntityId: effectiveId,
-            tenantRouteOverride: context.TenantAId,
-            parameterOverrides: overrides.Count > 0 ? overrides : null);
+            parameterOverrides: overrides.Count > 0 ? overrides : null,
+            fallbackEntityId: "1");
     }
 
     private static string BuildProbeJsonBody(
         MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
         EnterpriseSecurityAuditOptions cfg,
         IReadOnlyList<string> matchingBodyProps,
         IReadOnlyList<string> stringBodyProps)
@@ -388,8 +386,9 @@ public sealed class PdfAndHtmlRenderingSsrfProbe : ISecurityIastProbe
             ["url"] = SsrfCanaryUrl
         };
 
-        return BusinessLogicScenarioHelper.BuildDefaultMutatingPayload(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedJsonBody(
             endpoint,
+            context,
             cfg,
             overrides.Count > 0 ? overrides : null,
             fallbackObj.ToJsonString());

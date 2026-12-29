@@ -99,6 +99,7 @@ public static class EnterpriseSecurityServiceCollectionExtensions
                 ],
                 serviceProvider: sp);
         });
+        services.TryAddSingleton<SecurityTaintMarkerRegistry>();
         services.TryAddSingleton<DbCommandTaintInterceptor>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IInterceptor, DbCommandTaintInterceptor>(
             static sp => sp.GetRequiredService<DbCommandTaintInterceptor>()));

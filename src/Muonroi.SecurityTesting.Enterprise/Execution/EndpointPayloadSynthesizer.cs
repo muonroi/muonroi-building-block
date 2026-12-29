@@ -1017,6 +1017,34 @@ internal static class EndpointPayloadSynthesizer
         return 1L;
     }
 
+    internal static JsonObject BuildJsonObjectForSubtype(
+        Type subtype,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions options,
+        SensitiveLeakLogSpy leakSpy,
+        IReadOnlyDictionary<string, string>? disposableTargetEntityIds = null,
+        IReadOnlySet<string>? protectedPersonaIds = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIds = null,
+        ILogger? logger = null,
+        string? effectiveTenantAId = null)
+    {
+        HashSet<string> sensitiveNames = CollectSensitivePropertyNames(endpoint, subtype);
+        return BuildJsonObjectForType(
+            subtype,
+            endpoint,
+            options,
+            leakSpy,
+            sensitiveNames,
+            depth: 1,
+            disposableTargetEntityIds,
+            protectedPersonaIds,
+            harvestedFieldValues,
+            discoveredResourceIds,
+            logger,
+            effectiveTenantAId);
+    }
+
     public static JsonObject? BuildJsonPayload(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions options,

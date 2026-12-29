@@ -32,3 +32,4 @@ global using Microsoft.Extensions.Options;
 global using Microsoft.IdentityModel.Tokens;
 global using Muonroi.Core.Abstractions.SecurityTesting;
 global using Muonroi.SecurityTesting.Enterprise.Internal;
+global using Muonroi.SecurityTesting.Runtime;
