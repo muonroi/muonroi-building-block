@@ -136,7 +136,10 @@ public sealed class PdfRasterizer : IPdfRasterizer
             throw new PdfInputLimitException("rasterizer.pixels", "MaxPixels",
                 (long)width * height, options.MaxPixels);
         int supersample = Math.Clamp(options.Supersample, 1, 4);
-        var canvas = new Canvas(width * supersample, height * supersample);
+        // Supersampled pixel buffer is pooled and returned on Dispose after
+        // downsampling; at SS=1 the pixel buffer is handed to the caller.
+        using var canvas = new Canvas(width * supersample, height * supersample,
+            poolPixels: supersample > 1);
         (byte br, byte bg, byte bb, byte ba) = options.Background;
         canvas.Clear(new RgbaColor(br / 255.0, bg / 255.0, bb / 255.0, ba / 255.0));
 
@@ -158,8 +161,8 @@ public sealed class PdfRasterizer : IPdfRasterizer
         var interpreter = new ContentInterpreter(doc, canvas, initialCtm);
         PdfDictVal? resources = doc.ResolveDict(page.Resources);
         interpreter.Execute(doc.ContentBytes(page.Dict.Get("Contents")), resources);
-        Canvas resolved = canvas.Downsample(supersample);
-        return new RasterizedPage(pageIndex, width, height, resolved.Pixels,
+        byte[] rgba = canvas.Downsample(supersample);
+        return new RasterizedPage(pageIndex, width, height, rgba,
             displayWidth, displayHeight, options.Dpi);
     }
 }

@@ -52,6 +52,13 @@ Still zero third-party code dependencies.
   including the invisible OCR text layer from `Muonroi.Pdf.Ocr` — is now
   extracted instead of silently skipped. Behavior change: documents whose
   pages stamp text via form XObjects return more extracted text than before.
+- OCR-layer robustness: extraction no longer returns empty/garbled text on
+  searchable layers from external OCR tools — form XObjects without
+  `/Subtype`, fonts/XObjects defined only at page level while the form
+  carries partial `/Resources`, direct CIDFontType2 fonts and ToUnicode
+  codespace variants (`<0000><FFFF>`) are handled, and inline images whose
+  `EI` terminator sits on its own line no longer swallow the rest of the
+  content stream (including a following OCR overlay stamp).
 
 ## New APIs
 

@@ -35,10 +35,13 @@ internal static class ContentStreamParser
                 if (op.Length == 0) { lexer.Pos++; continue; }
                 if (op == "BI")
                 {
-                    // Inline image: skip to EI, keeping the full span so
-                    // redaction can remove the image data.
-                    int ei = content.AsSpan(lexer.Pos).IndexOf(" EI"u8);
-                    lexer.Pos = ei < 0 ? content.Length : lexer.Pos + ei + 3;
+                    // Inline image: skip dictionary + ID data + EI, keeping
+                    // the full span so redaction can remove the image data.
+                    // EI is a whitespace-delimited token: producers emit
+                    // "\nEI" as often as " EI", and searching only for
+                    // " EI" swallows the rest of the content stream
+                    // (including a following OCR text-layer form Do).
+                    lexer.Pos = InlineImageEnd(content, lexer.Pos);
                     operands.Clear();
                     ops.Add(new ContentOp("BI", [], pos, lexer.Pos));
                     continue;
@@ -48,6 +51,106 @@ internal static class ContentStreamParser
             }
         }
         return ops;
+    }
+
+    /// <summary>
+    /// End offset (just past EI) of an inline image whose BI operator ends
+    /// at <paramref name="pos"/>. The image dictionary is parsed so that
+    /// unfiltered image data is skipped by exact length (its bytes may
+    /// contain an EI-like sequence); filtered data falls back to searching
+    /// for EI as a whitespace-delimited token.
+    /// </summary>
+    internal static int InlineImageEnd(byte[] content, int pos)
+    {
+        var ctx = new PdfParseContext { Limits = new PdfManipulationLimits() };
+        var lexer = new PdfLexer(content, pos, ctx);
+        var dict = new Dictionary<string, PdfValue>();
+        while (true)
+        {
+            lexer.SkipWhitespaceAndComments();
+            if (lexer.Eof) return content.Length;
+            string key = lexer.ReadKeyword();
+            if (key == "ID")
+            {
+                // Single whitespace byte after ID is part of the delimiter.
+                if (lexer.Pos < content.Length
+                    && content[lexer.Pos] is 0 or 9 or 10 or 12 or 13 or 32)
+                    lexer.Pos++;
+                break;
+            }
+            if (key.StartsWith('/'))
+            {
+                try { dict[key[1..]] = lexer.ParseValue(); }
+                catch { break; }
+            }
+            else if (key.Length == 0) lexer.Pos++;
+        }
+        int dataStart = lexer.Pos;
+        long expected = InlineImageDataLength(dict);
+        if (expected >= 0 && dataStart + expected <= content.Length)
+        {
+            int end = (int)(dataStart + expected);
+            // Skip whitespace + EI token if present where expected.
+            int probe = end;
+            while (probe < content.Length
+                   && content[probe] is 0 or 9 or 10 or 12 or 13 or 32) probe++;
+            if (probe + 1 < content.Length
+                && content[probe] == (byte)'E' && content[probe + 1] == (byte)'I'
+                && (probe + 2 >= content.Length || IsDelimiter(content[probe + 2])))
+                return probe + 2;
+            // Length disagreed with the stream; fall through to token search
+            // starting at the expected end so embedded EI bytes in the data
+            // are not mistaken for the terminator.
+            return FindEiToken(content, end);
+        }
+        return FindEiToken(content, dataStart);
+    }
+
+    private static bool IsDelimiter(byte b) =>
+        b is 0 or 9 or 10 or 12 or 13 or 32
+            or (byte)'(' or (byte)')' or (byte)'<' or (byte)'>'
+            or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}'
+            or (byte)'/' or (byte)'%';
+
+    private static int FindEiToken(byte[] content, int from)
+    {
+        for (int i = Math.Max(0, from); i + 1 < content.Length; i++)
+        {
+            if (content[i] == (byte)'E' && content[i + 1] == (byte)'I'
+                && i > 0 && IsDelimiter(content[i - 1])
+                && (i + 2 >= content.Length || IsDelimiter(content[i + 2])))
+                return i + 2;
+        }
+        return content.Length;
+    }
+
+    /// <summary>Exact unfiltered inline-image data length, or -1 when unknown/filtered.</summary>
+    private static long InlineImageDataLength(Dictionary<string, PdfValue> dict)
+    {
+        PdfValue? Get(params string[] keys)
+        {
+            foreach (string key in keys)
+                if (dict.TryGetValue(key, out PdfValue? value)) return value;
+            return null;
+        }
+        if (Get("F", "Filter") is not null) return -1;
+        long Num(PdfValue? value, long fallback) =>
+            value is PdfNumber n ? (long)n.Value : fallback;
+        long width = Num(Get("W", "Width"), -1);
+        long height = Num(Get("H", "Height"), -1);
+        if (width <= 0 || height <= 0) return -1;
+        bool mask = Get("IM", "ImageMask") is PdfBool { Value: true };
+        long bpc = mask ? 1 : Num(Get("BPC", "BitsPerComponent"), 1);
+        long components = mask ? 1 : (Get("CS", "ColorSpace") as PdfName)?.Value switch
+        {
+            "G" or "DeviceGray" or "I" or "Indexed" => 1,
+            "RGB" or "DeviceRGB" => 3,
+            "CMYK" or "DeviceCMYK" => 4,
+            _ => -1,
+        };
+        if (components < 0 || bpc <= 0) return -1;
+        long rowBytes = (width * components * bpc + 7) / 8;
+        return rowBytes * height;
     }
 
     public static byte[] PageContent(PdfDocumentReader doc, PdfPageNode page)
@@ -70,6 +173,8 @@ internal sealed class FontDecoder
 {
     public Dictionary<int, string> ToUnicode { get; } = new();
     public bool TwoByte { get; set; }
+    /// <summary>Identity-H/V encoding with no ToUnicode: codes are Unicode code units.</summary>
+    public bool IdentityFallback { get; set; }
     public double[] Widths { get; set; } = [];
     public Dictionary<int, double> CidWidths { get; } = new();
     public int FirstChar { get; set; }
@@ -83,7 +188,9 @@ internal sealed class FontDecoder
             for (int i = 0; i + 1 < bytes.Length; i += 2)
             {
                 int code = (bytes[i] << 8) | bytes[i + 1];
-                sb.Append(ToUnicode.TryGetValue(code, out var s) ? s : "�");
+                sb.Append(ToUnicode.TryGetValue(code, out var s) ? s
+                    : IdentityFallback && code is >= 0x20 and not (>= 0xD800 and <= 0xDFFF)
+                        ? ((char)code).ToString() : "�");
             }
             if (bytes.Length % 2 == 1) sb.Append('�');
         }
@@ -131,6 +238,22 @@ internal static class FontDecoderFactory
     public static Dictionary<string, FontDecoder> ForPage(PdfDocumentReader doc, PdfPageNode page) =>
         ForResources(doc, page.Dict.Get("Resources") ?? page.InheritedResources);
 
+    /// <summary>
+    /// Fonts from a resource chain (nearest first). Form XObjects in the
+    /// wild often carry partial /Resources and rely on fonts defined at
+    /// page level, so inherited fonts are kept as a fallback and nearer
+    /// definitions win on name collisions.
+    /// </summary>
+    public static Dictionary<string, FontDecoder> ForResourceChain(
+        PdfDocumentReader doc, IReadOnlyList<PdfValue?> chain)
+    {
+        var result = new Dictionary<string, FontDecoder>();
+        for (int i = chain.Count - 1; i >= 0; i--)
+            foreach (var (name, decoder) in ForResources(doc, chain[i]))
+                result[name] = decoder;
+        return result;
+    }
+
     public static Dictionary<string, FontDecoder> ForResources(
         PdfDocumentReader doc, PdfValue? resources)
     {
@@ -141,9 +264,15 @@ internal static class FontDecoderFactory
         foreach (var (name, fontRef) in fonts.Entries)
         {
             if (doc.Resolve(fontRef) is not PdfDict font) continue;
+            string? subtype = font.GetName("Subtype");
+            string? encodingName = (doc.Resolve(font.Get("Encoding") ?? new PdfNull())
+                as PdfName)?.Value;
             var decoder = new FontDecoder
             {
-                TwoByte = font.GetName("Subtype") == "Type0",
+                TwoByte = subtype is "Type0" or "CIDFontType0" or "CIDFontType2"
+                    || encodingName is "Identity-H" or "Identity-V"
+                    || font.Get("DescendantFonts") is not null,
+                IdentityFallback = encodingName is "Identity-H" or "Identity-V",
                 FirstChar = (int)((doc.Resolve(font.Get("FirstChar") ?? new PdfNull()) as PdfNumber)?.Value ?? 0),
             };
             if (doc.Resolve(font.Get("Widths") ?? new PdfNull()) is PdfArray widths)
@@ -183,7 +312,9 @@ internal static class FontDecoderFactory
             {
                 string cmap = Encoding.Latin1.GetString(doc.DecodeStream(cmapStream));
                 ParseCMap(cmap, decoder);
-                if (cmap.Contains("<0000> <FFFF>")) decoder.TwoByte = true;
+                // A ToUnicode map is authoritative; identity fallback only
+                // applies when the font carries no usable map at all.
+                if (decoder.ToUnicode.Count > 0) decoder.IdentityFallback = false;
             }
             result[name] = decoder;
         }
@@ -192,6 +323,17 @@ internal static class FontDecoderFactory
 
     private static void ParseCMap(string cmap, FontDecoder decoder)
     {
+        // Two-byte codes are declared by the codespace range (spacing and
+        // exact bounds vary by producer: "<0000><FFFF>", "<0000> <FFFE>"),
+        // or implied by 4-hex-digit bfchar/bfrange source codes.
+        foreach (var section in cmap.Split("begincodespacerange"))
+        {
+            if (!section.Contains("endcodespacerange")) continue;
+            string body = section[..section.IndexOf("endcodespacerange", StringComparison.Ordinal)];
+            foreach (System.Text.RegularExpressions.Match m in
+                     System.Text.RegularExpressions.Regex.Matches(body, @"<([0-9A-Fa-f]+)>"))
+                if (m.Groups[1].Value.Length > 2) decoder.TwoByte = true;
+        }
         foreach (System.Text.RegularExpressions.Match m in
                  System.Text.RegularExpressions.Regex.Matches(cmap,
                      @"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:\n|$)",
@@ -208,7 +350,10 @@ internal static class FontDecoderFactory
             string body = section[..section.IndexOf("endbfchar", StringComparison.Ordinal)];
             foreach (System.Text.RegularExpressions.Match m in
                      System.Text.RegularExpressions.Regex.Matches(body, @"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>"))
+            {
+                if (m.Groups[1].Value.Length > 2) decoder.TwoByte = true;
                 decoder.ToUnicode[Convert.ToInt32(m.Groups[1].Value, 16)] = HexToUnicode(m.Groups[2].Value);
+            }
         }
         foreach (var section in cmap.Split("beginbfrange"))
         {
@@ -251,7 +396,7 @@ internal static class PdfTextExtractor
     {
         var state = new State(doc);
         state.Process(ContentStreamParser.PageContent(doc, page),
-            page.Dict.Get("Resources") ?? page.InheritedResources, depth: 0);
+            [page.Dict.Get("Resources") ?? page.InheritedResources], depth: 0);
         return state.Text.Trim();
     }
 
@@ -269,6 +414,7 @@ internal static class PdfTextExtractor
         private double _lastEndX = double.NaN, _lastY = double.NaN;
         private double _offsetX, _offsetY, _scaleX = 1, _scaleY = 1;
         private readonly Stack<(double, double, double, double)> _ctmStack = new();
+        private readonly HashSet<int> _formStack = [];
 
         public string Text => _sb.ToString();
 
@@ -295,9 +441,9 @@ internal static class PdfTextExtractor
             _lastY = dy;
         }
 
-        public void Process(byte[] content, PdfValue? resources, int depth)
+        public void Process(byte[] content, IReadOnlyList<PdfValue?> resourceChain, int depth)
         {
-            var fonts = FontDecoderFactory.ForResources(doc, resources);
+            var fonts = FontDecoderFactory.ForResourceChain(doc, resourceChain);
             foreach (var op in ContentStreamParser.Parse(content))
             {
                 switch (op.Operator)
@@ -315,7 +461,7 @@ internal static class PdfTextExtractor
                         break;
                     case "Do" when depth < 12 && op.Operands.Count >= 1
                         && op.Operands[0] is PdfName xobjectName:
-                        ProcessForm(xobjectName.Value, resources, depth);
+                        ProcessForm(xobjectName.Value, resourceChain, depth);
                         break;
                     case "Tf" when op.Operands.Count >= 2:
                         _font = fonts.TryGetValue(
@@ -373,16 +519,50 @@ internal static class PdfTextExtractor
             _scaleY *= d == 0 ? 1 : d;
         }
 
-        private void ProcessForm(string name, PdfValue? resources, int depth)
+        private void ProcessForm(string name, IReadOnlyList<PdfValue?> resourceChain, int depth)
         {
-            if (resources is null
-                || doc.Resolve(resources) is not PdfDict res
-                || res.Get("XObject") is not { } xobjectsValue
-                || doc.Resolve(xobjectsValue) is not PdfDict xobjects
-                || xobjects.Get(name) is not { } formValue
-                || doc.Resolve(formValue) is not PdfStream form
-                || form.Dict.GetName("Subtype") != "Form")
+            // Look the XObject up through the whole resource chain: nested
+            // forms in producer output frequently reference XObjects (and
+            // fonts, see ForResourceChain) defined only at page level.
+            PdfValue? formValue = null;
+            foreach (PdfValue? resources in resourceChain)
+            {
+                if (resources is not null
+                    && doc.Resolve(resources) is PdfDict res
+                    && res.Get("XObject") is { } xobjectsValue
+                    && doc.Resolve(xobjectsValue) is PdfDict xobjects
+                    && xobjects.Get(name) is { } candidate)
+                {
+                    formValue = candidate;
+                    break;
+                }
+            }
+            if (formValue is null
+                || doc.Resolve(formValue) is not PdfStream form)
                 return;
+            // Some producers omit /Subtype on form XObjects (OCR grafts in
+            // particular); a Do-referenced stream that is not an image or
+            // PostScript XObject is a form. Requiring /Subtype /Form made
+            // extraction return empty on such layers while pdftotext works.
+            string? subtype = form.Dict.GetName("Subtype");
+            if (subtype is not (null or "" or "Form"))
+                return;
+            int formNumber = formValue is PdfRef formRef ? formRef.Number : -1;
+            if (formNumber >= 0 && !_formStack.Add(formNumber))
+                return; // self-referencing form: do not recurse forever
+            try
+            {
+                ProcessFormCore(form, resourceChain, depth);
+            }
+            finally
+            {
+                if (formNumber >= 0) _formStack.Remove(formNumber);
+            }
+        }
+
+        private void ProcessFormCore(PdfStream form,
+            IReadOnlyList<PdfValue?> resourceChain, int depth)
+        {
             var saved = (_offsetX, _offsetY, _scaleX, _scaleY, _font, _fontSize,
                 _x, _y, _lineX, _leading);
             if (doc.Resolve(form.Dict.Get("Matrix") ?? new PdfNull()) is PdfArray matrix
@@ -394,8 +574,10 @@ internal static class PdfTextExtractor
                     Num(doc.Resolve(matrix.Items[5])));
             }
             _x = _y = _lineX = 0;
-            Process(doc.DecodeStream(form),
-                form.Dict.Get("Resources") ?? resources, depth + 1);
+            var chain = new List<PdfValue?>(resourceChain.Count + 1)
+                { form.Dict.Get("Resources") };
+            chain.AddRange(resourceChain);
+            Process(doc.DecodeStream(form), chain, depth + 1);
             (_offsetX, _offsetY, _scaleX, _scaleY, _font, _fontSize,
                 _x, _y, _lineX, _leading) = saved;
         }

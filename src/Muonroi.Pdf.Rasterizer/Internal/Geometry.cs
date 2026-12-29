@@ -120,17 +120,56 @@ internal sealed class PathBuilder
     public PathBuilder Transformed(Matrix m)
     {
         var result = new PathBuilder();
+        TransformedInto(result, m);
+        return result;
+    }
+
+    private readonly List<List<PointD>> _spare = [];
+
+    /// <summary>
+    /// Transform into a reusable scratch builder, recycling its subpath
+    /// lists instead of allocating new ones per glyph/path fill. The
+    /// scratch must not be this builder, and its previous contents are
+    /// discarded; callers must finish reading it before the next reuse.
+    /// </summary>
+    public void TransformedInto(PathBuilder target, Matrix m)
+    {
+        target.ResetForReuse();
         for (int i = 0; i < Subpaths.Count; i++)
         {
-            var pts = new List<PointD>(Subpaths[i].Count);
-            foreach (PointD p in Subpaths[i])
+            List<PointD> source = Subpaths[i];
+            List<PointD> pts = target.RentSubpath(source.Count);
+            foreach (PointD p in source)
             {
                 (double x, double y) = m.Apply(p.X, p.Y);
                 pts.Add(new PointD(x, y));
             }
-            result.AddSubpath(pts, Closed[i]);
+            target.AddSubpath(pts, Closed[i]);
         }
-        return result;
+    }
+
+    private void ResetForReuse()
+    {
+        foreach (List<PointD> sub in Subpaths)
+        {
+            sub.Clear();
+            _spare.Add(sub);
+        }
+        Subpaths.Clear();
+        Closed.Clear();
+        _current = null;
+    }
+
+    private List<PointD> RentSubpath(int capacity)
+    {
+        if (_spare.Count > 0)
+        {
+            List<PointD> list = _spare[^1];
+            _spare.RemoveAt(_spare.Count - 1);
+            if (list.Capacity < capacity) list.Capacity = capacity;
+            return list;
+        }
+        return new List<PointD>(capacity);
     }
 
     private void EnsureCurrent()

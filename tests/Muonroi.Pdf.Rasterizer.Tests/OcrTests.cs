@@ -66,6 +66,73 @@ public sealed class OcrTests
     }
 
     [Fact]
+    public async Task SearchablePdf_ScannedPdfWithInlineImage_ExtractsOcrKeywords()
+    {
+        // Regression: scanned pages whose image is an inline image with EI
+        // on its own line (and EI-like bytes inside the image data) made
+        // ExtractTextAsync return empty on our own OCR layer: the content
+        // parser searched only for " EI" and swallowed the overlay stamp.
+        byte[] scanned = InlineImageScannedPdf();
+        IReadOnlyList<string> before = await PdfManipulator.ExtractTextAsync(scanned);
+        before[0].Should().BeNullOrWhiteSpace();
+
+        var service = new PdfOcrService(new PdfRasterizer(), new FakeEngine());
+        byte[] searchable = await service.CreateSearchablePdfAsync(scanned,
+            new PdfOcrOptions { Dpi = 150 });
+        IReadOnlyList<string> after = await PdfManipulator.ExtractTextAsync(searchable);
+        after[0].Should().Contain("HÓA").And.Contain("ĐƠN")
+            .And.Contain("Tổng").And.Contain("cộng");
+    }
+
+    /// <summary>A4 page whose scan image is an unfiltered inline image.</summary>
+    private static byte[] InlineImageScannedPdf()
+    {
+        byte[] imageData = [255, 0, 0, 0, 255, 0, (byte)' ', (byte)'E', (byte)'I', 0, 0, 255];
+        using var content = new MemoryStream();
+        content.Write(Encoding.ASCII.GetBytes(
+            "q 595 0 0 842 0 0 cm BI /W 2 /H 2 /CS /RGB /BPC 8 ID "));
+        content.Write(imageData);
+        content.Write(Encoding.ASCII.GetBytes("\nEI Q"));
+        byte[] contentBytes = content.ToArray();
+
+        var objects = new List<byte[]>();
+        using (var stream = new MemoryStream())
+        {
+            stream.Write(Encoding.ASCII.GetBytes(
+                $"<< /Length {contentBytes.Length} >>\nstream\n"));
+            stream.Write(contentBytes);
+            stream.Write("\nendstream"u8);
+            objects.Add(stream.ToArray());
+        }
+        objects.Add(Encoding.ASCII.GetBytes(
+            "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] " +
+            "/Resources << >> /Contents 1 0 R >>"));
+        objects.Add(Encoding.ASCII.GetBytes(
+            "<< /Type /Pages /Kids [2 0 R] /Count 1 >>"));
+        objects.Add(Encoding.ASCII.GetBytes(
+            "<< /Type /Catalog /Pages 3 0 R >>"));
+
+        using var output = new MemoryStream();
+        output.Write("%PDF-1.7\n"u8);
+        var offsets = new long[objects.Count + 1];
+        for (int i = 0; i < objects.Count; i++)
+        {
+            offsets[i + 1] = output.Position;
+            output.Write(Encoding.ASCII.GetBytes($"{i + 1} 0 obj\n"));
+            output.Write(objects[i]);
+            output.Write("\nendobj\n"u8);
+        }
+        long xref = output.Position;
+        var sb = new StringBuilder($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
+        for (int i = 1; i <= objects.Count; i++)
+            sb.Append(offsets[i].ToString("D10")).Append(" 00000 n \n");
+        sb.Append($"trailer\n<< /Size {objects.Count + 1} /Root 4 0 R >>\n" +
+                  $"startxref\n{xref}\n%%EOF\n");
+        output.Write(Encoding.ASCII.GetBytes(sb.ToString()));
+        return output.ToArray();
+    }
+
+    [Fact]
     public async Task OcrPdf_ReturnsWordsAndConfidence()
     {
         byte[] scanned = await ScannedPdfAsync();
