@@ -144,7 +144,7 @@ jobs:
         id: nuget_login
         with:
           user: muonroi
-      - name: Push batch to NuGet.org (no skip-duplicate: duplicates must fail loudly)
+      - name: "Push batch to NuGet.org (no skip-duplicate: duplicates must fail loudly)"
         id: push_nuget
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run == false }}
         env:
