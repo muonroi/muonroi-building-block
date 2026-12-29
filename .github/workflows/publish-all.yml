@@ -38,7 +38,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
       - name: Restore strong-name key
         run: echo "${{ secrets.MUONROI_SNK_BASE64 }}" | base64 -d > Muonroi.snk
@@ -81,7 +83,9 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
       - name: Restore strong-name key
         run: echo "${{ secrets.MUONROI_SNK_BASE64 }}" | base64 -d > Muonroi.snk
@@ -186,6 +190,11 @@ jobs:
             "src/Muonroi.Pdf.Governance"
             "src/Muonroi.Pdf"
             "src/Muonroi.Pdf.Enterprise"
+            "src/Muonroi.Pdf.Extensions.Muonroi"
+            "src/Muonroi.Pdf.Fonts.Liberation"
+            "src/Muonroi.Pdf.Fonts.NotoArabic"
+            "src/Muonroi.Pdf.Fonts.NotoEmoji"
+            "src/Muonroi.Pdf.Fonts.NotoCjk"
             "src/Muonroi.Bff"
             "src/Muonroi.BuildingBlock.All"
             "src/Muonroi.Caching.Redis"
@@ -288,6 +297,7 @@ jobs:
             "Muonroi.Kubernetes"
             "Muonroi.UiEngine.Catalog"
             "Muonroi.BuildingBlock.All"
+            "Muonroi.Pdf.Enterprise"
           )
 
           for pkg in "${COMMERCIAL_PACKAGES[@]}"; do
