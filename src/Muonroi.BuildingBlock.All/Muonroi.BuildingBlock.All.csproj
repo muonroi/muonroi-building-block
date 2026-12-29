@@ -15,6 +15,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.SqlServer\Muonroi.Data.EntityFrameworkCore.SqlServer.csproj" />
+    <ProjectReference Include="..\Muonroi.Auth.Abstractions\Muonroi.Auth.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.AspNetCore.Abstractions\Muonroi.AspNetCore.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.MySql\Muonroi.Data.EntityFrameworkCore.MySql.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.PostgreSQL\Muonroi.Data.EntityFrameworkCore.PostgreSQL.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.Sqlite\Muonroi.Data.EntityFrameworkCore.Sqlite.csproj" />

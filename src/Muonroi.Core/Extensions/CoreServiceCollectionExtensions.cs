@@ -23,10 +23,14 @@ public static class CoreServiceCollectionExtensions
         MPaginationConfig? paginationConfigs,
         MTokenInfo? tokenConfig)
     {
-        _ = services.AddLogging(builder => builder.AddMuonroiLogging());
-        _ = services.AddHttpContextAccessor()
-            .AddProblemDetails()
-            .AddSingleton<IMJsonSerializeService, MJsonSerializeService>()
+        // Host-agnostic core wiring only. Before the core-purity split this also
+        // registered the Muonroi.Logging implementation, the HTTP context
+        // accessor and ProblemDetails; web hosts now get those from
+        // Muonroi.AspNetCore (AddInfrastructure/AddApplication) or explicitly via
+        // AddMuonroiCoreAspNetCore() (Muonroi.AspNetCore.Abstractions) plus
+        // services.AddLogging(builder => builder.AddMuonroiLogging()).
+        _ = services.AddLogging();
+        _ = services.AddSingleton<IMJsonSerializeService, MJsonSerializeService>()
             .AddSingleton<IMDateTimeService, MDateTimeService>()
             .AddSingleton<ISystemExecutionContextAccessor, SystemExecutionContextAccessor>()
             .AddSingleton<IContextResolver, NullContextResolver>()

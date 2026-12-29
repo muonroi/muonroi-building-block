@@ -149,18 +149,6 @@ public class MVoidMethodResult
         AddErrorMessage(errorCode, null, arguments);
     }
 
-    /// <summary>
-    /// Returns an action result based on the result.
-    /// </summary>
-    /// <returns>The action result.</returns>
-    public virtual IActionResult GetActionResult()
-    {
-        ObjectResult objectResult = new(this)
-        {
-            StatusCode = StatusCode ?? StatusCodes.Status200OK
-        };
-        return objectResult;
-    }
 
     /// <summary>
     /// Creates a result from an error code and arguments.

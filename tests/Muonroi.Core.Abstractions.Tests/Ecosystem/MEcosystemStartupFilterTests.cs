@@ -87,11 +87,14 @@ public class MEcosystemStartupFilterTests
     }
 
     [Fact]
-    public void GetOrCreateRegistry_AutoRegistersStartupFilter()
+    public void GetOrCreateRegistry_DoesNotAutoRegisterStartupFilter()
     {
+        // Core-purity: the host-agnostic core registry must not pull ASP.NET Core
+        // into worker/CLI hosts; web hosts opt in via AddEcosystemStartupLog()
+        // (Muonroi.AspNetCore.Abstractions), covered above.
         var services = new ServiceCollection();
         services.GetOrCreateRegistry();
-        services.Should().Contain(sd => sd.ServiceType == typeof(IStartupFilter));
+        services.Should().NotContain(sd => sd.ServiceType == typeof(IStartupFilter));
     }
 
     /// <summary>

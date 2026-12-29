@@ -109,10 +109,18 @@ jobs:
           for r in json.load(open('/tmp/batch.json'))['batch']:
               print(r['path'], r['baseline'] or '-', r['name'], r['version'])
           PY
+          # Per-package baselines as one pipe list: a global
+          # PackageValidationBaselineVersion would flow into ProjectReferences
+          # and break restore for packages referencing brand-new packages
+          # (their baseline does not exist on the feed yet).
+          BASELINES="|"
+          while read -r path baseline name version; do
+            [ "$baseline" != "-" ] && BASELINES="${BASELINES}${name}=${baseline}|"
+          done < /tmp/pack-list.txt
+          echo "Package-validation baselines: $BASELINES"
           while read -r path baseline name version; do
             echo "Packing $name $version (baseline $baseline)..."
-            EXTRA=""
-            [ "$baseline" != "-" ] && EXTRA="-p:PackageValidationBaselineVersion=$baseline"
+            EXTRA="-p:MuonroiBaselineVersions=$BASELINES"
             # Keep the csproj PackageReleaseNotes when the package ships its own
             # (per-package notes, docs/VERSIONING.md); generic pointer otherwise.
             NOTES_ARG=()

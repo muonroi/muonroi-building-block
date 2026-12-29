@@ -80,21 +80,4 @@ public class MResponse<T> : MVoidMethodResult
         AddErrorMessage(error);
     }
 
-    /// <summary>
-    /// Returns an action result based on the response.
-    /// </summary>
-    /// <returns>The action result.</returns>
-    public override IActionResult GetActionResult()
-    {
-        ObjectResult objectResult = new(this);
-        if (StatusCode.HasValue)
-        {
-            objectResult.StatusCode = StatusCode;
-            return objectResult;
-        }
-
-        objectResult.StatusCode = StatusCodes.Status200OK;
-
-        return objectResult;
-    }
 }
