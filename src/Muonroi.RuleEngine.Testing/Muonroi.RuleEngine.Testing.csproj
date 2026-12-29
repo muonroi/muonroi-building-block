@@ -3,7 +3,6 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <!-- This is a test HELPER library, not a test project itself.
          Name contains "Testing" which triggers IsMuonroiTestProject detection in Directory.Build.props.
          Override to ensure correct pack behavior and exclude test framework dependencies. -->
@@ -12,8 +11,6 @@
     <PackageId>Muonroi.RuleEngine.Testing</PackageId>
     <Authors>Muon Roi</Authors>
     <Description>Testing helpers for Muonroi rule orchestration.</Description>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
   </PropertyGroup>
   <PropertyGroup>
     <NoWarn>$(NoWarn);NU5100</NoWarn>

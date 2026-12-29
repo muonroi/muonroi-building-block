@@ -5,8 +5,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <PackageId>Muonroi.Logging.Core</PackageId>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
     <Description>Standalone, zero-dependency, NativeAOT-compatible structured logging engine with Elastic Common Schema (ECS) output, PII masking, bounded payload serialization, and async priority channel queueing.</Description>
     <PackageLicenseFile></PackageLicenseFile>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
@@ -22,7 +20,6 @@
     <ProjectReference Include="..\Muonroi.Logging.Abstractions\Muonroi.Logging.Abstractions.csproj" />
   </ItemGroup>
   <ItemGroup>
-    <InternalsVisibleTo Include="Muonroi.Logging" />
     <InternalsVisibleTo Include="Muonroi.Logging.Tests" />
     <InternalsVisibleTo Include="Muonroi.Logging.Core.Tests" />
   </ItemGroup>

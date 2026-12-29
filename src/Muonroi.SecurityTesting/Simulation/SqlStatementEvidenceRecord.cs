@@ -1,3 +1,5 @@
+// Public only as a cross-package internal contract ([EditorBrowsable(Never)]); not consumer API.
+#pragma warning disable CS1591
 using System.Data.Common;
 using System.Globalization;
 using System.Text;
@@ -89,7 +91,8 @@ public sealed record EntityTableSchemaInfo(
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone OSS SecurityTesting package uses standard .NET argument validation.")]
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0003", Justification = "Standalone OSS SecurityTesting package uses Microsoft.Extensions.Logging.ILogger directly with zero Muonroi.Logging dependency.")]
-internal static class SqlStatementSqlParser
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class SqlStatementSqlParser
 {
     private const int MaxReferencedIdsPerStatement = 16;
 
@@ -182,12 +185,12 @@ internal static class SqlStatementSqlParser
 
     private static long s_globalStatementSequence;
 
-    internal static long NextSequenceNumber() => Interlocked.Increment(ref s_globalStatementSequence);
+    public static long NextSequenceNumber() => Interlocked.Increment(ref s_globalStatementSequence);
 
-    internal static bool IsTenantColumnName(string? columnName) =>
+    public static bool IsTenantColumnName(string? columnName) =>
         !string.IsNullOrWhiteSpace(columnName) && TenantColumnNames.Contains(columnName.Trim());
 
-    internal sealed record ParsedBatchStatement(
+    public sealed record ParsedBatchStatement(
         string StatementSql,
         string Operation,
         string TableName,
@@ -201,7 +204,7 @@ internal static class SqlStatementSqlParser
     /// stripping comments and <c>SET</c>/<c>DECLARE</c> preambles and pairing SQL Server
     /// <c>SELECT @@ROWCOUNT</c> epilogues with their preceding DML statement.
     /// </summary>
-    internal static IReadOnlyList<ParsedBatchStatement> ParseBatchStatements(string? sql)
+    public static IReadOnlyList<ParsedBatchStatement> ParseBatchStatements(string? sql)
     {
         if (string.IsNullOrWhiteSpace(sql))
         {
@@ -278,14 +281,14 @@ internal static class SqlStatementSqlParser
         return results;
     }
 
-    internal static bool IsWriteOperation(string? operation) =>
+    public static bool IsWriteOperation(string? operation) =>
         string.Equals(operation, "INSERT", StringComparison.OrdinalIgnoreCase)
         || string.Equals(operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
         || string.Equals(operation, "DELETE", StringComparison.OrdinalIgnoreCase)
         || string.Equals(operation, "MERGE", StringComparison.OrdinalIgnoreCase)
         || string.Equals(operation, "REPLACE", StringComparison.OrdinalIgnoreCase);
 
-    internal static bool IsScalarAggregateSelect(string? statementSql)
+    public static bool IsScalarAggregateSelect(string? statementSql)
     {
         if (string.IsNullOrWhiteSpace(statementSql))
         {
@@ -307,7 +310,7 @@ internal static class SqlStatementSqlParser
         return false;
     }
 
-    internal static SqlStatementEvidenceRecord BuildStatementRecord(
+    public static SqlStatementEvidenceRecord BuildStatementRecord(
         ParsedBatchStatement parsed,
         DbCommand? command,
         DateTimeOffset observedAtUtc,
@@ -354,7 +357,7 @@ internal static class SqlStatementSqlParser
             IsProbeAttributed: isProbeAttributed);
     }
 
-    internal static string NormalizeTableName(string? raw)
+    public static string NormalizeTableName(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -380,7 +383,7 @@ internal static class SqlStatementSqlParser
     /// Used strictly for completed EF Core <c>CommandSource.SaveChanges</c> batches where EF Core enforces
     /// single-row concurrency checks (Aspect 1 Defect 7).
     /// </summary>
-    internal static bool StatementWhereHoldsFullPrimaryKey(
+    public static bool StatementWhereHoldsFullPrimaryKey(
         SqlStatementEvidenceRecord? stmt,
         DbContext? dbContext)
     {
@@ -471,7 +474,7 @@ internal static class SqlStatementSqlParser
         return false;
     }
 
-    internal static IReadOnlyList<EntityTableSchemaInfo> ExtractSchemaInfoFromDbContexts(
+    public static IReadOnlyList<EntityTableSchemaInfo> ExtractSchemaInfoFromDbContexts(
         IEnumerable<DbContext> dbContexts)
     {
         Dictionary<string, EntityTableSchemaInfo> byTable = new(StringComparer.OrdinalIgnoreCase);

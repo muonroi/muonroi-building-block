@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using Muonroi.SecurityTesting.Mesh;
 
 namespace Muonroi.SecurityTesting.Simulation;
@@ -188,16 +190,16 @@ public static class RuntimeFailureClassifier
         "info"
     ];
 
-    internal static long GetVirtualGrpcInterceptCount(IServiceProvider? services)
+    public static long GetVirtualGrpcInterceptCount(IServiceProvider? services)
     {
         VirtualGrpcDownstreamHandler? handler = services?.GetService<VirtualGrpcDownstreamHandler>();
         return handler is not null ? handler.TotalInterceptedCalls : 0L;
     }
 
-    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext) =>
+    public static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext) =>
         GetVirtualGrpcInterceptCount(hostContext.Services);
 
-    internal static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsForProbe(
+    public static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsForProbe(
         IServiceProvider? services,
         long interceptCountBefore,
         string? probeCorrelationId = null,
@@ -245,16 +247,16 @@ public static class RuntimeFailureClassifier
         return null;
     }
 
-    internal static int GetOutboundHttpRequestSnapshotCount(ISecurityTestHostContext? hostContext)
+    public static int GetOutboundHttpRequestSnapshotCount(ISecurityTestHostContext? hostContext)
         => GetOutboundHttpRequests(hostContext)?.Count ?? 0;
 
-    internal static int GetOutboundHttpRequestSnapshotCount(IServiceProvider? services)
+    public static int GetOutboundHttpRequestSnapshotCount(IServiceProvider? services)
     {
         Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
         return spy?.AttemptedRequests.Count ?? 0;
     }
 
-    internal static bool HasVirtualizedOutboundHttpForProbe(
+    public static bool HasVirtualizedOutboundHttpForProbe(
         ISecurityTestHostContext? hostContext,
         int requestCountBefore,
         string? probeCorrelationId,
@@ -264,7 +266,7 @@ public static class RuntimeFailureClassifier
         return HasVirtualizedOutboundHttpForProbe(requests, requestCountBefore, probeCorrelationId, probeTraceId);
     }
 
-    internal static bool HasVirtualizedOutboundHttpForProbe(
+    public static bool HasVirtualizedOutboundHttpForProbe(
         IServiceProvider? services,
         int requestCountBefore,
         string? probeCorrelationId,

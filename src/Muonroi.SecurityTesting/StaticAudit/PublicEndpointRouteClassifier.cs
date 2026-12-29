@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using Muonroi.Core.Abstractions.SecurityTesting;
 
 namespace Muonroi.SecurityTesting.StaticAudit;
@@ -16,14 +18,15 @@ namespace Muonroi.SecurityTesting.StaticAudit;
 /// </list>
 /// Never uses route-name or controller-name lists to decide a verdict.
 /// </summary>
-internal static class PublicEndpointRouteClassifier
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class PublicEndpointRouteClassifier
 {
     /// <summary>
     /// Returns <see langword="true"/> ONLY when <paramref name="endpoint"/> has concrete non-name-list
     /// evidence that it is public by design. Endpoints that explicitly declare <c>[Authorize]</c>
     /// (without <c>[AllowAnonymous]</c>) remain under auth testing.
     /// </summary>
-    internal static bool IsPublicByDesignForMissingAuth(MApiSecurityEndpointNode endpoint)
+    public static bool IsPublicByDesignForMissingAuth(MApiSecurityEndpointNode endpoint)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
 

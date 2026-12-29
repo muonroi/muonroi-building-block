@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -18,7 +20,8 @@ namespace Muonroi.Governance.License;
 /// self-sign an Enterprise license. Tests construct custom anchors through the internal constructor.
 /// </para>
 /// </summary>
-internal sealed class LicenseTrustAnchors
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class LicenseTrustAnchors
 {
     /// <summary>Identifier of the production Muonroi license root key.</summary>
     internal const string ProductionRootKeyId = LicenseRootKeyAnchor.ProductionRootKeyId;
@@ -26,14 +29,14 @@ internal sealed class LicenseTrustAnchors
     private readonly Dictionary<string, byte[]> _rootSpkiById;
 
     /// <summary>Anchors containing only the production Muonroi root key.</summary>
-    internal static LicenseTrustAnchors Embedded { get; } = new(
+    public static LicenseTrustAnchors Embedded { get; } = new(
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [ProductionRootKeyId] = LicenseRootKeyAnchor.ProductionRootPublicKeyPem
         });
 
     /// <summary>Creates anchors from root key id → PEM public key pairs.</summary>
-    internal LicenseTrustAnchors(IReadOnlyDictionary<string, string> rootPublicKeyPemById)
+    public LicenseTrustAnchors(IReadOnlyDictionary<string, string> rootPublicKeyPemById)
     {
         MGuard.NotNull(rootPublicKeyPemById);
         _rootSpkiById = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -105,9 +108,10 @@ internal sealed class LicenseTrustAnchors
 /// Single-source deterministic license fingerprint calculator shared by <c>Muonroi.Governance</c>
 /// and <c>Muonroi.SecurityTesting.Enterprise</c>.
 /// </summary>
-internal static class LicenseFingerprintCalculator
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class LicenseFingerprintCalculator
 {
-    internal static string Compute(LicenseConfigs configs, IHostEnvironment? environment)
+    public static string Compute(LicenseConfigs configs, IHostEnvironment? environment)
     {
         MGuard.NotNull(configs);
         string appName = environment?.ApplicationName ?? "MUONROI_APP";
@@ -156,7 +160,8 @@ internal sealed class AbstractionsLicenseFingerprintProvider(
 /// <c>Muonroi.Governance</c> and <c>Muonroi.SecurityTesting.Enterprise</c> without pulling any
 /// runtime implementation package.
 /// </summary>
-internal sealed class LicenseVerificationEngine
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class LicenseVerificationEngine
 {
     private const string PublicKeyNotFoundError = "public key not found";
 
@@ -172,7 +177,7 @@ internal sealed class LicenseVerificationEngine
     private readonly Action<string, object?[]>? _logInfo;
     private readonly Action<string, object?[]>? _logWarn;
 
-    internal LicenseVerificationEngine(
+    public LicenseVerificationEngine(
         LicenseConfigs configs,
         IHostEnvironment? environment,
         IMJsonSerializeService? jsonSerializeService = null,
@@ -232,7 +237,7 @@ internal sealed class LicenseVerificationEngine
         return proof?.SignedLicensePayload;
     }
 
-    internal LicenseState Verify(
+    public LicenseState Verify(
         LicensePayload? payload,
         ActivationProof? activationProof,
         string runtimeFingerprint)

@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract.
+#pragma warning disable CS1591
 using PdfFontStyle = Muonroi.Pdf.Abstractions.FontStyle;
 using PdfFontWeight = Muonroi.Pdf.Abstractions.FontWeight;
 
@@ -30,7 +32,7 @@ internal sealed class AngleSharpStyledDocument : IStyledDocument, IPdfDocumentCo
         _fontFaces = ExtractFontFaces(document);
     }
 
-    internal OwnedDocument Document { get; }
+    public OwnedDocument Document { get; }
     internal CssRuleSet RuleSet { get; }
     internal CascadeResolver Resolver { get; }
 

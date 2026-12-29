@@ -13,9 +13,9 @@
     <PackageTags>pdf;html;enterprise;templates;muonroi</PackageTags>
     <!-- Assembly signing: Enterprise only — OSS stays unsigned (contributor friction-free).
          OpenSSL 3 on Linux rejects SHA-1 strong-name signing; keep signing enabled on Windows CI/release when the key file is present. -->
-    <SignAssembly Condition="'$(OS)' == 'Windows_NT' And Exists('../../Muonroi.snk')">true</SignAssembly>
-    <SignAssembly Condition="'$(OS)' != 'Windows_NT' Or !Exists('../../Muonroi.snk')">false</SignAssembly>
-    <AssemblyOriginatorKeyFile Condition="'$(OS)' == 'Windows_NT' And Exists('../../Muonroi.snk')">../../Muonroi.snk</AssemblyOriginatorKeyFile>
+    <SignAssembly Condition="Exists('../../Muonroi.snk')">true</SignAssembly>
+    <SignAssembly Condition="!Exists('../../Muonroi.snk')">false</SignAssembly>
+    <AssemblyOriginatorKeyFile Condition="Exists('../../Muonroi.snk')">../../Muonroi.snk</AssemblyOriginatorKeyFile>
   </PropertyGroup>
   <ItemGroup>
     <!-- One-way reference: Enterprise -> OSS + Muonroi bridge. The OSS engine must never reference Enterprise (SC5). -->

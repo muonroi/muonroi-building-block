@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Data;
 using System.Data.Common;
 using System.Runtime.CompilerServices;
@@ -5788,7 +5790,7 @@ public sealed partial class SecurityEntityOwnershipResolver
     private static string? TrimOrNull(string? value)
         => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    internal static string NormalizeIdentifier(string identifier)
+    public static string NormalizeIdentifier(string identifier)
     {
         string trimmed = identifier.Trim().Trim('"', '[', ']', '`');
         int dot = trimmed.LastIndexOf('.');

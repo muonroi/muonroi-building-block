@@ -36,7 +36,8 @@ public sealed class InterceptedLogWriter(
     /// <see langword="false"/> when the record was filtered out or dropped, so a caller can avoid marking a failure as
     /// written (one owner per failure) when nothing was written.
     /// </summary>
-    internal bool TryWrite(string categoryName, LogLevel level, ILogger logger, Exception? exception, string messageTemplate, object?[] properties)
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public bool TryWrite(string categoryName, LogLevel level, ILogger logger, Exception? exception, string messageTemplate, object?[] properties)
     {
         if (!logger.IsEnabled(level))
         {

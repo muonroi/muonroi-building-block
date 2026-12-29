@@ -104,10 +104,17 @@
           Condition="Exists('$(MSBuildThisFileDirectory)icon.png')" />
   </ItemGroup>
 
-  <!-- Package version: single source of truth — bump here to release all packages -->
+  <!-- Per-package versioning: build/PackageVersions.props is the single source of truth.
+       AssemblyVersion stays fixed per MAJOR (1.0.0.0 for all 1.x) so mixed-version
+       consumers never hit binding breaks; File/Package version follow SemVer. -->
+  <Import Project="build/PackageVersions.props" />
   <PropertyGroup>
-    <VersionPrefix>1.0.0</VersionPrefix>
-    <VersionSuffix>alpha.18</VersionSuffix>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion Condition="'$(VersionPrefix)' != ''">$(VersionPrefix).0</FileVersion>
+    <InformationalVersion Condition="'$(VersionPrefix)' != ''">$(VersionPrefix)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <EnablePackageValidation Condition="'$(IsPackable)' != 'false'">true</EnablePackageValidation>
   </PropertyGroup>
 
   <!-- Version governance: TFM-conditional versions for framework-coupled packages -->

@@ -1,3 +1,5 @@
+// Public only as a cross-package internal contract ([EditorBrowsable(Never)]); not consumer API.
+#pragma warning disable CS1591
 namespace Muonroi.Logging.Context;
 
 /// <summary>
@@ -6,7 +8,8 @@ namespace Muonroi.Logging.Context;
 /// <see cref="ILoggerFactory"/> (for example with Serilog) and MEL external scopes are not observable.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001", Justification = "Standalone zero-dependency Muonroi.Logging.Core uses standard .NET guards.")]
-internal static class MLogAmbientContext
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class MLogAmbientContext
 {
     private static readonly AsyncLocal<Node?> CurrentNode = new();
 

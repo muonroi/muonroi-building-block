@@ -5,8 +5,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>Muonroi.Experience.Abstractions</PackageId>
     <Description>Contracts and data shapes for the Muonroi Experience Engine — enable AI agents to learn from session trajectories.</Description>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Text.Json" />

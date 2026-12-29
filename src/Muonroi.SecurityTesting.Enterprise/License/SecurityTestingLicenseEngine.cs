@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Runtime.InteropServices;
 using Muonroi.Governance.License;
 
@@ -428,7 +430,7 @@ internal sealed class SecurityLicenseTrustAnchors
 
     private readonly Dictionary<string, byte[]> _rootSpkiById;
 
-    internal static SecurityLicenseTrustAnchors Embedded { get; } = new(
+    public static SecurityLicenseTrustAnchors Embedded { get; } = new(
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [ProductionRootKeyId] = LicenseRootKeyAnchor.ProductionRootPublicKeyPem
@@ -499,7 +501,7 @@ internal sealed class SecurityLicenseTrustAnchors
 
 internal static class SecurityLicenseFingerprintCalculator
 {
-    internal static string Compute(SecurityLicenseConfigs configs, IHostEnvironment? environment)
+    public static string Compute(SecurityLicenseConfigs configs, IHostEnvironment? environment)
     {
         SecurityGuard.NotNull(configs);
         string appName = environment?.ApplicationName ?? "MUONROI_APP";
@@ -604,7 +606,7 @@ internal sealed class SecurityLicenseVerificationEngine
         return proof?.SignedLicensePayload;
     }
 
-    internal SecurityLicenseState Verify(
+    public SecurityLicenseState Verify(
         SecurityLicensePayload? payload,
         SecurityActivationProof? activationProof,
         string runtimeFingerprint)

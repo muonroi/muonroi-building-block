@@ -1,10 +1,13 @@
+// Public only as cross-package internal contract.
+#pragma warning disable CS1591
 namespace Muonroi.Pdf.Governance.Cascade;
 
 /// <summary>
 /// A CSS declaration extracted from a style rule: property name (lowercased), value, and the
 /// !important flag.
 /// </summary>
-internal sealed record CssDeclaration(string Property, string Value, bool Important);
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record CssDeclaration(string Property, string Value, bool Important);
 
 /// <summary>
 /// A single CSS rule entry ready for cascade matching: one simple selector, its specificity (packed

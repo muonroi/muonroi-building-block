@@ -3,20 +3,51 @@
 This is the authoritative policy for every Muonroi package published from
 this repository. It applies from 1.0.0 onward, with no alpha exception.
 
-## One version for all packages (lockstep)
+## Per-package SemVer (independent versioning)
 
-- All packages share **one unified version per release** (OSS and commercial),
-  packed and published by `.github/workflows/publish-all.yml`. There is no
-  per-package version drift.
-- The version is SemVer: `MAJOR.MINOR.PATCH[-prerelease]`.
-- The git tag is `v<version>` (e.g. `v1.0.1`). Pushing a `v*` tag triggers
-  publish-all; a manual `workflow_dispatch` run may pass `version_override`
-  (dry runs included).
-- **Release notes are a hard gate**: `docs/releases/<version>.md` must exist
-  and be non-empty before tagging, enforced by
-  `scripts/check-release-notes.sh` as the first CI step, including dry runs.
-  No notes, no release. See `docs/releases/README.md` for the template.
-  The GitHub Release is created from the same file after a successful push.
+- Each package versions **independently** (like Microsoft.Extensions.* /
+  Azure SDK). `build/PackageVersions.props` is the single source of truth:
+  one `<VersionPrefix>` line per packable package. Bump **only** packages
+  whose code changed; dependents do not bump unless they need new API.
+- Internal dependencies are `ProjectReference` only (guard MUON1003) and
+  pack as plain minimum-version ranges `>= x` — never exact `[x]` pins or
+  upper bounds (guard MUON1005). NuGet then resolves the highest minimum
+  when consumers mix package versions, with no NU1107/NU1608.
+- **Never** pass global `-p:Version` / `-p:PackageVersion` to `dotnet pack`:
+  MSBuild global properties flow into every ProjectReference and force all
+  dependencies to one version. Prerelease/baseline selection is per-package
+  pipe lists: `-p:MuonroiPrereleasePackages="|PkgA|"` with
+  `-p:MuonroiVersionSuffix=alpha.1`, `-p:MuonroiBaselineVersions="|PkgA=1.0.1|"`.
+- `AssemblyVersion` is fixed per MAJOR (`1.0.0.0` for all 1.x) so mixed
+  versions never break binding; `FileVersion`/`PackageVersion` follow SemVer,
+  `InformationalVersion` = PackageVersion + source revision.
+- No `InternalsVisibleTo` between library packages (guard MUON1004; tests
+  only). Shared cross-package types are public +
+  `[EditorBrowsable(EditorBrowsableState.Never)]` so package validation
+  protects their binary compatibility.
+- `EnablePackageValidation=true` for every packable package; CI passes the
+  latest stable feed version as `PackageValidationBaselineVersion`, so
+  breaking changes fail at pack (CP0001/CP0002).
+
+## Releasing (delta batch)
+
+- CI (`publish-all.yml`) packs only the **UNRELEASED batch**: packages whose
+  PackageVersions.props version is not yet on NuGet.org, in dependency
+  order (`scripts/release-delta.py`). Pre-checks fail on: code changed since
+  the baseline ref without a bump, version lower than feed, or skipping an
+  unreleased patch/minor. Push has no `--skip-duplicate`; duplicates fail.
+- Triggers: tag `release/YYYY-MM-DD` (batch snapshot) or
+  `<PackageId>@<version>` (single package), or manual dispatch with
+  `dry_run` / `packages` (force-pack sample) / `baseline_ref`.
+- Release notes gate: `docs/releases/<tag>.md` for `release/*` tags,
+  `docs/releases/<PackageId>@<version>.md` for package tags; every packed
+  package also carries `PackageReleaseNotes`. No notes, no release.
+- License-server assembly hashes register for the batch only.
+- `Muonroi.BuildingBlock.All` is a metapackage snapshot: bump it only when
+  publishing a new bundle. `Muonroi.RuleEngine.NRules` is FROZEN/excluded.
+- Consumer guidance: Central Package Management +
+  `CentralPackageTransitivePinningEnabled=true` lets apps raise transitive
+  Muonroi versions without waiting for intermediate packages.
 
 ## Choosing the next version
 
@@ -32,7 +63,7 @@ MINOR. A release that removes anything public is a MAJOR, however small.
 ### Prereleases
 
 - Format: `X.Y.Z-alpha.N`, `-beta.N`, `-rc.N` (e.g. `1.1.0-beta.1`), with
-  matching tag `v1.1.0-beta.1` and notes `docs/releases/1.1.0-beta.1.md`.
+  matching prerelease selection in PackageVersions.props (pipe list above).
 - alpha = API may still change between alphas, but the breaking-change
   process below still applies (no alpha exception).
 - beta = feature-complete, API frozen except fixes.
@@ -114,9 +145,27 @@ and always call it out in the release notes' Breaking changes section.
 
 - Before a MINOR/MAJOR release, build at least one real consumer (the demo
   at demo.muonroi.com) against the candidate packages from a clean restore.
-- Recommended, to automate over time: public API surface snapshots
-  (e.g. Microsoft.CodeAnalysis.PublicApiAnalyzers) per package, so an
-  accidental signature removal fails CI instead of a consumer build; and a
-  compatibility test project pinned to the previous stable version.
+- Automated: EnablePackageValidation against the feed baseline (above).
+  Still recommended: public API surface snapshots
+  (Microsoft.CodeAnalysis.PublicApiAnalyzers) per package.
 - Every release-notes file states Breaking changes explicitly, or "None.",
   and lists every new `[Obsolete]` with its replacement and removal version.
+
+## Core purity split plan (P4, not yet executed)
+
+Audit (2026-12-29): `Muonroi.Core.Abstractions` references
+Microsoft.AspNetCore.App, Microsoft.IdentityModel.Tokens,
+System.IdentityModel.Tokens.Jwt, Muonroi.Logging.Abstractions and
+Muonroi.SecurityTesting.Abstractions; `Muonroi.Core` references
+Microsoft.AspNetCore.App and Muonroi.Logging (implementation). This makes
+the core packages change often, raises minimum versions for every
+dependent, and blocks non-web consumers (worker/CLI) from taking a light
+core. Planned split, each step binary-compatible via [Obsolete] forwarding:
+
+1. Move JWT/token types to `Muonroi.Auth.Abstractions` (new), forward old.
+2. Move ASP.NET Core-coupled abstractions to `Muonroi.AspNetCore.Abstractions`.
+3. Invert SecurityTesting.Abstractions dependency (bridge package).
+4. `Muonroi.Core` depends on Logging.Abstractions only; implementation
+   wiring moves to a bridge/`Muonroi.Core.Hosting` package.
+5. Target end state: Core.Abstractions = BCL + Logging.Abstractions only,
+   multi-target where feasible, near-zero bump frequency.
