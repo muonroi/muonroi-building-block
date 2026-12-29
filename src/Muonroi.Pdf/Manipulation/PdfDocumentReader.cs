@@ -27,6 +27,21 @@ internal sealed class PdfDocumentReader
     public bool IsEncrypted { get; private set; }
     public IReadOnlyList<PdfPageNode> Pages { get; private set; } = [];
 
+    // Incremental-update support (signing): trailer/catalog/startxref of the
+    // latest revision, so callers can append a new revision without rewriting
+    // earlier bytes (preserving prior signatures).
+    internal PdfDict Trailer => _trailer;
+    internal PdfRef? RootRef => _trailer.Get("Root") as PdfRef;
+    internal long StartXref { get; private set; } = -1;
+    internal int TrailerSize =>
+        (int)((_trailer.Get("Size") as PdfNumber)?.Value ?? 0);
+    internal int MaxObjectNumber =>
+        Math.Max(TrailerSize - 1,
+            Math.Max(_xref.Count == 0 ? 0 : _xref.Keys.Max(),
+                     _compressed.Count == 0 ? 0 : _compressed.Keys.Max()));
+    internal int GenerationOf(int objectNumber) =>
+        _xref.TryGetValue(objectNumber, out var e) ? e.Generation : 0;
+
     private PdfDocumentReader(byte[] data, PdfManipulationLimits limits)
     {
         _data = data;
@@ -118,6 +133,7 @@ internal sealed class PdfDocumentReader
     private void ParseXrefChain()
     {
         int startxref = FindStartXref();
+        StartXref = startxref;
         var visited = new HashSet<long>();
         long offset = startxref;
         while (offset >= 0 && offset < _data.Length && visited.Add(offset))

@@ -1,4 +1,5 @@
 using System.Formats.Asn1;
+using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Numerics;
 using System.Security.Cryptography;
@@ -17,6 +18,36 @@ internal static class PdfTsaClient
     internal const string OidSignedData = "1.2.840.113549.1.7.2";
     internal const string OidTstInfo = "1.2.840.113549.1.9.16.1.4";
     private const string OidSha256 = "2.16.840.1.101.3.4.2.1";
+    private const string OidSha384 = "2.16.840.1.101.3.4.2.2";
+    private const string OidSha512 = "2.16.840.1.101.3.4.2.3";
+
+    internal static string HashOid(PdfSignatureHashAlgorithm alg) => alg switch
+    {
+        PdfSignatureHashAlgorithm.Sha384 => OidSha384,
+        PdfSignatureHashAlgorithm.Sha512 => OidSha512,
+        _ => OidSha256
+    };
+
+    internal static HashAlgorithmName HashName(PdfSignatureHashAlgorithm alg) => alg switch
+    {
+        PdfSignatureHashAlgorithm.Sha384 => HashAlgorithmName.SHA384,
+        PdfSignatureHashAlgorithm.Sha512 => HashAlgorithmName.SHA512,
+        _ => HashAlgorithmName.SHA256
+    };
+
+    internal static byte[] HashData(PdfSignatureHashAlgorithm alg, ReadOnlySpan<byte> data) => alg switch
+    {
+        PdfSignatureHashAlgorithm.Sha384 => SHA384.HashData(data),
+        PdfSignatureHashAlgorithm.Sha512 => SHA512.HashData(data),
+        _ => SHA256.HashData(data)
+    };
+
+    internal static int HashLength(PdfSignatureHashAlgorithm alg) => alg switch
+    {
+        PdfSignatureHashAlgorithm.Sha384 => 48,
+        PdfSignatureHashAlgorithm.Sha512 => 64,
+        _ => 32
+    };
     private const string OidSha256WithRsa = "1.2.840.113549.1.1.11";
     private const string OidEcdsaWithSha256 = "1.2.840.10045.4.3.2";
     private const string OidContentType = "1.2.840.113549.1.9.3";
@@ -34,9 +65,15 @@ internal static class PdfTsaClient
     /// (<c>version=1</c>, <c>messageImprint={SHA-256, digest}</c>, optional <c>nonce</c>, <c>certReq=TRUE</c>).
     /// </summary>
     internal static byte[] BuildTimeStampRequest(byte[] sha256Digest, byte[]? nonce = null)
+        => BuildTimeStampRequest(sha256Digest, PdfSignatureHashAlgorithm.Sha256, nonce);
+
+    internal static byte[] BuildTimeStampRequest(
+        byte[] digest, PdfSignatureHashAlgorithm hashAlgorithm, byte[]? nonce = null)
     {
-        if (sha256Digest is null || sha256Digest.Length != 32)
-            throw new PdfFormatException("SIG-TSA-FAILED", "RFC 3161 messageImprint requires a 32-byte SHA-256 digest.");
+        if (digest is null || digest.Length != HashLength(hashAlgorithm))
+            throw new PdfFormatException("SIG-TSA-FAILED",
+                $"RFC 3161 messageImprint requires a {HashLength(hashAlgorithm)}-byte {hashAlgorithm} digest.");
+        byte[] sha256Digest = digest;
 
         var w = new AsnWriter(AsnEncodingRules.DER);
         using (w.PushSequence()) // TimeStampReq
@@ -46,7 +83,7 @@ internal static class PdfTsaClient
             // messageImprint MessageImprint
             using (w.PushSequence())
             {
-                WriteAlgorithmIdentifier(w, OidSha256, writeNullParam: true);
+                WriteAlgorithmIdentifier(w, HashOid(hashAlgorithm), writeNullParam: true);
                 w.WriteOctetString(sha256Digest);
             }
 
@@ -112,76 +149,137 @@ internal static class PdfTsaClient
     }
 
     /// <summary>
-    /// Requests a DER-encoded RFC 3161 <c>TimeStampToken</c> over <paramref name="signatureValueBytes"/>
-    /// via <see cref="PdfTimestampOptions.CustomProvider"/> or HTTP POST to <see cref="PdfTimestampOptions.TsaUrl"/>.
+    /// Synchronous token request: only custom (offline) providers are supported here.
+    /// HTTP TSA access is async-only (<see cref="RequestTimeStampTokenAsync"/>) so no
+    /// thread blocks on <c>HttpClient.Send</c>.
     /// </summary>
     internal static byte[] RequestTimeStampToken(PdfTimestampOptions options, byte[] signatureValueBytes)
+        => RequestTimeStampToken(options, signatureValueBytes, PdfSignatureHashAlgorithm.Sha256);
+
+    internal static byte[] RequestTimeStampToken(
+        PdfTimestampOptions options, byte[] signatureValueBytes, PdfSignatureHashAlgorithm hashAlgorithm)
     {
         if (signatureValueBytes is null || signatureValueBytes.Length == 0)
             throw new PdfFormatException("SIG-TSA-FAILED", "Signature value bytes cannot be empty when requesting a timestamp.");
-
-        byte[] digest = SHA256.HashData(signatureValueBytes);
-
+        byte[] digest = HashData(hashAlgorithm, signatureValueBytes);
         if (options.CustomProvider is not null)
+            return InvokeCustomProvider(options.CustomProvider, digest);
+        throw new PdfFormatException("SIG-TSA-FAILED",
+            "HTTP TSA requests require the async signing path (PdfSigner.SignAsync); " +
+            "the synchronous path only supports PdfTimestampOptions.CustomProvider.");
+    }
+
+    private static byte[] InvokeCustomProvider(IPdfTsaTokenProvider provider, byte[] digest)
+    {
+        try
+        {
+            byte[] token = provider.GetTimeStampToken(digest);
+            if (token is null || token.Length == 0)
+                throw new PdfFormatException("SIG-TSA-FAILED", "Custom TSA provider returned an empty TimeStampToken.");
+            return token;
+        }
+        catch (Exception ex) when (ex is not PdfFormatException)
+        {
+            throw new PdfFormatException("SIG-TSA-FAILED", $"Custom TSA provider threw an error: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Async RFC 3161 token request over <paramref name="signatureValueBytes"/>:
+    /// async custom provider, sync custom provider, or HTTP POST (fully async,
+    /// response capped at 1 MiB).
+    /// </summary>
+    internal static async Task<byte[]> RequestTimeStampTokenAsync(
+        PdfTimestampOptions options,
+        byte[] signatureValueBytes,
+        PdfSignatureHashAlgorithm hashAlgorithm = PdfSignatureHashAlgorithm.Sha256,
+        CancellationToken cancellationToken = default)
+    {
+        if (signatureValueBytes is null || signatureValueBytes.Length == 0)
+            throw new PdfFormatException("SIG-TSA-FAILED", "Signature value bytes cannot be empty when requesting a timestamp.");
+        byte[] digest = HashData(hashAlgorithm, signatureValueBytes);
+        return await RequestTokenForDigestAsync(options, digest, hashAlgorithm, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Async token request for a pre-computed message-imprint digest (document timestamps).</summary>
+    internal static async Task<byte[]> RequestTokenForDigestAsync(
+        PdfTimestampOptions options,
+        byte[] digest,
+        PdfSignatureHashAlgorithm hashAlgorithm,
+        CancellationToken cancellationToken = default)
+    {
+        if (options.AsyncCustomProvider is not null)
         {
             try
             {
-                byte[] token = options.CustomProvider.GetTimeStampToken(digest);
+                byte[] token = await options.AsyncCustomProvider
+                    .GetTimeStampTokenAsync(digest, hashAlgorithm, cancellationToken).ConfigureAwait(false);
                 if (token is null || token.Length == 0)
-                    throw new PdfFormatException("SIG-TSA-FAILED", "Custom TSA provider returned an empty TimeStampToken.");
+                    throw new PdfFormatException("SIG-TSA-FAILED", "Async TSA provider returned an empty TimeStampToken.");
                 return token;
             }
-            catch (Exception ex) when (ex is not PdfFormatException)
+            catch (Exception ex) when (ex is not PdfFormatException and not OperationCanceledException)
             {
-                throw new PdfFormatException("SIG-TSA-FAILED", $"Custom TSA provider threw an error: {ex.Message}", ex);
+                throw new PdfFormatException("SIG-TSA-FAILED", $"Async TSA provider threw an error: {ex.Message}", ex);
             }
         }
+        if (options.CustomProvider is not null)
+            return InvokeCustomProvider(options.CustomProvider, digest);
 
         if (string.IsNullOrWhiteSpace(options.TsaUrl) ||
             !Uri.TryCreate(options.TsaUrl, UriKind.Absolute, out Uri? tsaUri) ||
             (tsaUri.Scheme != Uri.UriSchemeHttp && tsaUri.Scheme != Uri.UriSchemeHttps))
         {
-            throw new PdfFormatException("SIG-TSA-FAILED", $"Invalid or missing TSA URL: '{options.TsaUrl ?? string.Empty}'.");
+            throw new PdfFormatException("SIG-TSA-FAILED", $"Invalid or missing TSA URL: {options.TsaUrl ?? string.Empty}.");
         }
 
-        byte[] requestDer = BuildTimeStampRequest(digest);
+        byte[] requestDer = BuildTimeStampRequest(digest, hashAlgorithm);
         int timeoutMs = Math.Max(1000, options.TimeoutMilliseconds);
-
         try
         {
-            using var cts = new CancellationTokenSource(timeoutMs);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(timeoutMs);
             using var request = new HttpRequestMessage(HttpMethod.Post, tsaUri);
             request.Content = new ByteArrayContent(requestDer);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/timestamp-query");
-
             if (!string.IsNullOrEmpty(options.Username))
             {
                 string credentials = $"{options.Username}:{options.Password ?? string.Empty}";
                 string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(credentials));
                 request.Headers.Authorization = new AuthenticationHeaderValue("Basic", encoded);
             }
-
-            using HttpResponseMessage response = SharedHttpClient.Send(request, cts.Token);
+            HttpClient client = options.HttpClient ?? SharedHttpClient;
+            using HttpResponseMessage response = await client
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
-            {
-                string bodySnippet = ReadResponseSnippet(response, cts.Token);
-                throw new PdfFormatException(
-                    "SIG-TSA-FAILED",
-                    $"TSA HTTP {(int)response.StatusCode} ({response.ReasonPhrase}) from '{tsaUri}'. Body: {bodySnippet}");
-            }
-
-            using Stream stream = response.Content.ReadAsStream(cts.Token);
-            using var ms = new MemoryStream();
-            stream.CopyTo(ms);
-            return ExtractTimeStampToken(ms.ToArray());
+                throw new PdfFormatException("SIG-TSA-FAILED",
+                    $"TSA HTTP {(int)response.StatusCode} ({response.ReasonPhrase}) from {tsaUri}.");
+            byte[] body = await ReadCappedAsync(response.Content, 1024 * 1024, cts.Token).ConfigureAwait(false);
+            return ExtractTimeStampToken(body);
         }
-        catch (Exception ex) when (ex is not PdfFormatException)
+        catch (Exception ex) when (ex is not PdfFormatException and not OperationCanceledException)
         {
-            throw new PdfFormatException(
-                "SIG-TSA-FAILED",
-                $"RFC 3161 TSA HTTP request to '{tsaUri}' failed: {ex.Message}",
-                ex);
+            throw new PdfFormatException("SIG-TSA-FAILED",
+                $"RFC 3161 TSA HTTP request to {tsaUri} failed: {ex.Message}", ex);
         }
+    }
+
+    internal static async Task<byte[]> ReadCappedAsync(
+        HttpContent content, int maxBytes, CancellationToken cancellationToken)
+    {
+        await using Stream stream = await content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        byte[] buffer = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            if (ms.Length + read > maxBytes)
+                throw new PdfFormatException("SIG-RESPONSE-TOO-LARGE",
+                    $"HTTP response exceeds the {maxBytes}-byte cap.");
+            ms.Write(buffer, 0, read);
+        }
+        return ms.ToArray();
     }
 
     /// <summary>
@@ -193,9 +291,18 @@ internal static class PdfTsaClient
         X509Certificate2 tsaCert,
         byte[] signatureSha256Digest,
         DateTimeOffset genTimeUtc)
+        => BuildSelfSignedTestTimeStampToken(
+            tsaCert, signatureSha256Digest, genTimeUtc, PdfSignatureHashAlgorithm.Sha256);
+
+    internal static byte[] BuildSelfSignedTestTimeStampToken(
+        X509Certificate2 tsaCert,
+        byte[] signatureSha256Digest,
+        DateTimeOffset genTimeUtc,
+        PdfSignatureHashAlgorithm hashAlgorithm)
     {
-        if (signatureSha256Digest is null || signatureSha256Digest.Length != 32)
-            throw new PdfFormatException("SIG-TSA-FAILED", "Test TSA token requires a 32-byte SHA-256 digest.");
+        if (signatureSha256Digest is null || signatureSha256Digest.Length != HashLength(hashAlgorithm))
+            throw new PdfFormatException("SIG-TSA-FAILED",
+                $"Test TSA token requires a {HashLength(hashAlgorithm)}-byte {hashAlgorithm} digest.");
         if (!tsaCert.HasPrivateKey)
             throw new PdfFormatException("SIG-TSA-FAILED", "Test TSA certificate must include a private key.");
 
@@ -211,7 +318,7 @@ internal static class PdfTsaClient
                 // messageImprint MessageImprint
                 using (tst.PushSequence())
                 {
-                    WriteAlgorithmIdentifier(tst, OidSha256, writeNullParam: true);
+                    WriteAlgorithmIdentifier(tst, HashOid(hashAlgorithm), writeNullParam: true);
                     tst.WriteOctetString(signatureSha256Digest);
                 }
 
@@ -226,7 +333,7 @@ internal static class PdfTsaClient
         }
 
         // 2. Encode SignedAttributes SET for TSTInfo
-        byte[] tstInfoHash = SHA256.HashData(tstInfoDer);
+        byte[] tstInfoHash = HashData(hashAlgorithm, tstInfoDer);
         byte[] signedAttrsSetDer;
         {
             var sa = new AsnWriter(AsnEncodingRules.DER);
@@ -261,16 +368,16 @@ internal static class PdfTsaClient
         {
             if (rsa is not null)
             {
-                signatureBytes = rsa.SignData(signedAttrsSetDer, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-                sigAlgOid = OidSha256WithRsa;
+                signatureBytes = rsa.SignData(signedAttrsSetDer, HashName(hashAlgorithm), RSASignaturePadding.Pkcs1);
+                sigAlgOid = hashAlgorithm switch { PdfSignatureHashAlgorithm.Sha384 => "1.2.840.113549.1.1.12", PdfSignatureHashAlgorithm.Sha512 => "1.2.840.113549.1.1.13", _ => OidSha256WithRsa };
             }
             else
             {
                 using ECDsa? ecdsa = tsaCert.GetECDsaPrivateKey();
                 if (ecdsa is null)
                     throw new PdfFormatException("SIG-TSA-FAILED", "Test TSA certificate must use RSA or ECDSA.");
-                signatureBytes = ecdsa.SignData(signedAttrsSetDer, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
-                sigAlgOid = OidEcdsaWithSha256;
+                signatureBytes = ecdsa.SignData(signedAttrsSetDer, HashName(hashAlgorithm), DSASignatureFormat.Rfc3279DerSequence);
+                sigAlgOid = hashAlgorithm switch { PdfSignatureHashAlgorithm.Sha384 => "1.2.840.10045.4.3.3", PdfSignatureHashAlgorithm.Sha512 => "1.2.840.10045.4.3.4", _ => OidEcdsaWithSha256 };
             }
         }
 
@@ -289,7 +396,7 @@ internal static class PdfTsaClient
                     w.WriteInteger(3); // RFC 5652 §5.1: version=3 when eContentType != id-data
 
                     using (w.PushSetOf())
-                        WriteAlgorithmIdentifier(w, OidSha256, writeNullParam: true);
+                        WriteAlgorithmIdentifier(w, HashOid(hashAlgorithm), writeNullParam: true);
 
                     // encapContentInfo with eContent = [0] EXPLICIT OCTET STRING (tstInfoDer)
                     using (w.PushSequence())
@@ -322,9 +429,9 @@ internal static class PdfTsaClient
                                 w.WriteInteger(new BigInteger(serialBe, isUnsigned: true, isBigEndian: true));
                             }
 
-                            WriteAlgorithmIdentifier(w, OidSha256, writeNullParam: true);
+                            WriteAlgorithmIdentifier(w, HashOid(hashAlgorithm), writeNullParam: true);
                             w.WriteEncodedValue(signedAttrsImplicit0);
-                            WriteAlgorithmIdentifier(w, sigAlgOid, writeNullParam: sigAlgOid == OidSha256WithRsa);
+                            WriteAlgorithmIdentifier(w, sigAlgOid, writeNullParam: sigAlgOid.StartsWith("1.2.840.113549.1.1.", StringComparison.Ordinal));
                             w.WriteOctetString(signatureBytes);
                         }
                     }
@@ -355,21 +462,6 @@ internal static class PdfTsaClient
             }
         }
         return w.Encode();
-    }
-
-    private static string ReadResponseSnippet(HttpResponseMessage response, CancellationToken ct)
-    {
-        try
-        {
-            using Stream s = response.Content.ReadAsStream(ct);
-            byte[] buf = new byte[256];
-            int read = s.Read(buf, 0, buf.Length);
-            return read > 0 ? Encoding.UTF8.GetString(buf, 0, read) : "<empty>";
-        }
-        catch (Exception ex)
-        {
-            return $"<unreadable: {ex.Message}>";
-        }
     }
 
     private static void WriteAlgorithmIdentifier(AsnWriter w, string oid, bool writeNullParam)

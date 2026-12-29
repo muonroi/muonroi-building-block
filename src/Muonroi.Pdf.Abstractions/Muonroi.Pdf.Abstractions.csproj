@@ -4,6 +4,7 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <PackageReleaseNotes>1.2.0: signing API surface (PdfSigner options, external HSM/cloud signature seams, appearance, DocMDP/field-lock, verification result types) for Muonroi.Pdf 1.2.0. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf.Abstractions@1.2.0.md in github.com/muonroi/MuonroiBuildingBlock</PackageReleaseNotes>
     <Description>HTML/CSS to PDF rendering contracts: IMPdfService, PdfConfigs, IPdfCssPolicy, and adapter seams (IHtmlParser, ICssCascadeEngine, IPdfWriter) for Muonroi applications.</Description>
   </PropertyGroup>
   <ItemGroup>

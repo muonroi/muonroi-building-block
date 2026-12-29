@@ -1,19 +1,22 @@
 # Muonroi.Pdf 1.2.0 — Release Notes
 
-Existing-PDF manipulation release for the pure-managed HTML/CSS-to-PDF
-engine: password-protected input can now be decrypted, merging preserves
-document structure (outlines, links, form fields, named destinations), and
-redaction removes vector/image content instead of only covering it. Only
-`Muonroi.Pdf` moves to 1.2.0; every other Muonroi package stays at its
-current version under per-package SemVer (see `docs/VERSIONING.md`).
-Still zero third-party code dependencies — decryption is BCL
-MD5/SHA/AES plus a managed RC4, reusing the writer's R=6 hardened hash.
+Existing-PDF release for the pure-managed HTML/CSS-to-PDF engine, in two
+parts: (1) manipulation — password-protected input can now be decrypted,
+merging preserves document structure (outlines, links, form fields, named
+destinations), and redaction removes vector/image content instead of only
+covering it; (2) digital signing — sign **existing** PDFs sequentially with
+Vietnamese Unicode appearance stamps, full certificate chains, online
+revocation data, external HSM/cloud signers, DocMDP certification, document
+timestamps and built-in verification. `Muonroi.Pdf` and
+`Muonroi.Pdf.Abstractions` move to 1.2.0; every other Muonroi package stays
+at its current version under per-package SemVer (see `docs/VERSIONING.md`).
+Still zero third-party code dependencies.
 
 [![Muonroi Studio live demo](assets/demo-1.0.0.png)](https://demo.muonroi.com/?lang=en)
 
 *Live showcase: [demo.muonroi.com](https://demo.muonroi.com) (English: [demo.muonroi.com/?lang=en](https://demo.muonroi.com/?lang=en)) — pricing rules, Studio workflows and governed PDF generation.*
 
-## Highlights
+## Manipulation highlights
 
 - **Decrypt password-protected PDFs** in every `PdfManipulator` operation
   (inspect, merge, split, extract pages/text, redact, overlay) with the new
@@ -124,6 +127,105 @@ byte[] merged = await PdfManipulator.MergeAsync(
 
 ## Upgrading
 
-Bump `Muonroi.Pdf` to 1.2.0. Its dependencies are unchanged
-(`Muonroi.Pdf.Abstractions >= 1.0.1`, `Muonroi.Pdf.Governance >= 1.1.0`).
+Bump `Muonroi.Pdf` (and `Muonroi.Pdf.Abstractions`, pulled in transitively) to 1.2.0. Its dependencies are unchanged
+(`Muonroi.Pdf.Abstractions >= 1.2.0`, `Muonroi.Pdf.Governance >= 1.1.0`).
 No code changes required.
+## Signing: sign existing PDFs, sequentially
+
+- `PdfSigner.SignAsync(byte[] pdf, PdfSignatureOptions options)` appends an
+  incremental update (ISO 32000-1 §7.5.6): original bytes are never modified,
+  so calling it again on the result adds a second signature without
+  invalidating the first. `/ByteRange` is patched per revision; a taken field
+  name is automatically suffixed (`Signature1` → `Signature2`).
+- The same engine backs render-time signing (`PdfRenderOptions.Signature`),
+  which is now fully async (no blocking `HttpClient.Send` for TSA).
+
+## Vietnamese Unicode appearance
+
+- Visible stamps embed a subset TrueType font (CIDFontType2, Identity-H,
+  ToUnicode) from the bundled Liberation Sans — or a caller-supplied TTF via
+  `PdfSignatureAppearance.FontBytes` — so Vietnamese diacritics render exactly
+  instead of being transliterated to ASCII through Type1 Helvetica (the old
+  behaviour, kept only as a fallback for slim builds without bundled fonts).
+- Custom layout: `TextLines` (text, size, color, bold, alignment),
+  `TextColor`/`BackgroundColor`/`BorderColor`, PNG/JPEG stamp image
+  (`ImageBytes`) and tick badge, both with opacity (`ImageOpacity`,
+  `TickOpacity`, emitted as ExtGState).
+- `PdfSignatureAppearance.Vietnamese(...)` preset: red text, green tick,
+  "Ký bởi / Lý do / Địa điểm / Ngày ký" labels, no card border — matching
+  common Vietnamese CA stamps.
+
+## Chains, OCSP/CRL, DSS (PAdES-LT)
+
+- PFX loading now imports the **full container**: the signing certificate
+  (private key, digitalSignature usage preferred) plus every intermediate/root,
+  ordered signer-first and embedded in the CMS.
+- Opt-in online revocation (`FetchRevocationOnline`): OCSP via AIA responders,
+  CRLs via CDP, missing issuers via AIA caIssuers — async `HttpClient` with
+  per-request timeout, response-size and fetch-count caps, http/https only,
+  non-fatal unless `FailOnError`. Results are embedded in the `/DSS` with a
+  `/VRI` entry (SHA-1 keyed) in its own incremental revision; an existing
+  `/DSS` is extended, not replaced.
+
+## External signing (HSM / cloud CA)
+
+- `IExternalSignature` one-shot: the library builds CMS signed attributes,
+  your HSM/remote service returns the raw signature value.
+- Two-phase deferred flow: `PrepareExternalSignatureAsync` returns the
+  placeholder PDF plus `DataToSign`/`DigestToSign`;
+  `CompleteExternalSignatureAsync` embeds the returned signature (optional
+  PAdES-T timestamp), and `CompleteExternalSignatureWithCmsAsync` accepts a
+  complete CMS from a cloud CA after checking its messageDigest.
+
+## Verification
+
+- `PdfSigner.Verify(pdf)` lists every signature/document timestamp with
+  signer, issuer, serial, SubFilter, signing/timestamp times, byte range,
+  revision length, `CoversWholeDocument`, per-revision integrity
+  (messageDigest + signature value + timestamp imprint), embedded chain
+  subjects, offline chain status (trusted / untrusted root / incomplete /
+  time-invalid), DocMDP level and `/DSS` presence.
+
+## Certification, field locks, document timestamps
+
+- DocMDP certification (`CertificationLevel` P=1/2/3) with `/Perms` and
+  `/Reference` transform params; rejected on non-first signatures.
+- Signature field locks (`FieldLockAction` + `LockedFieldNames`) emitted as
+  `/Lock` SigFieldLock and FieldMDP reference.
+- `PdfSigner.AddDocTimeStampAsync` appends an `ETSI.RFC3161`
+  `/DocTimeStamp` — the PAdES-LTA archival step after PAdES-LT.
+
+## Algorithms and placeholder
+
+- SHA-256/384/512 (`HashAlgorithm`), RSA-PSS (`RsaPadding`, RFC 4055 params)
+  alongside PKCS#1 v1.5 and ECDSA; ESS signing-certificate-v2 follows the
+  chosen hash.
+- Configurable `/Contents` placeholder (`ContentsPlaceholderBytes`,
+  1 KiB–1 MiB) with an actionable overflow error.
+- Async TSA: `IPdfAsyncTsaTokenProvider`, caller-supplied `HttpClient`,
+  capped responses; the synchronous path now only supports custom offline
+  providers.
+
+## Verified
+
+- Sign an existing PDF twice sequentially (PFX chain signer + simulated HSM
+  external signer, SHA-384), verify both: first signature covers its revision
+  only, second covers the whole document; tampering breaks the digest check.
+- `pdfsig` (Poppler) reports both signatures **Valid** (ETSI.CAdES.detached,
+  SHA-256 + SHA-384); `qpdf --check` reports no syntax/stream errors.
+- OpenSSL-generated root → intermediate → leaf PFX: all 3 certificates are
+  embedded and reported by verification.
+- Online OCSP/CRL/AIA fetching exercised against a fake HTTP handler;
+  DocMDP/field-lock, DocTimeStamp, SHA-384/512 + RSA-PSS covered by tests.
+
+## Breaking changes (signing)
+
+None. All API additions are new types or new init-only properties with
+defaults preserving previous behaviour. Two behavioural notes:
+
+- Visible signature appearances now embed a subset font instead of Type1
+  Helvetica, so signed output is larger and stamp text keeps full Unicode.
+- Render-time signing now stamps the actual signing time (previously a fixed
+  sentinel date in the appearance/`/M`); set
+  `PdfSignatureOptions.SigningTimeUtc` for deterministic output.
+
