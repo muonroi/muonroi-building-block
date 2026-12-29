@@ -50,6 +50,16 @@ if [[ ! -s "$NOTES_FILE" ]]; then
   exit 1
 fi
 
+# Breaking-change section required for minor/major; warn-only for patch.
+if ! grep -qi '^## Breaking changes' "$NOTES_FILE"; then
+  PATCH="$(echo "$VERSION" | cut -d. -f3 | cut -d- -f1)"
+  if [[ "$PATCH" == "0" ]]; then
+    echo "::error::Release notes ${NOTES_FILE} missing '## Breaking changes' section (required for minor/major, see docs/VERSIONING.md)." >&2
+    exit 1
+  fi
+  echo "::warning::Release notes ${NOTES_FILE} missing '## Breaking changes' section (see docs/VERSIONING.md)." >&2
+fi
+
 echo "Release notes gate OK: version ${VERSION}, notes ${NOTES_FILE}"
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   {

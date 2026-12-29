@@ -387,6 +387,7 @@ docs/*
 # must ship docs/releases/<version>.md (enforced by publish-all gate).
 !docs/releases/
 !docs/releases/**
+!docs/VERSIONING.md
 !src/Muonroi.SecurityTesting/docs/
 !src/Muonroi.SecurityTesting/docs/**
 styles/

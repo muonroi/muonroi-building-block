@@ -8,6 +8,7 @@ Read these first:
 
 - [README.md](./README.md)
 - [OSS-BOUNDARY.md](./OSS-BOUNDARY.md)
+- [docs/VERSIONING.md](./docs/VERSIONING.md) — versioning, tagging, breaking-change / [Obsolete] policy
 - https://docs.muonroi.com/docs/resources/CONTRIBUTING
 - https://docs.github.com/en/site-policy/github-terms/github-community-code-of-conduct
 
