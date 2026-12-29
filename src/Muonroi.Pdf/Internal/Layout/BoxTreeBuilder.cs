@@ -22,8 +22,21 @@ internal sealed class BoxTreeBuilder
         if (string.Equals(root.LocalName, "body", StringComparison.OrdinalIgnoreCase))
             box.IsBodyRoot = true;
         BuildChildren(root, box);
+        PropagateVisibility(box, box.Visibility);
         PropagateForcedBreaks(box);
         return box;
+    }
+
+    // visibility is inherited; synthetic boxes (markers, barcode parts, anonymous
+    // wrappers) have no computed style, so fill unset values from the parent.
+    // An explicit visibility:visible on a descendant is preserved and paints again.
+    private static void PropagateVisibility(BoxNode box, string? inherited)
+    {
+        box.Visibility ??= inherited;
+        foreach (BoxNode child in box.Children)
+            PropagateVisibility(child, box.Visibility);
+        if (box is BlockBox { InlineStrut: { } strut })
+            strut.Visibility ??= box.Visibility;
     }
 
     // Forced breaks are usually declared on containers (div.page{page-break-after:always})
@@ -375,10 +388,17 @@ internal sealed class BoxTreeBuilder
         box.PaddingBottom = ParseLength(style.GetValue("padding-bottom"), fontSize);
         box.PaddingLeft = ParseLength(style.GetValue("padding-left"), fontSize);
 
-        box.BorderTop = ParseLength(style.GetValue("border-top-width"), fontSize);
-        box.BorderRight = ParseLength(style.GetValue("border-right-width"), fontSize);
-        box.BorderBottom = ParseLength(style.GetValue("border-bottom-width"), fontSize);
-        box.BorderLeft = ParseLength(style.GetValue("border-left-width"), fontSize);
+        box.BorderTop = ParseBorderWidth(style.GetValue("border-top-width"), fontSize);
+        box.BorderRight = ParseBorderWidth(style.GetValue("border-right-width"), fontSize);
+        box.BorderBottom = ParseBorderWidth(style.GetValue("border-bottom-width"), fontSize);
+        box.BorderLeft = ParseBorderWidth(style.GetValue("border-left-width"), fontSize);
+
+        box.IsBorderBox = string.Equals(style.GetValue("box-sizing")?.Trim(), "border-box", StringComparison.OrdinalIgnoreCase);
+        var visibilityVal = style.GetValue("visibility")?.Trim().ToLowerInvariant();
+        if (visibilityVal is "visible" or "hidden" or "collapse")
+            box.Visibility = visibilityVal;
+
+        box.AspectRatio = ParseAspectRatio(style.GetValue("aspect-ratio"));
 
         var widthVal = style.GetValue("width");
         box.Width = widthVal is null or "auto" ? -1f : ParseLength(widthVal, fontSize);
@@ -587,17 +607,23 @@ internal sealed class BoxTreeBuilder
         if (!string.IsNullOrEmpty(positionVal) && positionVal is "absolute" or "relative" or "fixed")
             box.Position = positionVal;
 
-        if (box.Position is "absolute" or "fixed")
+        if (box.Position is "absolute" or "fixed" or "relative")
         {
-            box.TopRaw = style.GetValue("top");
-            box.LeftRaw = style.GetValue("left");
-            box.RightRaw = style.GetValue("right");
-            box.BottomRaw = style.GetValue("bottom");
+            // inset shorthand (1-4 values, margin order); longhands win.
+            string?[] inset = ExpandInset(style.GetValue("inset"));
+            box.TopRaw = style.GetValue("top") ?? inset[0];
+            box.RightRaw = style.GetValue("right") ?? inset[1];
+            box.BottomRaw = style.GetValue("bottom") ?? inset[2];
+            box.LeftRaw = style.GetValue("left") ?? inset[3];
         }
 
         // overflow — stored for containing-block establishment (CSS 2.1 §10.1).
-        var overflowVal = style.GetValue("overflow");
-        if (!string.IsNullOrEmpty(overflowVal) && overflowVal is "hidden" or "scroll" or "auto")
+        var overflowVal = style.GetValue("overflow")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(overflowVal))
+            overflowVal = style.GetValue("overflow-x")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(overflowVal))
+            overflowVal = style.GetValue("overflow-y")?.Trim().ToLowerInvariant();
+        if (overflowVal is "hidden" or "scroll" or "auto")
             box.Overflow = overflowVal;
 
         // Phase 18 (FLEX-05): resolve flex CONTAINER + ITEM props.
@@ -638,9 +664,9 @@ internal sealed class BoxTreeBuilder
 
         // Step 3: text-transform — read for all boxes; also try class-rule + descendant fallback
         // so that .text-uppercase { text-transform: uppercase } is picked up when GetComputedStyle throws.
-        var ttAll = style.GetValue("text-transform");
-        if (!string.IsNullOrEmpty(ttAll) && ttAll == "uppercase")
-            box.TextTransform = "uppercase";
+        var ttAll = style.GetValue("text-transform")?.Trim().ToLowerInvariant();
+        if (ttAll is "uppercase" or "lowercase" or "capitalize")
+            box.TextTransform = ttAll;
 
         if (box is InlineBox inline)
         {
@@ -863,9 +889,13 @@ internal sealed class BoxTreeBuilder
 
         // ---- ITEM props (every box) ----
         var gridColumn = style.GetValue("grid-column");
+        if (string.IsNullOrWhiteSpace(gridColumn))
+            gridColumn = CombineGridLonghands(style.GetValue("grid-column-start"), style.GetValue("grid-column-end"));
         if (!string.IsNullOrWhiteSpace(gridColumn))
             box.GridColumnRaw = gridColumn.Trim();
         var gridRow = style.GetValue("grid-row");
+        if (string.IsNullOrWhiteSpace(gridRow))
+            gridRow = CombineGridLonghands(style.GetValue("grid-row-start"), style.GetValue("grid-row-end"));
         if (!string.IsNullOrWhiteSpace(gridRow))
             box.GridRowRaw = gridRow.Trim();
         var gridArea = style.GetValue("grid-area");
@@ -916,6 +946,55 @@ internal sealed class BoxTreeBuilder
             return Array.Empty<string[]>(); // ragged → reject
 
         return rows.ToArray();
+    }
+
+    private static float ParseAspectRatio(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return 0f;
+        string v = value.Trim().ToLowerInvariant().Replace("auto", "").Trim();
+        if (v.Length == 0) return 0f;
+        string[] parts = v.Split('/');
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (parts.Length == 2
+            && float.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Float, inv, out float w)
+            && float.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Float, inv, out float h)
+            && w > 0f && h > 0f)
+            return w / h;
+        return float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float ratio) && ratio > 0f
+            ? ratio : 0f;
+    }
+
+    private static float ParseBorderWidth(string? val, float fontSize) =>
+        val?.Trim().ToLowerInvariant() switch
+        {
+            "thin" => 1f * Units.PxToPt,
+            "medium" => 3f * Units.PxToPt,
+            "thick" => 5f * Units.PxToPt,
+            _ => ParseLength(val, fontSize),
+        };
+
+    // inset: 1-4 values in margin order (top right bottom left). Tokens may be
+    // calc() with spaces, so split paren-aware via SplitCssValueTokens if present.
+    private static string?[] ExpandInset(string? value)
+    {
+        var result = new string?[4];
+        if (string.IsNullOrWhiteSpace(value)) return result;
+        var parts = SplitCssValueTokens(value.Trim());
+        if (parts.Count == 0) return result;
+        result[0] = parts[0];
+        result[1] = parts.Count > 1 ? parts[1] : parts[0];
+        result[2] = parts.Count > 2 ? parts[2] : parts[0];
+        result[3] = parts.Count > 3 ? parts[3] : result[1];
+        return result;
+    }
+
+    private static string? CombineGridLonghands(string? start, string? end)
+    {
+        start = string.IsNullOrWhiteSpace(start) ? null : start.Trim();
+        end = string.IsNullOrWhiteSpace(end) ? null : end.Trim();
+        if (start is null && end is null) return null;
+        if (start is not null && end is not null) return $"{start} / {end}";
+        return start ?? $"auto / {end}";
     }
 
     // CSS `flex` shorthand expansion (CSS Flexbox §7.1). Malformed input leaves the box untouched.
@@ -1191,8 +1270,8 @@ internal sealed class BoxTreeBuilder
         // List indentation comes from the <ul>/<ol> UA padding-left (40px), which now offsets
         // its children; the <li> keeps its own author padding (CSS initial 0).
 
-        // Determine list type and marker text
-        string markerText = DetermineListMarker(liNode);
+        // Determine list type and marker text (null = list-style-type:none)
+        string? markerText = DetermineListMarker(liNode);
 
         // Resolve font properties from <li>'s style for the marker.
         // Use IsNullOrEmpty (not ??) because AngleSharp's GetComputedStyle returns "" (not null)
@@ -1204,7 +1283,7 @@ internal sealed class BoxTreeBuilder
 
         var markerBox = new InlineBox
         {
-            Text = markerText,
+            Text = markerText ?? string.Empty,
             FontFamilies = fontFamilies.Count > 0 ? fontFamilies : ["serif"],
             FontSize = fontSize,
             Color = color,
@@ -1227,9 +1306,12 @@ internal sealed class BoxTreeBuilder
         if (hasBlockChild)
         {
             // Marker gets its own anonymous row above the block children — acceptable fallback.
-            var markerAnon = new AnonymousBox();
-            markerAnon.Children.Add(markerBox);
-            liBox.Children.Add(markerAnon);
+            if (markerText is not null)
+            {
+                var markerAnon = new AnonymousBox();
+                markerAnon.Children.Add(markerBox);
+                liBox.Children.Add(markerAnon);
+            }
             liBox.Children.AddRange(normalized);
         }
         else
@@ -1237,32 +1319,67 @@ internal sealed class BoxTreeBuilder
             // All-inline case: combine marker + inline children into one AnonymousBox so they
             // share a single line in InlineLayoutEngine.
             var inlineRow = new AnonymousBox();
-            inlineRow.Children.Add(markerBox);
+            if (markerText is not null) inlineRow.Children.Add(markerBox);
             inlineRow.Children.AddRange(normalized);
             liBox.Children.Add(inlineRow);
         }
     }
 
-    private string DetermineListMarker(IStyledNode liNode)
+    private string? DetermineListMarker(IStyledNode liNode)
     {
-        // Use the list ancestor stack (top = nearest list container)
         IStyledNode? listAncestor = _listAncestorStack.Count > 0 ? _listAncestorStack.Peek() : null;
-        if (listAncestor == null)
-            return "• "; // fallback: unordered
-
-        if (string.Equals(listAncestor.LocalName, "ul", StringComparison.OrdinalIgnoreCase))
-            return "• ";
-
-        if (string.Equals(listAncestor.LocalName, "ol", StringComparison.OrdinalIgnoreCase))
+        string? type = liNode.Style.GetValue("list-style-type")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(type))
         {
-            if (!_olOrdinalCounters.TryGetValue(listAncestor, out int counter))
-                counter = 0;
+            // list-style shorthand: pick the type token if present.
+            string? shorthand = liNode.Style.GetValue("list-style")?.ToLowerInvariant();
+            if (!string.IsNullOrEmpty(shorthand))
+                type = shorthand.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault(t => t is "none" or "disc" or "circle" or "square" or "decimal"
+                        or "decimal-leading-zero" or "lower-alpha" or "upper-alpha"
+                        or "lower-latin" or "upper-latin" or "lower-roman" or "upper-roman");
+        }
+        bool ordered = string.Equals(listAncestor?.LocalName, "ol", StringComparison.OrdinalIgnoreCase);
+        type ??= ordered ? "decimal" : "disc";
+        if (type == "none") return null;
+        int counter = 1;
+        if (ordered && listAncestor is not null)
+        {
+            if (!_olOrdinalCounters.TryGetValue(listAncestor, out counter)) counter = 0;
             counter++;
             _olOrdinalCounters[listAncestor] = counter;
-            return $"{counter}. ";
         }
+        return type switch
+        {
+            "disc" => "\u2022 ",
+            "circle" => "\u25e6 ",
+            "square" => "\u25aa ",
+            "decimal" => $"{counter}. ",
+            "decimal-leading-zero" => $"{counter:00}. ",
+            "lower-alpha" or "lower-latin" => $"{Alpha(counter).ToLowerInvariant()}. ",
+            "upper-alpha" or "upper-latin" => $"{Alpha(counter)}. ",
+            "lower-roman" => $"{Roman(counter).ToLowerInvariant()}. ",
+            "upper-roman" => $"{Roman(counter)}. ",
+            _ => ordered ? $"{counter}. " : "\u2022 ",
+        };
+    }
 
-        return "• ";
+    private static string Alpha(int n)
+    {
+        var sb = new System.Text.StringBuilder();
+        while (n > 0) { n--; sb.Insert(0, (char)('A' + n % 26)); n /= 26; }
+        return sb.Length == 0 ? "A" : sb.ToString();
+    }
+
+    private static string Roman(int n)
+    {
+        (int Value, string Text)[] table =
+            [(1000,"M"),(900,"CM"),(500,"D"),(400,"CD"),(100,"C"),(90,"XC"),(50,"L"),
+             (40,"XL"),(10,"X"),(9,"IX"),(5,"V"),(4,"IV"),(1,"I")];
+        var sb = new System.Text.StringBuilder();
+        foreach (var (value, text) in table)
+            while (n >= value) { sb.Append(text); n -= value; }
+        return sb.Length == 0 ? "I" : sb.ToString();
     }
 
     private static IStyledNode? FindListAncestor(IStyledNode node) => null; // not used; stack approach used instead
@@ -1686,9 +1803,13 @@ internal sealed class BoxTreeBuilder
         if (!string.IsNullOrEmpty(textDecoration))
             inline.TextDecoration = textDecoration.Trim().ToLowerInvariant();
 
-        var textTransform = style.GetValue("text-transform");
-        if (!string.IsNullOrEmpty(textTransform) && textTransform == "uppercase")
-            inline.TextTransform = "uppercase";
+        var textTransform = style.GetValue("text-transform")?.Trim().ToLowerInvariant();
+        if (textTransform is "uppercase" or "lowercase" or "capitalize")
+            inline.TextTransform = textTransform;
+
+        var visibility = style.GetValue("visibility")?.Trim().ToLowerInvariant();
+        if (visibility is "visible" or "hidden" or "collapse")
+            inline.Visibility = visibility;
 
         var whiteSpace = style.GetValue("white-space");
         if (!string.IsNullOrEmpty(whiteSpace) && whiteSpace is "pre-wrap" or "pre-line" or "nowrap")

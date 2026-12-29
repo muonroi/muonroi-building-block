@@ -119,6 +119,8 @@ internal sealed class MPdfService(
             var diagnostics = new List<PolicyViolation>(policy.Violations);
             if (pages is PositionedPageList positionedPages)
                 diagnostics.AddRange(positionedPages.Diagnostics);
+            if (options.EnablePrintDiagnostics)
+                diagnostics.AddRange(UnsupportedCssDiagnostics.Collect(styled, options.UserStyleSheet));
 
             return new PdfRenderResult(
                 pageCount, byteCount, sw.Elapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, pages, diagnostics));
@@ -347,6 +349,8 @@ internal sealed class MPdfService(
 
             if (policy.Violations.Count > 0)
                 diagnostics.AddRange(policy.Violations);
+            if (options.EnablePrintDiagnostics)
+                diagnostics.AddRange(UnsupportedCssDiagnostics.Collect(styled, options.UserStyleSheet));
 
             RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
             prepared.Add((styled, running));

@@ -57,9 +57,12 @@ internal sealed class FlexLayoutEngine
         // Main-axis container size: row → explicit container width when set, else available width;
         // column → explicit height when present, else the remaining page height (generous cap so a
         // column never collapses to 0).
+        // context.AvailableWidth is the container content width (Dispatch resolved
+        // box-sizing); explicit height converts to content height the same way.
         float containerMain = isRow
-            ? (container.Width > 0f ? container.Width : context.AvailableWidth)
-            : (container.Height > 0f ? container.Height : MathF.Max(0f, context.RemainingHeight));
+            ? container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth
+            : (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height)
+               : MathF.Max(0f, context.RemainingHeight));
 
         // Main / cross gaps. CSS: column-gap is between items on the main axis for a ROW,
         // row-gap is the main-axis gap for a COLUMN; the other dimension is the cross gap between lines.
@@ -67,7 +70,7 @@ internal sealed class FlexLayoutEngine
         // row-gap % against container height (indefinite height -> 0 per spec
         // treated as normal; we fall back to the pre-parsed float).
         float gapCross = isRow
-            ? (container.Height > 0f ? container.Height : -1f)
+            ? (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : -1f)
             : context.AvailableWidth;
         float rowGap = container.RowGapRaw is not null && (isRow ? gapCross : containerMain) > 0f
             ? BoxTreeBuilder.ResolveSymbolic(container.RowGapRaw, container,
@@ -125,7 +128,7 @@ internal sealed class FlexLayoutEngine
         }
 
         float containerCross = isRow
-            ? (container.Height > 0f ? container.Height : totalLineCross)
+            ? (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : totalLineCross)
             : context.AvailableWidth;
 
         ApplyAlignContent(lines, container.AlignContent, containerCross, totalLineCross, crossGap, reverseCross);
@@ -154,8 +157,14 @@ internal sealed class FlexLayoutEngine
     private FlexItem ResolveItem(BoxNode box, FlexContainerBox container, bool isRow,
         float containerMain, LayoutContext context, float originX, float startY)
     {
-        float explicitMain = isRow ? box.Width : box.Height;   // -1f when not set
-        float explicitCross = isRow ? box.Height : box.Width;  // -1f when not set
+        // Item main/cross sizes in this engine are border-box (outer) sizes:
+        // convert author specified sizes per box-sizing.
+        float explicitMain = isRow
+            ? box.Width > 0f ? box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras : box.Width
+            : box.Height > 0f ? box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras : box.Height;
+        float explicitCross = isRow
+            ? box.Height > 0f ? box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras : box.Height
+            : box.Width > 0f ? box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras : box.Width;
         bool hasExplicitMain = explicitMain > 0f;
         bool hasExplicitCross = explicitCross > 0f;
 
@@ -200,7 +209,9 @@ internal sealed class FlexLayoutEngine
             {
                 // Still need a cross measurement for non-explicit cross items.
                 MeasureContent(box, isRow, containerMain, context, originX, startY, out measuredCross, out _);
-                return parsed;
+                // flex-basis is a specified size: box-sizing applies.
+                return box.IsBorderBox ? parsed
+                    : parsed + (isRow ? box.HorizontalExtras : box.VerticalExtras);
             }
         }
 
@@ -533,7 +544,7 @@ internal sealed class FlexLayoutEngine
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true, heightIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;

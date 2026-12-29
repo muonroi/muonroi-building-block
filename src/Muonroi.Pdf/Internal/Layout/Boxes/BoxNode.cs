@@ -21,6 +21,29 @@ internal abstract class BoxNode
     public string? PageBreakAfter { get; set; }
     public string? PageBreakInside { get; set; }
 
+    /// <summary>CSS box-sizing: true for border-box (specified width/height/min/max include
+    /// padding and border), false for the initial content-box.</summary>
+    public bool IsBorderBox { get; set; }
+
+    /// <summary>CSS visibility (inherited): "visible" | "hidden" | "collapse" | null.
+    /// Hidden/collapse boxes keep their layout space but do not paint; a descendant that
+    /// re-declares visibility:visible paints again.</summary>
+    public string? Visibility { get; set; }
+
+    public float HorizontalExtras => PaddingLeft + PaddingRight + BorderLeft + BorderRight;
+    public float VerticalExtras => PaddingTop + PaddingBottom + BorderTop + BorderBottom;
+
+    /// <summary>Convert a specified width (author width/min/max-width) to content width.</summary>
+    public float SpecifiedWidthToContent(float specified) =>
+        IsBorderBox ? MathF.Max(0f, specified - HorizontalExtras) : specified;
+
+    /// <summary>Convert a specified height (author height/min/max-height) to content height.</summary>
+    public float SpecifiedHeightToContent(float specified) =>
+        IsBorderBox ? MathF.Max(0f, specified - VerticalExtras) : specified;
+
+    /// <summary>CSS aspect-ratio (width/height), 0 = auto/none.</summary>
+    public float AspectRatio { get; set; }
+
     public float Width { get; set; } = -1f;
     public string? WidthRaw { get; set; }
     public float Height { get; set; } = -1f;
@@ -223,7 +246,7 @@ internal abstract class BoxNode
     /// Set by UA stylesheet for h1-h6; overridden by author-level font-weight declarations.</summary>
     public bool Bold { get; set; }
 
-    /// <summary>CSS text-transform: "uppercase" | null (other values ignored for now).</summary>
+    /// <summary>CSS text-transform: "uppercase" | "lowercase" | "capitalize" | null.</summary>
     public string? TextTransform { get; set; }
 
     /// <summary>
