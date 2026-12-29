@@ -49,11 +49,19 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             return WritePdfInternal(pageList, options, destination, ct);
         }
 
+        if (options.Signature is { } sigForTime && sigForTime.SigningTimeUtc is null)
+            options = options with { Signature = sigForTime with { SigningTimeUtc = DateTimeOffset.UtcNow } };
+
         using var buffer = new MemoryStream(16 * 1024);
         WritePdfInternal(pageList, options, buffer, ct);
         if (options.Signature is not null)
         {
-            byte[] signed = PdfDigitalSigner.SignInPlace(buffer.ToArray(), options.Signature);
+            (List<byte[]> chainDer, PdfLtvValidationData? ltv) =
+                await PdfSigner.ResolveChainAndLtvAsync(options.Signature, ct).ConfigureAwait(false);
+            (byte[] signed, byte[] cmsDer) = await PdfDigitalSigner.SignInPlaceWithCmsAsync(
+                buffer.ToArray(), options.Signature, chainDer, ct).ConfigureAwait(false);
+            if (ltv is not null && PdfDssBuilder.HasValidationData(ltv))
+                signed = PdfSigner.AppendDocumentSecurityStore(signed, ltv, cmsDer);
             await destination.WriteAsync(signed, 0, signed.Length, ct).ConfigureAwait(false);
             return signed.Length;
         }
@@ -531,9 +539,38 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             if (sigOpts.Appearance is { } ap && sigAppearanceId > 0)
             {
                 string signerCn = PdfDigitalSigner.ExtractSignerCommonName(sigOpts);
-                (byte[] apContent, string formDictPrefix) = PdfSignatureAppearanceBuilder.BuildAppearanceStream(
-                    ap, sigOpts, signerCn, "2000-01-01 00:00 UTC");
-                byte[] apCompressed = CompressFlateDecode(apContent);
+                DateTimeOffset sigTime = sigOpts.SigningTimeUtc ?? DateTimeOffset.UtcNow;
+                AppearanceBuildResult built = PdfSignatureAppearanceBuilder.Build(
+                    ap, sigOpts, signerCn,
+                    sigTime.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture),
+                    store.ReserveId);
+                foreach (AppearanceExtraObject extra in built.ExtraObjects)
+                {
+                    if (extra.StreamBytes is null)
+                    {
+                        store.WriteObject(extra.ObjectId, w => w.WriteRawLine(extra.DictPrefix));
+                    }
+                    else
+                    {
+                        byte[] extraPayload = extra.PreEncoded
+                            ? extra.StreamBytes
+                            : CompressFlateDecode(extra.StreamBytes);
+                        if (encryptor is not null)
+                            extraPayload = encryptor.EncryptData(extraPayload, extra.ObjectId);
+                        string extraDict = extra.PreEncoded
+                            ? $"{extra.DictPrefix} /Length {extraPayload.Length} >>"
+                            : $"{extra.DictPrefix} /Filter /FlateDecode /Length {extraPayload.Length} >>";
+                        store.WriteObject(extra.ObjectId, w =>
+                        {
+                            w.WriteRawLine(extraDict);
+                            w.WriteRawLine("stream");
+                            w.WriteBytes(extraPayload);
+                            w.WriteRawLine("\nendstream");
+                        }, isStreamObject: true);
+                    }
+                }
+                byte[] apCompressed = CompressFlateDecode(built.ContentStream);
+                string formDictPrefix = built.FormDictPrefix;
                 byte[] apPayload = encryptor is not null
                     ? encryptor.EncryptData(apCompressed, sigAppearanceId)
                     : apCompressed;
@@ -562,6 +599,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (sigAppearanceId > 0)
                     w.WriteRaw($" /AP << /N {sigAppearanceId} 0 R >>");
                 w.WriteRaw($" /V {sigObjId} 0 R");
+                string? lockDict = PdfSigner.BuildFieldLockDict(sigOpts);
+                if (lockDict is not null)
+                    w.WriteRaw($" /Lock {lockDict}");
                 w.WriteRawLine(" >>");
             });
 
@@ -569,8 +609,14 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 w.WriteRaw($"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter {subFilter}");
                 w.WriteRaw($" /ByteRange {PdfDigitalSigner.ByteRangePlaceholder}");
-                w.WriteRaw($" /Contents <{new string('0', PdfDigitalSigner.ContentsPlaceholderBytes * 2)}>");
-                w.WriteRaw($" /M {FormatPdfString(SentinelDateString, encryptor, sigObjId)}");
+                w.WriteRaw($" /Contents <{new string('0', PdfDigitalSigner.PlaceholderBytes(sigOpts) * 2)}>");
+                DateTimeOffset sigTime2 = sigOpts.SigningTimeUtc ?? DateTimeOffset.UtcNow;
+                string sigDate = "D:" + sigTime2.ToUniversalTime().ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + "Z";
+                w.WriteRaw($" /M {FormatPdfString(sigDate, encryptor, sigObjId)}");
+                string? reference = PdfSigner.BuildReferenceArray(
+                    sigOpts, new Muonroi.Pdf.Manipulation.PdfRef(catalogId, 0));
+                if (reference is not null)
+                    w.WriteRaw($" /Reference {reference}");
                 if (!string.IsNullOrEmpty(sigOpts.Reason))
                     w.WriteRaw($" /Reason {FormatPdfString(sigOpts.Reason, encryptor, sigObjId)}");
                 if (!string.IsNullOrEmpty(sigOpts.Location))
@@ -654,6 +700,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             if (dssObjId > 0)
             {
                 w.WriteRaw($" /DSS {dssObjId} 0 R");
+            }
+            if (options.Signature is { CertificationLevel: not PdfCertificationLevel.None })
+            {
+                w.WriteRaw($" /Perms << /DocMDP {sigObjId} 0 R >>");
             }
             w.WriteRawLine(" >>");
         });
@@ -906,7 +956,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
     // ── Image XObject emission ────────────────────────────────────────────────
 
-    private static (int Components, bool AdobeCmyk) JpegInfo(byte[] data)
+    internal static (int Components, bool AdobeCmyk) JpegInfo(byte[] data)
     {
         int components = 3;
         bool adobe = false;
@@ -1019,7 +1069,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         }
     }
 
-    private static (byte[] RawRgb, byte[]? AlphaMask) DecodePngWithAlpha(byte[] pngData, int width, int height)
+    internal static (byte[] RawRgb, byte[]? AlphaMask) DecodePngWithAlpha(byte[] pngData, int width, int height)
     {
         // Validate PNG magic
         if (pngData.Length < 33)

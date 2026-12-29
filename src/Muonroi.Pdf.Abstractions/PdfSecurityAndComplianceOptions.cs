@@ -149,6 +149,12 @@ public sealed record PdfTimestampOptions
 
     /// <summary>Optional custom/offline TSA token provider (takes precedence over <see cref="TsaUrl"/>).</summary>
     public IPdfTsaTokenProvider? CustomProvider { get; init; }
+
+    /// <summary>Optional async TSA token provider (takes precedence over <see cref="CustomProvider"/> and <see cref="TsaUrl"/>).</summary>
+    public IPdfAsyncTsaTokenProvider? AsyncCustomProvider { get; init; }
+
+    /// <summary>Optional caller-supplied HTTP client for the TSA request (custom handler/proxy).</summary>
+    public System.Net.Http.HttpClient? HttpClient { get; init; }
 }
 
 /// <summary>
@@ -204,6 +210,64 @@ public sealed record PdfSignatureAppearance
 
     /// <summary>Show UTC signing timestamp. Default: true.</summary>
     public bool ShowDate { get; init; } = true;
+
+    /// <summary>Appearance preset. <see cref="PdfSignatureAppearancePreset.Vietnamese"/> renders red text with a green tick and Vietnamese labels.</summary>
+    public PdfSignatureAppearancePreset Preset { get; init; } = PdfSignatureAppearancePreset.Default;
+
+    /// <summary>
+    /// Custom text lines replacing the generated title/detail lines when non-empty.
+    /// Rendered with an embedded subset TrueType font (Identity-H): full Unicode.
+    /// </summary>
+    public IReadOnlyList<PdfSignatureTextLine>? TextLines { get; init; }
+
+    /// <summary>Hex color for detail text (e.g. "#c00000"). Null uses the preset/default color.</summary>
+    public string? TextColor { get; init; }
+
+    /// <summary>Hex background color. Null uses the preset/default tint; "transparent" disables the fill.</summary>
+    public string? BackgroundColor { get; init; }
+
+    /// <summary>Hex border color. Null uses <see cref="AccentColor"/>; "transparent" disables the border.</summary>
+    public string? BorderColor { get; init; }
+
+    /// <summary>Show the check-mark tick badge. Null uses the preset default (shown).</summary>
+    public bool? ShowTick { get; init; }
+
+    /// <summary>Hex tick/badge color. Null uses the preset/default (accent, or green for the Vietnamese preset).</summary>
+    public string? TickColor { get; init; }
+
+    /// <summary>Tick/badge opacity 0..1. Default: 1.</summary>
+    public float TickOpacity { get; init; } = 1f;
+
+    /// <summary>Optional stamp image (PNG or JPEG bytes) drawn inside the stamp box.</summary>
+    public byte[]? ImageBytes { get; init; }
+
+    /// <summary>Stamp image opacity 0..1. Default: 1.</summary>
+    public float ImageOpacity { get; init; } = 1f;
+
+    /// <summary>
+    /// Optional custom TrueType font bytes (.ttf) for appearance text, subset and
+    /// embedded as Identity-H. Null uses the bundled Liberation Sans.
+    /// </summary>
+    public byte[]? FontBytes { get; init; }
+
+    /// <summary>Creates the Vietnamese CA-style preset appearance (red text, green tick).</summary>
+    public static PdfSignatureAppearance Vietnamese(
+        int pageIndex = 0, float x = 36f, float y = 36f, float width = 230f, float height = 64f) =>
+        new()
+        {
+            PageIndex = pageIndex,
+            X = x,
+            Y = y,
+            Width = width,
+            Height = height,
+            Preset = PdfSignatureAppearancePreset.Vietnamese,
+            Title = "Ký bởi",
+            AccentColor = "#c00000",
+            TextColor = "#c00000",
+            TickColor = "#0a8a2a",
+            BackgroundColor = "transparent",
+            BorderColor = "transparent"
+        };
 }
 
 /// <summary>
@@ -258,4 +322,49 @@ public sealed record PdfSignatureOptions
 
     /// <summary>Optional LTV revocation &amp; chain data (<c>/DSS</c>) to upgrade signature to PAdES-LT.</summary>
     public PdfLtvValidationData? LtvValidationData { get; init; }
+
+    /// <summary>
+    /// External signer (HSM / cloud CA). When set, <see cref="CertificatePfxBytes"/> is not
+    /// required; the chain comes from <see cref="IExternalSignature.CertificateChainDer"/>.
+    /// </summary>
+    public IExternalSignature? ExternalSignature { get; init; }
+
+    /// <summary>
+    /// DER certificate chain (signing certificate first) for the two-phase deferred flow
+    /// (<c>PdfSigner.PrepareExternalSignatureAsync</c>) when no <see cref="ExternalSignature"/> is set.
+    /// </summary>
+    public IReadOnlyList<byte[]>? ExternalCertificateChainDer { get; init; }
+
+    /// <summary>Additional DER chain certificates merged with the PFX chain (deduplicated).</summary>
+    public IReadOnlyList<byte[]>? AdditionalChainCertificatesDer { get; init; }
+
+    /// <summary>Digest algorithm for byte-range hash and CMS. Default: SHA-256.</summary>
+    public PdfSignatureHashAlgorithm HashAlgorithm { get; init; } = PdfSignatureHashAlgorithm.Sha256;
+
+    /// <summary>RSA padding (RSA keys only). Default: PKCS#1 v1.5.</summary>
+    public PdfRsaSignaturePadding RsaPadding { get; init; } = PdfRsaSignaturePadding.Pkcs1;
+
+    /// <summary>Reserved <c>/Contents</c> placeholder size in bytes (1024..1048576). Default: 16384.</summary>
+    public int? ContentsPlaceholderBytes { get; init; }
+
+    /// <summary>DocMDP certification level; only valid on the first signature. Default: none.</summary>
+    public PdfCertificationLevel CertificationLevel { get; init; } = PdfCertificationLevel.None;
+
+    /// <summary>Field-lock action applied after signing. Default: none (no lock) when <see cref="LockedFieldNames"/> is empty.</summary>
+    public PdfFieldLockAction? FieldLockAction { get; init; }
+
+    /// <summary>Field names for the signature field lock (see <see cref="FieldLockAction"/>).</summary>
+    public IReadOnlyList<string>? LockedFieldNames { get; init; }
+
+    /// <summary>
+    /// Opt-in: fetch OCSP (AIA) / CRL (CDP) / issuer certificates online and embed them
+    /// in the <c>/DSS</c> (PAdES-LT). Default: false — no network access.
+    /// </summary>
+    public bool FetchRevocationOnline { get; init; }
+
+    /// <summary>Online revocation fetch settings (caps, timeout, HTTP client).</summary>
+    public PdfRevocationFetchOptions? RevocationFetch { get; init; }
+
+    /// <summary>Explicit signing time (UTC) embedded in CMS/appearance; null uses the current time.</summary>
+    public DateTimeOffset? SigningTimeUtc { get; init; }
 }
