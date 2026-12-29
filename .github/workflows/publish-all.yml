@@ -219,6 +219,16 @@ jobs:
             "src/Muonroi.RuleEngine.Proliferation"
             "src/Muonroi.RuleEngine.Proliferation.Persistence"
             "src/Muonroi.UiEngine.Catalog"
+            # Pack-completeness fix (1.0.1): transitive deps of published
+            # packages + public standalone packages previously missing.
+            # Muonroi.RuleEngine.NRules intentionally excluded: FROZEN.
+            "src/Muonroi.Logging.Core"
+            "src/Muonroi.Mediator.Core"
+            "src/Muonroi.SecurityTesting.Abstractions"
+            "src/Muonroi.SecurityTesting.Extensions.Muonroi"
+            "src/Muonroi.Mapper.SourceGenerators"
+            "src/Muonroi.Mediator.SourceGenerators"
+            "src/Muonroi.SecurityTesting.Testcontainers"
             # Commercial-only projects
             "src/Muonroi.Governance.Enterprise"
             "src/Muonroi.SecurityTesting.Enterprise"
