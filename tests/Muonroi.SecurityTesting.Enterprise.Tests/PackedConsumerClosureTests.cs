@@ -697,6 +697,28 @@ public sealed class PackedConsumerClosureTests
                 : $"{coreVersion}-oldpin.{suffix}";
             string newerScannerVersion = $"99.0.0-scanner.{suffix}";
 
+            // Per-package SemVer: the older pinned packages are packed --no-build, so each DLL keeps
+            // its own compiled InformationalVersion (e.g. Muonroi.Core.Abstractions 1.1.0 while
+            // Muonroi.Logging/Tenancy stay 1.0.1). The harness must therefore expect each loaded
+            // assembly at ITS OWN version from build/PackageVersions.props, not at Core's version:
+            // expecting every assembly at coreVersion falsely reports Logging/Tenancy as drifted.
+            string[] pinnedAssemblyNames =
+            [
+                "Muonroi.Core",
+                "Muonroi.Core.Abstractions",
+                "Muonroi.Logging",
+                "Muonroi.Logging.Abstractions",
+                "Muonroi.Logging.Core",
+                "Muonroi.Quota.Abstractions",
+                "Muonroi.Tenancy.Abstractions",
+                "Muonroi.Tenancy.Core"
+            ];
+            Dictionary<string, string> expectedAssemblyVersions =
+                ReadPackageVersions(repoRoot, pinnedAssemblyNames);
+            string expectedAssemblyVersionsInitializer = string.Join(
+                ",\n                    ",
+                expectedAssemblyVersions.Select(kv => $"[\"{kv.Key}\"] = \"{kv.Value}\""));
+
             // 1. Pack Muonroi.Core, Muonroi.Logging, Muonroi.Tenancy.Core (and their abstractions) at olderAppVersion.
             string[] olderMuonroiProjects =
             [
@@ -905,7 +927,12 @@ public sealed class PackedConsumerClosureTests
                 using Muonroi.SecurityTesting.Hosting;
                 using Muonroi.SecurityTesting.Options;
 
-                const string ExpectedOlderVersion = "{{coreVersion}}"; // assembly InformationalVersion; package pin may carry -oldpin suffix
+                // Per-assembly InformationalVersion from build/PackageVersions.props (per-package
+                // SemVer); the package pin itself may carry an -oldpin suffix.
+                Dictionary<string, string> expectedAssemblyVersions = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    {{expectedAssemblyVersionsInitializer}}
+                };
 
                 await using PinnedAppFactory factory = new();
 
@@ -951,6 +978,7 @@ public sealed class PackedConsumerClosureTests
                     string name = asm.GetName().Name ?? string.Empty;
                     if (name.StartsWith("Muonroi.Core", StringComparison.OrdinalIgnoreCase)
                         || name.StartsWith("Muonroi.Logging", StringComparison.OrdinalIgnoreCase)
+                        || name.StartsWith("Muonroi.Quota", StringComparison.OrdinalIgnoreCase)
                         || name.StartsWith("Muonroi.Tenancy", StringComparison.OrdinalIgnoreCase))
                     {
                         string infoVer = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty;
@@ -960,9 +988,15 @@ public sealed class PackedConsumerClosureTests
                             infoVer = infoVer[..plusIdx];
                         }
 
-                        if (!string.Equals(infoVer, ExpectedOlderVersion, StringComparison.OrdinalIgnoreCase))
+                        if (!expectedAssemblyVersions.TryGetValue(name, out string? expectedVersion))
                         {
-                            Console.Error.WriteLine($"Assembly '{name}' drifted: expected '{ExpectedOlderVersion}', loaded '{infoVer}'");
+                            Console.Error.WriteLine($"Assembly '{name}' loaded at '{infoVer}' but is not one of the older pinned assemblies");
+                            return 5;
+                        }
+
+                        if (!string.Equals(infoVer, expectedVersion, StringComparison.OrdinalIgnoreCase))
+                        {
+                            Console.Error.WriteLine($"Assembly '{name}' drifted: expected '{expectedVersion}', loaded '{infoVer}'");
                             return 5;
                         }
                     }
@@ -1066,6 +1100,31 @@ public sealed class PackedConsumerClosureTests
         {
             CleanupTempDirectory(tempRoot);
         }
+    }
+
+    private static Dictionary<string, string> ReadPackageVersions(
+        string repoRoot,
+        IReadOnlyCollection<string> packageNames)
+    {
+        string propsPath = Path.Combine(repoRoot, "build", "PackageVersions.props");
+        XDocument doc = XDocument.Load(propsPath);
+        Dictionary<string, string> versions = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string packageName in packageNames)
+        {
+            // Condition is e.g. '$(MSBuildProjectName)' == 'Muonroi.Logging'; the closing quote
+            // keeps Muonroi.Logging from matching Muonroi.Logging.Abstractions.
+            string? version = doc.Descendants()
+                .Where(el => string.Equals(el.Name.LocalName, "VersionPrefix", StringComparison.OrdinalIgnoreCase))
+                .Where(el => (el.Attribute("Condition")?.Value ?? string.Empty)
+                    .Contains($"'{packageName}'", StringComparison.Ordinal))
+                .Select(el => el.Value.Trim())
+                .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+            version.Should().NotBeNullOrWhiteSpace(
+                $"build/PackageVersions.props must declare a VersionPrefix for {packageName}");
+            versions[packageName] = version!;
+        }
+
+        return versions;
     }
 
     private static string[] ReadNonSecurityTestingMuonroiDepsFromNupkg(string nupkgPath)

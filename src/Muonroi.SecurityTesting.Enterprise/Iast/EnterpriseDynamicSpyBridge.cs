@@ -27,6 +27,8 @@ internal static class EnterpriseDynamicSpyBridge
     private const string InterceptedLogWriterName = "Muonroi.Logging.Abstractions.IInterceptedLogWriter";
     private const string TraceSessionStoreName = "Muonroi.Core.Abstractions.Diagnostics.ITraceSessionStore";
     private const string RefreshTokenValidatorName = "Muonroi.Core.Abstractions.Interfaces.IRefreshTokenValidator";
+    private const string MessagingAbstractionsAssemblyName = "Muonroi.Messaging.Abstractions";
+    private const string BackgroundJobsAbstractionsAssemblyName = "Muonroi.BackgroundJobs.Abstractions";
 
     private static readonly MethodInfo DispatchProxyCreateOpen = typeof(DispatchProxy)
         .GetMethods(BindingFlags.Public | BindingFlags.Static)
@@ -56,7 +58,7 @@ internal static class EnterpriseDynamicSpyBridge
 
         services.TryAddSingleton<InMemoryMessageRouterSpy>();
 
-        Type? openRouterType = ResolveLoadedType(MessageRouterOpenName);
+        Type? openRouterType = ResolveSinkType(MessageRouterOpenName, MessagingAbstractionsAssemblyName);
         if (openRouterType is null)
         {
             return;
@@ -75,7 +77,7 @@ internal static class EnterpriseDynamicSpyBridge
         ConditionalWeakTable<ServiceDescriptor, object> decoratedDescriptors,
         object decoratedSentinel)
     {
-        Type? outboxStoreType = ResolveLoadedType(EventOutboxStoreName);
+        Type? outboxStoreType = ResolveSinkType(EventOutboxStoreName, MessagingAbstractionsAssemblyName);
         if (outboxStoreType is null)
         {
             return;
@@ -120,7 +122,7 @@ internal static class EnterpriseDynamicSpyBridge
     {
         services.TryAddSingleton<InMemoryBackgroundJobSpy>();
 
-        Type? schedulerType = ResolveLoadedType(BackgroundJobSchedulerName);
+        Type? schedulerType = ResolveSinkType(BackgroundJobSchedulerName, BackgroundJobsAbstractionsAssemblyName);
         if (schedulerType is null)
         {
             return;
@@ -574,6 +576,38 @@ internal static class EnterpriseDynamicSpyBridge
                 "[EnterpriseDynamicSpyBridge] Could not emit open-generic message router spy for '{Type}': {Message}",
                 openRouterType.FullName,
                 ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Resolves a side-effect sink interface (<c>IMessageRouter&lt;T&gt;</c>, <c>IEventOutboxStore</c>,
+    /// <c>IBackgroundJobScheduler</c>), loading its known assembly by simple name when the host has not
+    /// loaded it yet. Assembly loading is lazy: whether the sink assembly is already loaded when
+    /// <c>AddMuonroiSecurityTestingEnterprise</c> runs depends on host/test execution order, so a
+    /// loaded-only lookup intermittently left the spy unregistered. An endpoint injecting an
+    /// unregistered <c>IBackgroundJobScheduler</c> is then inferred by Minimal APIs as a JSON body
+    /// parameter and throws before the handler runs, silently hiding the message/job side-effect leak
+    /// (<c>MSEC101</c>/<c>MSEC102</c>) the spy exists to detect. Loading by simple name resolves through
+    /// the host app's own dependency graph, so the app's pinned version is used and the scanner never
+    /// lifts it (GAP 132-1); when the app does not reference the assembly at all, the load fails and
+    /// wiring is skipped exactly as before.
+    /// </summary>
+    private static Type? ResolveSinkType(string fullTypeName, string assemblySimpleName)
+    {
+        Type? loaded = ResolveLoadedType(fullTypeName);
+        if (loaded is not null)
+        {
+            return loaded;
+        }
+
+        try
+        {
+            Assembly assembly = Assembly.Load(new AssemblyName(assemblySimpleName));
+            return assembly.GetType(fullTypeName, throwOnError: false);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException)
+        {
             return null;
         }
     }
