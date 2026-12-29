@@ -203,6 +203,28 @@ public sealed class SarifReportWriter
             ]
             : null;
 
+        Dictionary<string, object?> props = new()
+        {
+            ["endpointId"] = finding.EndpointId,
+            ["locationType"] = finding.LocationType,
+            ["locationMember"] = finding.LocationMember,
+            ["severity"] = finding.Severity.ToString(),
+            ["category"] = finding.Category.ToString(),
+            ["devViewIncluded"] = finding.IsDevViewIncluded,
+            ["affectedEndpoints"] = finding.AffectedEndpoints.Count > 0 ? finding.AffectedEndpoints : null,
+            ["affectedPersonas"] = finding.AffectedPersonas.Count > 0 ? finding.AffectedPersonas : null,
+            ["owaspApi2023"] = finding.OwaspApiCategory,
+            ["owaspTop10_2025"] = finding.OwaspTop10Category,
+            ["cwe"] = finding.CweId,
+            ["isRuntimeFinding"] = finding.IsRuntimeFinding,
+            ["evidence"] = finding.Evidence
+        };
+
+        if (!string.IsNullOrWhiteSpace(finding.DevViewExclusionReason))
+        {
+            props["devViewExclusionReason"] = finding.DevViewExclusionReason;
+        }
+
         return new SarifResult
         {
             RuleId = finding.RuleId,
@@ -212,22 +234,7 @@ public sealed class SarifReportWriter
                 ? [new SarifLocation { LogicalLocations = logicalLocations }]
                 : [],
             Suppressions = suppressions,
-            Properties = new Dictionary<string, object?>
-            {
-                ["endpointId"] = finding.EndpointId,
-                ["locationType"] = finding.LocationType,
-                ["locationMember"] = finding.LocationMember,
-                ["severity"] = finding.Severity.ToString(),
-                ["category"] = finding.Category.ToString(),
-                ["devViewIncluded"] = finding.IsDevViewIncluded,
-                ["affectedEndpoints"] = finding.AffectedEndpoints.Count > 0 ? finding.AffectedEndpoints : null,
-                ["affectedPersonas"] = finding.AffectedPersonas.Count > 0 ? finding.AffectedPersonas : null,
-                ["owaspApi2023"] = finding.OwaspApiCategory,
-                ["owaspTop10_2025"] = finding.OwaspTop10Category,
-                ["cwe"] = finding.CweId,
-                ["isRuntimeFinding"] = finding.IsRuntimeFinding,
-                ["evidence"] = finding.Evidence
-            }
+            Properties = props
         };
     }
 

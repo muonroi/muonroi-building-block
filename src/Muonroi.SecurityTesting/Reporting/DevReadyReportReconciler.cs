@@ -86,10 +86,9 @@ public static partial class DevReadyReportReconciler
             return;
         }
 
-        HashSet<MSecurityFinding> toRemove = new(ReferenceEqualityComparer.Instance);
-
         foreach (MSecurityFinding finding in allFindings)
         {
+            // DR-1 & DR-10 invariant: NEVER touch runtime findings (especially runtime Security Medium+).
             if (finding.IsRuntimeFinding || finding.IsSuppressedByBaseline || string.IsNullOrWhiteSpace(finding.EndpointId))
             {
                 continue;
@@ -123,7 +122,14 @@ public static partial class DevReadyReportReconciler
 
             if (runtimeRefusal is not null)
             {
-                toRemove.Add(finding);
+                MSecuritySeverity originalSeverity = finding.Severity;
+                finding.Severity = MSecuritySeverity.Info;
+                finding.IsBehavioralVerified = true;
+                finding.DevViewExclusionReason = "RuntimeRefused";
+                finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                    ? $"DevViewExcluded=RuntimeRefused; OriginalSeverity={originalSeverity}; RefusedPersona={runtimeRefusal.Persona}; RefusedStatus=HTTP {runtimeRefusal.StatusCode}"
+                    : $"{finding.Evidence}; DevViewExcluded=RuntimeRefused; OriginalSeverity={originalSeverity}; RefusedPersona={runtimeRefusal.Persona}; RefusedStatus=HTTP {runtimeRefusal.StatusCode}";
+
                 oracleVerifications.Add(new SecurityOracleVerificationRecord(
                     RuleId: finding.RuleId,
                     Persona: "StaticPolicyAuditor",
@@ -131,13 +137,8 @@ public static partial class DevReadyReportReconciler
                     Outcome: "Pass",
                     StatusCode: runtimeRefusal.StatusCode,
                     Reason: "RuntimeRefused",
-                    Details: $"Dropped static {finding.RuleId} ({finding.Severity}) because runtime probe for '{runtimeRefusal.Persona}' was refused with HTTP {runtimeRefusal.StatusCode} ({runtimeRefusal.Reason})."));
+                    Details: $"Excluded static {finding.RuleId} ({originalSeverity}) from dev view because runtime probe for '{runtimeRefusal.Persona}' was refused with HTTP {runtimeRefusal.StatusCode} ({runtimeRefusal.Reason})."));
             }
-        }
-
-        if (toRemove.Count > 0)
-        {
-            allFindings.RemoveAll(f => toRemove.Contains(f));
         }
     }
 
@@ -275,6 +276,7 @@ public static partial class DevReadyReportReconciler
                 Message = $"Environment warning: {distinctEndpoints.Count} of {hostEndpointCount} endpoints failed with the same failure signature '{sigGroup.Key}' (likely an unavailable dependency in the scan environment rather than individual endpoint defects; endpoints: {string.Join(", ", shown)}).",
                 Evidence = $"EnvironmentWarning=SystemicHostFailure; FailureSignature={sigGroup.Key}; AffectedEndpointCount={distinctEndpoints.Count}; TotalEndpoints={hostEndpointCount}; Endpoints=[{string.Join(", ", shown)}]",
                 AffectedEndpoints = distinctEndpoints,
+                DevViewExclusionReason = "EnvironmentCaused",
                 IsRuntimeFinding = true
             };
 

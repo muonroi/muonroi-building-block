@@ -98,6 +98,7 @@ public sealed class SecurityAuditOrchestrator
     private readonly ValidationCoverageRunner _validationRunner;
     private readonly SarifReportWriter _sarifWriter;
     private readonly HtmlExecutiveReportWriter _htmlWriter;
+    private readonly SecuritySummaryJsonWriter _summaryWriter;
     private readonly SecurityFindingReproducerWriter _reproducerWriter;
     private readonly ILogger<SecurityAuditOrchestrator> _logger;
 
@@ -129,6 +130,7 @@ public sealed class SecurityAuditOrchestrator
         _sarifWriter = sarifWriter ?? new SarifReportWriter();
         _logger = logger ?? NullLogger<SecurityAuditOrchestrator>.Instance;
         _htmlWriter = htmlWriter ?? new HtmlExecutiveReportWriter();
+        _summaryWriter = new SecuritySummaryJsonWriter();
         _reproducerWriter = reproducerWriter ?? new SecurityFindingReproducerWriter();
     }
 
@@ -905,6 +907,21 @@ public sealed class SecurityAuditOrchestrator
             await _htmlWriter
                 .WriteToFileAsync(report, effectiveOptions.HtmlReportOutputPath, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // 11b. Export canonical developer-ready summary JSON (explicit SummaryOutputPath or collision-free sibling of SARIF/HTML)
+        string? canonicalSummaryPath = !string.IsNullOrWhiteSpace(effectiveOptions.SummaryOutputPath)
+            ? effectiveOptions.SummaryOutputPath
+            : SecuritySummaryJsonWriter.DeriveDefaultSummaryOutputPath(
+                effectiveOptions.SarifOutputPath,
+                effectiveOptions.HtmlReportOutputPath);
+        if (!string.IsNullOrWhiteSpace(canonicalSummaryPath))
+        {
+            string resolvedSummaryPath = Path.GetFullPath(canonicalSummaryPath);
+            await _summaryWriter
+                .WriteToFileAsync(report, resolvedSummaryPath, cancellationToken)
+                .ConfigureAwait(false);
+            report.CanonicalSummaryOutputPath = resolvedSummaryPath;
         }
 
         // 12. Export finding reproducer bundle when blocking failures exist
@@ -2010,7 +2027,7 @@ public sealed class SecurityAuditOrchestrator
             .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint)> candidates = [];
+        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint, bool PublicByDesignOnly)> candidates = [];
         foreach (MSecurityFinding finding in findings)
         {
             if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
@@ -2020,13 +2037,25 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
-            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint)
-                || endpoint.EndpointAuth.HasAllowAnonymous)
+            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint))
             {
                 continue;
             }
 
-            candidates.Add((finding, endpoint));
+            if (endpoint.EndpointAuth.HasAllowAnonymous)
+            {
+                // DR-11: Even under MuonroiEnterprise (where [AllowAnonymous] without [MPublicEndpoint] emits MSEC001 Medium),
+                // probe GET/HEAD public-by-design candidates (/, /.well-known/*, health/live/ready) so content-verified
+                // non-data responses are excluded with DevViewExclusionReason="PublicByDesign".
+                if (IsPublicByDesignProbeCandidate(endpoint))
+                {
+                    candidates.Add((finding, endpoint, PublicByDesignOnly: true));
+                }
+
+                continue;
+            }
+
+            candidates.Add((finding, endpoint, PublicByDesignOnly: false));
         }
 
         if (candidates.Count == 0)
@@ -2038,7 +2067,7 @@ public sealed class SecurityAuditOrchestrator
         client.DefaultRequestHeaders.Authorization = null;
         _ = client.DefaultRequestHeaders.Remove("Cookie");
 
-        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint) in candidates)
+        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint, bool publicByDesignOnly) in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -2072,11 +2101,12 @@ public sealed class SecurityAuditOrchestrator
 
                 using HttpResponseMessage response = maybeResponse;
 
-                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                if (!publicByDesignOnly && response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
                     int statusCode = (int)response.StatusCode;
                     finding.Severity = MSecuritySeverity.Info;
                     finding.IsBehavioralVerified = true;
+                    finding.DevViewExclusionReason = "RuntimeRefused";
                     finding.Message =
                         $"{finding.EndpointId}: Static authentication metadata was not detected, but runtime behavioral verification confirmed anonymous access is rejected (HTTP {statusCode} {response.StatusCode}) via middleware or custom filter. Register the custom gate via MuonroiSecurityTestOptions.RecognizedAuthAttributeNames, RecognizedAuthFilterTypeNames, or GlobalAuthMiddlewareEnabled to avoid static noise.";
                     finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -2088,7 +2118,9 @@ public sealed class SecurityAuditOrchestrator
                         finding.EndpointId,
                         statusCode);
                 }
-                else if ((int)response.StatusCode is >= 200 and < 300)
+                else if ((int)response.StatusCode is >= 200 and < 300
+                    || (response.StatusCode == HttpStatusCode.ServiceUnavailable
+                        && IsHealthOrReadinessRoute(endpoint.Transport.RouteTemplate)))
                 {
                     string? mediaType = response.Content.Headers.ContentType?.MediaType;
                     string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -2100,6 +2132,7 @@ public sealed class SecurityAuditOrchestrator
                     {
                         finding.Severity = MSecuritySeverity.Info;
                         finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
                         finding.Message =
                             $"{finding.EndpointId}: Endpoint serves an OpenAPI/Swagger specification document; downgraded static MSEC001 to Info (OpenApiSpecificationDocument).";
                         finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -2109,6 +2142,31 @@ public sealed class SecurityAuditOrchestrator
                         _logger.LogInformation(
                             "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (OpenApiSpecificationDocument).",
                             finding.EndpointId);
+                    }
+                    // DR-11: Public-by-design anonymous endpoints (JWKS with public keys only, health/readiness probes,
+                    // static root landing page) carrying zero tenant/user data -> exclude with PublicByDesign.
+                    else if ((string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+                        && TryClassifyPublicByDesignResponse(
+                            endpoint.Transport.RouteTemplate,
+                            mediaType,
+                            responseBody,
+                            _logger,
+                            out string publicByDesignKind))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
+                        finding.Message =
+                            $"{finding.EndpointId}: Public-by-design endpoint ({publicByDesignKind}) carries no tenant or user data; excluded from default Security dev view (PublicByDesign).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=PublicByDesign({publicByDesignKind}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=PublicByDesign({publicByDesignKind}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification excluded public-by-design MSEC001 on {EndpointId} ({PublicKind}).",
+                            finding.EndpointId,
+                            publicByDesignKind);
                     }
                     // Aspect 2 Step 2b: Public static HTML SPA shell matches the real anonymous GET /
                     // or nonexistent fallback path response verbatim (zero HTML marker heuristics).
@@ -2124,6 +2182,7 @@ public sealed class SecurityAuditOrchestrator
                     {
                         finding.Severity = MSecuritySeverity.Info;
                         finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
                         finding.Message =
                             $"{finding.EndpointId}: Endpoint serves the public static HTML SPA shell (text/html with no protected API payload); downgraded static MSEC001 to Info (PublicHtmlFallbackShell).";
                         finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -2134,7 +2193,9 @@ public sealed class SecurityAuditOrchestrator
                             "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (PublicHtmlFallbackShell).",
                             finding.EndpointId);
                     }
-                    else if (HasRuntimeAnonymousSubstantiveData(mediaType, responseBody, _logger))
+                    else if (!publicByDesignOnly
+                        && (int)response.StatusCode is >= 200 and < 300
+                        && HasRuntimeAnonymousSubstantiveData(mediaType, responseBody, _logger))
                     {
                         // Class A: Promote to High ONLY when the action contains no authorization decision of its own
                         // (no [Authorize], no policy/role, no authorization/permission call in IL). When an action
@@ -2148,6 +2209,7 @@ public sealed class SecurityAuditOrchestrator
                         {
                             finding.Severity = MSecuritySeverity.Info;
                             finding.IsBehavioralVerified = true;
+                            finding.DevViewExclusionReason = "RuntimeRefused";
                             string authzMarker = endpoint.EndpointAuth.InCodeAuthorizationEvidence ?? "DeclaredPolicyOrRole";
                             finding.Message =
                                 $"{finding.EndpointId}: Action enforces per-row/in-code authorization ({authzMarker}); anonymous HTTP {(int)response.StatusCode} on this row indicates public content, downgraded static MSEC001 to Info.";
@@ -2171,6 +2233,8 @@ public sealed class SecurityAuditOrchestrator
                             }
 
                             finding.IsRuntimeFinding = true;
+                            finding.IsBehavioralVerified = false;
+                            finding.DevViewExclusionReason = null;
                             finding.Message =
                                 $"{finding.EndpointId}: Unauthenticated anonymous request returned HTTP {(int)response.StatusCode} with substantive data payload ({mediaType ?? "unknown"}) while lacking [Authorize] and [MPublicEndpoint(\"reason\")].";
                             finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -2320,6 +2384,436 @@ public sealed class SecurityAuditOrchestrator
 
         return false;
     }
+
+    private static readonly HashSet<string> HealthRouteSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "health", "healthz", "live", "livez", "ready", "readyz", "ping", "alive", "status"
+    };
+
+    private static readonly HashSet<string> AllowedHealthJsonKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "status", "ok", "healthy", "ready", "live", "alive", "checks", "entries", "results",
+        "totalDuration", "duration", "timestamp", "utcTime", "uptime", "version", "service",
+        "name", "description", "tags", "data", "dependencies", "message", "environment", "state"
+    };
+
+    private static readonly HashSet<string> AllowedRootServiceInfoKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "service", "name", "app", "application", "title", "version", "status", "message",
+        "environment", "ok", "healthy", "timestamp", "utcTime", "docs", "documentation"
+    };
+
+    private static readonly HashSet<string> SensitiveTenantOrUserDataKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tenantId", "tenant", "tenants", "userId", "user", "users", "email", "emails",
+        "username", "password", "passwordHash", "secret", "secretKey", "accessToken",
+        "refreshToken", "token", "tokens", "apiKey", "connectionString", "roles",
+        "permissions", "customers", "orders", "accounts", "records", "items", "privateKey"
+    };
+
+    private static readonly HashSet<string> PrivateJwkSingleLetterKeys = new(StringComparer.Ordinal)
+    {
+        "d", "p", "q", "k"
+    };
+
+    private static readonly HashSet<string> PrivateJwkMultiCharKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "dp", "dq", "qi", "oth", "privateKey", "secret", "passphrase"
+    };
+
+    private static bool IsPublicByDesignProbeCandidate(MApiSecurityEndpointNode endpoint)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim();
+        return IsRootLandingRoute(route)
+            || IsWellKnownRoute(route)
+            || IsHealthOrReadinessRoute(route);
+    }
+
+    private static bool IsRootLandingRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().Trim('/');
+        return normalized.Length == 0
+            || string.Equals(normalized, "index.html", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "index.htm", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsWellKnownRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().TrimStart('/');
+        return normalized.StartsWith(".well-known/", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("/.well-known/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsHealthOrReadinessRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().Trim('/');
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        // Require the final segment (or penultimate segment before a sub-probe) to be a known health/liveness/readiness probe segment.
+        string last = segments[^1];
+        if (HealthRouteSegments.Contains(last))
+        {
+            return true;
+        }
+
+        return segments.Length >= 2
+            && (string.Equals(segments[^2], "health", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[^2], "healthz", StringComparison.OrdinalIgnoreCase))
+            && !last.Contains('{');
+    }
+
+    /// <summary>
+    /// DR-11: Content-verified classifier for public-by-design anonymous endpoints (public-only JWKS/OIDC discovery,
+    /// health/readiness probes, and static root landing pages). Returns <see langword="false"/> whenever the response
+    /// carries tenant/user data or private JWK key parameters (<c>d</c>, <c>p</c>, <c>q</c>, etc.).
+    /// </summary>
+    internal static bool TryClassifyPublicByDesignResponse(
+        string? routeTemplate,
+        string? mediaType,
+        string? responseBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+        string body = responseBody ?? string.Empty;
+        string trimmed = body.Trim();
+
+        // 1. Public-only JWKS / OIDC discovery JSON (verified by content; private keys d/p/q/k NEVER excluded).
+        if (trimmed.StartsWith('{') && TryClassifyPublicJwksOrDiscoveryJson(trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        // 2. Health / liveness / readiness probe (route + content verified; zero tenant/user data).
+        if (IsHealthOrReadinessRoute(routeTemplate)
+            && TryClassifyPublicHealthPayload(mediaType, trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        // 3. Root landing page (GET / or /index.html with static landing HTML, short welcome banner, or minimal service info).
+        if (IsRootLandingRoute(routeTemplate)
+            && TryClassifyPublicRootLandingPayload(mediaType, trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicJwksOrDiscoveryJson(string trimmedJson, ILogger? logger, out string kind)
+    {
+        kind = string.Empty;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmedJson);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+            {
+                return false;
+            }
+
+            // RFC 7517 JWKS: {"keys":[{ "kty": "...", ... }]} with ZERO private key parameters (d, p, q, dp, dq, qi, k, oth).
+            if (root.TryGetProperty("keys", out JsonElement keysEl) && keysEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonProperty topProp in root.EnumerateObject())
+                {
+                    if (!string.Equals(topProp.Name, "keys", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(topProp.Name, "issuer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+
+                foreach (JsonElement keyItem in keysEl.EnumerateArray())
+                {
+                    if (keyItem.ValueKind != JsonValueKind.Object)
+                    {
+                        return false;
+                    }
+
+                    bool hasKty = false;
+                    foreach (JsonProperty kp in keyItem.EnumerateObject())
+                    {
+                        if (string.Equals(kp.Name, "kty", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasKty = true;
+                        }
+
+                        if (PrivateJwkSingleLetterKeys.Contains(kp.Name)
+                            || PrivateJwkMultiCharKeys.Contains(kp.Name))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (!hasKty)
+                    {
+                        return false;
+                    }
+                }
+
+                kind = "PublicJwksDocument";
+                return true;
+            }
+
+            // OIDC Discovery document: {"issuer": "...", "jwks_uri" | "authorization_endpoint" | "token_endpoint": "..."}
+            bool hasIssuer = root.TryGetProperty("issuer", out JsonElement issEl) && issEl.ValueKind == JsonValueKind.String;
+            bool hasOidcEndpoint = root.TryGetProperty("jwks_uri", out _)
+                || root.TryGetProperty("authorization_endpoint", out _)
+                || root.TryGetProperty("token_endpoint", out _);
+            if (hasIssuer && hasOidcEndpoint)
+            {
+                kind = "PublicOidcDiscoveryDocument";
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not parse response body while checking JWKS/OIDC shape: {Message}",
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicHealthPayload(
+        string? mediaType,
+        string trimmedBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+
+        if (trimmedBody.Length == 0)
+        {
+            kind = "HealthProbeEmpty";
+            return true;
+        }
+
+        if (trimmedBody.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+                {
+                    return false;
+                }
+
+                int propCount = 0;
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    propCount++;
+                    if (!AllowedHealthJsonKeys.Contains(prop.Name))
+                    {
+                        return false;
+                    }
+                }
+
+                if (propCount > 0)
+                {
+                    kind = "HealthProbeJson";
+                    return true;
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse health probe JSON body: {Message}",
+                    ex.Message);
+                return false;
+            }
+
+            return false;
+        }
+
+        if (trimmedBody.StartsWith('['))
+        {
+            return false;
+        }
+
+        bool isPlainOrHtml = string.IsNullOrWhiteSpace(mediaType)
+            || mediaType.Contains("text/plain", StringComparison.OrdinalIgnoreCase)
+            || mediaType.Contains("text/html", StringComparison.OrdinalIgnoreCase);
+        if (isPlainOrHtml && trimmedBody.Length <= 128 && !ContainsSensitiveInlineMarkers(trimmedBody))
+        {
+            kind = "HealthProbeText";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicRootLandingPayload(
+        string? mediaType,
+        string trimmedBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+
+        if (trimmedBody.Length == 0)
+        {
+            kind = "RootLandingEmpty";
+            return true;
+        }
+
+        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || trimmedBody.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            || trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ContainsSensitiveInlineMarkers(trimmedBody))
+            {
+                return false;
+            }
+
+            kind = "RootLandingHtml";
+            return true;
+        }
+
+        if (trimmedBody.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+                {
+                    return false;
+                }
+
+                int propCount = 0;
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    propCount++;
+                    if (!AllowedRootServiceInfoKeys.Contains(prop.Name))
+                    {
+                        return false;
+                    }
+                }
+
+                if (propCount > 0)
+                {
+                    kind = "RootLandingServiceInfoJson";
+                    return true;
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse root landing JSON body: {Message}",
+                    ex.Message);
+                return false;
+            }
+
+            return false;
+        }
+
+        if (trimmedBody.StartsWith('['))
+        {
+            return false;
+        }
+
+        if ((string.IsNullOrWhiteSpace(mediaType)
+                || mediaType.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
+            && trimmedBody.Length <= 200
+            && !ContainsSensitiveInlineMarkers(trimmedBody))
+        {
+            kind = "RootLandingText";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsSensitiveTenantOrUserKeyRecursive(JsonElement element, int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                if (SensitiveTenantOrUserDataKeys.Contains(prop.Name))
+                {
+                    return true;
+                }
+
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                    && ContainsSensitiveTenantOrUserKeyRecursive(prop.Value, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            int checkedCount = 0;
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (checkedCount++ >= 32)
+                {
+                    break;
+                }
+
+                if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                    && ContainsSensitiveTenantOrUserKeyRecursive(item, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsSensitiveInlineMarkers(string text) =>
+        text.Contains("\"tenantId\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"userId\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"email\":", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"password\":", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"accessToken\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"refreshToken\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"roles\":[", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Returns <see langword="true"/> when <paramref name="responseBody"/> is a valid OpenAPI 3.x or Swagger 2.0
@@ -2836,6 +3330,7 @@ public sealed class SecurityAuditOrchestrator
                         {
                             finding.Severity = MSecuritySeverity.Info;
                             finding.IsBehavioralVerified = true;
+                            finding.DevViewExclusionReason = "RuntimeRefused";
                             finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
                                 ? $"BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}"
                                 : $"{finding.Evidence}; BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}";
@@ -2968,8 +3463,9 @@ public sealed class SecurityAuditOrchestrator
 
                             string sourcesSummary = FormatCandidateSourcesSummary(triedSourceCounts);
                             finding.Severity = MSecuritySeverity.High;
-                            finding.IsBehavioralVerified = true;
+                            finding.IsBehavioralVerified = false;
                             finding.IsRuntimeFinding = true;
+                            finding.DevViewExclusionReason = null;
                             finding.Message =
                                 $"{endpoint.EndpointId} returned sensitive identity/RBAC data to unprivileged persona '{lowPrivPersona.Value}' ({proofReason}).";
                             finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -7038,6 +7534,7 @@ public sealed class SecurityAuditOrchestrator
             {
                 finding.Severity = MSecuritySeverity.Info;
                 finding.IsBehavioralVerified = true;
+                finding.DevViewExclusionReason = "RuntimeRefused";
                 finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
                     ? "Reconciled=RuntimePerRowAuthorizationObserved(401/403)"
                     : $"{finding.Evidence}; Reconciled=RuntimePerRowAuthorizationObserved(401/403)";

@@ -2813,4 +2813,24 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static);
         return configure is not null;
     }
+
+    /// <summary>
+    /// Exports the canonical developer-ready <c>summary.json</c> for <paramref name="report"/> (preserving
+    /// <c>Category</c>, <c>IsDevViewIncluded</c>, <c>DevViewExclusionReason</c>, <c>AffectedEndpoints</c>,
+    /// <c>AffectedPersonas</c>, and <c>Coverage.Disclosure</c>) so consumer harnesses do not drop fields.
+    /// </summary>
+    /// <param name="report">The completed security audit report.</param>
+    /// <param name="outputPath">Target file path (for example <c>summary.json</c>).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public static Task WriteCanonicalSummaryAsync(
+        MSecurityAuditReport report,
+        string outputPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        Reporting.SecuritySummaryJsonWriter writer = new();
+        return writer.WriteToFileAsync(report, outputPath, cancellationToken);
+    }
 }

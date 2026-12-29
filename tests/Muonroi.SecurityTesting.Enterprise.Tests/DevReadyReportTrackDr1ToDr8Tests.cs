@@ -14,6 +14,7 @@ using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Reporting;
 using Muonroi.SecurityTesting.Sandbox;
 using Muonroi.SecurityTesting.Simulation;
@@ -77,8 +78,20 @@ public sealed class DevReadyReportTrackDr1ToDr8Tests
 
         DevReadyReportReconciler.Reconcile(findings, verifications, graph);
 
-        MSecurityFinding remaining = Assert.Single(findings);
+        List<MSecurityFinding> devView = findings.Where(static f => f.IsDevViewIncluded).ToList();
+        MSecurityFinding remaining = Assert.Single(devView);
         Assert.Equal("PUT /api/web/bff/admin/untested", remaining.EndpointId);
+        Assert.Null(remaining.DevViewExclusionReason);
+
+        MSecurityFinding excludedPost = Assert.Single(findings, f => f.EndpointId == "POST /api/web/bff/admin/users");
+        Assert.False(excludedPost.IsDevViewIncluded);
+        Assert.Equal("RuntimeRefused", excludedPost.DevViewExclusionReason);
+        Assert.Equal(MSecuritySeverity.Info, excludedPost.Severity);
+
+        MSecurityFinding excludedDelete = Assert.Single(findings, f => f.EndpointId == "DELETE /api/web/bff/admin/users/{id}");
+        Assert.False(excludedDelete.IsDevViewIncluded);
+        Assert.Equal("RuntimeRefused", excludedDelete.DevViewExclusionReason);
+        Assert.Equal(MSecuritySeverity.Info, excludedDelete.Severity);
 
         Assert.Contains(verifications, v =>
             v.EndpointId == "POST /api/web/bff/admin/users" && v.Reason == "RuntimeRefused");
@@ -537,6 +550,311 @@ public sealed class DevReadyReportTrackDr1ToDr8Tests
             && v.EndpointId == "POST /api/v1/llm/learning/faqs/{id}/approve"
             && v.Outcome == "NotEvaluated"
             && v.Reason == "StateHeldByVirtualizedDependency");
+    }
+
+    [Fact]
+    public void DR9_CweFamilyCategorization_KeepsSecretsAndStackTraceDisclosureInSecurityDevView()
+    {
+        MSecurityFinding committedSecret = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC004,
+            Severity = MSecuritySeverity.Critical,
+            CweId = "CWE-798",
+            EndpointId = "HOST",
+            Message = "Hardcoded secret material detected in appsetting-prod.json."
+        };
+        MSecurityFinding defaultSigningKey = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC004,
+            Severity = MSecuritySeverity.High,
+            CweId = "CWE-798",
+            EndpointId = "HOST",
+            Message = "Default or placeholder signing key committed in appsettings.json.",
+            Evidence = "ConfigFile=appsettings.json; KeyKind=DefaultSigningKey"
+        };
+        MSecurityFinding stackTraceLeak = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC304,
+            Severity = MSecuritySeverity.High,
+            CweId = "CWE-209",
+            EndpointId = "GET /api/books/1",
+            Message = "Endpoint returned HTTP 500 leaking a raw CLR stack trace in Production.",
+            IsRuntimeFinding = true
+        };
+        MSecurityFinding cwe200 = new() { RuleId = "CUSTOM", Severity = MSecuritySeverity.Medium, CweId = "CWE-200", EndpointId = "GET /api/a" };
+        MSecurityFinding cwe312 = new() { RuleId = "CUSTOM", Severity = MSecuritySeverity.Medium, CweId = "CWE-312", EndpointId = "GET /api/b" };
+        MSecurityFinding cwe321 = new() { RuleId = "CUSTOM", Severity = MSecuritySeverity.High, CweId = "CWE-321", EndpointId = "GET /api/c" };
+        MSecurityFinding cwe522 = new() { RuleId = "CUSTOM", Severity = MSecuritySeverity.High, CweId = "CWE-522", EndpointId = "GET /api/d" };
+
+        MSecurityFinding unhandled500NoDisclosure = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC307,
+            Severity = MSecuritySeverity.Medium,
+            CweId = "CWE-755",
+            EndpointId = "POST /api/orders",
+            Message = "Unhandled HTTP 500 without stack trace disclosure.",
+            IsRuntimeFinding = true
+        };
+        MSecurityFinding swaggerPosture = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC004,
+            Severity = MSecuritySeverity.Medium,
+            CweId = "CWE-16",
+            EndpointId = "HOST",
+            Message = "Swagger UI exposed publicly in Production."
+        };
+
+        foreach (MSecurityFinding sec in new[] { committedSecret, defaultSigningKey, stackTraceLeak, cwe200, cwe312, cwe321, cwe522 })
+        {
+            Assert.Equal(MSecurityFindingCategory.Security, sec.Category);
+            Assert.True(sec.IsDevViewIncluded);
+            Assert.Null(sec.DevViewExclusionReason);
+        }
+
+        Assert.Equal(MSecurityFindingCategory.Resilience, unhandled500NoDisclosure.Category);
+        Assert.False(unhandled500NoDisclosure.IsDevViewIncluded);
+        Assert.Equal("Category:Resilience", unhandled500NoDisclosure.DevViewExclusionReason);
+
+        Assert.Equal(MSecurityFindingCategory.Hygiene, swaggerPosture.Category);
+        Assert.False(swaggerPosture.IsDevViewIncluded);
+        Assert.Equal("Category:Hygiene", swaggerPosture.DevViewExclusionReason);
+    }
+
+    [Fact]
+    public void DR10_RuntimeProvenMsec202High_NeverExcludedBesideStaticContradictedMsec202Medium()
+    {
+        // Generated variant requested by Reviewer (DR-10):
+        // Runtime-proven MSEC202 High beside a static MSEC202 Medium contradicted by runtime 403.
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "ChatbotAuthzVariant",
+            Endpoints =
+            [
+                new MApiSecurityEndpointNode { EndpointId = "GET /api/v1/auth/roles" },
+                new MApiSecurityEndpointNode { EndpointId = "DELETE /api/v1/auth/roles/{id}" }
+            ]
+        };
+
+        MSecurityFinding runtimeHigh = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC202,
+            Severity = MSecuritySeverity.High,
+            CweId = "CWE-863",
+            EndpointId = "GET /api/v1/auth/roles",
+            Message = "GET /api/v1/auth/roles returned sensitive identity/RBAC data to unprivileged persona 'InsufficientPermissionOrRole' (RbacDirectoryRead([MRoles],Items=11)).",
+            Evidence = "BehavioralVerification=RuntimeProvenPrivilegeRead; Proof=RbacDirectoryRead([MRoles],Items=11)",
+            IsRuntimeFinding = true,
+            // Even if a caller mistakenly sets IsBehavioralVerified=true, the DR-10 invariant protects runtime Security Medium+.
+            IsBehavioralVerified = true
+        };
+
+        MSecurityFinding staticMedium = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC202,
+            Severity = MSecuritySeverity.Medium,
+            CweId = "CWE-862",
+            EndpointId = "DELETE /api/v1/auth/roles/{id}",
+            Message = "DELETE /api/v1/auth/roles/{id} is guarded only by bare [Authorize].",
+            IsRuntimeFinding = false
+        };
+
+        List<MSecurityFinding> findings = [runtimeHigh, staticMedium];
+        List<SecurityOracleVerificationRecord> verifications =
+        [
+            new SecurityOracleVerificationRecord(
+                MSecurityRuleIds.MSEC202,
+                "InsufficientPermissionOrRole",
+                "DELETE /api/v1/auth/roles/{id}",
+                "Pass",
+                403,
+                "EnforcedAuthAtRuntime")
+        ];
+
+        DevReadyReportReconciler.Reconcile(findings, verifications, graph);
+
+        Assert.True(runtimeHigh.IsDevViewIncluded);
+        Assert.Null(runtimeHigh.DevViewExclusionReason);
+
+        Assert.False(staticMedium.IsDevViewIncluded);
+        Assert.Equal("RuntimeRefused", staticMedium.DevViewExclusionReason);
+
+        // Verify SARIF and HTML both reflect DR-10 auditable exclusion reasons.
+        MSecurityAuditReport report = new()
+        {
+            Graph = graph,
+            Findings = findings,
+            OracleVerifications = verifications
+        };
+        DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(report.Coverage, graph, findings);
+
+        string sarifJson = new SarifReportWriter().Serialize(report);
+        using JsonDocument sarifDoc = JsonDocument.Parse(sarifJson);
+        JsonElement results = sarifDoc.RootElement.GetProperty("runs")[0].GetProperty("results");
+        Assert.Equal(2, results.GetArrayLength());
+
+        JsonElement highProps = results[0].GetProperty("properties");
+        Assert.True(highProps.GetProperty("devViewIncluded").GetBoolean());
+        Assert.False(highProps.TryGetProperty("devViewExclusionReason", out _));
+
+        JsonElement staticProps = results[1].GetProperty("properties");
+        Assert.False(staticProps.GetProperty("devViewIncluded").GetBoolean());
+        Assert.Equal("RuntimeRefused", staticProps.GetProperty("devViewExclusionReason").GetString());
+
+        string html = new HtmlExecutiveReportWriter().BuildHtml(report);
+        Assert.Contains("data-dev-view-exclusion-reason=\"RuntimeRefused\"", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DR11_PublicByDesignEndpoints_ExcludedWhenNoTenantOrUserData_KeptWhenLeakingDataOrPrivateJwk()
+    {
+        using IHost host = await new HostBuilder()
+            .ConfigureWebHost(webBuilder =>
+            {
+                webBuilder.UseTestServer();
+                webBuilder.ConfigureServices(services => services.AddRouting());
+                webBuilder.Configure(app =>
+                {
+                    app.UseRouting();
+                    app.UseEndpoints(endpoints =>
+                    {
+                        endpoints.MapGet("/", async ctx =>
+                        {
+                            ctx.Response.ContentType = "text/html";
+                            await ctx.Response.WriteAsync("<!DOCTYPE html><html><body><h1>Chatbot Gateway</h1><p>Welcome</p></body></html>");
+                        });
+                        endpoints.MapGet("/.well-known/jsonWebKeySet.json", async ctx =>
+                        {
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.WriteAsync("{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"n\":\"abc\",\"e\":\"AQAB\"}]}");
+                        });
+                        endpoints.MapGet("/grpc/live", async ctx =>
+                        {
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.WriteAsync("{\"status\":\"Healthy\"}");
+                        });
+                        endpoints.MapGet("/grpc/ready", async ctx =>
+                        {
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.WriteAsync("{\"status\":\"Ready\",\"checks\":[{\"name\":\"db\",\"status\":\"Healthy\"}]}");
+                        });
+                        // Negative control 1: JWKS leaking private RSA parameter "d"
+                        endpoints.MapGet("/.well-known/leaked-jwks.json", async ctx =>
+                        {
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.WriteAsync("{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"n\":\"abc\",\"e\":\"AQAB\",\"d\":\"PRIVATE_EXPONENT\"}]}");
+                        });
+                        // Negative control 2: health endpoint leaking user/tenant data
+                        endpoints.MapGet("/api/leaked/ready", async ctx =>
+                        {
+                            ctx.Response.ContentType = "application/json";
+                            await ctx.Response.WriteAsync("{\"status\":\"Healthy\",\"users\":[{\"email\":\"admin@corp.test\",\"tenantId\":\"t1\"}]}");
+                        });
+                    });
+                });
+            })
+            .StartAsync();
+
+        TestServer server = host.GetTestServer();
+        SimpleHostContext hostContext = new(host.Services, () => server.CreateClient());
+
+        MApiSecurityGraph graph = new()
+        {
+            ApplicationName = "ChatbotPublicByDesignApp",
+            Endpoints =
+            [
+                MakeGetNode("/", allowAnonymous: true),
+                MakeGetNode("/.well-known/jsonWebKeySet.json", allowAnonymous: true),
+                MakeGetNode("/grpc/live", allowAnonymous: true),
+                MakeGetNode("/grpc/ready", allowAnonymous: false),
+                MakeGetNode("/.well-known/leaked-jwks.json", allowAnonymous: false),
+                MakeGetNode("/api/leaked/ready", allowAnonymous: false)
+            ]
+        };
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"msec-dr11-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string sarifPath = Path.Combine(tempDir, "audit.sarif.json");
+        try
+        {
+            StaticGraphStubScanner stubScanner = new(graph);
+            SecurityAuditOrchestrator orchestrator = new(scanner: stubScanner);
+            MuonroiSecurityTestOptions options = new()
+            {
+                Profile = SecurityAuditProfile.MuonroiEnterprise,
+                EnableBoundaryValidationRunner = false,
+                EnableBuiltInBusinessLogicPacks = false,
+                EnableBuiltInSinkProbes = false,
+                EnableDeepRuntimeSimulation = false,
+                EnableBehavioralAuthVerification = true,
+                EnableEnterprisePluginIfRegistered = false,
+                SarifOutputPath = sarifPath
+            };
+
+            MSecurityAuditReport report = await orchestrator.RunAuditAsync(hostContext, options);
+
+            // All 4 public-by-design endpoints must be excluded with DevViewExclusionReason="PublicByDesign".
+            foreach (string publicEp in new[] { "GET /", "GET /.well-known/jsonWebKeySet.json", "GET /grpc/live", "GET /grpc/ready" })
+            {
+                MSecurityFinding f = Assert.Single(report.Findings, x => x.RuleId == MSecurityRuleIds.MSEC001 && x.EndpointId == publicEp);
+                Assert.False(f.IsDevViewIncluded);
+                Assert.Equal("PublicByDesign", f.DevViewExclusionReason);
+                Assert.Equal(MSecuritySeverity.Info, f.Severity);
+            }
+
+            // Both negative controls (private JWK 'd' and leaked users on /ready) MUST remain in dev view!
+            foreach (string leakedEp in new[] { "GET /.well-known/leaked-jwks.json", "GET /api/leaked/ready" })
+            {
+                MSecurityFinding f = Assert.Single(report.Findings, x => x.RuleId == MSecurityRuleIds.MSEC001 && x.EndpointId == leakedEp);
+                Assert.True(f.IsDevViewIncluded);
+                Assert.Null(f.DevViewExclusionReason);
+                Assert.Equal(MSecuritySeverity.High, f.Severity);
+            }
+
+            // Item 6: Canonical summary JSON automatically written beside SARIF with full canonical fields.
+            Assert.False(string.IsNullOrWhiteSpace(report.CanonicalSummaryOutputPath));
+            Assert.True(File.Exists(report.CanonicalSummaryOutputPath));
+            string summaryText = await File.ReadAllTextAsync(report.CanonicalSummaryOutputPath!);
+            using JsonDocument summaryDoc = JsonDocument.Parse(summaryText);
+            JsonElement root = summaryDoc.RootElement;
+            Assert.Equal("1.0", root.GetProperty("schemaVersion").GetString());
+            Assert.Equal(2, root.GetProperty("devViewFindingsCount").GetInt32());
+            Assert.Equal(2, root.GetProperty("devViewFindings").GetArrayLength());
+            Assert.True(root.GetProperty("coverage").TryGetProperty("disclosure", out JsonElement disc));
+            Assert.Contains("absence of findings there is not evidence of safety.", disc.GetProperty("plainSummary").GetString() ?? string.Empty, StringComparison.Ordinal);
+
+            JsonElement firstFinding = root.GetProperty("findings")[0];
+            Assert.True(firstFinding.TryGetProperty("category", out _));
+            Assert.True(firstFinding.TryGetProperty("isDevViewIncluded", out _));
+            Assert.True(firstFinding.TryGetProperty("affectedEndpoints", out _));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    private static MApiSecurityEndpointNode MakeGetNode(string route, bool allowAnonymous) => new()
+    {
+        EndpointId = $"GET {route}",
+        Transport = new MApiTransportMetadata
+        {
+            HttpMethod = "GET",
+            RouteTemplate = route,
+            ControllerTypeName = "PublicProbeController",
+            ActionMethodName = "Get"
+        },
+        EndpointAuth = new MEndpointAuthMetadata
+        {
+            HasAllowAnonymous = allowAnonymous
+        }
+    };
+
+    private sealed class StaticGraphStubScanner(MApiSecurityGraph graph) : IApiAnatomyScanner
+    {
+        public MApiSecurityGraph Scan(IServiceProvider serviceProvider) => graph;
     }
 
     private sealed class SimpleAnonymousAuthAdapter : ISecurityAuthAdapter

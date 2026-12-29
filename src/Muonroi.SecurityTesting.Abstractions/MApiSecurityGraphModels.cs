@@ -565,10 +565,48 @@ public enum MSecurityFindingCategory
 }
 
 /// <summary>
-/// Canonical rule-to-category classifier used across SARIF, HTML executive/dev reports, and summary exports (DR-5).
+/// Canonical CWE-family-first rule-to-category classifier used across SARIF, HTML executive/dev reports,
+/// and canonical summary exports (DR-5, DR-9).
 /// </summary>
 public static class MSecurityRuleCategories
 {
+    private static readonly HashSet<string> SecurityCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Information disclosure, secrets, credentials & cryptographic keys (DR-9)
+        "CWE-209", // Generation of Error Message Containing Sensitive Information (e.g. stack trace leak)
+        "CWE-200", // Exposure of Sensitive Information to an Unauthorized Actor
+        "CWE-312", // Cleartext Storage of Sensitive Information
+        "CWE-798", // Use of Hard-coded Credentials / committed secrets / signing keys
+        "CWE-321", // Use of Hard-coded Cryptographic Key
+        "CWE-522", // Insufficiently Protected Credentials
+        "CWE-532", // Insertion of Sensitive Information into Log File
+
+        // Authentication, authorization, tenant isolation, session & token security
+        "CWE-284", "CWE-285", "CWE-287", "CWE-306", "CWE-345", "CWE-347",
+        "CWE-384", "CWE-613", "CWE-639", "CWE-862", "CWE-863",
+
+        // Injection, SSRF, path traversal, upload, deserialization, open redirect, mass assignment, business logic
+        "CWE-22", "CWE-74", "CWE-78", "CWE-79", "CWE-89", "CWE-94", "CWE-362",
+        "CWE-434", "CWE-502", "CWE-601", "CWE-840", "CWE-841", "CWE-915", "CWE-918", "CWE-1336"
+    };
+
+    private static readonly HashSet<string> HygieneCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CWE-16",  // Configuration posture (non-secret, e.g. public Swagger / trace headers)
+        "CWE-693", // Protection Mechanism Failure (missing security headers)
+        "CWE-942"  // Overly Permissive Cross-domain Whitelist (hygiene when low/non-exploit)
+    };
+
+    private static readonly HashSet<string> ResilienceCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CWE-400", // Uncontrolled Resource Consumption (unbounded pagination / DoS)
+        "CWE-476", // NULL Pointer Dereference (unbound null body / consumer NRE)
+        "CWE-650", // HTTP verb side-effect / REST semantics
+        "CWE-674", // Uncontrolled Recursion / DeepNesting
+        "CWE-755", // Improper Handling of Exceptional Conditions (unhandled 500 without disclosure)
+        "CWE-770"  // Allocation of Resources Without Limits or Throttling
+    };
+
     /// <summary>
     /// Resolves the canonical <see cref="MSecurityFindingCategory"/> for a rule identifier and optional finding context.
     /// </summary>
@@ -576,15 +614,46 @@ public static class MSecurityRuleCategories
         string? ruleId,
         MSecuritySeverity severity = MSecuritySeverity.Medium,
         string? message = null,
-        string? evidence = null)
+        string? evidence = null) =>
+        Resolve(ruleId, severity, message, evidence, cweId: null);
+
+    /// <summary>
+    /// Resolves the canonical <see cref="MSecurityFindingCategory"/> using CWE family first (DR-9),
+    /// falling back to rule-level semantics when <paramref name="cweId"/> is omitted.
+    /// </summary>
+    public static MSecurityFindingCategory Resolve(
+        string? ruleId,
+        MSecuritySeverity severity,
+        string? message,
+        string? evidence,
+        string? cweId)
     {
+        string combined = $"{message} {evidence}";
+
+        // 1. CWE-family classification first (DR-9): information disclosure (CWE-209/200/312/532)
+        // and committed secrets/keys (CWE-798/321/522) are always Security regardless of rule ID.
+        if (TryResolveFromCweFamily(cweId, out MSecurityFindingCategory cweCategory))
+        {
+            // Keep MSEC307/MSEC304 with explicit stack-trace disclosure as Security even if CweId was CWE-755.
+            if (cweCategory != MSecurityFindingCategory.Security && HasExplicitDisclosureOrSecretEvidence(combined))
+            {
+                return MSecurityFindingCategory.Security;
+            }
+
+            return cweCategory;
+        }
+
+        if (HasExplicitDisclosureOrSecretEvidence(combined))
+        {
+            return MSecurityFindingCategory.Security;
+        }
+
         if (string.IsNullOrWhiteSpace(ruleId))
         {
             return MSecurityFindingCategory.Security;
         }
 
         string id = ruleId.Trim().ToUpperInvariant();
-        string combined = $"{message} {evidence}";
 
         return id switch
         {
@@ -648,6 +717,73 @@ public static class MSecurityRuleCategories
                 : MSecurityFindingCategory.Resilience
         };
     }
+
+    private static bool TryResolveFromCweFamily(string? rawCweId, out MSecurityFindingCategory category)
+    {
+        category = MSecurityFindingCategory.Security;
+        if (string.IsNullOrWhiteSpace(rawCweId))
+        {
+            return false;
+        }
+
+        string[] tokens = rawCweId.Split([',', ';', ' ', '|', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        bool sawHygiene = false;
+        bool sawResilience = false;
+
+        foreach (string rawToken in tokens)
+        {
+            string normalized = rawToken.StartsWith("CWE-", StringComparison.OrdinalIgnoreCase)
+                ? rawToken.ToUpperInvariant()
+                : (int.TryParse(rawToken, out _) ? $"CWE-{rawToken}" : rawToken.ToUpperInvariant());
+
+            if (SecurityCweIds.Contains(normalized))
+            {
+                category = MSecurityFindingCategory.Security;
+                return true;
+            }
+
+            if (HygieneCweIds.Contains(normalized))
+            {
+                sawHygiene = true;
+            }
+            else if (ResilienceCweIds.Contains(normalized))
+            {
+                sawResilience = true;
+            }
+        }
+
+        if (sawHygiene)
+        {
+            category = MSecurityFindingCategory.Hygiene;
+            return true;
+        }
+
+        if (sawResilience)
+        {
+            category = MSecurityFindingCategory.Resilience;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasExplicitDisclosureOrSecretEvidence(string combined)
+    {
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+
+        return combined.Contains("LeakedStackTrace=True", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("leaking a raw CLR stack trace", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("KeyKind=DefaultSigningKey", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Hardcoded secret material", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Default or placeholder signing key", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-209", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-798", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-321", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-522", StringComparison.OrdinalIgnoreCase);
+    }
 }
 
 /// <summary>
@@ -656,6 +792,7 @@ public static class MSecurityRuleCategories
 public sealed class MSecurityFinding
 {
     private MSecurityFindingCategory? _category;
+    private string? _devViewExclusionReason;
     /// <summary>Gets or sets the canonical rule identifier (for example <c>MSEC001</c> or <c>MSEC103</c>).</summary>
     public string RuleId { get; set; } = string.Empty;
 
@@ -708,7 +845,7 @@ public sealed class MSecurityFinding
     /// </summary>
     public MSecurityFindingCategory Category
     {
-        get => _category ?? MSecurityRuleCategories.Resolve(RuleId, Severity, Message, Evidence);
+        get => _category ?? MSecurityRuleCategories.Resolve(RuleId, Severity, Message, Evidence, CweId);
         set => _category = value;
     }
 
@@ -723,14 +860,91 @@ public sealed class MSecurityFinding
     public IReadOnlyList<string> AffectedPersonas { get; set; } = [];
 
     /// <summary>
-    /// Gets a value indicating whether this finding belongs in the default developer-ready Security view
-    /// (unsuppressed, non-behavioral-verified, <see cref="MSecurityFindingCategory.Security"/>, severity Low or higher) (DR-5).
+    /// Gets or sets the auditable reason why this finding is excluded from the default developer Security view
+    /// (for example <c>RuntimeRefused</c>, <c>EnvironmentCaused</c>, <c>DuplicateOf:&lt;id&gt;</c>,
+    /// <c>Category:Resilience</c>, <c>Category:Hygiene</c>, <c>PublicByDesign</c>, <c>BaselineSuppressed</c>,
+    /// or <c>Informational</c>). Always <see langword="null"/> when <see cref="IsDevViewIncluded"/> is <see langword="true"/> (DR-10).
     /// </summary>
-    public bool IsDevViewIncluded =>
-        !IsSuppressedByBaseline
-        && !IsBehavioralVerified
-        && Category == MSecurityFindingCategory.Security
-        && Severity >= MSecuritySeverity.Low;
+    public string? DevViewExclusionReason
+    {
+        get => IsDevViewIncluded ? null : ResolveDevViewExclusionReason();
+        set => _devViewExclusionReason = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether this finding belongs in the default developer-ready Security view (DR-5, DR-10).
+    /// Enforces the DR-10 invariant that a non-baseline-suppressed runtime <see cref="MSecurityFindingCategory.Security"/>
+    /// finding at <see cref="MSecuritySeverity.Medium"/> or above is never excluded from the default developer view.
+    /// </summary>
+    public bool IsDevViewIncluded
+    {
+        get
+        {
+            if (IsSuppressedByBaseline)
+            {
+                return false;
+            }
+
+            // DR-10 invariant: never exclude a runtime Security finding at Medium or above.
+            if (IsRuntimeFinding
+                && Category == MSecurityFindingCategory.Security
+                && Severity >= MSecuritySeverity.Medium)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_devViewExclusionReason))
+            {
+                return false;
+            }
+
+            if (IsBehavioralVerified)
+            {
+                return false;
+            }
+
+            return Category == MSecurityFindingCategory.Security
+                && Severity >= MSecuritySeverity.Low;
+        }
+    }
+
+    private string ResolveDevViewExclusionReason()
+    {
+        if (!string.IsNullOrWhiteSpace(_devViewExclusionReason))
+        {
+            return _devViewExclusionReason;
+        }
+
+        if (IsSuppressedByBaseline)
+        {
+            return "BaselineSuppressed";
+        }
+
+        if (IsBehavioralVerified)
+        {
+            string evidence = Evidence ?? string.Empty;
+            if (evidence.Contains("PublicByDesign", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("OpenApiSpecificationDocument", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("PublicHtmlFallbackShell", StringComparison.OrdinalIgnoreCase))
+            {
+                return "PublicByDesign";
+            }
+
+            if (evidence.Contains("HandlerClampingDetected", StringComparison.OrdinalIgnoreCase))
+            {
+                return "BehavioralVerifiedSafe";
+            }
+
+            return "RuntimeRefused";
+        }
+
+        if (Category != MSecurityFindingCategory.Security)
+        {
+            return $"Category:{Category}";
+        }
+
+        return "Informational";
+    }
 }
 
 /// <summary>
@@ -1427,6 +1641,12 @@ public sealed class MSecurityAuditReport
 
     /// <summary>Gets or sets a structured summary of the startup readiness preflight probe (for example <c>Healthy (HTTP 200; Checks=eventbus-outbox:Healthy)</c> or <c>TimedOut</c>).</summary>
     public string? StartupReadinessStatus { get; set; }
+
+    /// <summary>
+    /// Gets or sets the canonical summary JSON file path written automatically by the orchestrator when
+    /// <c>SummaryOutputPath</c>, <c>SarifOutputPath</c>, or <c>HtmlReportOutputPath</c> is configured.
+    /// </summary>
+    public string? CanonicalSummaryOutputPath { get; set; }
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).

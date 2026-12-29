@@ -77,6 +77,14 @@ public sealed class MuonroiSecurityTestOptions
     public string? HtmlReportOutputPath { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional file path where the canonical developer-ready <c>summary.json</c> report will be written
+    /// (including <c>category</c>, <c>isDevViewIncluded</c>, <c>devViewExclusionReason</c>, <c>affectedEndpoints</c>,
+    /// <c>coverage.disclosure</c>, and <c>devViewFindings</c>). When omitted but <see cref="SarifOutputPath"/> or
+    /// <see cref="HtmlReportOutputPath"/> is configured, a sibling <c>*.summary.json</c> file is automatically exported.
+    /// </summary>
+    public string? SummaryOutputPath { get; set; }
+
+    /// <summary>
     /// Gets or sets the optional directory path where auto-generated finding reproducer artifacts
     /// (<c>reproduce.http</c>, <c>reproduce.sh</c>, and <c>SecurityRegressionReproducerTests.cs</c>)
     /// will be written when blocking failures exist.

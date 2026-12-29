@@ -107,26 +107,28 @@ public sealed class HtmlExecutiveReportWriter
 
         var ruleGroups = orderedFindings
             .GroupBy(
-                static f => (RuleId: string.IsNullOrWhiteSpace(f.RuleId) ? "UNKNOWN" : f.RuleId, f.Category),
-                EqualityComparer<(string RuleId, MSecurityFindingCategory Category)>.Default)
+                static f => (RuleId: string.IsNullOrWhiteSpace(f.RuleId) ? "UNKNOWN" : f.RuleId, f.Category, f.IsDevViewIncluded),
+                EqualityComparer<(string RuleId, MSecurityFindingCategory Category, bool IsDevViewIncluded)>.Default)
             .Select(g => new
             {
                 RuleId = g.Key.RuleId,
                 Category = g.Key.Category,
+                IsDevViewIncluded = g.Key.IsDevViewIncluded,
                 MaxSeverity = g.Max(static f => f.Severity),
                 BlockingCount = g.Count(f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified && f.Severity >= report.MinimumBlockingSeverity),
                 Items = g.ToList(),
                 Taxonomy = FormatTaxonomy(g.First())
             })
-            .OrderBy(static g => (int)g.Category)
+            .OrderByDescending(static g => g.IsDevViewIncluded ? 1 : 0)
+            .ThenBy(static g => (int)g.Category)
             .ThenByDescending(static g => g.BlockingCount > 0 ? 1 : 0)
             .ThenByDescending(static g => (int)g.MaxSeverity)
             .ThenByDescending(static g => g.Items.Count)
             .ThenBy(static g => g.RuleId, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var securityRuleGroups = ruleGroups.Where(static g => g.Category == MSecurityFindingCategory.Security).ToList();
-        var nonSecurityRuleGroups = ruleGroups.Where(static g => g.Category != MSecurityFindingCategory.Security).ToList();
+        var securityRuleGroups = ruleGroups.Where(static g => g.IsDevViewIncluded).ToList();
+        var nonSecurityRuleGroups = ruleGroups.Where(static g => !g.IsDevViewIncluded).ToList();
 
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = endpoints
             .Where(static e => !string.IsNullOrWhiteSpace(e.EndpointId))
@@ -872,6 +874,9 @@ public sealed class HtmlExecutiveReportWriter
                         .Append(Encode(finding.Category.ToString()))
                         .Append("\" data-dev-view-included=\"")
                         .Append(finding.IsDevViewIncluded ? "true" : "false")
+                        .Append(string.IsNullOrWhiteSpace(finding.DevViewExclusionReason)
+                            ? string.Empty
+                            : $"\" data-dev-view-exclusion-reason=\"{Encode(finding.DevViewExclusionReason)}")
                         .Append("\" data-rule=\"")
                         .Append(Encode(finding.RuleId))
                         .Append("\" data-status=\"")
@@ -901,6 +906,15 @@ public sealed class HtmlExecutiveReportWriter
                     sb.Append("                  <span class=\"taxonomy\">").Append(Encode(taxonomy)).AppendLine("</span>");
                     sb.Append("                  <span class=\"pill ").Append(statusCss).Append("\">")
                         .Append(Encode(statusLabel)).AppendLine("</span>");
+                    if (!string.IsNullOrWhiteSpace(finding.DevViewExclusionReason))
+                    {
+                        sb.Append("                  <span class=\"taxonomy-chip\" data-exclusion-reason=\"")
+                            .Append(Encode(finding.DevViewExclusionReason))
+                            .Append("\">Excluded: ")
+                            .Append(Encode(finding.DevViewExclusionReason))
+                            .AppendLine("</span>");
+                    }
+
                     sb.AppendLine("                </div>");
                     sb.AppendLine("              </div>");
 
@@ -981,17 +995,20 @@ public sealed class HtmlExecutiveReportWriter
 
             sb.AppendLine("      </div>");
 
-            // DR-5 Secondary Section: Resilience & Hygiene collapsed under a separate heading.
+            // DR-5 & DR-10 Secondary Section: Resilience, Hygiene, and auditable excluded findings collapsed separately.
             if (nonSecurityRuleGroups.Count > 0)
             {
                 int resCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Resilience).Sum(static g => g.Items.Count);
                 int hygCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Hygiene).Sum(static g => g.Items.Count);
+                int exclSecCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Security).Sum(static g => g.Items.Count);
                 sb.AppendLine("      <details class=\"resilience-hygiene-section\" id=\"sec-resilience-hygiene\" data-dev-view=\"resilience-hygiene\" style=\"margin-top:20px;border:1px solid #cbd5e1;border-radius:10px;padding:12px 16px;\">");
-                sb.Append("        <summary style=\"cursor:pointer;font-weight:700;\">&#128295; Resilience &amp; Hygiene (")
+                sb.Append("        <summary style=\"cursor:pointer;font-weight:700;\">&#128295; Resilience, Hygiene &amp; Excluded Findings (")
                     .Append(resCount.ToString(CultureInfo.InvariantCulture))
                     .Append(" resilience, ")
                     .Append(hygCount.ToString(CultureInfo.InvariantCulture))
-                    .AppendLine(" hygiene &mdash; separated from default Security dev view)</summary>");
+                    .Append(" hygiene, ")
+                    .Append(exclSecCount.ToString(CultureInfo.InvariantCulture))
+                    .AppendLine(" auditable exclusions &mdash; separated from default Security dev view)</summary>");
                 sb.AppendLine("        <div class=\"rule-groups\" style=\"margin-top:12px;\">");
                 foreach (var group in nonSecurityRuleGroups)
                 {
