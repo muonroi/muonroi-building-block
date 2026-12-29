@@ -425,3 +425,5 @@ tools/MockLicenseServer/server_public_key.pem
 !/.planning/ROADMAP.md
 !/.planning/GAPS-AND-DEBT.md
 /.muonroi-flow
+!docs/pdf/
+!docs/pdf/**

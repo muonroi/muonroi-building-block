@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="itext.pdfhtml" Version="6.3.4" />
+    <PackageReference Include="itext.sign" Version="9.8.0" />
+    <PackageReference Include="PuppeteerSharp" Version="20.2.5" />
+    <PackageReference Include="QuestPDF" Version="2025.12.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Muonroi.Pdf/Muonroi.Pdf.csproj" />
+    <ProjectReference Include="../../src/Muonroi.Pdf.Rasterizer/Muonroi.Pdf.Rasterizer.csproj" />
+    <ProjectReference Include="../../src/Muonroi.Pdf.Ocr/Muonroi.Pdf.Ocr.csproj" />
+    <ProjectReference Include="../../src/Muonroi.Pdf.Ocr.Tesseract/Muonroi.Pdf.Ocr.Tesseract.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Remove="src/**/*.cs" /><None Remove="src/**/*" /><Content Remove="src/**/*" />
+  </ItemGroup>
+</Project>
