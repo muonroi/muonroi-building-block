@@ -27,7 +27,20 @@ internal sealed class TrueTypeFontSubsetter
     private const uint SfntVersionWOFF  = 0x774F4646u; // 'wOFF'
     private const uint SfntVersionWOFF2 = 0x774F4632u; // 'wOF2'
 
-    internal FontSubsetResult Subset(ReadOnlyMemory<byte> fontBytes, IReadOnlySet<int> usedCodepoints)
+    /// <summary>Subsets a TrueType font to the used codepoints (plus .notdef and composite closure).</summary>
+    /// <param name="fontBytes">Source TTF bytes.</param>
+    /// <param name="usedCodepoints">Codepoints to retain.</param>
+    /// <param name="stripHintingAndName">
+    /// When true (signature-appearance fonts, rendered at stamp size where
+    /// hinting is invisible), drop the <c>name</c>/<c>cvt </c>/<c>fpgm</c>/<c>prep</c>
+    /// tables and strip per-glyph TrueType instructions. Liberation Sans carries
+    /// ~6.5 KB of those tables plus instruction-heavy glyphs, which otherwise
+    /// dominates a small appearance subset. Outlines/metrics are untouched, so
+    /// Vietnamese diacritics render identically (unhinted).
+    /// </param>
+    internal FontSubsetResult Subset(
+        ReadOnlyMemory<byte> fontBytes, IReadOnlySet<int> usedCodepoints,
+        bool stripHintingAndName = false)
     {
         if (fontBytes.Length < 12)
             throw new PdfFormatException("FONT-FORMAT", "Font too short to parse sfntVersion");
@@ -88,7 +101,7 @@ internal sealed class TrueTypeFontSubsetter
         ExpandCompositeGlyphs(fontBytes.Span, tables, usedGids, indexToLocFormat);
 
         // --- Step 5: Build subset font ---
-        return BuildSubsetFont(fontBytes.Span, tables, usedGids, cpToOldGid, indexToLocFormat);
+        return BuildSubsetFont(fontBytes.Span, tables, usedGids, cpToOldGid, indexToLocFormat, stripHintingAndName);
     }
 
     // ── cmap parsing ─────────────────────────────────────────────────────────
@@ -221,7 +234,8 @@ internal sealed class TrueTypeFontSubsetter
         Dictionary<string, (uint offset, uint length)> srcTables,
         HashSet<ushort> usedGids,
         Dictionary<int, ushort> cpToOldGid,
-        int srcLocFormat)
+        int srcLocFormat,
+        bool stripHintingAndName = false)
     {
         ushort[] sortedGids = [.. usedGids.OrderBy(g => g)];
         int newGlyphCount = sortedGids.Length;
@@ -230,8 +244,9 @@ internal sealed class TrueTypeFontSubsetter
             oldToNew[sortedGids[ni]] = ni;
 
         // Build rebuilt table data
-        byte[] glyfData = BuildGlyfTable(src, srcTables, sortedGids, oldToNew, srcLocFormat);
-        byte[] locaData = BuildLocaTable(src, srcTables, sortedGids, srcLocFormat); // long format
+        (byte[] glyfData, int[] glyphPaddedLengths) = BuildGlyfTable(
+            src, srcTables, sortedGids, oldToNew, srcLocFormat, stripHintingAndName);
+        byte[] locaData = BuildLocaTable(glyphPaddedLengths); // long format
         byte[] hheaData = CopyTable(src, srcTables, "hhea");
         if (hheaData.Length < 36)
             throw new PdfFormatException("FONT-FORMAT", "Missing or truncated hhea table");
@@ -240,7 +255,7 @@ internal sealed class TrueTypeFontSubsetter
         // The subset writes a full advance/bearing pair for every retained glyph.
         BinaryPrimitives.WriteUInt16BigEndian(hheaData.AsSpan(34), (ushort)newGlyphCount);
         (byte[] cmapData, IReadOnlyDictionary<int, ushort> cpToNewGid) = BuildCmapTable(cpToOldGid, oldToNew);
-        byte[] maxpData = PatchMaxp(src, srcTables, (ushort)newGlyphCount);
+        byte[] maxpData = PatchMaxp(src, srcTables, (ushort)newGlyphCount, stripHintingAndName);
         byte[] headData = PatchHead(src, srcTables); // checksumAdjustment set at end
 
         // Decide which tables to include
@@ -256,7 +271,8 @@ internal sealed class TrueTypeFontSubsetter
         };
 
         if (srcTables.ContainsKey("OS/2")) outTables["OS/2"] = CopyTable(src, srcTables, "OS/2");
-        if (srcTables.ContainsKey("name")) outTables["name"] = CopyTable(src, srcTables, "name");
+        if (!stripHintingAndName && srcTables.ContainsKey("name"))
+            outTables["name"] = CopyTable(src, srcTables, "name");
         // Glyph IDs have changed. PDF uses explicit positions and ToUnicode, so
         // copying the source kern pairs or glyph-name indices would be incorrect.
         if (srcTables.TryGetValue("post", out var post) && post.length >= 32)
@@ -265,9 +281,12 @@ internal sealed class TrueTypeFontSubsetter
             BinaryPrimitives.WriteUInt32BigEndian(header, 0x00030000u); // post 3.0 has no glyph names.
             outTables["post"] = header;
         }
-        if (srcTables.ContainsKey("cvt ")) outTables["cvt "] = CopyTable(src, srcTables, "cvt ");
-        if (srcTables.ContainsKey("fpgm")) outTables["fpgm"] = CopyTable(src, srcTables, "fpgm");
-        if (srcTables.ContainsKey("prep")) outTables["prep"] = CopyTable(src, srcTables, "prep");
+        if (!stripHintingAndName)
+        {
+            if (srcTables.ContainsKey("cvt ")) outTables["cvt "] = CopyTable(src, srcTables, "cvt ");
+            if (srcTables.ContainsKey("fpgm")) outTables["fpgm"] = CopyTable(src, srcTables, "fpgm");
+            if (srcTables.ContainsKey("prep")) outTables["prep"] = CopyTable(src, srcTables, "prep");
+        }
 
         string[] sortedTags = [.. outTables.Keys.OrderBy(t => t, StringComparer.Ordinal)];
         int numOut = sortedTags.Length;
@@ -341,18 +360,21 @@ internal sealed class TrueTypeFontSubsetter
 
     // ── table builders ────────────────────────────────────────────────────────
 
-    private static byte[] BuildGlyfTable(ReadOnlySpan<byte> src,
+    private static (byte[] Glyf, int[] PaddedLengths) BuildGlyfTable(ReadOnlySpan<byte> src,
         Dictionary<string, (uint offset, uint length)> tables,
         ushort[] sortedGids,
         Dictionary<ushort, ushort> oldToNew,
-        int srcLocFormat)
+        int srcLocFormat,
+        bool stripInstructions)
     {
+        var paddedLengths = new int[sortedGids.Length];
         if (!tables.TryGetValue("glyf", out var glyf) || !tables.TryGetValue("loca", out var loca))
-            return [];
+            return ([], paddedLengths);
 
         var ms = new MemoryStream();
-        foreach (ushort gid in sortedGids)
+        for (int gi = 0; gi < sortedGids.Length; gi++)
         {
+            ushort gid = sortedGids[gi];
             int glyfOff = GetGlyfOffset(src, loca, gid, srcLocFormat);
             if (glyfOff < 0)
             {
@@ -390,14 +412,70 @@ internal sealed class TrueTypeFontSubsetter
 
             if (numContours < 0) // composite — remap component GIDs
                 PatchCompositeGlyph(glyphBytes, oldToNew);
+            if (stripInstructions)
+                glyphBytes = StripGlyphInstructions(glyphBytes, numContours);
 
             // Pad to 4-byte boundary
             ms.Write(glyphBytes);
             int pad = (4 - (glyphBytes.Length & 3)) & 3;
             for (int p = 0; p < pad; p++) ms.WriteByte(0);
+            paddedLengths[gi] = glyphBytes.Length + pad;
         }
 
-        return ms.ToArray();
+        return (ms.ToArray(), paddedLengths);
+    }
+
+    /// <summary>
+    /// Removes TrueType instructions from one glyph: simple glyphs carry
+    /// instructionLength+instructions after the contour end-points; composite
+    /// glyphs flag WE_HAVE_INSTRUCTIONS (0x0100) on the last component and
+    /// append instructionLength+instructions after the components. Malformed
+    /// glyphs are returned unchanged rather than corrupted.
+    /// </summary>
+    private static byte[] StripGlyphInstructions(byte[] glyph, short numContours)
+    {
+        if (numContours >= 0)
+        {
+            int instrLenPos = 10 + numContours * 2;
+            if (instrLenPos + 2 > glyph.Length) return glyph;
+            int instrLen = BinaryPrimitives.ReadUInt16BigEndian(glyph.AsSpan(instrLenPos, 2));
+            if (instrLen == 0) return glyph;
+            int restPos = instrLenPos + 2 + instrLen;
+            if (restPos > glyph.Length) return glyph;
+            var result = new byte[glyph.Length - instrLen];
+            glyph.AsSpan(0, instrLenPos).CopyTo(result);
+            BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(instrLenPos, 2), 0);
+            glyph.AsSpan(restPos).CopyTo(result.AsSpan(instrLenPos + 2));
+            return result;
+        }
+
+        const ushort MORE_COMPONENTS = 0x0020;
+        const ushort ARG_1_AND_2_ARE_WORDS = 0x0001;
+        const ushort WE_HAVE_A_SCALE = 0x0008;
+        const ushort WE_HAVE_AN_X_AND_Y_SCALE = 0x0040;
+        const ushort WE_HAVE_A_TWO_BY_TWO = 0x0080;
+        const ushort WE_HAVE_INSTRUCTIONS = 0x0100;
+        int pos = 10;
+        int lastFlagsPos = -1;
+        ushort lastFlags = 0;
+        while (pos + 4 <= glyph.Length)
+        {
+            ushort flags = BinaryPrimitives.ReadUInt16BigEndian(glyph.AsSpan(pos, 2));
+            lastFlagsPos = pos;
+            lastFlags = flags;
+            pos += 4;
+            pos += (flags & ARG_1_AND_2_ARE_WORDS) != 0 ? 4 : 2;
+            if ((flags & WE_HAVE_A_TWO_BY_TWO) != 0) pos += 8;
+            else if ((flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0) pos += 4;
+            else if ((flags & WE_HAVE_A_SCALE) != 0) pos += 2;
+            if ((flags & MORE_COMPONENTS) == 0) break;
+        }
+        if (lastFlagsPos < 0 || (lastFlags & WE_HAVE_INSTRUCTIONS) == 0 || pos > glyph.Length)
+            return glyph;
+        byte[] trimmed = glyph.AsSpan(0, pos).ToArray();
+        BinaryPrimitives.WriteUInt16BigEndian(
+            trimmed.AsSpan(lastFlagsPos, 2), (ushort)(lastFlags & ~WE_HAVE_INSTRUCTIONS));
+        return trimmed;
     }
 
     private static void PatchCompositeGlyph(byte[] data, Dictionary<ushort, ushort> oldToNew)
@@ -426,53 +504,17 @@ internal sealed class TrueTypeFontSubsetter
         }
     }
 
-    private static byte[] BuildLocaTable(ReadOnlySpan<byte> src,
-        Dictionary<string, (uint offset, uint length)> tables,
-        ushort[] sortedGids,
-        int srcLocFormat)
+    private static byte[] BuildLocaTable(int[] glyphPaddedLengths)
     {
-        if (!tables.TryGetValue("glyf", out var glyf) || !tables.TryGetValue("loca", out var loca))
-            return [];
-
-        // Rebuild long-format loca (indexToLocFormat = 1)
-        int glyphCount = sortedGids.Length;
-        byte[] result = new byte[(glyphCount + 1) * 4];
+        // Long-format loca (indexToLocFormat = 1) over the rebuilt glyphs.
+        byte[] result = new byte[(glyphPaddedLengths.Length + 1) * 4];
         uint curOff = 0;
-
-        for (int ni = 0; ni < glyphCount; ni++)
+        for (int ni = 0; ni < glyphPaddedLengths.Length; ni++)
         {
             BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(ni * 4), curOff);
-
-            ushort gid = sortedGids[ni];
-            int glyfOff = GetGlyfOffset(src, loca, gid, srcLocFormat);
-            if (glyfOff < 0) continue; // empty glyph — next entry will equal this one
-
-            int absOff = (int)glyf.offset + glyfOff;
-            int glyfLen;
-            if (srcLocFormat == 1)
-            {
-                int locIdx = (int)loca.offset + gid * 4;
-                if (locIdx + 8 > src.Length) continue;
-                uint o0 = BinaryPrimitives.ReadUInt32BigEndian(src.Slice(locIdx, 4));
-                uint o1 = BinaryPrimitives.ReadUInt32BigEndian(src.Slice(locIdx + 4, 4));
-                glyfLen = (int)(o1 - o0);
-            }
-            else
-            {
-                int locIdx = (int)loca.offset + gid * 2;
-                if (locIdx + 4 > src.Length) continue;
-                uint o0 = (uint)BinaryPrimitives.ReadUInt16BigEndian(src.Slice(locIdx, 2)) * 2;
-                uint o1 = (uint)BinaryPrimitives.ReadUInt16BigEndian(src.Slice(locIdx + 2, 2)) * 2;
-                glyfLen = (int)(o1 - o0);
-            }
-
-            if (glyfLen <= 0 || absOff + glyfLen > src.Length) continue;
-
-            int paddedLen = (glyfLen + 3) & ~3;
-            curOff += (uint)paddedLen;
+            curOff += (uint)glyphPaddedLengths[ni];
         }
-
-        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(glyphCount * 4), curOff);
+        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(glyphPaddedLengths.Length * 4), curOff);
         return result;
     }
 
@@ -621,12 +663,21 @@ internal sealed class TrueTypeFontSubsetter
 
     private static byte[] PatchMaxp(ReadOnlySpan<byte> src,
         Dictionary<string, (uint offset, uint length)> tables,
-        ushort newGlyphCount)
+        ushort newGlyphCount,
+        bool stripHinting = false)
     {
         if (!tables.TryGetValue("maxp", out var maxp)) return [];
         byte[] data = src.Slice((int)maxp.offset, (int)maxp.length).ToArray();
         if (data.Length >= 6)
             BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(4, 2), newGlyphCount);
+        if (stripHinting && data.Length >= 32)
+        {
+            // maxZones=1; no twilight points/storage/function or instruction
+            // definitions, stack, or instruction bytes remain in the subset.
+            BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(14, 2), 1);
+            for (int off = 16; off <= 26; off += 2)
+                BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(off, 2), 0);
+        }
         return data;
     }
 

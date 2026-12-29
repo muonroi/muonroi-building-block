@@ -35,18 +35,42 @@ public static class PdfSigner
 
         string signerCn = PdfDigitalSigner.ExtractSignerCommonName(options);
         DateTimeOffset signingTime = options.SigningTimeUtc ?? DateTimeOffset.UtcNow;
-        PdfSignatureOptions effective = options with { SigningTimeUtc = signingTime };
-        byte[] withPlaceholder = AppendSignaturePlaceholder(
-            pdf, effective, signerCn, signingTime, isDocTimeStamp: false,
-            placeholderBytes: PdfDigitalSigner.PlaceholderBytes(effective),
-            appearance: effective.Appearance, fieldName: effective.FieldName,
-            out _);
-        (byte[] signed, byte[] cmsDer) = await PdfDigitalSigner.SignInPlaceWithCmsAsync(
-            withPlaceholder, effective, chainDer, cancellationToken).ConfigureAwait(false);
-
-        if (ltv is not null && PdfDssBuilder.HasValidationData(ltv))
-            signed = AppendDocumentSecurityStore(signed, ltv, cmsDer);
-        return signed;
+        // Auto-size the /Contents placeholder from the exact CMS estimate
+        // (explicit ContentsPlaceholderBytes is honored exactly and never
+        // retried). If an unpredictable part (timestamp token, external
+        // signature) still overflows, grow to the known CMS length and retry:
+        // the placeholder is in the hashed byte range, so the whole revision
+        // is rebuilt and re-signed from the original bytes.
+        bool autoSize = options.ContentsPlaceholderBytes is null;
+        int placeholder = PdfDigitalSigner.PlaceholderBytes(options, chainDer, signingTime);
+        for (int attempt = 0; ; attempt++)
+        {
+            PdfSignatureOptions effective = options with
+            {
+                SigningTimeUtc = signingTime,
+                ContentsPlaceholderBytes = placeholder
+            };
+            byte[] withPlaceholder = AppendSignaturePlaceholder(
+                pdf, effective, signerCn, signingTime, isDocTimeStamp: false,
+                placeholderBytes: placeholder,
+                appearance: effective.Appearance, fieldName: effective.FieldName,
+                out _);
+            try
+            {
+                (byte[] signed, byte[] cmsDer) = await PdfDigitalSigner.SignInPlaceWithCmsAsync(
+                    withPlaceholder, effective, chainDer, cancellationToken).ConfigureAwait(false);
+                if (ltv is not null && PdfDssBuilder.HasValidationData(ltv))
+                    signed = AppendDocumentSecurityStore(signed, ltv, cmsDer);
+                return signed;
+            }
+            catch (PdfCmsOverflowException overflow)
+            {
+                if (!autoSize || attempt >= 2)
+                    throw overflow.ToPublic();
+                placeholder = Math.Min(1024 * 1024,
+                    overflow.CmsLength + PdfDigitalSigner.PlaceholderMarginBytes);
+            }
+        }
     }
 
     /// <summary>
@@ -72,8 +96,16 @@ public static class PdfSigner
         using X509Certificate2 cert = PdfDigitalSigner.LoadCertificateDer(chainDer[0]);
         string signerCn = PdfDigitalSigner.ExtractSignerCommonName(cert);
         DateTimeOffset signingTime = options.SigningTimeUtc ?? DateTimeOffset.UtcNow;
-        PdfSignatureOptions effective = options with { SigningTimeUtc = signingTime };
-        int placeholder = PdfDigitalSigner.PlaceholderBytes(effective);
+        // Deferred signing cannot grow-and-retry after the digest is sent to
+        // the HSM, so the placeholder is the exact CMS estimate plus margin.
+        // Completing with a timestamp token or a larger supplied CMS needs an
+        // explicit ContentsPlaceholderBytes at prepare time.
+        int placeholder = PdfDigitalSigner.PlaceholderBytes(options, chainDer, signingTime);
+        PdfSignatureOptions effective = options with
+        {
+            SigningTimeUtc = signingTime,
+            ContentsPlaceholderBytes = placeholder
+        };
         byte[] withPlaceholder = AppendSignaturePlaceholder(
             pdf, effective, signerCn, signingTime, isDocTimeStamp: false,
             placeholderBytes: placeholder, appearance: effective.Appearance,
@@ -139,7 +171,14 @@ public static class PdfSigner
             cert, prepared.CertificateChainDer.ToList(), signedAttrs, signatureValue,
             PdfDigitalSigner.SignatureAlgorithmOid(cert, prepared.HashAlgorithm, prepared.RsaPadding),
             prepared.HashAlgorithm, prepared.RsaPadding, tsToken);
-        PdfDigitalSigner.EmbedCms(pdf, openAngle, placeholder, cmsDer);
+        try
+        {
+            PdfDigitalSigner.EmbedCms(pdf, openAngle, placeholder, cmsDer);
+        }
+        catch (PdfCmsOverflowException overflow)
+        {
+            throw overflow.ToPublic();
+        }
         return pdf;
     }
 
@@ -162,7 +201,14 @@ public static class PdfSigner
         if (cms.MessageDigest is null || !cms.MessageDigest.AsSpan().SequenceEqual(docDigest))
             throw new PdfFormatException("SIG-CMS-DIGEST",
                 "Supplied CMS messageDigest does not match the prepared document digest.");
-        PdfDigitalSigner.EmbedCms(pdf, openAngle, placeholder, cmsDer);
+        try
+        {
+            PdfDigitalSigner.EmbedCms(pdf, openAngle, placeholder, cmsDer);
+        }
+        catch (PdfCmsOverflowException overflow)
+        {
+            throw overflow.ToPublic();
+        }
         return Task.FromResult(pdf);
     }
 
@@ -176,27 +222,46 @@ public static class PdfSigner
     {
         ArgumentNullException.ThrowIfNull(pdf);
         ArgumentNullException.ThrowIfNull(options);
-        int placeholder = PdfDigitalSigner.ValidatePlaceholder(options.ContentsPlaceholderBytes);
-        var sigOptions = new PdfSignatureOptions
-        {
-            FieldName = options.FieldName,
-            HashAlgorithm = options.HashAlgorithm,
-            ContentsPlaceholderBytes = placeholder,
-            Appearance = options.Appearance
-        };
+        // Token size depends on the TSA chain: start from a typical-token
+        // allowance and grow-and-retry (re-requesting the token) if needed.
+        // An explicit placeholder is honored exactly and never retried.
+        bool autoSize = options.ContentsPlaceholderBytes is null;
+        int placeholder = autoSize
+            ? PdfDigitalSigner.TimestampTokenAllowanceBytes + PdfDigitalSigner.PlaceholderMarginBytes
+            : PdfDigitalSigner.ValidatePlaceholder(options.ContentsPlaceholderBytes);
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        byte[] withPlaceholder = AppendSignaturePlaceholder(
-            pdf, sigOptions, "Document Timestamp", now, isDocTimeStamp: true,
-            placeholderBytes: placeholder, appearance: options.Appearance,
-            fieldName: options.FieldName, out _);
-        (int openAngle, int closeAngle) = PdfDigitalSigner.LocatePlaceholder(withPlaceholder, placeholder);
-        PdfDigitalSigner.PatchByteRange(withPlaceholder, openAngle, closeAngle);
-        byte[] docDigest = PdfDigitalSigner.ComputeByteRangeDigest(
-            withPlaceholder, openAngle, closeAngle, options.HashAlgorithm);
-        byte[] token = await PdfTsaClient.RequestTokenForDigestAsync(
-            options.Timestamp, docDigest, options.HashAlgorithm, cancellationToken).ConfigureAwait(false);
-        PdfDigitalSigner.EmbedCms(withPlaceholder, openAngle, placeholder, token);
-        return withPlaceholder;
+        for (int attempt = 0; ; attempt++)
+        {
+            var sigOptions = new PdfSignatureOptions
+            {
+                FieldName = options.FieldName,
+                HashAlgorithm = options.HashAlgorithm,
+                ContentsPlaceholderBytes = placeholder,
+                Appearance = options.Appearance
+            };
+            byte[] withPlaceholder = AppendSignaturePlaceholder(
+                pdf, sigOptions, "Document Timestamp", now, isDocTimeStamp: true,
+                placeholderBytes: placeholder, appearance: options.Appearance,
+                fieldName: options.FieldName, out _);
+            (int openAngle, int closeAngle) = PdfDigitalSigner.LocatePlaceholder(withPlaceholder, placeholder);
+            PdfDigitalSigner.PatchByteRange(withPlaceholder, openAngle, closeAngle);
+            byte[] docDigest = PdfDigitalSigner.ComputeByteRangeDigest(
+                withPlaceholder, openAngle, closeAngle, options.HashAlgorithm);
+            byte[] token = await PdfTsaClient.RequestTokenForDigestAsync(
+                options.Timestamp, docDigest, options.HashAlgorithm, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                PdfDigitalSigner.EmbedCms(withPlaceholder, openAngle, placeholder, token);
+                return withPlaceholder;
+            }
+            catch (PdfCmsOverflowException overflow)
+            {
+                if (!autoSize || attempt >= 2)
+                    throw overflow.ToPublic();
+                placeholder = Math.Min(1024 * 1024,
+                    overflow.CmsLength + PdfDigitalSigner.PlaceholderMarginBytes);
+            }
+        }
     }
 
     /// <summary>Lists and cryptographically verifies every signature/document timestamp in a PDF.</summary>
@@ -320,7 +385,8 @@ public static class PdfSigner
             string dateDisplay = signingTime.ToUniversalTime()
                 .ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
             AppearanceBuildResult built = PdfSignatureAppearanceBuilder.Build(
-                appearance, options, signerCommonName, dateDisplay, update.ReserveId);
+                appearance, options, signerCommonName, dateDisplay, update.ReserveId,
+                CollectExistingAppearanceFonts(reader));
             update.SetAppearanceExtraObjects(built.ExtraObjects);
             update.SetStreamObject(appearanceId, built.FormDictPrefix, built.ContentStream);
 
@@ -376,7 +442,7 @@ public static class PdfSigner
             sig.Append(" /Reference ").Append(reference);
         sig.Append(" /Prop_Build << /App << /Name /Muonroi.Pdf >> >>");
         sig.Append(" >>");
-        update.SetRawObject(sigId, sig.ToString());
+        update.SetRawObject(sigId, sig.ToString(), keepPlain: true);
 
         // Page: append widget to /Annots (revised page object, same number).
         PdfDict pageDict = PdfIncrementalUpdate.CloneDict(page.Dict);
@@ -557,6 +623,136 @@ public static class PdfSigner
         catalog.Entries["DSS"] = new PdfRef(dssId, 0);
         update.SetObject((reader.RootRef ?? throw new PdfFormatException("SIG-NO-CATALOG", "PDF trailer has no /Root.")).Number, catalog);
         return update.Build();
+    }
+
+    // ── Existing appearance-font reuse ───────────────────────────────────────
+
+    /// <summary>
+    /// Finds embedded Liberation Sans Type0 fonts (earlier signature
+    /// appearances or body text) whose glyphs the new appearance can reuse.
+    /// Only Identity-H/CIDFontType2 with a parseable ToUnicode map qualify:
+    /// the map is the authoritative codepoint→CID table for encoding.
+    /// </summary>
+    internal static List<ExistingAppearanceFont> CollectExistingAppearanceFonts(
+        PdfDocumentReader reader)
+    {
+        var result = new List<ExistingAppearanceFont>();
+        for (int number = 1; number <= reader.MaxObjectNumber; number++)
+        {
+            PdfValue value;
+            try { value = reader.GetObject(number); }
+            catch (PdfFormatException) { continue; }
+            if (value is not PdfDict font
+                || font.GetName("Subtype") != "Type0"
+                || font.GetName("Encoding") != "Identity-H")
+                continue;
+            string baseFont = font.GetName("BaseFont") ?? string.Empty;
+            if (!baseFont.Contains("LiberationSans", StringComparison.Ordinal))
+                continue;
+            if (font.Get("DescendantFonts") is not { } descendants
+                || PdfIncrementalUpdate.ResolveArray(reader, descendants)
+                       .Select(reader.Resolve).OfType<PdfDict>().FirstOrDefault() is not { } cidFont
+                || cidFont.GetName("Subtype") != "CIDFontType2"
+                || cidFont.GetName("CIDToGIDMap") is { } mapName && mapName != "Identity")
+                continue;
+            if (font.Get("ToUnicode") is not { } toUnicode
+                || reader.Resolve(toUnicode) is not PdfStream cmapStream)
+                continue;
+            Dictionary<int, ushort> cpToGid;
+            try
+            {
+                cpToGid = ParseToUnicodeCMap(reader.DecodeStream(cmapStream));
+            }
+            catch (PdfFormatException) { continue; }
+            if (cpToGid.Count == 0)
+                continue;
+            result.Add(new ExistingAppearanceFont(
+                number,
+                baseFont.Contains("Bold", StringComparison.Ordinal),
+                cpToGid));
+        }
+        return result;
+    }
+
+    /// <summary>Parses bfchar/bfrange entries of a ToUnicode CMap into codepoint→CID.</summary>
+    internal static Dictionary<int, ushort> ParseToUnicodeCMap(byte[] cmapBytes)
+    {
+        string text = Encoding.ASCII.GetString(cmapBytes);
+        var result = new Dictionary<int, ushort>();
+        foreach (System.Text.RegularExpressions.Match section in
+                 System.Text.RegularExpressions.Regex.Matches(
+                     text, @"begin(bfchar|bfrange)(.*?)end\1",
+                     System.Text.RegularExpressions.RegexOptions.Singleline))
+        {
+            string body = section.Groups[2].Value;
+            if (section.Groups[1].Value == "bfchar")
+            {
+                var hexes = System.Text.RegularExpressions.Regex.Matches(body, @"<([0-9A-Fa-f]+)>")
+                    .Select(m => m.Groups[1].Value).ToList();
+                for (int i = 0; i + 1 < hexes.Count; i += 2)
+                {
+                    if (TryParseHex(hexes[i], out int cid) && TryDecodeUtf16Hex(hexes[i + 1], out int cp))
+                        result.TryAdd(cp, (ushort)cid);
+                }
+            }
+            else
+            {
+                // <src1> <src2> <dst>  or  <src1> <src2> [<dst1> <dst2> ...]
+                foreach (System.Text.RegularExpressions.Match entry in
+                         System.Text.RegularExpressions.Regex.Matches(body,
+                             @"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[([^\]]*)\])"))
+                {
+                    if (!TryParseHex(entry.Groups[1].Value, out int src1)
+                        || !TryParseHex(entry.Groups[2].Value, out int src2)
+                        || src2 < src1 || src2 - src1 > 65535)
+                        continue;
+                    if (entry.Groups[3].Success)
+                    {
+                        if (!TryDecodeUtf16Hex(entry.Groups[3].Value, out int dstCp))
+                            continue;
+                        for (int cid = src1; cid <= src2; cid++)
+                            result.TryAdd(dstCp + (cid - src1), (ushort)cid);
+                    }
+                    else
+                    {
+                        var dsts = System.Text.RegularExpressions.Regex
+                            .Matches(entry.Groups[4].Value, @"<([0-9A-Fa-f]+)>")
+                            .Select(m => m.Groups[1].Value).ToList();
+                        for (int i = 0; i < dsts.Count && src1 + i <= src2; i++)
+                        {
+                            if (TryDecodeUtf16Hex(dsts[i], out int cp))
+                                result.TryAdd(cp, (ushort)(src1 + i));
+                        }
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static bool TryParseHex(string hex, out int value) =>
+        int.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+
+    private static bool TryDecodeUtf16Hex(string hex, out int codepoint)
+    {
+        codepoint = 0;
+        if (hex.Length == 0 || hex.Length % 4 != 0)
+            return false;
+        var chars = new char[hex.Length / 4];
+        for (int i = 0; i < chars.Length; i++)
+        {
+            if (!TryParseHex(hex.Substring(i * 4, 4), out int unit))
+                return false;
+            chars[i] = (char)unit;
+        }
+        string text = new(chars);
+        if (text.Length == 1)
+        {
+            codepoint = text[0];
+            return true;
+        }
+        return Rune.TryCreate(text[0], text[1], out Rune rune)
+               && (codepoint = rune.Value) >= 0;
     }
 
     // ── Field collection ─────────────────────────────────────────────────────

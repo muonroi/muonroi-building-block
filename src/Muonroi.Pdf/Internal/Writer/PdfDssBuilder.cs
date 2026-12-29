@@ -52,29 +52,31 @@ internal static class PdfDssBuilder
         var ocspIds = new List<int>();
         var crlIds = new List<int>();
 
-        foreach (byte[] certDer in ltv.ExtraCertificates)
+        // Deduplicate identical DER blobs (callers commonly pass the signer
+        // chain both as CMS chain and as DSS extra certificates, and fetched
+        // revocation data can repeat entries): one stream object per blob,
+        // referenced from every category that listed it.
+        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        void AddAll(IReadOnlyList<byte[]> ders, List<int> ids)
         {
-            if (certDer is null || certDer.Length == 0) continue;
-            int id = reserveObjectId();
-            certIds.Add(id);
-            streamObjects.Add(new DssStreamObject(id, certDer));
+            foreach (byte[] der in ders)
+            {
+                if (der is null || der.Length == 0) continue;
+                string key = Convert.ToHexString(der);
+                if (!seen.TryGetValue(key, out int id))
+                {
+                    id = reserveObjectId();
+                    seen[key] = id;
+                    streamObjects.Add(new DssStreamObject(id, der));
+                }
+                if (!ids.Contains(id))
+                    ids.Add(id);
+            }
         }
 
-        foreach (byte[] ocspDer in ltv.OcspResponses)
-        {
-            if (ocspDer is null || ocspDer.Length == 0) continue;
-            int id = reserveObjectId();
-            ocspIds.Add(id);
-            streamObjects.Add(new DssStreamObject(id, ocspDer));
-        }
-
-        foreach (byte[] crlDer in ltv.Crls)
-        {
-            if (crlDer is null || crlDer.Length == 0) continue;
-            int id = reserveObjectId();
-            crlIds.Add(id);
-            streamObjects.Add(new DssStreamObject(id, crlDer));
-        }
+        AddAll(ltv.ExtraCertificates, certIds);
+        AddAll(ltv.OcspResponses, ocspIds);
+        AddAll(ltv.Crls, crlIds);
 
         string dssDict = BuildDssDictionary(certIds, ocspIds, crlIds, primarySigContentsDer);
         return new DssBuildResult(dssObjectId, dssDict, streamObjects);

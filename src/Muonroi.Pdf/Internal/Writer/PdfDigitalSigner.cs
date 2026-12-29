@@ -11,11 +11,38 @@ namespace Muonroi.Pdf.Internal.Writer;
 /// <see cref="ECDsa"/> from .NET 8 BCL. Supports SHA-256/384/512, full PFX chain
 /// loading, external (HSM/cloud) signature values and async RFC 3161 timestamping.
 /// </summary>
+/// <summary>
+/// CMS did not fit the reserved /Contents placeholder. Carries the exact CMS
+/// length so auto-sizing callers can grow the placeholder and retry once with
+/// a placeholder that is known to fit; explicit-placeholder callers surface it
+/// as the public SIG-OVERFLOW <see cref="PdfFormatException"/> (PdfFormatException
+/// is sealed, so this internal carrier is converted at public boundaries).
+/// </summary>
+internal sealed class PdfCmsOverflowException(int cmsLength, int placeholderBytes)
+    : Exception($"CMS signature ({cmsLength} bytes) exceeds placeholder capacity ({placeholderBytes} bytes).")
+{
+    internal int CmsLength { get; } = cmsLength;
+    internal int PlaceholderBytes { get; } = placeholderBytes;
+
+    internal PdfFormatException ToPublic() => new("SIG-OVERFLOW",
+        Message + " Increase PdfSignatureOptions.ContentsPlaceholderBytes.");
+}
+
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
     Justification = "PdfFormatException is the public PDF-contract exception type; consumers catch it directly.")]
 internal static class PdfDigitalSigner
 {
+    /// <summary>Legacy fixed placeholder, used only when no chain is known to size from.</summary>
     internal const int ContentsPlaceholderBytes = 16384;
+
+    /// <summary>Small safety margin added to the exact CMS estimate (bytes of DER, doubled as hex in file).</summary>
+    internal const int PlaceholderMarginBytes = 64;
+
+    /// <summary>
+    /// Allowance for an RFC 3161 timestamp token, whose size (TSA chain) is only
+    /// known after signing. Grow-and-retry covers tokens larger than this.
+    /// </summary>
+    internal const int TimestampTokenAllowanceBytes = 8192;
     internal const string ByteRangePlaceholder = "[0000000000 0000000000 0000000000 0000000000]";
     internal const string OidSignatureTimeStampToken = "1.2.840.113549.1.9.16.2.14";
     internal const string OidRsaPss = "1.2.840.113549.1.1.10";
@@ -31,6 +58,62 @@ internal static class PdfDigitalSigner
 
     internal static int PlaceholderBytes(PdfSignatureOptions options) =>
         ValidatePlaceholder(options.ContentsPlaceholderBytes);
+
+    /// <summary>
+    /// Resolves the /Contents placeholder size. An explicit
+    /// <see cref="PdfSignatureOptions.ContentsPlaceholderBytes"/> is honored
+    /// exactly. Otherwise the CMS is pre-built with a zero digest and a dummy
+    /// signature of the exact (RSA) or maximum (ECDSA) length, so the estimate
+    /// is exact apart from an optional timestamp token; the placeholder is the
+    /// estimate plus <see cref="PlaceholderMarginBytes"/> instead of the legacy
+    /// fixed 16 KiB (32 KiB of hex in the file, mostly zero padding).
+    /// </summary>
+    internal static int PlaceholderBytes(
+        PdfSignatureOptions options, IReadOnlyList<byte[]>? chainDer, DateTimeOffset signingTime)
+    {
+        if (options.ContentsPlaceholderBytes is { } explicitBytes)
+            return ValidatePlaceholder(explicitBytes);
+        if (chainDer is null || chainDer.Count == 0)
+            return ContentsPlaceholderBytes;
+        int estimate = EstimateCmsLength(options, chainDer, signingTime);
+        return Math.Clamp(estimate + PlaceholderMarginBytes, 1024, 1024 * 1024);
+    }
+
+    /// <summary>Exact CMS length for these options/chain, plus a timestamp-token allowance when configured.</summary>
+    internal static int EstimateCmsLength(
+        PdfSignatureOptions options, IReadOnlyList<byte[]> chainDer, DateTimeOffset signingTime)
+    {
+        using X509Certificate2 cert = LoadCertificateDer(chainDer[0]);
+        byte[] zeroDigest = new byte[PdfTsaClient.HashLength(options.HashAlgorithm)];
+        byte[] signedAttrs = EncodeSignedAttributes(
+            cert, zeroDigest, options.UseCadesDetached, signingTime, options.HashAlgorithm);
+        byte[] dummySignature = new byte[SignatureLengthEstimate(cert)];
+        byte[] cms = AssembleCms(cert, chainDer.ToList(), signedAttrs, dummySignature,
+            SignatureAlgorithmOid(cert, options.HashAlgorithm, options.RsaPadding),
+            options.HashAlgorithm, options.RsaPadding, timeStampTokenDer: null);
+        // A timestamp token is wrapped in an unsigned-attribute SET
+        // ([1] { SEQUENCE { OID, SET OF token } }): allowance + ~32 B wrapper.
+        return options.Timestamp is null
+            ? cms.Length
+            : cms.Length + TimestampTokenAllowanceBytes + 32;
+    }
+
+    /// <summary>RSA signature length is the modulus size; ECDSA DER length is bounded by the field size.</summary>
+    internal static int SignatureLengthEstimate(X509Certificate2 cert)
+    {
+        using RSA? rsa = cert.GetRSAPublicKey();
+        if (rsa is not null)
+            return (rsa.KeySize + 7) / 8;
+        using ECDsa? ecdsa = cert.GetECDsaPublicKey();
+        if (ecdsa is not null)
+        {
+            int fieldBytes = (ecdsa.KeySize + 7) / 8;
+            // SEQUENCE { INTEGER r, INTEGER s } with sign padding on both integers.
+            return 2 + 2 * (2 + fieldBytes + 1) + 2;
+        }
+        throw new PdfFormatException("SIG-ALG",
+            $"Unsupported signing key algorithm OID {cert.PublicKey.Oid.Value}; only RSA and ECDSA are supported.");
+    }
 
     internal static int ValidatePlaceholder(int? requested)
     {
@@ -185,9 +268,7 @@ internal static class PdfDigitalSigner
     internal static void EmbedCms(byte[] pdfBytes, int openAngle, int placeholderBytes, byte[] cmsDer)
     {
         if (cmsDer.Length > placeholderBytes)
-            throw new PdfFormatException("SIG-OVERFLOW",
-                $"CMS signature ({cmsDer.Length} bytes) exceeds placeholder capacity ({placeholderBytes} bytes). " +
-                "Increase PdfSignatureOptions.ContentsPlaceholderBytes.");
+            throw new PdfCmsOverflowException(cmsDer.Length, placeholderBytes);
         string hex = Convert.ToHexString(cmsDer).PadRight(placeholderBytes * 2, '0');
         Encoding.ASCII.GetBytes(hex).CopyTo(pdfBytes.AsSpan(openAngle + 1));
     }

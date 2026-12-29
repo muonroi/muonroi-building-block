@@ -19,6 +19,10 @@ internal sealed class PdfDocumentReader
     private readonly PdfManipulationLimits _limits;
     private readonly Dictionary<int, (long Offset, int Generation)> _xref = new();
     private readonly Dictionary<int, (int ObjStmNumber, int Index)> _compressed = new();
+    // Object numbers already claimed by a newer revision. Without this, an
+    // object revised into an object stream would be shadowed by its older
+    // plain entry later in the /Prev chain (GetObject checks _xref first).
+    private readonly HashSet<int> _seenObjects = new();
     private readonly Dictionary<int, PdfValue> _cache = new();
     private PdfDict _trailer = new(new Dictionary<string, PdfValue>());
     private PdfDecryptor? _decryptor;
@@ -33,6 +37,9 @@ internal sealed class PdfDocumentReader
     internal PdfDict Trailer => _trailer;
     internal PdfRef? RootRef => _trailer.Get("Root") as PdfRef;
     internal long StartXref { get; private set; } = -1;
+
+    /// <summary>Header version as a number (1.7, 2.0); 0 when unparseable.</summary>
+    internal double HeaderVersion { get; private set; }
     internal int TrailerSize =>
         (int)((_trailer.Get("Size") as PdfNumber)?.Value ?? 0);
     internal int MaxObjectNumber =>
@@ -56,6 +63,7 @@ internal sealed class PdfDocumentReader
         if (data.Length < 8 || data.AsSpan(0, Math.Min(1024, data.Length)).IndexOf("%PDF-"u8) < 0)
             throw new PdfFormatException("manipulation.header", "Input does not start with a %PDF- header.");
         var reader = new PdfDocumentReader(data, limits);
+        reader.HeaderVersion = ParseHeaderVersion(data);
         reader.ParseXrefChain();
         if (reader.IsEncrypted)
             reader.Authenticate(openOptions);
@@ -130,6 +138,15 @@ internal sealed class PdfDocumentReader
 
     private PdfParseContext Ctx => new() { Limits = _limits };
 
+    private static double ParseHeaderVersion(byte[] data)
+    {
+        int idx = data.AsSpan(0, Math.Min(1024, data.Length)).IndexOf("%PDF-"u8);
+        if (idx < 0) return 0;
+        string text = Encoding.ASCII.GetString(data, idx + 5, Math.Min(3, data.Length - idx - 5));
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double v)
+            ? v : 0;
+    }
+
     private void ParseXrefChain()
     {
         int startxref = FindStartXref();
@@ -189,8 +206,9 @@ internal sealed class PdfDocumentReader
                     string off = lexer.ReadKeyword();
                     string gen = lexer.ReadKeyword();
                     string type = lexer.ReadKeyword();
-                    if (type == "n" && long.TryParse(off, out long o) && o > 0)
-                        _xref.TryAdd(start + i, (o, int.TryParse(gen, out int g) ? g : 0));
+                    if (_seenObjects.Add(start + i)
+                        && type == "n" && long.TryParse(off, out long o) && o > 0)
+                        _xref[start + i] = (o, int.TryParse(gen, out int g) ? g : 0);
                 }
             }
             return lexer.ParseValue() as PdfDict
@@ -240,8 +258,9 @@ internal sealed class PdfDocumentReader
                 }
                 long type = Field(0), f2 = Field(1), f3 = Field(2);
                 int num = start + i;
-                if (type == 1 && f2 > 0) _xref.TryAdd(num, (f2, (int)f3));
-                else if (type == 2) _compressed.TryAdd(num, ((int)f2, (int)f3));
+                if (!_seenObjects.Add(num)) continue;
+                if (type == 1 && f2 > 0) _xref[num] = (f2, (int)f3);
+                else if (type == 2) _compressed[num] = ((int)f2, (int)f3);
             }
         }
     }

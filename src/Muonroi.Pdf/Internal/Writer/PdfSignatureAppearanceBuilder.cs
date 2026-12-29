@@ -3,6 +3,15 @@ namespace Muonroi.Pdf.Internal.Writer;
 /// <summary>Extra indirect object (font/image/ExtGState) referenced by a signature appearance stream.</summary>
 internal sealed record AppearanceExtraObject(int ObjectId, string DictPrefix, byte[]? StreamBytes, bool PreEncoded = false);
 
+/// <summary>
+/// A Type0 Liberation Sans font already embedded in the document (e.g. by an
+/// earlier signature's appearance), with its ToUnicode codepoint→CID map.
+/// Reusing it for covered glyphs avoids re-embedding the same subset on every
+/// sequential signature; only glyphs it lacks get a fresh subset.
+/// </summary>
+internal sealed record ExistingAppearanceFont(
+    int Type0Id, bool Bold, IReadOnlyDictionary<int, ushort> CpToGid);
+
 /// <summary>Result of building a visible signature appearance.</summary>
 internal sealed record AppearanceBuildResult(
     byte[] ContentStream,
@@ -19,6 +28,9 @@ internal sealed record AppearanceBuildResult(
 /// Vietnamese CA-style preset (red text, green tick). Falls back to Type1
 /// Helvetica + ASCII transliteration only when no TrueType font is available
 /// (slim builds without bundled fonts and no custom font supplied).
+/// Size: only weights actually used are embedded, subsets contain only the
+/// glyphs of the lines that fit (hinting/name tables stripped), and glyphs
+/// already covered by an earlier signature's font are reused by reference.
 /// </summary>
 [SuppressMessage("Muonroi.CodeStandards", "MSTD0001",
     Justification = "PdfFormatException is the public PDF-contract exception type; consumers catch it directly.")]
@@ -34,7 +46,8 @@ internal static class PdfSignatureAppearanceBuilder
         PdfSignatureOptions sigOptions,
         string signerCommonName,
         string signedDateDisplay,
-        Func<int> reserveObjectId)
+        Func<int> reserveObjectId,
+        IReadOnlyList<ExistingAppearanceFont>? existingFonts = null)
     {
         float width = MathF.Max(60f, appearance.Width);
         float height = MathF.Max(28f, appearance.Height);
@@ -60,47 +73,126 @@ internal static class PdfSignatureAppearanceBuilder
         var extraObjects = new List<AppearanceExtraObject>();
         var resources = new StringBuilder();
 
-        // Fonts (embedded subset TTF, or Helvetica fallback).
-        EmbeddedAppearanceFont? regularFont = null;
-        EmbeddedAppearanceFont? boldFont = null;
-        bool useEmbedded = TryBuildFonts(appearance, lines, reserveObjectId, extraObjects,
-            out regularFont, out boldFont);
+        // Layout first: which lines fit (and their truncated text) decides
+        // exactly which glyphs the font subsets must contain.
+        bool hasImage = appearance.ImageBytes is { Length: > 0 };
+        float imageBox = hasImage ? MathF.Min(height - 10f, width * 0.34f) : 0f;
+        float badgeRadius = Math.Clamp(height * 0.19f, 6.5f, 12f);
+        float textLeft = hasImage ? 6f + imageBox + 7f
+            : showTick ? 8f + badgeRadius + 7f + badgeRadius : 8f;
+        float textAvail = MathF.Max(20f, width - textLeft - 6f);
+
+        bool useEmbedded = TryGetFaces(appearance,
+            out ReadOnlyMemory<byte> regularBytes, out ReadOnlyMemory<byte> boldBytes,
+            out string familyName, out bool isCustomFont,
+            out TrueTypeFontFace? regularFace, out TrueTypeFontFace? boldFace);
+
+        var displayLines = new List<(Line Line, string Display, float X, float Y)>();
+        {
+            float totalTextHeight = lines.Sum(l => l.FontSize * 1.35f);
+            float y = MathF.Min(height - 6f, (height + totalTextHeight) / 2f);
+            foreach (Line line in lines)
+            {
+                y -= line.FontSize;
+                if (y < 2.5f) break;
+                string display = line.Text;
+                float lineWidth = Measure(display, line, regularFace, boldFace, useEmbedded);
+                if (lineWidth > textAvail)
+                {
+                    display = TruncateToWidth(display, line, textAvail, regularFace, boldFace, useEmbedded);
+                    lineWidth = Measure(display, line, regularFace, boldFace, useEmbedded);
+                }
+                float x = line.Alignment switch
+                {
+                    PdfSignatureTextAlignment.Center => textLeft + MathF.Max(0f, (textAvail - lineWidth) / 2f),
+                    PdfSignatureTextAlignment.Right => textLeft + MathF.Max(0f, textAvail - lineWidth),
+                    _ => textLeft
+                };
+                displayLines.Add((line, display, x, y));
+                y -= line.FontSize * 0.35f;
+            }
+        }
+
+        // Fonts (embedded subset TTF, reused earlier-signature font, or Helvetica).
+        FontPlan? regularPlan = null;
+        FontPlan? boldPlan = null;
         if (useEmbedded)
         {
-            resources.Append("/Font << /F1 ").Append(regularFont?.Type0Id ?? 0).Append(" 0 R /F2 ")
-                .Append(boldFont?.Type0Id ?? 0).Append(" 0 R >>");
+            int fontCounter = 0;
+            string NextResource() => "F" + (++fontCounter).ToString(CultureInfo.InvariantCulture);
+            if (isCustomFont)
+            {
+                // One face serves both weights: a single subset for the union.
+                var allCps = CodepointsOf(displayLines.Select(d => d.Display));
+                regularPlan = boldPlan = BuildFontPlan(
+                    regularBytes, familyName, allCps, existing: null,
+                    reserveObjectId, extraObjects, NextResource);
+            }
+            else
+            {
+                var regularCps = CodepointsOf(
+                    displayLines.Where(d => !d.Line.Bold).Select(d => d.Display));
+                var boldCps = CodepointsOf(
+                    displayLines.Where(d => d.Line.Bold).Select(d => d.Display));
+                if (regularCps.Count > 0)
+                    regularPlan = BuildFontPlan(regularBytes, familyName, regularCps,
+                        BestExisting(existingFonts, bold: false, regularCps),
+                        reserveObjectId, extraObjects, NextResource);
+                if (boldCps.Count > 0)
+                    boldPlan = BuildFontPlan(boldBytes, familyName + " Bold", boldCps,
+                        BestExisting(existingFonts, bold: true, boldCps),
+                        reserveObjectId, extraObjects, NextResource);
+            }
+            var fontResources = new List<string>();
+            foreach (FontPlan? plan in new[] { regularPlan, boldPlan })
+            {
+                if (plan is null) continue;
+                foreach ((string resource, int type0Id, _) in plan.Sources)
+                {
+                    string entry = $"/{resource} {type0Id} 0 R";
+                    if (!fontResources.Contains(entry))
+                        fontResources.Add(entry);
+                }
+            }
+            resources.Append("/Font << ").Append(string.Join(" ", fontResources)).Append(" >>");
         }
         else
         {
-            resources.Append("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> ")
-                .Append("/F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> >>");
+            resources.Append("/Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> ")
+                .Append("/F2 << /Subtype /Type1 /BaseFont /Helvetica-Bold >> >>");
         }
 
         // Optional stamp image.
         int imageId = -1;
-        float imageBox = 0f;
         if (appearance.ImageBytes is { Length: > 0 } imageBytes)
         {
             imageId = BuildImageObject(imageBytes, reserveObjectId, extraObjects);
-            imageBox = MathF.Min(height - 10f, width * 0.34f);
             resources.Append(" /XObject << /Im0 ").Append(imageId).Append(" 0 R >>");
         }
 
-        // Opacity graphics states.
-        var gstates = new List<string>();
-        string? tickGs = null, imageGs = null;
-        if (showTick && tickOpacity < 0.999f)
+        // Opacity graphics states: only when translucent, shared per opacity,
+        // minimal dict (no optional /Type).
+        var gstates = new Dictionary<float, string>();
+        string? GsFor(float opacity)
         {
-            tickGs = "GS" + gstates.Count;
-            gstates.Add($"/{tickGs} << /Type /ExtGState /ca {Fmt(tickOpacity)} /CA {Fmt(tickOpacity)} >>");
+            if (opacity >= 0.999f) return null;
+            if (!gstates.TryGetValue(opacity, out string? name))
+            {
+                name = "GS" + gstates.Count.ToString(CultureInfo.InvariantCulture);
+                gstates[opacity] = name;
+            }
+            return name;
         }
-        if (imageId > 0 && imageOpacity < 0.999f)
-        {
-            imageGs = "GS" + gstates.Count;
-            gstates.Add($"/{imageGs} << /Type /ExtGState /ca {Fmt(imageOpacity)} /CA {Fmt(imageOpacity)} >>");
-        }
+        string? tickGs = showTick && !hasImage ? GsFor(tickOpacity) : null;
+        string? imageGs = imageId > 0 ? GsFor(imageOpacity) : null;
         if (gstates.Count > 0)
-            resources.Append(" /ExtGState << ").Append(string.Join(" ", gstates)).Append(" >>");
+        {
+            resources.Append(" /ExtGState << ");
+            foreach ((float opacity, string name) in gstates)
+                resources.Append('/').Append(name).Append(" << /ca ").Append(Fmt(opacity))
+                    .Append(" /CA ").Append(Fmt(opacity)).Append(" >> ");
+            resources.Append(">>");
+        }
 
         var sb = new StringBuilder(1024);
         sb.AppendLine("q");
@@ -115,18 +207,17 @@ internal static class PdfSignatureAppearanceBuilder
                 : accent;
             if (!transparentBg) AppendColor(sb, bg, "rg");
             if (!transparentBorder) AppendColor(sb, border, "RG");
-            sb.AppendLine("1.00 w");
-            sb.Append("0.50 0.50 ").Append(Fmt(width - 1f)).Append(' ').Append(Fmt(height - 1f))
+            sb.AppendLine("1 w");
+            sb.Append("0.5 0.5 ").Append(Fmt(width - 1f)).Append(' ').Append(Fmt(height - 1f))
                 .AppendLine(transparentBg ? " re S" : transparentBorder ? " re f" : " re B");
             if (!vietnamese && !transparentBorder)
             {
                 float barWidth = MathF.Min(4.5f, width * 0.04f);
                 AppendColor(sb, accent, "rg");
-                sb.Append("0.50 0.50 ").Append(Fmt(barWidth)).Append(' ').Append(Fmt(height - 1f)).AppendLine(" re f");
+                sb.Append("0.5 0.5 ").Append(Fmt(barWidth)).Append(' ').Append(Fmt(height - 1f)).AppendLine(" re f");
             }
         }
 
-        float textLeft = 8f;
         if (imageId > 0)
         {
             if (imageGs is not null) sb.AppendLine("q /" + imageGs + " gs");
@@ -134,61 +225,58 @@ internal static class PdfSignatureAppearanceBuilder
             sb.Append(Fmt(imageBox)).Append(" 0 0 ").Append(Fmt(imageBox)).Append(' ')
                 .Append(Fmt(6f)).Append(' ').Append(Fmt(imgY)).AppendLine(" cm /Im0 Do");
             if (imageGs is not null) sb.AppendLine("Q");
-            textLeft = 6f + imageBox + 7f;
         }
         else if (showTick)
         {
-            float badgeRadius = Math.Clamp(height * 0.19f, 6.5f, 12f);
             float badgeCx = 8f + badgeRadius;
             float badgeCy = height * 0.5f;
             if (tickGs is not null) sb.AppendLine("q /" + tickGs + " gs");
             AppendFilledCircle(sb, badgeCx, badgeCy, badgeRadius, tickColor);
             AppendCheckmark(sb, badgeCx, badgeCy, badgeRadius);
             if (tickGs is not null) sb.AppendLine("Q");
-            textLeft = badgeCx + badgeRadius + 7f;
         }
 
-        float textAvail = MathF.Max(20f, width - textLeft - 6f);
-        float totalTextHeight = lines.Sum(l => l.FontSize * 1.35f);
-        float y = MathF.Min(height - 6f, (height + totalTextHeight) / 2f);
         sb.AppendLine("BT");
-        foreach (Line line in lines)
+        string? currentFont = null;
+        float currentSize = -1f;
+        foreach ((Line line, string display, float x, float y) in displayLines)
         {
-            y -= line.FontSize;
-            if (y < 2.5f) break;
-            string display = line.Text;
-            float lineWidth = Measure(display, line, regularFont, boldFont, useEmbedded);
-            if (lineWidth > textAvail)
-            {
-                display = TruncateToWidth(display, line, textAvail, regularFont, boldFont, useEmbedded);
-                lineWidth = Measure(display, line, regularFont, boldFont, useEmbedded);
-            }
-            float x = line.Alignment switch
-            {
-                PdfSignatureTextAlignment.Center => textLeft + MathF.Max(0f, (textAvail - lineWidth) / 2f),
-                PdfSignatureTextAlignment.Right => textLeft + MathF.Max(0f, textAvail - lineWidth),
-                _ => textLeft
-            };
             AppendColor(sb, line.Color, "rg");
-            sb.Append(line.Bold ? "/F2 " : "/F1 ").Append(Fmt(line.FontSize)).AppendLine(" Tf");
             sb.Append("1 0 0 1 ").Append(Fmt(x)).Append(' ').Append(Fmt(y)).AppendLine(" Tm");
-            if (useEmbedded)
+            if (useEmbedded && display.Length > 0)
             {
-                EmbeddedAppearanceFont font = (line.Bold ? boldFont : regularFont) ?? regularFont ?? boldFont
+                FontPlan plan = (line.Bold ? boldPlan : regularPlan) ?? regularPlan ?? boldPlan
                     ?? throw new PdfFormatException("SIG-FONT", "Signature appearance font missing.");
-                sb.Append('<').Append(font.EncodeHex(display)).AppendLine("> Tj");
+                foreach ((string resource, string hex) in plan.EncodeSegments(display))
+                {
+                    if (resource != currentFont || line.FontSize != currentSize)
+                    {
+                        sb.Append('/').Append(resource).Append(' ')
+                          .Append(Fmt(line.FontSize)).AppendLine(" Tf");
+                        currentFont = resource;
+                        currentSize = line.FontSize;
+                    }
+                    sb.Append('<').Append(hex).AppendLine("> Tj");
+                }
             }
             else
             {
+                string resource = line.Bold ? "F2" : "F1";
+                if (resource != currentFont || line.FontSize != currentSize)
+                {
+                    sb.Append('/').Append(resource).Append(' ')
+                      .Append(Fmt(line.FontSize)).AppendLine(" Tf");
+                    currentFont = resource;
+                    currentSize = line.FontSize;
+                }
                 sb.Append('(').Append(EscapePdfLiteral(SanitizeToAscii(display))).AppendLine(") Tj");
             }
-            y -= line.FontSize * 0.35f;
         }
         sb.AppendLine("ET");
         sb.AppendLine("Q");
 
         string formDictPrefix =
-            $"<< /Type /XObject /Subtype /Form /FormType 1 " +
+            $"<< /Type /XObject /Subtype /Form " +
             $"/BBox [0 0 {Fmt(width)} {Fmt(height)}] /Resources << {resources} >>";
         return new AppearanceBuildResult(
             Encoding.ASCII.GetBytes(sb.ToString()), formDictPrefix, extraObjects);
@@ -257,46 +345,116 @@ internal static class PdfSignatureAppearanceBuilder
 
     // ── Embedded subset font ─────────────────────────────────────────────────
 
-    private sealed class EmbeddedAppearanceFont
+    /// <summary>
+    /// One weight's glyph sources: an optional reused earlier-signature font
+    /// plus, for glyphs it lacks, one fresh subset. Encoding switches font
+    /// resource per run, so a second signature only embeds its missing glyphs.
+    /// </summary>
+    private sealed class FontPlan
     {
-        public required int Type0Id { get; init; }
-        public required FontSubsetResult Subset { get; init; }
-        public required TrueTypeFontFace Face { get; init; }
+        public required List<(string Resource, int Type0Id, IReadOnlyDictionary<int, ushort> CpToGid)> Sources { get; init; }
 
-        public string EncodeHex(string text)
+        public IEnumerable<(string Resource, string Hex)> EncodeSegments(string text)
         {
-            var sb = new StringBuilder(text.Length * 4);
+            string? currentResource = null;
+            var hex = new StringBuilder();
             foreach (Rune rune in text.EnumerateRunes())
             {
-                ushort gid = Subset.CpToNewGid.TryGetValue(rune.Value, out ushort g) ? g : (ushort)0;
-                sb.Append(gid.ToString("X4", CultureInfo.InvariantCulture));
+                (string resource, ushort gid) = Lookup(rune.Value);
+                if (resource != currentResource && hex.Length > 0 && currentResource is not null)
+                {
+                    yield return (currentResource, hex.ToString());
+                    hex.Clear();
+                }
+                currentResource = resource;
+                hex.Append(gid.ToString("X4", CultureInfo.InvariantCulture));
             }
-            return sb.ToString();
+            if (currentResource is not null && hex.Length > 0)
+                yield return (currentResource, hex.ToString());
         }
 
-        public float Measure(string text, float fontSize)
+        private (string Resource, ushort Gid) Lookup(int codepoint)
         {
-            float w = 0f;
-            foreach (Rune rune in text.EnumerateRunes())
-                w += Face.GetCharAdvanceWidth(rune.Value, fontSize);
-            return w;
+            foreach ((string resource, _, IReadOnlyDictionary<int, ushort> map) in Sources)
+            {
+                if (map.TryGetValue(codepoint, out ushort gid))
+                    return (resource, gid);
+            }
+            // Unmapped in the face: .notdef from the last (fresh subset) source.
+            return (Sources[^1].Resource, 0);
         }
     }
 
-    private static bool TryBuildFonts(
-        PdfSignatureAppearance appearance, List<Line> lines, Func<int> reserveObjectId,
-        List<AppearanceExtraObject> extraObjects,
-        out EmbeddedAppearanceFont? regular, out EmbeddedAppearanceFont? bold)
+    private static HashSet<int> CodepointsOf(IEnumerable<string> texts)
     {
-        regular = null;
-        bold = null;
-        ReadOnlyMemory<byte> regularBytes, boldBytes;
-        string familyName;
+        var cps = new HashSet<int>();
+        foreach (string text in texts)
+            foreach (Rune rune in text.EnumerateRunes())
+                cps.Add(rune.Value);
+        return cps;
+    }
+
+    private static ExistingAppearanceFont? BestExisting(
+        IReadOnlyList<ExistingAppearanceFont>? existingFonts, bool bold, HashSet<int> needed)
+    {
+        if (existingFonts is null) return null;
+        ExistingAppearanceFont? best = null;
+        int bestCovered = 0;
+        foreach (ExistingAppearanceFont candidate in existingFonts)
+        {
+            if (candidate.Bold != bold) continue;
+            int covered = needed.Count(cp => candidate.CpToGid.ContainsKey(cp));
+            if (covered > bestCovered)
+            {
+                best = candidate;
+                bestCovered = covered;
+            }
+        }
+        // Reuse only when it saves a meaningful share of the subset.
+        return bestCovered >= 3 || (best is not null && bestCovered == needed.Count) ? best : null;
+    }
+
+    private static FontPlan BuildFontPlan(
+        ReadOnlyMemory<byte> fontBytes, string familyName, HashSet<int> neededCps,
+        ExistingAppearanceFont? existing,
+        Func<int> reserveObjectId, List<AppearanceExtraObject> extraObjects,
+        Func<string> nextResource)
+    {
+        var sources = new List<(string, int, IReadOnlyDictionary<int, ushort>)>();
+        var missing = new HashSet<int>(neededCps);
+        if (existing is not null)
+        {
+            sources.Add((nextResource(), existing.Type0Id, existing.CpToGid));
+            missing.RemoveWhere(cp => existing.CpToGid.ContainsKey(cp));
+        }
+        if (missing.Count > 0 || sources.Count == 0)
+        {
+            EmbeddedAppearanceFont fresh = BuildOneFont(
+                fontBytes, missing.Count > 0 ? missing : neededCps,
+                familyName, reserveObjectId, extraObjects);
+            sources.Add((nextResource(), fresh.Type0Id, fresh.Subset.CpToNewGid));
+        }
+        return new FontPlan { Sources = sources };
+    }
+
+    private static bool TryGetFaces(
+        PdfSignatureAppearance appearance,
+        out ReadOnlyMemory<byte> regularBytes, out ReadOnlyMemory<byte> boldBytes,
+        out string familyName, out bool isCustomFont,
+        out TrueTypeFontFace? regularFace, out TrueTypeFontFace? boldFace)
+    {
+        regularBytes = default;
+        boldBytes = default;
+        familyName = string.Empty;
+        isCustomFont = false;
+        regularFace = null;
+        boldFace = null;
         if (appearance.FontBytes is { Length: > 0 } customFont)
         {
             regularBytes = customFont;
             boldBytes = customFont;
             familyName = "CustomSignatureFont";
+            isCustomFont = true;
         }
         else if (BundledFonts.TryGetFallback("Liberation Sans", FontWeight.Normal, FontStyle.Normal,
                      out regularBytes, out string canon)
@@ -309,21 +467,15 @@ internal static class PdfSignatureAppearanceBuilder
         {
             return false;
         }
+        regularFace = TrueTypeFontFace.TryParse(regularBytes);
+        boldFace = TrueTypeFontFace.TryParse(boldBytes);
+        return regularFace is not null && boldFace is not null;
+    }
 
-        var regularCps = new HashSet<int> { ' ' };
-        var boldCps = new HashSet<int> { ' ' };
-        foreach (Line line in lines)
-        {
-            foreach (Rune rune in line.Text.EnumerateRunes())
-                (line.Bold ? boldCps : regularCps).Add(rune.Value);
-        }
-        // Ellipsis used by truncation.
-        regularCps.Add('…');
-        boldCps.Add('…');
-
-        regular = BuildOneFont(regularBytes, regularCps, familyName, reserveObjectId, extraObjects);
-        bold = BuildOneFont(boldBytes, boldCps, familyName + " Bold", reserveObjectId, extraObjects);
-        return true;
+    private sealed class EmbeddedAppearanceFont
+    {
+        public required int Type0Id { get; init; }
+        public required FontSubsetResult Subset { get; init; }
     }
 
     private static EmbeddedAppearanceFont BuildOneFont(
@@ -331,7 +483,7 @@ internal static class PdfSignatureAppearanceBuilder
         Func<int> reserveObjectId, List<AppearanceExtraObject> extraObjects)
     {
         var subsetter = new TrueTypeFontSubsetter();
-        FontSubsetResult subset = subsetter.Subset(fontBytes, codepoints);
+        FontSubsetResult subset = subsetter.Subset(fontBytes, codepoints, stripHintingAndName: true);
         TrueTypeFontFace face = TrueTypeFontFace.TryParse(fontBytes)
             ?? throw new PdfFormatException("SIG-FONT", "Signature appearance font could not be parsed.");
         byte[] subsetBytes = subset.SubsetBytes.ToArray();
@@ -356,13 +508,25 @@ internal static class PdfSignatureAppearanceBuilder
             $"/Descent {descent} /CapHeight 700 /StemV 80 /FontFile2 {fontFileId} 0 R >>",
             null));
 
+        // Group consecutive CIDs: "1 [278 333 556]" instead of one bracket per glyph.
         var widths = new StringBuilder();
+        int prevGid = -2;
         foreach ((int cp, ushort newGid) in subset.CpToNewGid.OrderBy(kv => kv.Value))
         {
-            float advance = face.GetCharAdvanceWidth(cp, 1000f);
-            widths.Append(' ').Append(newGid).Append(" [")
-                .Append(((int)Math.Round(advance)).ToString(CultureInfo.InvariantCulture)).Append(']');
+            int advance = (int)Math.Round(face.GetCharAdvanceWidth(cp, 1000f));
+            if (newGid != prevGid + 1)
+            {
+                if (prevGid >= 0) widths.Append(']');
+                widths.Append(' ').Append(newGid).Append(" [");
+            }
+            else
+            {
+                widths.Append(' ');
+            }
+            widths.Append(advance.ToString(CultureInfo.InvariantCulture));
+            prevGid = newGid;
         }
+        if (prevGid >= 0) widths.Append(']');
         extraObjects.Add(new AppearanceExtraObject(cidFontId,
             $"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{baseFont} " +
             "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 1000 " +
@@ -373,7 +537,7 @@ internal static class PdfSignatureAppearanceBuilder
             $"/DescendantFonts [{cidFontId} 0 R] /ToUnicode {toUnicodeId} 0 R >>",
             null));
 
-        return new EmbeddedAppearanceFont { Type0Id = type0Id, Subset = subset, Face = face };
+        return new EmbeddedAppearanceFont { Type0Id = type0Id, Subset = subset };
     }
 
     private static byte[] BuildToUnicodeCMap(FontSubsetResult subset)
@@ -453,18 +617,22 @@ internal static class PdfSignatureAppearanceBuilder
     // ── Text measurement ─────────────────────────────────────────────────────
 
     private static float Measure(string text, Line line,
-        EmbeddedAppearanceFont? regular, EmbeddedAppearanceFont? bold, bool useEmbedded)
+        TrueTypeFontFace? regular, TrueTypeFontFace? bold, bool useEmbedded)
     {
         if (useEmbedded)
         {
-            EmbeddedAppearanceFont? font = line.Bold ? bold : regular;
-            return font?.Measure(text, line.FontSize) ?? text.Length * line.FontSize * 0.52f;
+            TrueTypeFontFace? face = line.Bold ? bold : regular;
+            if (face is null) return text.Length * line.FontSize * 0.52f;
+            float w = 0f;
+            foreach (Rune rune in text.EnumerateRunes())
+                w += face.GetCharAdvanceWidth(rune.Value, line.FontSize);
+            return w;
         }
         return SanitizeToAscii(text).Length * line.FontSize * 0.52f;
     }
 
     private static string TruncateToWidth(string text, Line line, float maxWidth,
-        EmbeddedAppearanceFont? regular, EmbeddedAppearanceFont? bold, bool useEmbedded)
+        TrueTypeFontFace? regular, TrueTypeFontFace? bold, bool useEmbedded)
     {
         const string ellipsis = "…";
         var runes = text.EnumerateRunes().ToList();
@@ -506,7 +674,7 @@ internal static class PdfSignatureAppearanceBuilder
 
     private static void AppendCheckmark(StringBuilder sb, float cx, float cy, float r)
     {
-        sb.AppendLine("1.00 1.00 1.00 RG");
+        sb.AppendLine("1 1 1 RG");
         sb.Append(Fmt(MathF.Max(1.1f, r * 0.16f))).AppendLine(" w 1 J 1 j");
         sb.Append(Fmt(cx - r * 0.42f)).Append(' ').Append(Fmt(cy - r * 0.02f)).AppendLine(" m");
         sb.Append(Fmt(cx - r * 0.10f)).Append(' ').Append(Fmt(cy - r * 0.34f)).AppendLine(" l");
@@ -583,5 +751,11 @@ internal static class PdfSignatureAppearanceBuilder
         return sb.ToString();
     }
 
-    private static string Fmt(float value) => value.ToString("F2", CultureInfo.InvariantCulture);
+    private static string Fmt(float value)
+    {
+        string text = value.ToString("F2", CultureInfo.InvariantCulture);
+        if (text.Contains('.'))
+            text = text.TrimEnd('0').TrimEnd('.');
+        return text is "-0" or "" ? "0" : text;
+    }
 }

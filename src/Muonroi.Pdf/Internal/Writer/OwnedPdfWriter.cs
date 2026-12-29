@@ -52,19 +52,47 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         if (options.Signature is { } sigForTime && sigForTime.SigningTimeUtc is null)
             options = options with { Signature = sigForTime with { SigningTimeUtc = DateTimeOffset.UtcNow } };
 
+        if (options.Signature is { } signature)
+        {
+            // Resolve the chain before rendering so the /Contents placeholder
+            // can be auto-sized from the exact CMS estimate instead of the
+            // legacy fixed 16 KiB. An explicit placeholder is honored exactly;
+            // auto-sizing grows and re-renders if a timestamp token or external
+            // signature overflows the estimate.
+            (List<byte[]> chainDer, PdfLtvValidationData? ltv) =
+                await PdfSigner.ResolveChainAndLtvAsync(signature, ct).ConfigureAwait(false);
+            bool autoSize = signature.ContentsPlaceholderBytes is null;
+            int placeholder = PdfDigitalSigner.PlaceholderBytes(
+                signature, chainDer, signature.SigningTimeUtc ?? DateTimeOffset.UtcNow);
+            for (int attempt = 0; ; attempt++)
+            {
+                PdfSignatureOptions attemptSignature =
+                    signature with { ContentsPlaceholderBytes = placeholder };
+                PdfRenderOptions attemptOptions = options with { Signature = attemptSignature };
+                using var signedBuffer = new MemoryStream(16 * 1024);
+                WritePdfInternal(pageList, attemptOptions, signedBuffer, ct);
+                try
+                {
+                    (byte[] signed, byte[] cmsDer) = await PdfDigitalSigner.SignInPlaceWithCmsAsync(
+                        signedBuffer.ToArray(), attemptSignature, chainDer, ct)
+                        .ConfigureAwait(false);
+                    if (ltv is not null && PdfDssBuilder.HasValidationData(ltv))
+                        signed = PdfSigner.AppendDocumentSecurityStore(signed, ltv, cmsDer);
+                    await destination.WriteAsync(signed, 0, signed.Length, ct).ConfigureAwait(false);
+                    return signed.Length;
+                }
+                catch (PdfCmsOverflowException overflow)
+                {
+                    if (!autoSize || attempt >= 2)
+                        throw overflow.ToPublic();
+                    placeholder = Math.Min(1024 * 1024,
+                        overflow.CmsLength + PdfDigitalSigner.PlaceholderMarginBytes);
+                }
+            }
+        }
+
         using var buffer = new MemoryStream(16 * 1024);
         WritePdfInternal(pageList, options, buffer, ct);
-        if (options.Signature is not null)
-        {
-            (List<byte[]> chainDer, PdfLtvValidationData? ltv) =
-                await PdfSigner.ResolveChainAndLtvAsync(options.Signature, ct).ConfigureAwait(false);
-            (byte[] signed, byte[] cmsDer) = await PdfDigitalSigner.SignInPlaceWithCmsAsync(
-                buffer.ToArray(), options.Signature, chainDer, ct).ConfigureAwait(false);
-            if (ltv is not null && PdfDssBuilder.HasValidationData(ltv))
-                signed = PdfSigner.AppendDocumentSecurityStore(signed, ltv, cmsDer);
-            await destination.WriteAsync(signed, 0, signed.Length, ct).ConfigureAwait(false);
-            return signed.Length;
-        }
 
         int length = checked((int)buffer.Length);
         await destination.WriteAsync(buffer.GetBuffer(), 0, length, ct).ConfigureAwait(false);
