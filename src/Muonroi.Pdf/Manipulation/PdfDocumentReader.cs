@@ -21,6 +21,8 @@ internal sealed class PdfDocumentReader
     private readonly Dictionary<int, (int ObjStmNumber, int Index)> _compressed = new();
     private readonly Dictionary<int, PdfValue> _cache = new();
     private PdfDict _trailer = new(new Dictionary<string, PdfValue>());
+    private PdfDecryptor? _decryptor;
+    private int _encryptObjectNumber = -1;
 
     public bool IsEncrypted { get; private set; }
     public IReadOnlyList<PdfPageNode> Pages { get; private set; } = [];
@@ -31,7 +33,8 @@ internal sealed class PdfDocumentReader
         _limits = limits;
     }
 
-    public static PdfDocumentReader Open(byte[] data, PdfManipulationLimits limits)
+    public static PdfDocumentReader Open(byte[] data, PdfManipulationLimits limits,
+        PdfOpenOptions? openOptions = null)
     {
         if (data.LongLength > limits.MaxFileBytes)
             throw new PdfInputLimitException("manipulation.file-size", "MaxFileBytes", data.LongLength, limits.MaxFileBytes);
@@ -40,17 +43,74 @@ internal sealed class PdfDocumentReader
         var reader = new PdfDocumentReader(data, limits);
         reader.ParseXrefChain();
         if (reader.IsEncrypted)
-            throw new PdfSecurityException("manipulation.encrypted",
-                "Encrypted PDFs are not supported for manipulation in v1; decrypt the document first.");
+            reader.Authenticate(openOptions);
         reader.LoadPages();
         return reader;
     }
 
-    /// <summary>Inspect-only open: reports encryption instead of throwing.</summary>
-    public static (bool Encrypted, PdfDocumentReader? Reader) TryOpenForInspect(byte[] data, PdfManipulationLimits limits)
+    /// <summary>
+    /// Inspect-only open: reports encryption instead of throwing when no
+    /// usable password was supplied. A supplied-but-wrong password still
+    /// throws <see cref="PdfSecurityException"/> (rule
+    /// <c>manipulation.wrong-password</c>).
+    /// </summary>
+    public static (bool Encrypted, PdfDocumentReader? Reader) TryOpenForInspect(
+        byte[] data, PdfManipulationLimits limits, PdfOpenOptions? openOptions = null)
     {
-        try { return (false, Open(data, limits)); }
-        catch (PdfSecurityException) { return (true, null); }
+        try
+        {
+            var reader = Open(data, limits, openOptions);
+            return (reader.IsEncrypted, reader);
+        }
+        catch (PdfSecurityException ex) when (
+            ex.RuleId is "manipulation.encrypted" or "manipulation.unsupported-security-handler")
+        {
+            return (true, null);
+        }
+    }
+
+    private void Authenticate(PdfOpenOptions? openOptions)
+    {
+        // The /Encrypt dictionary itself is never encrypted. Resolve it (and
+        // any indirect entries such as /CF) without decryption, then drop
+        // anything cached during xref parsing so no ciphertext is served later.
+        PdfValue encryptValue = _trailer.Get("Encrypt") ?? new PdfNull();
+        if (encryptValue is PdfRef encryptRef) _encryptObjectNumber = encryptRef.Number;
+        if (ResolveRaw(encryptValue) is not PdfDict encrypt)
+            throw new PdfFormatException("manipulation.encrypt-dict",
+                "Trailer /Encrypt is not a dictionary.");
+        encrypt = (PdfDict)ResolveRawDeep(encrypt, depth: 0);
+        byte[]? fileId = (_trailer.Get("ID") as PdfArray)?.Items.FirstOrDefault() is PdfString id
+            ? id.Bytes : null;
+        _cache.Clear();
+        _decryptor = PdfDecryptor.Authenticate(encrypt, fileId,
+            (openOptions ?? new PdfOpenOptions()).Candidates(),
+            anySupplied: openOptions?.HasPassword == true);
+    }
+
+    private PdfValue ResolveRaw(PdfValue value)
+    {
+        int guard = 0;
+        while (value is PdfRef r)
+        {
+            if (++guard > _limits.MaxRecursionDepth)
+                throw new PdfFormatException("manipulation.ref-cycle", "Indirect reference chain too deep.");
+            value = GetObjectRaw(r.Number);
+        }
+        return value;
+    }
+
+    private PdfValue ResolveRawDeep(PdfValue value, int depth)
+    {
+        if (depth > 8) return value;
+        return value switch
+        {
+            PdfRef => ResolveRawDeep(ResolveRaw(value), depth + 1),
+            PdfDict d => new PdfDict(d.Entries.ToDictionary(
+                kv => kv.Key, kv => ResolveRawDeep(kv.Value, depth + 1))),
+            PdfArray a => new PdfArray(a.Items.Select(i => ResolveRawDeep(i, depth + 1)).ToList()),
+            _ => value,
+        };
     }
 
     private PdfParseContext Ctx => new() { Limits = _limits };
@@ -208,12 +268,19 @@ internal sealed class PdfDocumentReader
         return value;
     }
 
-    public PdfValue GetObject(int number)
+    public PdfValue GetObject(int number) => GetObject(number, decrypt: true);
+
+    private PdfValue GetObjectRaw(int number) => GetObject(number, decrypt: false);
+
+    private PdfValue GetObject(int number, bool decrypt)
     {
-        if (_cache.TryGetValue(number, out var cached)) return cached;
+        if (decrypt && _cache.TryGetValue(number, out var cached)) return cached;
         PdfValue result;
+        int generation = 0;
+        bool compressed = false;
         if (_xref.TryGetValue(number, out var entry))
         {
+            generation = entry.Generation;
             var lexer = new PdfLexer(_data, (int)entry.Offset, Ctx);
             lexer.ReadKeyword(); // number
             lexer.ReadKeyword(); // generation
@@ -224,14 +291,83 @@ internal sealed class PdfDocumentReader
         }
         else if (_compressed.TryGetValue(number, out var comp))
         {
+            // Objects inside an object stream are not individually encrypted;
+            // the object stream itself is decrypted as a stream.
+            compressed = true;
             result = GetCompressedObject(number, comp.ObjStmNumber, comp.Index);
         }
         else
         {
             result = new PdfNull();
         }
-        _cache[number] = result;
+        if (decrypt && _decryptor is not null && !compressed && number != _encryptObjectNumber)
+            result = DecryptValue(result, number, generation);
+        if (decrypt) _cache[number] = result;
         return result;
+    }
+
+    /// <summary>
+    /// Decrypts every string in an indirect object and, for streams, the raw
+    /// stream data. Exceptions per ISO 32000-1 §7.6.2: the /Encrypt
+    /// dictionary (excluded by caller), xref streams, signature /Contents,
+    /// and the metadata stream when /EncryptMetadata is false.
+    /// </summary>
+    private PdfValue DecryptValue(PdfValue value, int number, int generation)
+    {
+        switch (value)
+        {
+            case PdfString s:
+                return new PdfString(_decryptor!.DecryptString(s.Bytes, number, generation), s.Hex);
+            case PdfArray a:
+                return new PdfArray(a.Items.Select(i => DecryptValue(i, number, generation)).ToList());
+            case PdfDict d:
+            {
+                bool isSignature = d.GetName("Type") == "Sig";
+                return new PdfDict(d.Entries.ToDictionary(kv => kv.Key, kv =>
+                    isSignature && kv.Key == "Contents"
+                        ? kv.Value
+                        : DecryptValue(kv.Value, number, generation)));
+            }
+            case PdfStream stream:
+            {
+                var dict = (PdfDict)DecryptValue(stream.Dict, number, generation);
+                string? type = dict.GetName("Type");
+                if (type == "XRef" || (type == "Metadata" && !_decryptor!.EncryptMetadata))
+                {
+                    StripCryptFilter(dict);
+                    return new PdfStream(dict, stream.RawData);
+                }
+                byte[] plain = _decryptor!.DecryptStream(stream.RawData, number, generation, dict);
+                StripCryptFilter(dict);
+                return new PdfStream(dict, plain);
+            }
+            default:
+                return value;
+        }
+    }
+
+    /// <summary>Removes a now-applied /Crypt filter from a decrypted stream dictionary.</summary>
+    private static void StripCryptFilter(PdfDict dict)
+    {
+        switch (dict.Get("Filter"))
+        {
+            case PdfName { Value: "Crypt" }:
+                dict.Entries.Remove("Filter");
+                dict.Entries.Remove("DecodeParms");
+                dict.Entries.Remove("DP");
+                break;
+            case PdfArray filters:
+            {
+                int idx = filters.Items.FindIndex(i => i is PdfName { Value: "Crypt" });
+                if (idx < 0) break;
+                filters.Items.RemoveAt(idx);
+                if (filters.Items.Count == 0) dict.Entries.Remove("Filter");
+                if ((dict.Get("DecodeParms") ?? dict.Get("DP")) is PdfArray parms &&
+                    idx < parms.Items.Count)
+                    parms.Items.RemoveAt(idx);
+                break;
+            }
+        }
     }
 
     private PdfValue GetCompressedObject(int number, int objStmNumber, int index)
