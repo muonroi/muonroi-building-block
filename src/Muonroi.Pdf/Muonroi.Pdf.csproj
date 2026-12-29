@@ -16,7 +16,7 @@
     <!-- Set -p:PdfEmbedBundledFonts=false to drop ~3.8 MB of embedded Liberation TTFs
          (e.g. for slim NativeAOT/container builds or when opting into Muonroi.Pdf.Fonts.Liberation). -->
     <PdfEmbedBundledFonts Condition="'$(PdfEmbedBundledFonts)' == ''">true</PdfEmbedBundledFonts>
-    <PackageReleaseNotes>1.2.0: decrypt password-protected input PDFs (R=2..6) via PdfOpenOptions; merge/extract/split preserve outlines, links, AcroForm fields and named destinations; deeper redaction. Sign existing PDFs incrementally (sequential multi-signature), Vietnamese Unicode appearance stamps, full PFX chains, opt-in online OCSP/CRL DSS (PAdES-LT), external HSM/cloud signing, DocMDP + field locks, DocTimeStamp (PAdES-LTA), SHA-384/512 + RSA-PSS, signature verification. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf@1.2.0.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
+    <PackageReleaseNotes>1.2.1: signing-size patch - auto-sized signature /Contents placeholder (exact CMS estimate + margin, grow-and-retry on overflow; explicit ContentsPlaceholderBytes honored exactly), appearance-font subsets with only used glyphs/weights, hinting/name tables stripped, glyph reuse across sequential signatures, compressed object/xref streams for signing revisions, DSS deduplication. Signed fixture 67.6 KB to 23.9 KB, double-signed 120.1 KB to 32.0 KB, Vietnamese appearance unchanged. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf@1.2.1.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />

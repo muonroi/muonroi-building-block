@@ -317,8 +317,9 @@ public sealed class CryptoAndPadesTltUnitTests
             signedDateDisplay: "2026-06-15 12:00 UTC",
             reserveObjectId: () => nextId++);
 
-        Assert.Contains("/Type /XObject /Subtype /Form /FormType 1", built.FormDictPrefix, StringComparison.Ordinal);
-        Assert.Contains("/BBox [0 0 220.00 68.00]", built.FormDictPrefix, StringComparison.Ordinal);
+        // /FormType 1 is the default and is omitted for size.
+        Assert.Contains("/Type /XObject /Subtype /Form", built.FormDictPrefix, StringComparison.Ordinal);
+        Assert.Contains("/BBox [0 0 220 68]", built.FormDictPrefix, StringComparison.Ordinal);
         // Embedded subset TrueType (Identity-H), not Type1 Helvetica transliteration.
         Assert.DoesNotContain("/Helvetica", built.FormDictPrefix, StringComparison.Ordinal);
         Assert.Contains(built.ExtraObjects, o => o.DictPrefix.Contains("/Subtype /Type0", StringComparison.Ordinal)
