@@ -47,6 +47,7 @@ Checklist before tagging:
 - [ ] Highlights a new user should read first
 - [ ] One section per changed package cluster, with new/changed APIs named
 - [ ] Breaking changes and upgrade steps (or an explicit "none")
+- [ ] New [Obsolete] APIs listed with replacement + removal version (or "none")
 - [ ] Known limits, stated honestly
 - [ ] Link to the live demo when behavior is visible there
       ([demo.muonroi.com](https://demo.muonroi.com))
@@ -86,7 +87,11 @@ Live showcase: [demo.muonroi.com](https://demo.muonroi.com)
 
 ## Breaking changes
 
-- <Each breaking change with its migration step, or "None.">
+- <Each breaking change with its migration step, or "None." See docs/VERSIONING.md.>
+
+## Deprecated (Obsolete) APIs
+
+- <Each new [Obsolete] with replacement and removal version, or "None.">
 
 ## Known limits (honest)
 
