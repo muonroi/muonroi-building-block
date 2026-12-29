@@ -117,14 +117,17 @@ internal sealed class LayoutEngine
         {
             var nativeFaces = options.PreferNativeFontStyles ? NativeFontBinding.Bind(pages, fontCollection) : null;
             var collector = new GlyphCollector();
-            // Shaped codepoints with occurrence counts: the subset input and, diffed against
-            // each subset's CpToNewGid below, the authoritative missing-glyph diagnostic.
+            // Glyph collection shapes complex text with the exact face bytes that
+            // will be subset per family (native-style binding resolves variant
+            // faces from the collection instead). Counts diffed against each
+            // subset's CpToNewGid below are the missing-glyph diagnostic input;
+            // shaped runs report their own missing clusters separately.
+            GlyphCollectionResult collection = collector.CollectAll(
+                pages, fontCollection, nativeFaces is null ? fontBytesMap : null);
             IReadOnlyDictionary<string, IReadOnlyDictionary<int, int>> collectedCounts =
-                collector.CollectWithCounts(pages, fontCollection);
-            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints = collectedCounts.ToDictionary(
-                kvp => kvp.Key,
-                kvp => (IReadOnlySet<int>)new HashSet<int>(kvp.Value.Keys),
-                StringComparer.Ordinal);
+                collection.Counts;
+            IReadOnlyDictionary<string, IReadOnlySet<int>> usedCodepoints =
+                collection.UsedCodepoints;
 
             // AcroForm appearance text (field default values / drop-down options) is
             // not part of the laid-out document, so its glyphs would be missing from
@@ -142,17 +145,60 @@ internal sealed class LayoutEngine
                 usedCodepoints = merged;
             }
 
+            // Builds the EmbeddedFontInfo for one family: CBDT color-bitmap fonts
+            // extract PNG glyphs (no CID font to subset); other fonts subset with
+            // the shaped glyph ids retained alongside the codepoint glyphs.
+            EmbeddedFontInfo MakeEmbedded(string family, FontWeight weight,
+                Muonroi.Pdf.Abstractions.FontStyle style,
+                ReadOnlyMemory<byte> bytes, IReadOnlySet<int> codepoints)
+            {
+                collection.Shaped.TryGetValue(family, out ShapedGlyphCollection? shaped);
+                TrueTypeFontFace? face = TrueTypeFontFace.TryParse(bytes);
+                if (face is { IsColorBitmapFont: true })
+                {
+                    var glyphIds = shaped is not null ? new HashSet<ushort>(shaped.GlyphIds) : new HashSet<ushort>();
+                    var cpToGid = new Dictionary<int, ushort>();
+                    foreach (int cp in codepoints)
+                    {
+                        if (face.TryMapCodepointToGid(cp, out ushort gid))
+                        {
+                            cpToGid[cp] = gid;
+                            glyphIds.Add(gid);
+                        }
+                    }
+                    IReadOnlyDictionary<ushort, ColorGlyphImage> colorGlyphs =
+                        CbdtColorGlyphs.Extract(face, glyphIds);
+                    return new EmbeddedFontInfo(family, weight, style,
+                        ReadOnlyMemory<byte>.Empty, codepoints,
+                        glyphIds.ToDictionary(g => g, g => g),
+                        glyphIds.OrderBy(g => g).ToList(), cpToGid)
+                    {
+                        SourceBytes = bytes,
+                        GlyphLogicalMap = shaped?.GlyphLogical,
+                        ColorGlyphs = colorGlyphs,
+                    };
+                }
+                var subsetter = new TrueTypeFontSubsetter();
+                FontSubsetResult subset = subsetter.Subset(
+                    bytes, codepoints, extraGlyphIds: shaped?.GlyphIds);
+                return new EmbeddedFontInfo(family, weight, style,
+                    subset.SubsetBytes, codepoints,
+                    subset.OldToNewGid, subset.SortedGids, subset.CpToNewGid)
+                {
+                    SourceBytes = bytes,
+                    GlyphLogicalMap = shaped?.GlyphLogical,
+                };
+            }
+
             if (nativeFaces is not null)
             {
-                var subsetter = new TrueTypeFontSubsetter();
                 foreach (var (family, face) in nativeFaces)
                 {
                     if (!usedCodepoints.TryGetValue(family, out var codepoints)) continue;
-                    var subset = subsetter.Subset(face.Bytes, codepoints);
-                    embeddedFonts.Add(new EmbeddedFontInfo(family,
+                    embeddedFonts.Add(MakeEmbedded(family,
                         face.IsBold ? FontWeight.Bold : FontWeight.Normal,
                         face.IsItalic ? Muonroi.Pdf.Abstractions.FontStyle.Italic : Muonroi.Pdf.Abstractions.FontStyle.Normal,
-                        subset.SubsetBytes, codepoints, subset.OldToNewGid, subset.SortedGids, subset.CpToNewGid));
+                        face.Bytes, codepoints));
                 }
             }
             else
@@ -166,14 +212,8 @@ internal sealed class LayoutEngine
                         // @font-face path: family name is the CSS @font-face name. GlyphCollector
                         // collects under this same name since InlineBox.FontFamily = CSS family.
                         IReadOnlySet<int> codepoints = usedCodepoints.TryGetValue(family, out IReadOnlySet<int>? cp) ? cp : new HashSet<int>();
-                        var subsetter = new TrueTypeFontSubsetter();
-                        FontSubsetResult subsetResult = subsetter.Subset(bytes.Value, codepoints);
-
-                        embeddedFonts.Add(new EmbeddedFontInfo(
-                            decl.Family, decl.Weight, decl.Style,
-                            subsetResult.SubsetBytes, codepoints,
-                            subsetResult.OldToNewGid, subsetResult.SortedGids,
-                            subsetResult.CpToNewGid));
+                        embeddedFonts.Add(MakeEmbedded(
+                            decl.Family, decl.Weight, decl.Style, bytes.Value, codepoints));
 
                         // FONT-ALIAS-01: When a consumer @font-face matches a bundled canonical family
                         // (e.g. "Times New Roman" → Liberation Serif), elements lacking an explicit
@@ -192,14 +232,8 @@ internal sealed class LayoutEngine
                                 if (!usedCodepoints.TryGetValue(alias, out IReadOnlySet<int>? aliasCp) || aliasCp.Count == 0)
                                     continue; // alias not referenced by any inline box
 
-                                var aliasSubsetter = new TrueTypeFontSubsetter();
-                                FontSubsetResult aliasSubset = aliasSubsetter.Subset(bytes.Value, aliasCp);
-
-                                embeddedFonts.Add(new EmbeddedFontInfo(
-                                    alias, decl.Weight, decl.Style,
-                                    aliasSubset.SubsetBytes, aliasCp,
-                                    aliasSubset.OldToNewGid, aliasSubset.SortedGids,
-                                    aliasSubset.CpToNewGid));
+                                embeddedFonts.Add(MakeEmbedded(
+                                    alias, decl.Weight, decl.Style, bytes.Value, aliasCp));
                             }
                         }
                     }
@@ -223,13 +257,11 @@ internal sealed class LayoutEngine
                                 || fallbackCp.Count == 0)
                                 continue;
 
-                            var fallbackSubsetter = new TrueTypeFontSubsetter();
-                            FontSubsetResult fallbackSubset = fallbackSubsetter.Subset(bytes.Value, fallbackCp);
                             TrueTypeFontFace? fallbackFace =
                                 fontCollection.TryGet(family, out var fallbackFamily)
                                     ? fallbackFamily.Resolve(bold: false, italic: false)
                                     : null;
-                            embeddedFonts.Add(new EmbeddedFontInfo(
+                            embeddedFonts.Add(MakeEmbedded(
                                 family,
                                 fallbackFace is { IsBold: true }
                                     ? Muonroi.Pdf.Abstractions.FontWeight.Bold
@@ -237,9 +269,7 @@ internal sealed class LayoutEngine
                                 fallbackFace is { IsItalic: true }
                                     ? Muonroi.Pdf.Abstractions.FontStyle.Italic
                                     : Muonroi.Pdf.Abstractions.FontStyle.Normal,
-                                fallbackSubset.SubsetBytes, fallbackCp,
-                                fallbackSubset.OldToNewGid, fallbackSubset.SortedGids,
-                                fallbackSubset.CpToNewGid));
+                                bytes.Value, fallbackCp));
                             continue;
                         }
 
@@ -252,16 +282,11 @@ internal sealed class LayoutEngine
                                 continue;
                             }
 
-                            var subsetter = new TrueTypeFontSubsetter();
-                            FontSubsetResult subsetResult = subsetter.Subset(bytes.Value, aliasCodepoints);
-
-                            embeddedFonts.Add(new EmbeddedFontInfo(
+                            embeddedFonts.Add(MakeEmbedded(
                                 alias,
                                 Muonroi.Pdf.Abstractions.FontWeight.Normal,
                                 Muonroi.Pdf.Abstractions.FontStyle.Normal,
-                                subsetResult.SubsetBytes, aliasCodepoints,
-                                subsetResult.OldToNewGid, subsetResult.SortedGids,
-                                subsetResult.CpToNewGid));
+                                bytes.Value, aliasCodepoints));
                         }
                     }
                 }
@@ -271,8 +296,39 @@ internal sealed class LayoutEngine
             // no subset for their family maps will render as .notdef. Additional (form-field)
             // codepoints are unioned into subsets above but are not shaped document text, so
             // they are not diffed here.
-            IReadOnlyList<MissingGlyph> missingGlyphs =
-                MissingGlyphDiagnostics.Find(collectedCounts, embeddedFonts);
+            var missingList = new List<MissingGlyph>(
+                MissingGlyphDiagnostics.Find(collectedCounts, embeddedFonts));
+            // Shaped runs: clusters whose glyph is .notdef, plus color glyphs with
+            // no CBDT bitmap (they extract via /ActualText but paint nothing).
+            foreach ((string family, ShapedGlyphCollection shaped) in collection.Shaped)
+            {
+                foreach ((int cp, int count) in shaped.MissingCounts)
+                    missingList.Add(new MissingGlyph(family, cp, count));
+            }
+            foreach (EmbeddedFontInfo font in embeddedFonts)
+            {
+                if (font.ColorGlyphs is null ||
+                    !collection.Shaped.TryGetValue(font.Family, out ShapedGlyphCollection? shaped))
+                    continue;
+                foreach (ushort gid in shaped.GlyphIds)
+                {
+                    if (gid == 0 || font.ColorGlyphs.ContainsKey(gid) ||
+                        !shaped.GlyphLogical.TryGetValue(gid, out int[]? cluster))
+                        continue;
+                    foreach (int cp in cluster)
+                    {
+                        if (!FontTextShaping.IsIgnorableForMissingGlyph(cp) &&
+                            !missingList.Any(m => m.Family == font.Family && m.Codepoint == cp))
+                            missingList.Add(new MissingGlyph(font.Family, cp, 1));
+                    }
+                }
+            }
+            missingList.Sort(static (a, b) =>
+            {
+                int byFamily = string.CompareOrdinal(a.Family, b.Family);
+                return byFamily != 0 ? byFamily : a.Codepoint.CompareTo(b.Codepoint);
+            });
+            IReadOnlyList<MissingGlyph> missingGlyphs = missingList;
             pages.MissingGlyphs = missingGlyphs;
             pages.Diagnostics = MissingGlyphDiagnostics.ToViolations(missingGlyphs);
             if (options.ThrowOnMissingGlyphs && missingGlyphs.Count > 0)

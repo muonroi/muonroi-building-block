@@ -25,6 +25,15 @@ internal sealed class PositionedElement
     public string? FontFamily { get; set; }
 
     /// <summary>
+    /// Shared line baseline (continuous body-space Y) for inline text runs, set by
+    /// InlineLayoutEngine. Runs of one line share it exactly even when fallback
+    /// faces give them different tops, so pagination can order a mixed-script
+    /// line by (baseline, X) — reading order — instead of scrambling it by top.
+    /// NaN for non-text elements.
+    /// </summary>
+    public float BaselineY { get; set; } = float.NaN;
+
+    /// <summary>
     /// Synthetic-bold override for this segment (native-style binding clears it when the
     /// resolved face is already bold, per segment rather than per shared box). Null = box value.
     /// </summary>

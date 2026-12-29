@@ -74,5 +74,24 @@ internal static class FontTextShaping
         codepoint <= 0x20
         || codepoint is >= 0x7F and <= 0x9F
         || codepoint is 0x00A0 or 0x1680 or >= 0x2000 and <= 0x200F
-        || codepoint is >= 0x2028 and <= 0x202E or 0x205F or 0x2060 or 0x3000 or 0xFEFF;
+        || codepoint is >= 0x2028 and <= 0x202E or 0x205F or 0x2060 or 0x3000 or 0xFEFF
+        || codepoint is >= 0xFE00 and <= 0xFE0F or >= 0xE0020 and <= 0xE007F
+        || codepoint is >= 0xE0100 and <= 0xE01EF;
+
+    /// <summary>
+    /// Glyph-level shaping for one positioned element in a resolved face: GSUB
+    /// ligatures/contextual forms, Indic/Thai reordering, Arabic joining, GPOS
+    /// mark attachment and kerning, BiDi visual positions. Returns null when the
+    /// legacy codepoint path should handle the element (plain text, or Arabic in a
+    /// presentation-form-only font). Glyph collection and the writer both call
+    /// this so the subset contains exactly the glyphs emitted.
+    /// </summary>
+    internal static ShapedRun? ShapeGlyphs(PositionedElement element, InlineBox inline,
+        TrueTypeFontFace face)
+    {
+        string text = RenderText(element, inline);
+        if (text.Length == 0 || !ComplexTextShaper.ShouldShapeGlyphs(text, face))
+            return null;
+        return ComplexTextShaper.Shape(face, text, baseRtl: inline.Direction == "rtl");
+    }
 }

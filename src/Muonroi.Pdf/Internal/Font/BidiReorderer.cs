@@ -249,6 +249,35 @@ internal static class BidiReorderer
         return new string(chars);
     }
 
+    /// <summary>
+    /// UAX #9 embedding levels per UTF-16 code unit (weak/neutral resolution and
+    /// implicit levels, without Arabic presentation-form shaping or reordering).
+    /// Glyph-level shaping assigns each glyph the level of its first cluster
+    /// codepoint and reorders glyph groups visually itself.
+    /// </summary>
+    internal static byte[] ComputeLevels(string text, bool baseRtl)
+    {
+        int len = text.Length;
+        var types = new BidiType[len];
+        for (int i = 0; i < len; i++)
+            types[i] = Classify(text[i]);
+
+        byte baseLevel = baseRtl ? (byte)1 : (byte)0;
+        BidiType baseDir = baseRtl ? BidiType.R : BidiType.L;
+        ResolveWeakTypes(types, baseDir);
+        ResolvePairedBrackets(text.ToCharArray(), types, baseDir);
+        ResolveNeutrals(types, baseDir);
+
+        var levels = new byte[len];
+        for (int i = 0; i < len; i++)
+            levels[i] = ResolveLevel(types[i], baseLevel);
+        return levels;
+    }
+
+    /// <summary>Mirrored bracket codepoint for odd embedding levels (UAX #9 L4).</summary>
+    internal static int MirrorBracketCodepoint(int codepoint) =>
+        codepoint <= 0xFFFF ? MirrorBracket((char)codepoint) : codepoint;
+
     private static bool IsRtlChar(char c) =>
         c is (>= '\u0590' and <= '\u05FF') // Hebrew
           or (>= '\u0600' and <= '\u06FF') // Arabic

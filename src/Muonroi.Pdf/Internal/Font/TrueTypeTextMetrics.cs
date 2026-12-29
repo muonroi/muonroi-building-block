@@ -20,6 +20,7 @@ internal sealed class TrueTypeTextMetrics(
     private readonly Dictionary<(string Family, float Size, bool Bold, bool Italic, int Codepoint), float> _charWidthCache = new();
     private readonly Dictionary<(string Family, float Size), VerticalMetrics> _verticalCache = new();
     private readonly Dictionary<(string StackKey, int Codepoint, bool Bold, bool Italic), string> _resolveCache = new();
+    private readonly Dictionary<(string Family, bool Bold, bool Italic, string Text), float> _shapedWidthCache = new();
 
     private readonly record struct VerticalMetrics(float LineHeight, float Ascender, float Descender);
 
@@ -93,6 +94,77 @@ internal sealed class TrueTypeTextMetrics(
 
         _resolveCache[key] = resolvedFamily;
         return true;
+    }
+
+    public float MeasureTextWidth(string text, string fontFamily, float fontSize,
+        bool bold, bool italic)
+    {
+        if (!ComplexTextShaper.NeedsShaping(text) ||
+            !_collection.TryGet(fontFamily, out TrueTypeFontCollection.StyleFamily? family) ||
+            family.Resolve(bold, italic) is not { } face ||
+            !ComplexTextShaper.ShouldShapeGlyphs(text, face))
+        {
+            float width = 0f;
+            foreach (Rune rune in text.EnumerateRunes())
+                width += GetCodepointWidth(rune.Value, fontFamily, fontSize, bold, italic);
+            return width;
+        }
+
+        var key = (fontFamily, bold, italic, text);
+        if (!_shapedWidthCache.TryGetValue(key, out float emWidth))
+        {
+            if (_shapedWidthCache.Count > 4096)
+                _shapedWidthCache.Clear();
+            ShapedRun run = ComplexTextShaper.Shape(face, text, baseRtl: false);
+            emWidth = (float)run.TotalAdvanceFUnits / run.UnitsPerEm;
+            _shapedWidthCache[key] = emWidth;
+        }
+        return emWidth * fontSize;
+    }
+
+    public bool TryResolveSequenceFamily(IReadOnlyList<string> families, string stackKey,
+        IReadOnlyList<int> codepoints, bool bold, bool italic, out string resolvedFamily)
+    {
+        _ = stackKey;
+        resolvedFamily = families.Count > 0 ? families[0] : "serif";
+        if (codepoints.Count == 0)
+            return false;
+        string text = string.Concat(codepoints.Select(cp => char.ConvertFromUtf32(cp)));
+        string? covering = null;
+        var candidates = new List<string>();
+        foreach (string family in families.Concat(_fallbackFamilies))
+        {
+            if (!candidates.Contains(family, StringComparer.OrdinalIgnoreCase))
+                candidates.Add(family);
+        }
+        foreach (string family in candidates)
+        {
+            if (!_collection.TryGet(family, out TrueTypeFontCollection.StyleFamily? style) ||
+                style.Resolve(bold, italic) is not { } face)
+                continue;
+            bool coversFirst = face.HasGlyph(codepoints[0]) ||
+                (codepoints[0] is '#' or '*' or >= '0' and <= '9' && face.HasGlyph(0x20E3));
+            if (!coversFirst)
+                continue;
+            ShapedRun run = ComplexTextShaper.Shape(face, text, baseRtl: false);
+            int visible = run.Glyphs.Count(g => !g.Hidden && g.Gid != 0);
+            bool anyMissing = run.Glyphs.Any(g => !g.Hidden && g.Gid == 0);
+            if (visible == 1 && !anyMissing)
+            {
+                resolvedFamily = family;
+                return true;
+            }
+            if (covering is null && !anyMissing &&
+                codepoints.All(cp => FontTextShaping.IsIgnorableForMissingGlyph(cp) ||
+                                     face.HasGlyph(cp)))
+                covering = family;
+        }
+        if (covering is not null)
+        {
+            resolvedFamily = covering;
+            return true;
+        }
+        return false;
     }
 
     // A family covers a codepoint when its unicode-range (if any) admits the codepoint and
