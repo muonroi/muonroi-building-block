@@ -12,7 +12,11 @@ internal static class FontTextShaping
 {
     /// <summary>Visual-order, shaped text for one positioned element — what the writer emits.</summary>
     internal static string Shape(PositionedElement element, InlineBox inline) =>
-        BidiReorderer.ReorderForVisualDisplay(RenderText(element, inline));
+        // Each positioned run is shaped as its own bidi paragraph; the run direction
+        // (dir/CSS direction, inherited) is the base direction, which is also what
+        // unicode-bidi:isolate requires for the isolated segment.
+        BidiReorderer.ReorderForVisualDisplay(RenderText(element, inline),
+            baseRtl: inline.Direction == "rtl");
 
     /// <summary>
     /// The unshaped text an element renders: its per-word <see cref="PositionedElement.RenderedText"/>

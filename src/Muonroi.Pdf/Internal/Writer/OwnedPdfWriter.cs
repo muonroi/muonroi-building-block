@@ -1570,6 +1570,27 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         if (right) Stroke(sb, r, b, r, t);
     }
 
+    // Format a PDF number without allocating a string (hot path: every word/cell).
+    private static void AppendNum(StringBuilder sb, float value, string format)
+    {
+        Span<char> buffer = stackalloc char[48];
+        if (value.TryFormat(buffer, out int count, format, CultureInfo.InvariantCulture))
+            sb.Append(buffer[..count]);
+        else
+            sb.Append(value.ToString(format, CultureInfo.InvariantCulture));
+    }
+
+    private static void AppendHex4(StringBuilder sb, ushort value)
+    {
+        const string Hex = "0123456789ABCDEF";
+        Span<char> buffer = stackalloc char[4];
+        buffer[0] = Hex[(value >> 12) & 0xF];
+        buffer[1] = Hex[(value >> 8) & 0xF];
+        buffer[2] = Hex[(value >> 4) & 0xF];
+        buffer[3] = Hex[value & 0xF];
+        sb.Append(buffer);
+    }
+
     private static void BuildContentStream(
         StringBuilder sb,
         ZLibStream zlib,
@@ -1638,6 +1659,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
         string? currentFamily = null;
         float currentSize = 0f;
+        string? lastColorCss = null;
+        (float R, float G, float B) lastColor = default;
+        string? lastBorderCss = null;
+        (float R, float G, float B, float A) lastBorderColor = default;
 
         // CSS z-index stacking order: only apply stable sort when at least one element declares z-index.
         bool hasAnyZIndex = false;
@@ -1661,7 +1686,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             {
                 WriteCommands(sb, zlib);
                 if (sb.Capacity > 32 * 1024)
-                    sb = new StringBuilder(4096);
+                    sb.Clear();
                 else
                     sb.Clear();
             }
@@ -2048,7 +2073,12 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                                           ?? tcb.Source?.Style?.GetValue("border-left-color")
                                           ?? tcb.Source?.Style?.GetValue("border-color")
                                           ?? "black";
-                    (float cellR, float cellG, float cellB, float cellA) = ParseColorWithAlpha(borderColorCss);
+                    if (borderColorCss != lastBorderCss)
+                    {
+                        lastBorderCss = borderColorCss;
+                        lastBorderColor = ParseColorWithAlpha(borderColorCss);
+                    }
+                    (float cellR, float cellG, float cellB, float cellA) = lastBorderColor;
 
                     float cellX = el.Position.X;
                     float cellY = el.Position.Y;
@@ -2066,8 +2096,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     if (cellA > 0f) // transparent/unparseable border colour paints nothing
                     {
                         sb.AppendLine("q");
-                        sb.Append(CultureInfo.InvariantCulture, $"{cellR:F4} {cellG:F4} {cellB:F4} RG").AppendLine();
-                        sb.Append(CultureInfo.InvariantCulture, $"{lw:F4} w").AppendLine();
+                        AppendNum(sb, cellR, "F4"); sb.Append((char)32);
+                        AppendNum(sb, cellG, "F4"); sb.Append((char)32);
+                        AppendNum(sb, cellB, "F4"); sb.AppendLine(" RG");
+                        AppendNum(sb, lw, "F4"); sb.AppendLine(" w");
                         AppendCellEdges(sb, cellX, cellX + cellW, pdfTop, pdfBottom,
                             drawTop, drawBottom, drawLeft, drawRight);
                         sb.AppendLine("Q");
@@ -2111,12 +2143,20 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 currentSize = inline.FontSize;
 
                 string resName = familyToResName.TryGetValue(currentFamily, out string? rn) ? rn : "F0";
-                sb.Append(CultureInfo.InvariantCulture, $"/{resName} {currentSize:F2} Tf").AppendLine();
+                sb.Append((char)47); sb.Append(resName); sb.Append((char)32);
+                AppendNum(sb, currentSize, "F2"); sb.AppendLine(" Tf");
             }
 
             // Color
-            (float r, float g, float b) = ParseColor(inline.Color);
-            sb.Append(CultureInfo.InvariantCulture, $"{r:F4} {g:F4} {b:F4} rg").AppendLine();
+            if (inline.Color != lastColorCss)
+            {
+                lastColorCss = inline.Color;
+                lastColor = ParseColor(inline.Color);
+            }
+            (float r, float g, float b) = lastColor;
+            AppendNum(sb, r, "F4"); sb.Append((char)32);
+            AppendNum(sb, g, "F4"); sb.Append((char)32);
+            AppendNum(sb, b, "F4"); sb.AppendLine(" rg");
 
             // Synthetic bold: set stroke color = fill color and stroke width scaled to font size.
             // Only applied when font size >= 8pt to avoid noisy artifacts at tiny sizes.
@@ -2166,7 +2206,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 {
                     sb.Append("1 0 0 1 ");
                 }
-                sb.Append(CultureInfo.InvariantCulture, $"{pdfXt:F4} {pdfYt:F4} Tm").AppendLine();
+                AppendNum(sb, pdfXt, "F4"); sb.Append((char)32);
+                AppendNum(sb, pdfYt, "F4"); sb.AppendLine(" Tm");
             }
 
             // Synthetic bold: switch to fill+stroke rendering mode (Tr=2) before Tj.
@@ -2185,7 +2226,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 foreach (Rune rune in visualText.EnumerateRunes())
                 {
                     if (cpMap.TryGetValue(rune.Value, out ushort newGid))
-                        sb.Append(CultureInfo.InvariantCulture, $"{newGid:X4}");
+                        AppendHex4(sb, newGid);
                     else
                         sb.Append("0000"); // .notdef for unmapped glyphs (see font.missing-glyph)
                 }
@@ -2630,7 +2671,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
     private static void WriteCommands(StringBuilder content, ZLibStream zlib)
     {
         Span<byte> buffer = stackalloc byte[4096];
-        foreach (var chunk in content.Replace("\r\n", "\n").GetChunks())
+        bool hasCr = false;
+        foreach (var c0 in content.GetChunks())
+            if (c0.Span.IndexOf((char)13) >= 0) { hasCr = true; break; }
+        foreach (var chunk in (hasCr ? content.Replace("\r\n", "\n") : content).GetChunks())
         {
             var remaining = chunk.Span;
             while (!remaining.IsEmpty)

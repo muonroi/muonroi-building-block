@@ -137,8 +137,10 @@ internal sealed class BoxTreeBuilder
                 // parent down to inline descendants that have not had an explicit author override.
                 // CSS 2.1 §6.2: font-weight and text-transform are inherited properties; a block
                 // heading like <h2> must pass Bold=true to its text-node InlineBox children.
-                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null)
-                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace);
+                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null
+                    || box.TextOverflow != null || box.Overflow != null || box.Orphans > 0 || box.Widows > 0
+                    || box.Direction != null || box.UnicodeBidi != null)
+                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace, box);
                 // Phase 15: share this block's affine transform context with its whole subtree so the
                 // text and content transform together with the block about one pivot.
                 if (box.TransformGroup is not null)
@@ -148,8 +150,10 @@ internal sealed class BoxTreeBuilder
                 // Phase 18: build flex children (any box type can be a flex item). Reuse the
                 // BlockBox child collector/normalizer so inline/anonymous wrapping is consistent.
                 BuildChildren(node, flexBox);
-                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null)
-                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace);
+                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null
+                    || box.TextOverflow != null || box.Overflow != null || box.Orphans > 0 || box.Widows > 0
+                    || box.Direction != null || box.UnicodeBidi != null)
+                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace, box);
                 if (box.TransformGroup is not null)
                     PropagateTransformGroup(box, box.TransformGroup);
                 break;
@@ -157,8 +161,10 @@ internal sealed class BoxTreeBuilder
                 // Phase 19: build grid children (any box type can be a grid item). Reuse the
                 // BlockBox child collector/normalizer so inline/anonymous wrapping is consistent.
                 BuildChildren(node, gridBox);
-                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null)
-                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace);
+                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null
+                    || box.TextOverflow != null || box.Overflow != null || box.Orphans > 0 || box.Widows > 0
+                    || box.Direction != null || box.UnicodeBidi != null)
+                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace, box);
                 if (box.TransformGroup is not null)
                     PropagateTransformGroup(box, box.TransformGroup);
                 break;
@@ -174,8 +180,10 @@ internal sealed class BoxTreeBuilder
             case TableCellBox cellBox:
                 BuildChildren(node, cellBox);
                 // G18 + Phase 12.4b + G29: propagate Bold/TextTransform/WordBreak/WhiteSpace into cell's inline children.
-                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null)
-                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace);
+                if (box.Bold || box.TextTransform != null || box.WordBreak != null || box.WhiteSpace != null
+                    || box.TextOverflow != null || box.Overflow != null || box.Orphans > 0 || box.Widows > 0
+                    || box.Direction != null || box.UnicodeBidi != null)
+                    PropagateInheritedTextProps(box, box.Bold, box.TextTransform, box.WordBreak, box.WhiteSpace, box);
                 break;
         }
 
@@ -491,6 +499,19 @@ internal sealed class BoxTreeBuilder
         string? directionVal = style.GetValue("direction")?.Trim().ToLowerInvariant();
         bool isRtl = directionVal == "rtl" || (directionVal != "ltr" && dirVal == "rtl");
         bool isLtr = directionVal == "ltr" || (directionVal != "rtl" && dirVal == "ltr");
+        if (isRtl) box.Direction = "rtl";
+        else if (isLtr) box.Direction = "ltr";
+        var unicodeBidiVal = style.GetValue("unicode-bidi")?.Trim().ToLowerInvariant();
+        if (unicodeBidiVal is "isolate" or "isolate-override" or "embed" or "bidi-override" or "plaintext")
+            box.UnicodeBidi = unicodeBidiVal;
+        var textOverflowVal = style.GetValue("text-overflow")?.Trim().ToLowerInvariant();
+        if (textOverflowVal == "ellipsis")
+            box.TextOverflow = "ellipsis";
+        if (int.TryParse(style.GetValue("orphans")?.Trim(), out int orphansVal) && orphansVal > 0)
+            box.Orphans = Math.Min(orphansVal, 100);
+        if (int.TryParse(style.GetValue("widows")?.Trim(), out int widowsVal) && widowsVal > 0)
+            box.Widows = Math.Min(widowsVal, 100);
+
         if (box.TextAlign is "start" or "end")
             box.TextAlign = (box.TextAlign == "start") == isRtl ? "right" : "left";
         else if (string.IsNullOrWhiteSpace(box.TextAlign) && (isRtl || isLtr))
@@ -1711,7 +1732,7 @@ internal sealed class BoxTreeBuilder
     // computed style carries the property keeps its value: an explicit font-weight:normal inside
     // a bold block must stay normal. Propagation only fills boxes the cascade left without one
     // (e.g. synthetic boxes, or a computed style that does not resolve the property).
-    private static void PropagateInheritedTextProps(BoxNode node, bool parentBold, string? parentTextTransform, string? parentWordBreak = null, string? parentWhiteSpace = null)
+    private static void PropagateInheritedTextProps(BoxNode node, bool parentBold, string? parentTextTransform, string? parentWordBreak = null, string? parentWhiteSpace = null, BoxNode? parentBox = null)
     {
         foreach (var child in node.Children)
         {
@@ -1732,12 +1753,21 @@ internal sealed class BoxTreeBuilder
                 if (inlineChild.WhiteSpace == null && parentWhiteSpace != null
                     && !HasComputed(inlineChild, "white-space"))
                     inlineChild.WhiteSpace = parentWhiteSpace;
+                if (parentBox != null)
+                {
+                    inlineChild.TextOverflow ??= parentBox.TextOverflow;
+                    inlineChild.Overflow ??= parentBox.Overflow;
+                    if (inlineChild.Orphans == 0) inlineChild.Orphans = parentBox.Orphans;
+                    if (inlineChild.Widows == 0) inlineChild.Widows = parentBox.Widows;
+                    inlineChild.Direction ??= parentBox.Direction;
+                    inlineChild.UnicodeBidi ??= parentBox.UnicodeBidi;
+                }
 
                 // An inline element with children (nested inline styles) passes its own
                 // effective values on to them.
                 if (inlineChild.Children.Count > 0)
                     PropagateInheritedTextProps(inlineChild, inlineChild.Bold,
-                        inlineChild.TextTransform, inlineChild.WordBreak, inlineChild.WhiteSpace);
+                        inlineChild.TextTransform, inlineChild.WordBreak, inlineChild.WhiteSpace, inlineChild);
             }
             else
             {
@@ -1749,8 +1779,16 @@ internal sealed class BoxTreeBuilder
                 string? childWordBreak = child.WordBreak ?? parentWordBreak;
                 string? childWhiteSpace = child.WhiteSpace
                     ?? (HasComputed(child, "white-space") ? null : parentWhiteSpace);
-                if (childBold || childTextTransform != null || childWordBreak != null || childWhiteSpace != null)
-                    PropagateInheritedTextProps(child, childBold, childTextTransform, childWordBreak, childWhiteSpace);
+                if (parentBox != null)
+                {
+                    child.TextOverflow ??= parentBox.TextOverflow;
+                    child.Overflow ??= parentBox.Overflow;
+                    if (child.Orphans == 0) child.Orphans = parentBox.Orphans;
+                    if (child.Widows == 0) child.Widows = parentBox.Widows;
+                    child.Direction ??= parentBox.Direction;
+                    child.UnicodeBidi ??= parentBox.UnicodeBidi;
+                }
+                PropagateInheritedTextProps(child, childBold, childTextTransform, childWordBreak, childWhiteSpace, child);
             }
         }
     }

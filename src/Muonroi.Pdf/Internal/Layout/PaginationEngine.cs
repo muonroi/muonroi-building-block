@@ -175,6 +175,22 @@ internal sealed class PaginationEngine
 
         // OrderBy buffers its keys before yielding. Preserve stable ties without
         // materializing an additional list of the entire document.
+        // Explicit orphans/widows: line Ys per paragraph run (same InlineBox source).
+        Dictionary<BoxNode, List<float>>? paragraphLines = null;
+        foreach (var e in elements)
+        {
+            if (e.Source is InlineBox ib && (ib.Orphans > 0 || ib.Widows > 0) && e.RenderedText != null)
+            {
+                paragraphLines ??= new Dictionary<BoxNode, List<float>>();
+                if (!paragraphLines.TryGetValue(ib, out List<float>? ys))
+                    paragraphLines[ib] = ys = new List<float>();
+                if (ys.Count == 0 || Math.Abs(ys[^1] - e.Position.Y) > 0.5f)
+                    ys.Add(e.Position.Y);
+            }
+        }
+        foreach (List<float> ys in paragraphLines?.Values ?? Enumerable.Empty<List<float>>())
+            ys.Sort();
+
         float pendingBreakAfterY = float.NaN;
         float pendingBreakAfterBottom = float.NaN;
         float lastForcedBreakY = float.NaN;
@@ -209,6 +225,11 @@ internal sealed class PaginationEngine
             // on a fresh page leaving the heading orphaned.
             bool naturalBreak = el.Position.Height <= pageBodyHeight &&
                 (elBottom - pageBodyStart + activeHeaderShiftY) > pageBodyHeight;
+            // A paragraph container with explicit orphans/widows must not break as a
+            // unit: its lines paginate individually and the orphan/widow walk-back
+            // below decides where the break lands.
+            if (naturalBreak && src is not InlineBox && (src.Orphans > 0 || src.Widows > 0))
+                naturalBreak = false;
 
             // A natural break is futile when this element starts no lower than the content already
             // on the page: the new page would begin at the same offset and the element would
@@ -226,6 +247,35 @@ internal sealed class PaginationEngine
                     (bandBreakAfterAvoid ||
                      string.Equals(src.PageBreakBefore, "avoid", StringComparison.OrdinalIgnoreCase));
 
+                // Orphans/widows walk-back for an explicit paragraph run: move the
+                // paragraph lines that would strand at this page bottom (orphans) or
+                // leave too few lines for the next page top (widows) with the break.
+                float orphanWidowMoveY = float.NaN;
+                if (!forceBreak && paragraphLines != null && src is InlineBox para
+                    && paragraphLines.TryGetValue(para, out List<float>? lineYs)
+                    && lineYs.Count > 1)
+                {
+                    int breakLine = lineYs.FindIndex(ly => Math.Abs(ly - el.Position.Y) <= 0.5f);
+                    if (breakLine > 0)
+                    {
+                        int linesBefore = lineYs.Count(ly => ly >= pageBodyStart - 0.5f && ly < el.Position.Y - 0.5f);
+                        int linesAfter = lineYs.Count - breakLine;
+                        bool startsHere = lineYs[0] >= pageBodyStart - 0.5f;
+                        int moveLines = 0;
+                        if (para.Orphans > 0 && startsHere && linesBefore > 0 && linesBefore < para.Orphans)
+                            moveLines = linesBefore;
+                        else if (para.Widows > 0 && linesAfter < para.Widows && linesBefore > para.Widows - linesAfter)
+                            moveLines = para.Widows - linesAfter;
+                        if (moveLines > 0 && moveLines <= linesBefore)
+                        {
+                            float candidateY = lineYs[breakLine - moveLines];
+                            bool remains = placed.Any(pe => pe.ContY < candidateY - 0.5f);
+                            if (remains && elBottom - candidateY <= pageBodyHeight)
+                                orphanWidowMoveY = candidateY;
+                        }
+                    }
+                }
+
                 // Orphan walk-back: the move starts at the earliest band of the
                 // keep-together chain — consecutive break-after:avoid bands
                 // (nested group headers + first detail row), extended through
@@ -234,7 +284,7 @@ internal sealed class PaginationEngine
                 // If the full chain cannot fit on one page, fall back to
                 // moving just the last band; if that cannot move either, break
                 // plainly (the repeated group headers still identify the row).
-                float moveStartY = float.NaN;
+                float moveStartY = orphanWidowMoveY;
                 bool suppressBreak = false;
                 if (forceBreak && breakBefore)
                 {

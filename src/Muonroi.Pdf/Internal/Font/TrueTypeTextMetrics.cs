@@ -131,6 +131,7 @@ internal sealed class TrueTypeTextMetrics(
         return false;
     }
 
+
     public float GetLineHeight(string fontFamily, float fontSize)
         => GetVerticalMetrics(fontFamily, fontSize).LineHeight;
 

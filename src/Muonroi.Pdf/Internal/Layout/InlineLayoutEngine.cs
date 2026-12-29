@@ -232,6 +232,168 @@ internal sealed class InlineLayoutEngine
         return true;
     }
 
+
+    // Multi-line plain-text fast path for a lone single-style run (the common table-cell /
+    // paragraph shape): greedy word wrap with the same space/width arithmetic, alignment
+    // and line height as the general pendingWords path, but without per-word itemization
+    // lists, tuple tokens or substring splits. Falls back (false, nothing emitted) for
+    // mixed font coverage, counters, links and non-baseline runs.
+    internal static bool TryPlainText(InlineBox run, LayoutContext context, float available,
+        string? align, float x, float y, List<PositionedElement>? output, int pageIndex, out float height)
+    {
+        height = 0f;
+        if (run.Text is not { } raw || run.VerticalAlign != "baseline" || run.LinkHref != null || !IsPlainText(run))
+            return false;
+        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        if (text.Contains("counter(", StringComparison.Ordinal)) return false;
+        var metrics = context.TextMetrics;
+
+        float space = metrics.GetCharWidth((char)32, run.FontFamily, run.FontSize, run.Bold, run.Italic);
+        float glyphHeight = metrics.GetLineHeight(run.FontFamily, run.FontSize);
+        float lineHeight = MathF.Max(0f, glyphHeight) * run.LineHeightFactor;
+
+        // First pass: word ranges + widths + line breaks (greedy, mirroring Fit/CommitLine).
+        var words = new List<(Range Range, float Width)>();
+        int i = 0;
+        while (i < text.Length)
+        {
+            while (i < text.Length && Array.IndexOf(WordSeparators, text[i]) >= 0) i++;
+            if (i >= text.Length) break;
+            int start = i;
+            while (i < text.Length && Array.IndexOf(WordSeparators, text[i]) < 0) i++;
+            var range = new Range(start, i);
+            float wordWidth = 0f;
+            foreach (Rune rune in text.AsSpan(range).EnumerateRunes())
+            {
+                if (!AttachesToPreviousRun(rune.Value)
+                    && metrics.TryResolveFontFamily(run.FontFamilies, run.FontStackKey, rune.Value,
+                        run.Bold, run.Italic, out string resolved)
+                    && resolved != run.FontFamily)
+                    return false;
+                wordWidth += metrics.GetCodepointWidth(rune.Value, run.FontFamily,
+                    run.FontSize, run.Bold, run.Italic);
+            }
+            words.Add((range, wordWidth));
+        }
+        if (words.Count == 0) return true;
+
+        int lines = 1;
+        float lineX = words[0].Width;
+        for (int w = 1; w < words.Count; w++)
+        {
+            float needed = lineX + space + words[w].Width;
+            if (needed <= available) lineX = needed;
+            else { lines++; lineX = words[w].Width; }
+        }
+        height = lines * lineHeight;
+        if (output == null) return true;
+
+        int idx = 0;
+        for (int line = 0; line < lines; line++)
+        {
+            int lineStart = idx;
+            // Mirror CommitLine total arithmetic exactly (float association matters
+            // for bit-identical positions vs the general path).
+            float lineXCheck = words[idx].Width;
+            idx++;
+            while (idx < words.Count && lineXCheck + space + words[idx].Width <= available)
+            {
+                lineXCheck = lineXCheck + space + words[idx].Width;
+                idx++;
+            }
+            float total = 0f;
+            for (int w = lineStart; w < idx; w++)
+            {
+                total += words[w].Width;
+                if (w < idx - 1) total += space;
+            }
+            bool isLast = line == lines - 1;
+            int count = idx - lineStart;
+            float offset = align switch
+            {
+                "right" => available - total,
+                "center" => (available - total) / 2f,
+                _ => 0f
+            };
+            float gapBonus = align == "justify" && !isLast && count > 1
+                ? (available - total) / (count - 1)
+                : 0f;
+            float wordY = lineHeight == 0f ? y - glyphHeight / 2f : y;
+            for (int w = lineStart; w < idx; w++)
+            {
+                output.Add(new PositionedElement
+                {
+                    Source = run, RenderedText = text[words[w].Range], PageIndex = pageIndex,
+                    Position = new Rect(x + offset, wordY, words[w].Width, glyphHeight)
+                });
+                offset += w < idx - 1 ? words[w].Width + space + gapBonus : words[w].Width;
+            }
+            y += lineHeight;
+        }
+        return true;
+    }
+
+
+    // text-overflow:ellipsis with white-space:nowrap + overflow:hidden on a lone run:
+    // collapse whitespace, then truncate at a scalar boundary so text + U+2026 fits.
+    // Single-family only; mixed coverage falls back to the general nowrap path.
+    internal static bool TryEllipsis(InlineBox run, LayoutContext context, float available,
+        string? align, float x, float y, List<PositionedElement>? output, int pageIndex, out float height)
+    {
+        height = 0f;
+        if (run.Text is not { } raw || run.WhiteSpace != "nowrap" || run.TextOverflow != "ellipsis"
+            || run.Overflow is not ("hidden" or "scroll" or "auto")
+            || run.VerticalAlign != "baseline" || run.LinkHref != null
+            || run.WordBreak != null || run.Position != null
+            || !string.IsNullOrEmpty(run.Source?.GetAttribute("data-mr-field")))
+            return false;
+        string text = run.TextTransform == "uppercase" ? raw.ToUpperInvariant() : raw;
+        if (text.Contains("counter(", StringComparison.Ordinal)) return false;
+        text = string.Join((char)32, text.Split(CssWhitespace, StringSplitOptions.RemoveEmptyEntries));
+        if (text.Length == 0) return true;
+        var metrics = context.TextMetrics;
+        if (!IsSingleFamilyText(run, metrics, text)) return false;
+
+        float glyphHeight = metrics.GetLineHeight(run.FontFamily, run.FontSize);
+        height = MathF.Max(0f, glyphHeight) * run.LineHeightFactor;
+        float fullWidth = MeasureCharacters(run, metrics, text);
+        string shown = text;
+        float shownWidth = fullWidth;
+        if (fullWidth > available)
+        {
+            float ellipsisWidth = metrics.GetCodepointWidth(0x2026, run.FontFamily,
+                run.FontSize, run.Bold, run.Italic);
+            if (ellipsisWidth > available) return false;
+            float budget = available - ellipsisWidth;
+            float used = 0f;
+            int cut = 0;
+            foreach (Rune rune in text.EnumerateRunes())
+            {
+                float w = metrics.GetCodepointWidth(rune.Value, run.FontFamily,
+                    run.FontSize, run.Bold, run.Italic);
+                if (used + w > budget) break;
+                used += w;
+                cut += rune.Utf16SequenceLength;
+            }
+            shown = text[..cut].TrimEnd() + "\u2026";
+            shownWidth = MeasureCharacters(run, metrics, shown);
+        }
+        if (output == null) return true;
+        float offset = align switch
+        {
+            "right" => available - shownWidth,
+            "center" => (available - shownWidth) / 2f,
+            _ => 0f
+        };
+        float wordY = height == 0f ? y - glyphHeight / 2f : y;
+        output.Add(new PositionedElement
+        {
+            Source = run, RenderedText = shown, PageIndex = pageIndex,
+            Position = new Rect(x + offset, wordY, shownWidth, glyphHeight)
+        });
+        return true;
+    }
+
     public float Layout(IEnumerable<BoxNode> inlineChildren, LayoutContext context, List<PositionedElement> output, int pageIndex, PositionedPage? page = null)
     {
         var metrics = context.TextMetrics;
@@ -288,7 +450,8 @@ internal sealed class InlineLayoutEngine
         float totalHeight = lineY - context.CurrentY;
 
         if (inlineChildren is IReadOnlyList<BoxNode> runs && runs is [InlineBox single]
-            && TryPlainLine(single, context, availWidth, context.TextAlign, startX, lineY, output, pageIndex, out float height))
+            && (TryEllipsis(single, context, availWidth, context.TextAlign, startX, lineY, output, pageIndex, out float height)
+                || TryPlainText(single, context, availWidth, context.TextAlign, startX, lineY, output, pageIndex, out height)))
             return totalHeight + height;
 
         // A word token: the text to render, its measured width, and the box it belongs to.
