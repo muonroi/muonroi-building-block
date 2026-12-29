@@ -1,0 +1,16 @@
+global using System.Globalization;
+global using System.IO.Compression;
+global using System.Text;
+global using FluentAssertions;
+global using Microsoft.Extensions.DependencyInjection;
+global using Muonroi.Pdf;
+global using Muonroi.Pdf.Enterprise;
+global using Muonroi.Pdf.Enterprise.Designer;
+global using Muonroi.Pdf.Enterprise.Extensions;
+global using Muonroi.Pdf.Enterprise.Quality;
+global using Muonroi.Pdf.Enterprise.Registry;
+global using Muonroi.Pdf.Manipulation;
+global using Muonroi.Pdf.Ocr;
+global using Muonroi.Pdf.Ocr.Tesseract;
+global using Muonroi.Pdf.Rasterizer;
+global using Xunit;

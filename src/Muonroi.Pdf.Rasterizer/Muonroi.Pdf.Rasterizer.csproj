@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>Muonroi.Pdf.Rasterizer</PackageId>
+    <Description>Pure-managed PDF page rasterizer (PDF to RGBA/PNG) for Muonroi.Pdf: content-stream interpreter, embedded TrueType glyph outlines, images and shading, zero third-party dependencies. Powers the Enterprise canary SSIM gate and the OCR pipeline.</Description>
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>pdf;rasterizer;render;png;pure-managed;aot;zero-dependency;muonroi</PackageTags>
+    <IsAotCompatible>true</IsAotCompatible>
+    <PackageReleaseNotes>1.0.0: first release - pure-managed PDF page to RGBA/PNG rasterizer (paths, clip, colors, ExtGState alpha, images, form XObjects, embedded TrueType text, axial/radial shading). No breaking changes (new package). Full notes: docs/releases/Muonroi.Pdf.Rasterizer@1.0.0.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Liberation Fonts (c) Red Hat, Inc. - SIL Open Font License 1.1 (OFL-1.1).
+         Linked from Muonroi.Pdf to avoid duplicating binary font files in git.
+         Used only as fallback outlines for non-embedded (standard-14 / CFF) fonts. -->
+    <EmbeddedResource Include="..\Muonroi.Pdf\Internal\Font\Resources\LiberationSans-Regular.ttf" LogicalName="Muonroi.Pdf.Rasterizer.Fonts.LiberationSans-Regular.ttf" />
+    <EmbeddedResource Include="..\Muonroi.Pdf\Internal\Font\Resources\LiberationSans-Bold.ttf" LogicalName="Muonroi.Pdf.Rasterizer.Fonts.LiberationSans-Bold.ttf" />
+    <EmbeddedResource Include="..\Muonroi.Pdf\Internal\Font\Resources\LiberationSerif-Regular.ttf" LogicalName="Muonroi.Pdf.Rasterizer.Fonts.LiberationSerif-Regular.ttf" />
+    <EmbeddedResource Include="..\Muonroi.Pdf\Internal\Font\Resources\LiberationMono-Regular.ttf" LogicalName="Muonroi.Pdf.Rasterizer.Fonts.LiberationMono-Regular.ttf" />
+  </ItemGroup>
+</Project>

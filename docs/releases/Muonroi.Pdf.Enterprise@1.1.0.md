@@ -27,6 +27,16 @@ current versions.
   and layout polish (`text-overflow: ellipsis`, opt-in `orphans`/`widows`,
   `dir` inheritance). See `Muonroi.Pdf@1.1.0.md`.
 
+## Canary SSIM: built-in managed rasterizer
+
+- New `ManagedPdfPageRasterizer` + `AddPdfCanaryRasterizer()` registration:
+  the canary publish gate now runs true SSIM comparison using the
+  pure-managed `Muonroi.Pdf.Rasterizer` 1.0.0 package — no PDFium/Poppler
+  sidecar required. Hosts may still register their own
+  `IPdfPageRasterizer`; without any rasterizer the gate keeps its structural
+  fallback. `Muonroi.Pdf.Enterprise` gains a dependency on
+  `Muonroi.Pdf.Rasterizer >= 1.0.0` (OSS, Apache-2.0).
+
 ## Breaking changes
 
 - No breaking API changes: no public API was removed or changed, and

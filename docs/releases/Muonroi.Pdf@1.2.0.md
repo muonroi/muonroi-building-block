@@ -44,6 +44,15 @@ Still zero third-party code dependencies.
   bytes leave the file, and `/ActualText`/`/Alt`/`/E` marked-content
   entries are stripped. Text blanking works as before.
 
+## Text extraction: form XObjects
+
+- `PdfManipulator.ExtractTextAsync` now recurses into form XObjects
+  (`Do` operator) with their own resources, tracking `cm`/form-matrix
+  translation and scale for word/line spacing. Stamped overlay text —
+  including the invisible OCR text layer from `Muonroi.Pdf.Ocr` — is now
+  extracted instead of silently skipped. Behavior change: documents whose
+  pages stamp text via form XObjects return more extracted text than before.
+
 ## New APIs
 
 - `Muonroi.Pdf.Manipulation.PdfOpenOptions` (`Password`, `OwnerPassword`).
@@ -112,7 +121,9 @@ byte[] merged = await PdfManipulator.MergeAsync(
   not intersect as a whole is not scrubbed. A painting clipping path is
   kept as clip-only (geometry retained) so later content stays clipped.
   Rects are in unrotated page space (rotation/CropBox origin ignored).
-- Still no JavaScript in core (by design), no OCR/rasterizer.
+- Still no JavaScript in core (by design). Rasterization and OCR ship as
+  separate opt-in packages (`Muonroi.Pdf.Rasterizer`, `Muonroi.Pdf.Ocr`,
+  `Muonroi.Pdf.Ocr.Tesseract`, all 1.0.0) so the core stays zero-dependency.
 
 ## Verification
 
