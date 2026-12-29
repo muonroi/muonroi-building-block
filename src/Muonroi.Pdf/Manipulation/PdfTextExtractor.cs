@@ -35,10 +35,12 @@ internal static class ContentStreamParser
                 if (op.Length == 0) { lexer.Pos++; continue; }
                 if (op == "BI")
                 {
-                    // Inline image: skip to EI.
+                    // Inline image: skip to EI, keeping the full span so
+                    // redaction can remove the image data.
                     int ei = content.AsSpan(lexer.Pos).IndexOf(" EI"u8);
                     lexer.Pos = ei < 0 ? content.Length : lexer.Pos + ei + 3;
                     operands.Clear();
+                    ops.Add(new ContentOp("BI", [], pos, lexer.Pos));
                     continue;
                 }
                 ops.Add(new ContentOp(op, operands, operands.Count > 0 ? operandStart : pos, lexer.Pos));

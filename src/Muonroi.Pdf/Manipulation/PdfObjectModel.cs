@@ -342,6 +342,8 @@ internal static class PdfStreamDecoder
         }
         for (int i = 0; i < filters.Count; i++)
         {
+          try
+          {
             data = filters[i] switch
             {
                 "FlateDecode" or "Fl" => Inflate(data, limits),
@@ -354,6 +356,12 @@ internal static class PdfStreamDecoder
             };
             if (i < parms.Count && parms[i] is { } p)
                 data = ApplyPredictor(data, p, resolve);
+          }
+          catch (Exception ex) when (ex is InvalidDataException or FormatException)
+          {
+            throw new PdfFormatException("manipulation.stream-decode",
+                $"Stream data is corrupt or truncated (filter '{filters[i]}').", ex);
+          }
         }
         return data;
     }
