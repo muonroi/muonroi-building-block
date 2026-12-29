@@ -128,7 +128,7 @@ def main():
                 if undocumented:
                     errors.append(f"{name}: version {v} skips unreleased {undocumented} after {latest} (no release notes proving superseded)")
                     continue
-                print(f"::warning::{name}: {v} supersedes unreleased {skipped} (release notes present, never published)")
+                print(f"::warning::{name}: {v} supersedes unreleased {skipped} (release notes present, never published)", file=sys.stderr)
         # internal deps outside batch must already be on feed at >= their version
         batch[name] = {**info, "version": v, "baseline": baseline}
     # dependency closure: unreleased internal deps join the batch
