@@ -113,8 +113,13 @@ jobs:
             echo "Packing $name $version (baseline $baseline)..."
             EXTRA=""
             [ "$baseline" != "-" ] && EXTRA="-p:PackageValidationBaselineVersion=$baseline"
-            NOTES="See docs/releases/ and docs/VERSIONING.md. $name $version."
-            dotnet pack "$path" -c Release -o ./artifacts/all $EXTRA -p:PackageReleaseNotes="$NOTES"
+            # Keep the csproj PackageReleaseNotes when the package ships its own
+            # (per-package notes, docs/VERSIONING.md); generic pointer otherwise.
+            NOTES_ARG=()
+            if ! grep -q "<PackageReleaseNotes>" "$path"/*.csproj; then
+              NOTES_ARG=("-p:PackageReleaseNotes=See docs/releases/ and docs/VERSIONING.md. $name $version.")
+            fi
+            dotnet pack "$path" -c Release -o ./artifacts/all $EXTRA "${NOTES_ARG[@]}"
           done < /tmp/pack-list.txt
           ls -la ./artifacts/all/ || true
       - name: Verify nuspec dependency ranges (MUON1005)
