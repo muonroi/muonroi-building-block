@@ -1,3 +1,5 @@
+using Muonroi.Pdf.Enterprise.Designer;
+using Muonroi.Pdf.Enterprise.Quality;
 using Muonroi.Pdf.Enterprise.Registry;
 
 namespace Muonroi.Pdf.Enterprise.Extensions;
@@ -88,6 +90,17 @@ public static class PdfEnterpriseServiceExtensions
             sp.GetRequiredService<PdfTemplateRegistryOptions>(),
             sp.GetService<IMLog<HttpPdfTemplateRegistry>>(),
             sp.GetRequiredService<IFeatureGate>()));
+
+        // Designer P1-P3: binding renderer, lifecycle store/manager, canary gate.
+        services.TryAddSingleton<IPdfTemplateRenderer>(sp => new PdfTemplateRenderer(
+            sp.GetRequiredService<IMPdfService>(), sp.GetRequiredService<IFeatureGate>()));
+        services.TryAddSingleton<IPdfTemplateStore, InMemoryPdfTemplateStore>();
+        services.TryAddSingleton<IPdfCanaryPublishGate>(sp => new PdfCanaryPublishGate(
+            sp.GetRequiredService<IPdfTemplateRenderer>(), sp.GetRequiredService<IFeatureGate>(),
+            sp.GetService<PdfCanaryOptions>(), sp.GetService<IPdfPageRasterizer>()));
+        services.TryAddSingleton<IPdfTemplateLifecycle>(sp => new PdfTemplateLifecycle(
+            sp.GetRequiredService<IPdfTemplateStore>(), sp.GetRequiredService<IFeatureGate>(),
+            sp.GetService<IPdfCanaryPublishGate>()));
 
         // Decorate IMPdfService with the metering wrapper, preserving lifetime.
         services.Remove(innerDescriptor);

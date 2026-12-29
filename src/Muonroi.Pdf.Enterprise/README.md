@@ -80,3 +80,21 @@ double score = SsimScorer.Compare(rgbA, rgbB, w, h);     // 1.0 = identical
 
 Commercial package — requires a Muonroi license including the capability keys above.
 Activation (online or offline) is handled by Muonroi.Governance.Enterprise.
+
+## Designer (pdf.designer / pdf.registry / pdf.canary)
+
+Governed document generation from rule-engine facts: rule computes numbers,
+template only presents them.
+
+- `IPdfTemplateRenderer.RenderAsync(templateHtml, facts, options)` binds
+  `{{fact}}`, `{{total | money}}`, `{{#each items}}`, `{{#if tier == 'vip'}}`
+  (HTML-escaped by default, `{{{raw}}}` explicit), renders under strict policy,
+  stamps template/workflow/trace metadata, optionally embeds trace JSON (PDF/A-3).
+  `ExtractSchema(template)` lists required facts for Studio binding picker.
+- `IPdfTemplateLifecycle`: draft -> publish -> rollback, pin version or latest,
+  tenant-scoped, audit log; `InMemoryPdfTemplateStore` / `FilePdfTemplateStore`,
+  `ManagedPdfTemplateRegistry` adapts the store to `IMPdfTemplateRegistry`.
+- `IPdfCanaryPublishGate`: on publish, renders golden samples old vs new;
+  SSIM when host supplies `IPdfPageRasterizer`, otherwise structural
+  (page count + extracted-text similarity); below threshold blocks publish
+  unless approved. All three registered by `AddPdfEnterprise()`.
