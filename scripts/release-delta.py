@@ -9,7 +9,10 @@ topologically sorted by internal ProjectReference dependencies.
 Pre-checks (fail loudly):
   - code changed since --baseline-ref but version already on feed (forgot bump)
   - version lower than latest stable on feed, or skipping an unreleased
-    intermediate (patch/minor jump >1 over latest stable)
+    intermediate (patch/minor jump >1 over latest stable) UNLESS every
+    skipped intermediate has docs/releases/<Pkg>@<version>.md, proving it
+    was declared then superseded before publish (e.g. Pdf 1.1.0 notes exist,
+    1.2.0 ships both feature sets; 1.1.0 itself never reached the feed)
 Use --force PkgA,PkgB to pack specific packages regardless (dry-run/sample),
 --no-feed to skip network checks (offline), --json for machine output.
 """
@@ -114,12 +117,18 @@ def main():
             continue
         if latest:
             lv, nv = parse(latest), parse(v)
+            skipped = []
             if nv[0] == lv[0] and nv[1] == lv[1] and nv[2] > lv[2] + 1:
-                errors.append(f"{name}: version {v} skips unreleased patch after {latest}")
-                continue
-            if nv[0] == lv[0] and nv[1] > lv[1] + 1:
-                errors.append(f"{name}: version {v} skips unreleased minor after {latest}")
-                continue
+                skipped = [f"{lv[0]}.{lv[1]}.{p}" for p in range(lv[2] + 1, nv[2])]
+            elif nv[0] == lv[0] and nv[1] > lv[1] + 1:
+                skipped = [f"{lv[0]}.{m}.0" for m in range(lv[1] + 1, nv[1])]
+            if skipped:
+                undocumented = [s for s in skipped
+                                if not (ROOT / "docs/releases" / f"{name}@{s}.md").exists()]
+                if undocumented:
+                    errors.append(f"{name}: version {v} skips unreleased {undocumented} after {latest} (no release notes proving superseded)")
+                    continue
+                print(f"::warning::{name}: {v} supersedes unreleased {skipped} (release notes present, never published)")
         # internal deps outside batch must already be on feed at >= their version
         batch[name] = {**info, "version": v, "baseline": baseline}
     # dependency closure: unreleased internal deps join the batch
