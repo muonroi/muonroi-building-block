@@ -332,12 +332,18 @@ public sealed class DevReadyReportTrackDr1ToDr8Tests
                 outputDirectoryOverride: tempDir);
 
             string packJson = await File.ReadAllTextAsync(exported.EvidencePackFilePath);
-            if (!string.IsNullOrWhiteSpace(envUser) && envUser.Length >= 3)
+            // ArtifactPrivacyRedactor deliberately leaves generic, non-identifying account names
+            // (root/user/admin/system/runner - e.g. the GitHub Actions user) untouched so common
+            // words in findings are not mangled; only assert scrubbing for identifying user names.
+            string[] genericUserNames = ["root", "user", "admin", "system", "runner"];
+            if (!string.IsNullOrWhiteSpace(envUser) && envUser.Length >= 3
+                && !genericUserNames.Contains(envUser, StringComparer.OrdinalIgnoreCase))
             {
                 Assert.DoesNotContain(envUser, packJson, StringComparison.OrdinalIgnoreCase);
             }
 
-            if (!string.IsNullOrWhiteSpace(envMachine) && envMachine.Length >= 3)
+            if (!string.IsNullOrWhiteSpace(envMachine) && envMachine.Length >= 3
+                && !string.Equals(envMachine, "localhost", StringComparison.OrdinalIgnoreCase))
             {
                 Assert.DoesNotContain(envMachine, packJson, StringComparison.OrdinalIgnoreCase);
             }
