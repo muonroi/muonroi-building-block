@@ -171,6 +171,18 @@ internal static class BundledFonts
         _           => []
     };
 
+    /// <summary>Canonical Liberation family for a CSS alias, or null.</summary>
+    internal static string? CanonicalForAlias(string alias)
+    {
+        foreach (string canonical in new[] { FamilySerif, FamilySans, FamilyMono })
+        {
+            if (GetAliasesForCanonical(canonical).Any(
+                    a => string.Equals(a, alias, StringComparison.OrdinalIgnoreCase)))
+                return canonical;
+        }
+        return null;
+    }
+
     private static bool MatchesAny(string name, string[] aliases) =>
         aliases.Any(a => string.Equals(a, name, StringComparison.OrdinalIgnoreCase));
 }

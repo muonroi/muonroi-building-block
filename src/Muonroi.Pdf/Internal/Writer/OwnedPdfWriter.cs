@@ -239,6 +239,16 @@ internal sealed class OwnedPdfWriter : IPdfWriter
 
         // Reserve CID font object IDs: Type0, CIDFont, FontDescriptor, FontFile2, ToUnicode = 5 per font
         // Use List for stable insertion-order (DET-01/02).
+        var embeddedByFamily = new Dictionary<string, EmbeddedFontInfo>(StringComparer.Ordinal);
+        var faceByFamily = new Dictionary<string, TrueTypeFontFace?>(StringComparer.Ordinal);
+        foreach (EmbeddedFontInfo fi in pageList.EmbeddedFonts)
+        {
+            if (embeddedByFamily.TryAdd(fi.Family, fi))
+                faceByFamily[fi.Family] = fi.SourceBytes.IsEmpty
+                    ? null
+                    : TrueTypeFontFace.TryParse(fi.SourceBytes);
+        }
+
         var fontResources = new List<(string ResourceName, FontObjectIds Ids, EmbeddedFontInfo Info)>();
         {
             int idx = 0;
@@ -246,6 +256,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             foreach (EmbeddedFontInfo fi in pageList.EmbeddedFonts)
             {
                 if (!seen.Add(fi.Family)) continue;
+                // CBDT color-bitmap families render as image XObjects, not CID fonts.
+                if (fi.IsColorBitmapFont) continue;
                 var ids = new FontObjectIds(
                     Type0Id: store.ReserveId(),
                     CIDFontId: store.ReserveId(),
@@ -267,6 +279,28 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (!seen.Add(kv.Key)) continue;
                 imageResources.Add(($"Im{idx}", store.ReserveId(), kv.Key));
                 idx++;
+            }
+        }
+
+        // Color emoji glyph images (CBDT PNGs), one XObject per used glyph.
+        var colorImageResources =
+            new List<(string ResourceName, int ObjectId, DecodedImage Image, string Family)>();
+        var colorResByFamilyGid = new Dictionary<(string, ushort), string>();
+        {
+            int idx = 0;
+            foreach (EmbeddedFontInfo fi in pageList.EmbeddedFonts)
+            {
+                if (fi.ColorGlyphs is null)
+                    continue;
+                foreach ((ushort gid, ColorGlyphImage glyph) in
+                         fi.ColorGlyphs.OrderBy(kvp => kvp.Key))
+                {
+                    string resName = $"Cg{idx++}";
+                    colorImageResources.Add((resName, store.ReserveId(),
+                        new DecodedImage(glyph.WidthPx, glyph.HeightPx,
+                            glyph.PngBytes, "image/png"), fi.Family));
+                    colorResByFamilyGid[(fi.Family, gid)] = resName;
+                }
             }
         }
 
@@ -355,6 +389,12 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 if (page.Elements.Any(e =>
                         (e.Source is ReplacedBox rb && rb.Src == src) ||
                         (e.Source?.BackgroundImageSrc == src)))
+                    pageImages.Add((rn, oid));
+            }
+            foreach (var (rn, oid, _, family) in colorImageResources)
+            {
+                if (page.Elements.Any(e => e.Source is InlineBox ib &&
+                        e.ResolvedFontFamily(ib) == family))
                     pageImages.Add((rn, oid));
             }
 
@@ -453,7 +493,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     zlib.Write(Encoding.ASCII.GetBytes($"q\n{z} 0 0 {z} 0 0 cm\n"));
                 }
                 BuildContentStream(content, zlib, page, i, layoutHeightPt, familyToResName,
-                    srcToResName, cpToNewGidMap, gradientResNames, radialEllipseCms, extGStateByKey, structTree);
+                    srcToResName, cpToNewGidMap, gradientResNames, radialEllipseCms, extGStateByKey, structTree,
+                    embeddedByFamily, faceByFamily, colorResByFamilyGid);
                 if (scale) zlib.Write("\nQ\n"u8);
             }
             byte[] compressedContent = compressed.ToArray();
@@ -577,6 +618,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 continue;
             EmitImageXObject(store, objectId, image, encryptor);
         }
+        foreach ((string _, int objectId, DecodedImage image, string _) in colorImageResources)
+            EmitImageXObject(store, objectId, image, encryptor);
 
         // XMP Metadata (PDF/A and/or PDF/UA and/or PDF/X) + ICC sRGB OutputIntent profile
         if (emitXmp)
@@ -993,14 +1036,28 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         EmbeddedFontInfo fi,
         Dictionary<int, ushort>? cpToNewGid)
     {
-        // Build bfchar entries: newGid → Unicode codepoint(s)
-        var entries = new List<(ushort NewGid, int Cp)>();
+        // Build bfchar entries: newGid → logical Unicode codepoint(s). Shaped
+        // glyphs (ligatures, contextual forms) map through GlyphLogicalMap so
+        // extraction yields the author's logical text; decomposition components
+        // with an empty cluster get no entry and extract as nothing.
+        var entries = new List<(ushort NewGid, int[] Cps)>();
+        var coveredNewGids = new HashSet<ushort>();
+
+        if (fi.GlyphLogicalMap is not null)
+        {
+            foreach ((ushort oldGid, int[] cluster) in fi.GlyphLogicalMap)
+            {
+                // Empty cluster = decomposition component (e.g. an Arabic dot
+                // mark split from its base letter): map to the empty string so
+                // extraction yields nothing for it instead of U+FFFD.
+                if (fi.OldToNewGid.TryGetValue(oldGid, out ushort newGid) &&
+                    coveredNewGids.Add(newGid))
+                    entries.Add((newGid, cluster));
+            }
+        }
 
         if (cpToNewGid != null && cpToNewGid.Count > 0)
         {
-            // Build reverse map newGid → cp from the authoritative cp→newGid mapping.
-            // Sorted by codepoint so a glyph shared by several codepoints resolves
-            // deterministically to the smallest one.
             var newGidToCp = new Dictionary<ushort, int>();
             foreach ((int cp, ushort newGid) in cpToNewGid.OrderBy(kvp => kvp.Key))
             {
@@ -1011,12 +1068,15 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             foreach (ushort oldGid in fi.SortedGids)
             {
                 if (fi.OldToNewGid.TryGetValue(oldGid, out ushort newGid) &&
+                    !coveredNewGids.Contains(newGid) &&
                     newGidToCp.TryGetValue(newGid, out int cp))
                 {
-                    entries.Add((newGid, cp));
+                    coveredNewGids.Add(newGid);
+                    entries.Add((newGid, [cp]));
                 }
             }
         }
+        entries.Sort(static (a, b) => a.NewGid.CompareTo(b.NewGid));
 
         var sb = new StringBuilder();
         sb.AppendLine("/CIDInit /ProcSet findresource begin");
@@ -1037,8 +1097,8 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             sb.AppendLine($"{count} beginbfchar");
             for (int k = 0; k < count; k++)
             {
-                (ushort newGid, int cp) = entries[offset + k];
-                sb.AppendLine($"<{newGid:X4}> <{ToUnicodeHex(cp)}>");
+                (ushort newGid, int[] cps) = entries[offset + k];
+                sb.AppendLine($"<{newGid:X4}> <{ToUnicodeHex(cps)}>");
             }
             sb.AppendLine("endbfchar");
         }
@@ -1051,24 +1111,26 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         return AsciiBytesLf(sb);
     }
 
-    // UTF-16BE hex for a ToUnicode bfchar value. Arabic presentation forms map back to their
-    // logical codepoint(s) (lam-alef ligatures to two), and astral codepoints encode as a
-    // surrogate pair, so text extraction yields the author's logical text.
-    private static string ToUnicodeHex(int codepoint)
+    // UTF-16BE hex for a ToUnicode bfchar value. Shaped-glyph clusters and Arabic
+    // presentation forms map back to their logical codepoint(s) (ligatures expand
+    // to their sequence), and astral codepoints encode as a surrogate pair, so
+    // text extraction yields the author's logical text.
+    private static string ToUnicodeHex(IReadOnlyList<int> codepoints)
     {
-        IReadOnlyList<int> logical = BidiReorderer.TryGetLogicalCodepoints(codepoint, out var mapped)
-            ? mapped
-            : [codepoint];
-
-        var sb = new StringBuilder(logical.Count * 4);
+        var sb = new StringBuilder(codepoints.Count * 4);
         Span<char> utf16 = stackalloc char[2];
-        foreach (int cp in logical)
+        foreach (int cp in codepoints)
         {
-            if (!Rune.TryCreate(cp, out Rune rune))
-                continue;
-            int written = rune.EncodeToUtf16(utf16);
-            for (int i = 0; i < written; i++)
-                sb.Append(CultureInfo.InvariantCulture, $"{(int)utf16[i]:X4}");
+            IReadOnlyList<int> logical =
+                BidiReorderer.TryGetLogicalCodepoints(cp, out var mapped) ? mapped : [cp];
+            foreach (int logicalCp in logical)
+            {
+                if (!Rune.TryCreate(logicalCp, out Rune rune))
+                    continue;
+                int written = rune.EncodeToUtf16(utf16);
+                for (int i = 0; i < written; i++)
+                    sb.Append(CultureInfo.InvariantCulture, $"{(int)utf16[i]:X4}");
+            }
         }
         return sb.ToString();
     }
@@ -1210,9 +1272,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         if (interlace != 0)
             throw new PdfFormatException("PNG-INTERLACED",
                 "Interlaced (Adam7) PNG is not supported. Convert to a non-interlaced PNG.");
-        if (colorType == 3 && bitDepth != 8)
+        if (colorType == 3 && bitDepth is not (1 or 2 or 4 or 8))
             throw new PdfFormatException("PNG-PALETTE-DEPTH",
-                $"Palette PNG with bit_depth={bitDepth} is not supported; convert to 8-bit palette or RGB.");
+                $"Palette PNG with bit_depth={bitDepth} is not supported; convert to 1/2/4/8-bit palette or RGB.");
         if (width <= 0 || height <= 0 || (long)width * height > 64L * 1024 * 1024)
             throw new PdfFormatException("IMAGE-FORMAT",
                 $"PNG dimensions {width}x{height} are outside the supported range.");
@@ -1266,7 +1328,12 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         // Cap decompression at the expected scanline size (+1 sentinel) so a
         // crafted IDAT (zip bomb) cannot expand unboundedly.
         int bytesPerPixel = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => 4 };
-        long expectedScanlines = (long)height * (1 + (long)width * bytesPerPixel);
+        // Sub-byte palette rows pack several indices per byte (CBDT emoji PNGs
+        // are commonly 4-bit palette).
+        long rowBytes = colorType == 3
+            ? ((long)width * bitDepth + 7) / 8
+            : (long)width * bytesPerPixel;
+        long expectedScanlines = (long)height * (1 + rowBytes);
         byte[] filteredScanlines;
         using (var idatStream = new MemoryStream(idatBytes))
         using (var zlib = new ZLibStream(idatStream, CompressionMode.Decompress))
@@ -1288,7 +1355,7 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         {
             0 => (DecodePngGray(filteredScanlines, width, height), null),
             2 => (DecodePngRgb(filteredScanlines, width, height), null),
-            3 => DecodePngPaletteWithAlpha(filteredScanlines, width, height, plteData, trnsData),
+            3 => DecodePngPaletteWithAlpha(filteredScanlines, width, height, plteData, trnsData, bitDepth),
             4 => DecodePngGrayAlphaWithMask(filteredScanlines, width, height),
             6 => DecodePngRgbaWithMask(filteredScanlines, width, height),
             _ => throw new PdfFormatException("IMAGE-FORMAT", $"Unreachable color_type={colorType}")
@@ -1331,17 +1398,19 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         int width,
         int height,
         byte[]? plteData,
-        byte[]? trnsData)
+        byte[]? trnsData,
+        int bitDepth = 8)
     {
         if (plteData == null || plteData.Length < 3)
             throw new PdfFormatException("IMAGE-FORMAT", "Palette PNG (color_type=3) has no PLTE chunk.");
 
         int paletteCount = plteData.Length / 3;
-        int rowStride = width + 1;
+        int packedRowBytes = (width * bitDepth + 7) / 8;
+        int rowStride = packedRowBytes + 1;
         byte[] rawPixels = new byte[height * width * 3];
         byte[]? alphaMask = trnsData is { Length: > 0 } ? new byte[height * width] : null;
         bool hasTransparency = false;
-        byte[] prevRow = new byte[width];
+        byte[] prevRow = new byte[packedRowBytes];
 
         for (int row = 0; row < height; row++)
         {
@@ -1349,12 +1418,30 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             if (srcRowStart >= filteredScanlines.Length) break;
 
             byte filterType = filteredScanlines[srcRowStart];
-            byte[] curRow = new byte[width];
-            int copyLen = Math.Min(width, filteredScanlines.Length - srcRowStart - 1);
+            byte[] packedRow = new byte[packedRowBytes];
+            int copyLen = Math.Min(packedRowBytes, filteredScanlines.Length - srcRowStart - 1);
             for (int x = 0; x < copyLen; x++)
-                curRow[x] = filteredScanlines[srcRowStart + 1 + x];
+                packedRow[x] = filteredScanlines[srcRowStart + 1 + x];
 
-            ApplyPngUnFilter(filterType, curRow, prevRow, width, 1);
+            ApplyPngUnFilter(filterType, packedRow, prevRow, packedRowBytes, 1);
+            prevRow = packedRow;
+
+            // Unpack sub-byte palette indices (MSB first) to one index per pixel.
+            byte[] curRow = new byte[width];
+            if (bitDepth == 8)
+            {
+                Array.Copy(packedRow, curRow, Math.Min(width, packedRowBytes));
+            }
+            else
+            {
+                int mask = (1 << bitDepth) - 1;
+                for (int x = 0; x < width; x++)
+                {
+                    int bitPos = x * bitDepth;
+                    int shift = 8 - bitDepth - (bitPos % 8);
+                    curRow[x] = (byte)((packedRow[bitPos / 8] >> shift) & mask);
+                }
+            }
 
             int dstRowStart = row * width * 3;
             int alphaRowStart = row * width;
@@ -1769,6 +1856,123 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         sb.Append(buffer);
     }
 
+    // Emits a shaped run as glyph groups in logical order (extraction order),
+    // each group absolutely positioned at its visual X. Contiguous glyphs with
+    // the same baseline share one Tj; marks/ligatures/RTL groups get their own Tm.
+    private static void EmitShapedGlyphs(
+        StringBuilder sb, PositionedElement el, InlineBox inline, ShapedRun run,
+        EmbeddedFontInfo embeddedFont, float pdfXt, float pdfYt,
+        Func<PositionedElement, (double A, double B, double C, double D, double E, double F)?> transformFor)
+    {
+        float scale = inline.FontSize / run.UnitsPerEm;
+        int i = 0;
+        while (i < run.Glyphs.Count)
+        {
+            if (run.Glyphs[i].Hidden)
+            {
+                i++;
+                continue;
+            }
+            int groupStart = i;
+            int expectedNextX = run.Glyphs[i].VisualDrawX + run.Glyphs[i].Advance;
+            i++;
+            while (i < run.Glyphs.Count)
+            {
+                if (run.Glyphs[i].Hidden)
+                {
+                    i++;
+                    continue;
+                }
+                if (run.Glyphs[i].VisualDrawX != expectedNextX ||
+                    run.Glyphs[i].YOffset != run.Glyphs[groupStart].YOffset)
+                    break;
+                expectedNextX = run.Glyphs[i].VisualDrawX + run.Glyphs[i].Advance;
+                i++;
+            }
+
+            float gx = pdfXt + run.Glyphs[groupStart].VisualDrawX * scale;
+            float gy = pdfYt + run.Glyphs[groupStart].YOffset * scale;
+            if (transformFor(el) is { } tRot)
+            {
+                double ex = tRot.A * gx + tRot.C * gy + tRot.E;
+                double fy = tRot.B * gx + tRot.D * gy + tRot.F;
+                sb.Append(tRot.A.ToString("F6", CultureInfo.InvariantCulture)); sb.Append(' ');
+                sb.Append(tRot.B.ToString("F6", CultureInfo.InvariantCulture)); sb.Append(' ');
+                sb.Append(tRot.C.ToString("F6", CultureInfo.InvariantCulture)); sb.Append(' ');
+                sb.Append(tRot.D.ToString("F6", CultureInfo.InvariantCulture)); sb.Append(' ');
+                sb.Append(ex.ToString("F4", CultureInfo.InvariantCulture)); sb.Append(' ');
+                sb.Append(fy.ToString("F4", CultureInfo.InvariantCulture));
+                sb.AppendLine(" Tm");
+            }
+            else
+            {
+                sb.Append((el.Italic ?? inline.Italic) ? "1 0 0.2 1 " : "1 0 0 1 ");
+                AppendNum(sb, gx, "F4"); sb.Append((char)32);
+                AppendNum(sb, gy, "F4"); sb.AppendLine(" Tm");
+            }
+
+            sb.Append('<');
+            for (int k = groupStart; k < i; k++)
+            {
+                if (run.Glyphs[k].Hidden)
+                    continue;
+                if (embeddedFont.OldToNewGid.TryGetValue(run.Glyphs[k].Gid, out ushort newGid))
+                    AppendHex4(sb, newGid);
+                else
+                    sb.Append("0000");
+            }
+            sb.AppendLine("> Tj");
+        }
+    }
+
+    // Emits CBDT color glyphs as image XObjects on the baseline, wrapped in
+    // /ActualText so extraction yields the logical emoji sequence.
+    private static void EmitColorGlyphs(
+        StringBuilder sb, PositionedElement el, InlineBox inline, string renderText,
+        ShapedRun run, EmbeddedFontInfo embeddedFont,
+        Dictionary<(string, ushort), string> colorResByFamilyGid,
+        float pdfXt, float pdfYt,
+        Func<float, string?> gsFor,
+        Func<PositionedElement, (double A, double B, double C, double D, double E, double F)?> transformFor)
+    {
+        float scale = inline.FontSize / run.UnitsPerEm;
+        sb.Append("1 0 0 1 ");
+        AppendNum(sb, pdfXt, "F4"); sb.Append((char)32);
+        AppendNum(sb, pdfYt, "F4"); sb.AppendLine(" Tm");
+        sb.AppendLine("ET");
+        sb.Append("/Span << /ActualText <FEFF");
+        foreach (char c in renderText)
+            sb.Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+        sb.AppendLine("> >> BDC");
+        foreach (ShapedGlyphItem glyph in run.Glyphs)
+        {
+            if (glyph.Hidden || embeddedFont.ColorGlyphs is null ||
+                !embeddedFont.ColorGlyphs.TryGetValue(glyph.Gid, out ColorGlyphImage? image) ||
+                !colorResByFamilyGid.TryGetValue((embeddedFont.Family, glyph.Gid),
+                    out string? resName))
+                continue;
+            float pxScale = inline.FontSize / image.StrikePpem;
+            float w = image.WidthPx * pxScale;
+            float h = image.HeightPx * pxScale;
+            float x = pdfXt + glyph.VisualDrawX * scale + image.BearingXPx * pxScale;
+            float y = pdfYt + glyph.YOffset * scale +
+                      (image.BearingYPx - image.HeightPx) * pxScale;
+            sb.AppendLine("q");
+            if (gsFor(el.Source?.Opacity ?? 1f) is { } gs)
+                sb.AppendLine($"/{gs} gs");
+            if (transformFor(el) is { } tRot)
+                AppendCm(sb, tRot);
+            AppendNum(sb, w, "F4"); sb.Append(" 0 0 ");
+            AppendNum(sb, h, "F4"); sb.Append((char)32);
+            AppendNum(sb, x, "F4"); sb.Append((char)32);
+            AppendNum(sb, y, "F4"); sb.AppendLine(" cm");
+            sb.AppendLine($"/{resName} Do");
+            sb.AppendLine("Q");
+        }
+        sb.AppendLine("EMC");
+        sb.AppendLine("BT");
+    }
+
     private static void BuildContentStream(
         StringBuilder sb,
         ZLibStream zlib,
@@ -1781,7 +1985,10 @@ internal sealed class OwnedPdfWriter : IPdfWriter
         Dictionary<PositionedElement, string> gradientResNames,
         Dictionary<PositionedElement, string> radialEllipseCms,
         Dictionary<int, string> extGStateByKey,
-        PdfStructureTreeBuilder? structTree)
+        PdfStructureTreeBuilder? structTree,
+        Dictionary<string, EmbeddedFontInfo> embeddedByFamily,
+        Dictionary<string, TrueTypeFontFace?> faceByFamily,
+        Dictionary<(string, ushort), string> colorResByFamilyGid)
     {
         string? GsFor(float alpha)
         {
@@ -2352,6 +2559,16 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             // FontTextShaping, so the subset contains the presentation forms emitted here.
             string visualText = FontTextShaping.Shape(el, inline);
 
+            // Glyph-level shaping (GSUB/GPOS complex text) and CBDT color emoji:
+            // identical shaping to glyph collection, so emitted glyph ids are in
+            // the subset. Null shapedRun keeps the legacy codepoint Tj path.
+            embeddedByFamily.TryGetValue(elementFamily, out EmbeddedFontInfo? embeddedFont);
+            faceByFamily.TryGetValue(elementFamily, out TrueTypeFontFace? elementFace);
+            ShapedRun? shapedRun = elementFace is not null
+                ? FontTextShaping.ShapeGlyphs(el, inline, elementFace)
+                : null;
+            bool isColorBitmap = embeddedFont is { IsColorBitmapFont: true };
+
             int textMcid = -1;
             if (structTree is not null)
             {
@@ -2362,8 +2579,9 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                 sb.Append(PdfStructureTreeBuilder.BeginMarkedContent(structType, textMcid));
             }
 
-            // Switch font if needed
-            if (elementFamily != currentFamily || inline.FontSize != currentSize)
+            // Switch font if needed (color-bitmap families have no CID font)
+            if (!isColorBitmap &&
+                (elementFamily != currentFamily || inline.FontSize != currentSize))
             {
                 currentFamily = elementFamily;
                 currentSize = inline.FontSize;
@@ -2406,8 +2624,29 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             // Absolute positioning via Tm.
             // Synthetic italic: skew the text matrix with c=0.2 (≈11° slant).
             float pdfXt = el.Position.X;
-            float pdfYt = pageHeightPt - el.Position.Y - inline.FontSize;
-            if (TransformFor(el) is { } tRot)
+            // Layout positions a run's top at lineBaseline - ascender(run face).
+            // The legacy baseline (Y + fontSize) is exact only for the stack-head
+            // family; fallback runs (Arabic/CJK/emoji faces have very different
+            // ascenders) shift by the ascender difference so mixed-script lines
+            // share one baseline. Stack-head text is byte-identical to before.
+            float baselineShift = 0f;
+            string headFamily = inline.FontFamilies.Count > 0
+                ? inline.FontFamilies[0] : inline.FontFamily;
+            if (elementFace is not null &&
+                !string.Equals(elementFamily, headFamily, StringComparison.OrdinalIgnoreCase) &&
+                faceByFamily.TryGetValue(headFamily, out TrueTypeFontFace? headFace) &&
+                headFace is not null)
+            {
+                baselineShift =
+                    headFace.Ascender * inline.FontSize / headFace.UnitsPerEm -
+                    elementFace.Ascender * inline.FontSize / elementFace.UnitsPerEm;
+            }
+            float pdfYt = pageHeightPt - el.Position.Y - inline.FontSize + baselineShift;
+            if (shapedRun is not null || isColorBitmap)
+            {
+                // Positioned per glyph group / image below.
+            }
+            else if (TransformFor(el) is { } tRot)
             {
                 // Phase 14: rotate the text about the group pivot. Bake the rotation into Tm — the
                 // linear part orients glyphs, and the origin is the rotated text position. (Synthetic
@@ -2437,8 +2676,45 @@ internal sealed class OwnedPdfWriter : IPdfWriter
             }
 
             // Synthetic bold: switch to fill+stroke rendering mode (Tr=2) before Tj.
-            if (syntheticBold)
+            if (syntheticBold && !isColorBitmap)
                 sb.AppendLine("2 Tr");
+
+            if (isColorBitmap && embeddedFont is not null && shapedRun is not null)
+            {
+                EmitColorGlyphs(sb, el, inline, renderText, shapedRun, embeddedFont,
+                    colorResByFamilyGid, pdfXt, pdfYt, GsFor, TransformFor);
+                currentFamily = null;
+                currentSize = 0f;
+            }
+            else if (shapedRun is not null && embeddedFont is not null)
+            {
+                // /ActualText carries the logical text: shaped glyph order is
+                // visual for Indic reordering / decomposition components, so
+                // glyph-by-glyph extraction alone would scramble it. ToUnicode
+                // still maps every glyph for viewers that ignore ActualText.
+                // RTL runs skip ActualText: extractors apply their own bidi
+                // reordering to it and double-reverse the word; ToUnicode plus
+                // logical stream order already extract correctly there.
+                bool rtlRun = renderText.EnumerateRunes().Any(rune =>
+                    rune.Value is >= 0x0590 and <= 0x08FF or >= 0xFB1D and <= 0xFDFF
+                        or >= 0xFE70 and <= 0xFEFF);
+                if (!rtlRun)
+                {
+                    sb.Append("1 0 0 1 ");
+                    AppendNum(sb, pdfXt, "F4"); sb.Append((char)32);
+                    AppendNum(sb, pdfYt, "F4"); sb.AppendLine(" Tm");
+                    sb.Append("/Span << /ActualText <FEFF");
+                    foreach (char c in renderText)
+                        sb.Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+                    sb.AppendLine("> >> BDC");
+                }
+                EmitShapedGlyphs(sb, el, inline, shapedRun, embeddedFont,
+                    pdfXt, pdfYt, TransformFor);
+                if (!rtlRun)
+                    sb.AppendLine("EMC");
+            }
+            else
+            {
 
             // Text as 2-byte GID hex string using CID encoding.
             // Use visualText (BiDi-reordered per-word segment), NOT inline.Text (the full source line).
@@ -2470,10 +2746,11 @@ internal sealed class OwnedPdfWriter : IPdfWriter
                     "Ensure the font is declared in @font-face, the font file is resolvable, " +
                     "and the subsetter produced a valid cp→newGid mapping.");
             }
+            }
 
             // Synthetic bold: restore fill-only rendering mode immediately after Tj.
             // Critical — without this reset, subsequent non-bold text would render bold.
-            if (syntheticBold)
+            if (syntheticBold && !isColorBitmap)
                 sb.AppendLine("0 Tr");
 
             if (textMcid >= 0)

@@ -33,6 +33,32 @@ internal interface ITextMetrics
         return false;
     }
 
+    /// <summary>
+    /// Advance width of a whole text run in one family, shaped when the text needs
+    /// complex shaping (ligatures/conjuncts/emoji sequences measure as the single
+    /// glyph they render as, not the sum of component codepoints).
+    /// </summary>
+    float MeasureTextWidth(string text, string fontFamily, float fontSize, bool bold, bool italic)
+    {
+        float width = 0f;
+        foreach (Rune rune in text.EnumerateRunes())
+            width += GetCodepointWidth(rune.Value, fontFamily, fontSize, bold, italic);
+        return width;
+    }
+
+    /// <summary>
+    /// Resolves an emoji sequence (ZWJ sequence, flag, keycap, skin-tone or VS16
+    /// presentation) to one family as a whole: the first stack/fallback family
+    /// whose face shapes it to a single glyph, else the first covering every
+    /// codepoint. False when coverage is unknown or nothing qualifies.
+    /// </summary>
+    bool TryResolveSequenceFamily(IReadOnlyList<string> families, string stackKey,
+        IReadOnlyList<int> codepoints, bool bold, bool italic, out string resolvedFamily)
+    {
+        resolvedFamily = families.Count > 0 ? families[0] : "serif";
+        return false;
+    }
+
     float GetLineHeight(string fontFamily, float fontSize);
     float GetAscender(string fontFamily, float fontSize);
     float GetDescender(string fontFamily, float fontSize);

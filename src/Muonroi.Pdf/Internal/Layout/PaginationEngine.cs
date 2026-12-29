@@ -194,7 +194,13 @@ internal sealed class PaginationEngine
         float pendingBreakAfterY = float.NaN;
         float pendingBreakAfterBottom = float.NaN;
         float lastForcedBreakY = float.NaN;
-        foreach (var el in elements.OrderBy(e => e.Position.Y).ThenBy(e => e.Position.X))
+        // Text runs sort by their shared line baseline: fallback faces give
+        // same-line runs different tops, and sorting by top scrambled
+        // mixed-script lines out of reading order in the content stream.
+        // No X tiebreak: OrderBy is stable, so same-line runs keep layout
+        // (logical) order — an X sort would reverse RTL word order.
+        foreach (var el in elements
+                     .OrderBy(e => float.IsNaN(e.BaselineY) ? e.Position.Y : e.BaselineY))
         {
             var src = el.Source;
 

@@ -38,9 +38,12 @@ internal sealed class TrueTypeFontSubsetter
     /// dominates a small appearance subset. Outlines/metrics are untouched, so
     /// Vietnamese diacritics render identically (unhinted).
     /// </param>
+    /// <param name="extraGlyphIds">Shaped glyph ids (ligatures, contextual forms)
+    /// to retain in addition to the glyphs the used codepoints map to.</param>
     internal FontSubsetResult Subset(
         ReadOnlyMemory<byte> fontBytes, IReadOnlySet<int> usedCodepoints,
-        bool stripHintingAndName = false)
+        bool stripHintingAndName = false,
+        IReadOnlySet<ushort>? extraGlyphIds = null)
     {
         if (fontBytes.Length < 12)
             throw new PdfFormatException("FONT-FORMAT", "Font too short to parse sfntVersion");
@@ -95,6 +98,10 @@ internal sealed class TrueTypeFontSubsetter
             ?? throw new PdfFormatException("FONT-FORMAT", "Font is missing required head/hhea tables");
         Dictionary<int, ushort> cpToOldGid = BuildCpToOldGid(face, usedCodepoints);
         var usedGids = new HashSet<ushort>(cpToOldGid.Values) { 0 }; // always include .notdef
+        // Shaped glyphs (ligatures, contextual forms, mark variants) have no
+        // codepoint of their own; retain them explicitly.
+        if (extraGlyphIds is not null)
+            usedGids.UnionWith(extraGlyphIds);
 
         // --- Step 4: composite glyph closure ---
         int indexToLocFormat = ReadIndexToLocFormat(fontBytes.Span, tables);

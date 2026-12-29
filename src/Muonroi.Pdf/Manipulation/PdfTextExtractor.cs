@@ -349,10 +349,13 @@ internal static class FontDecoderFactory
             if (!section.Contains("endbfchar")) continue;
             string body = section[..section.IndexOf("endbfchar", StringComparison.Ordinal)];
             foreach (System.Text.RegularExpressions.Match m in
-                     System.Text.RegularExpressions.Regex.Matches(body, @"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>"))
+                     System.Text.RegularExpressions.Regex.Matches(body, @"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>"))
             {
                 if (m.Groups[1].Value.Length > 2) decoder.TwoByte = true;
-                decoder.ToUnicode[Convert.ToInt32(m.Groups[1].Value, 16)] = HexToUnicode(m.Groups[2].Value);
+                // Empty destination: decomposition-component glyphs (Arabic dot
+                // marks) extract as nothing.
+                decoder.ToUnicode[Convert.ToInt32(m.Groups[1].Value, 16)] =
+                    m.Groups[2].Value.Length == 0 ? "" : HexToUnicode(m.Groups[2].Value);
             }
         }
         foreach (var section in cmap.Split("beginbfrange"))
@@ -415,6 +418,7 @@ internal static class PdfTextExtractor
         private double _offsetX, _offsetY, _scaleX = 1, _scaleY = 1;
         private readonly Stack<(double, double, double, double)> _ctmStack = new();
         private readonly HashSet<int> _formStack = [];
+        private int _actualTextDepth;
 
         public string Text => _sb.ToString();
 
@@ -426,8 +430,18 @@ internal static class PdfTextExtractor
 
         private void Show(byte[] bytes)
         {
+            if (_actualTextDepth > 0)
+                return; // /ActualText replaces the enclosed glyphs
             _font ??= new FontDecoder();
             string text = _font.Decode(bytes);
+            AppendWithSpacing(text);
+            _x += _font.Advance(bytes, _fontSize);
+            _lastEndX = DeviceX;
+            _lastY = DeviceY;
+        }
+
+        private void AppendWithSpacing(string text)
+        {
             double dx = DeviceX, dy = DeviceY;
             if (!double.IsNaN(_lastY) && Math.Abs(dy - _lastY) > DeviceFontSize * 0.5
                 && dx < _lastEndX)
@@ -436,9 +450,19 @@ internal static class PdfTextExtractor
                      && _sb.Length > 0 && _sb[^1] != ' ' && _sb[^1] != '\n')
                 _sb.Append(' ');
             _sb.Append(text);
-            _x += _font.Advance(bytes, _fontSize);
+        }
+
+        private void ShowActualText(byte[] bytes)
+        {
+            string text = bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF
+                ? System.Text.Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2)
+                : System.Text.Encoding.Latin1.GetString(bytes);
+            if (text.Length == 0)
+                return;
+            AppendWithSpacing(text);
+            _x += _fontSize;
             _lastEndX = DeviceX;
-            _lastY = dy;
+            _lastY = DeviceY;
         }
 
         public void Process(byte[] content, IReadOnlyList<PdfValue?> resourceChain, int depth)
@@ -462,6 +486,25 @@ internal static class PdfTextExtractor
                     case "Do" when depth < 12 && op.Operands.Count >= 1
                         && op.Operands[0] is PdfName xobjectName:
                         ProcessForm(xobjectName.Value, resourceChain, depth);
+                        break;
+                    case "BDC" when op.Operands.Count >= 2:
+                        if (_actualTextDepth > 0)
+                            _actualTextDepth++;
+                        else if (doc.Resolve(op.Operands[1]) is PdfDict props &&
+                                 doc.Resolve(props.Get("ActualText") ?? new PdfNull())
+                                     is PdfString actualText)
+                        {
+                            ShowActualText(actualText.Bytes);
+                            _actualTextDepth = 1;
+                        }
+                        break;
+                    case "BMC":
+                        if (_actualTextDepth > 0)
+                            _actualTextDepth++;
+                        break;
+                    case "EMC":
+                        if (_actualTextDepth > 0)
+                            _actualTextDepth--;
                         break;
                     case "Tf" when op.Operands.Count >= 2:
                         _font = fonts.TryGetValue(

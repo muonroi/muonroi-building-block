@@ -49,14 +49,10 @@ internal sealed class InlineLayoutEngine
         float width = 0f;
         if (!string.IsNullOrEmpty(box.Text))
         {
-            foreach (Rune rune in box.Text.EnumerateRunes())
-            {
-                string family = box.FontFamily;
-                if (metrics.TryResolveFontFamily(box.FontFamilies, box.FontStackKey,
-                        rune.Value, box.Bold, box.Italic, out string resolved))
-                    family = resolved;
-                width += metrics.GetCodepointWidth(rune.Value, family, box.FontSize, box.Bold, box.Italic);
-            }
+            // Itemized runs: fallback families and shaped advances (emoji ZWJ
+            // sequences, Indic conjuncts) measure as they render.
+            foreach (FontRun run in Itemize(box, metrics, box.Text, static s => s))
+                width += run.Width;
         }
         float height = metrics.GetLineHeight(box.FontFamily, box.FontSize) * box.LineHeightFactor;
         return (width + box.PaddingLeft + box.PaddingRight + box.BorderLeft + box.BorderRight,
@@ -68,6 +64,9 @@ internal sealed class InlineLayoutEngine
 
     private static float MeasureCharacters(InlineBox box, ITextMetrics metrics, ReadOnlySpan<char> text, string family)
     {
+        if (ComplexTextShaper.NeedsShaping(text))
+            return metrics.MeasureTextWidth(text.ToString(), family, box.FontSize,
+                box.Bold, box.Italic);
         float width = 0f;
         // Scalar values, not UTF-16 code units: an astral character is one glyph.
         foreach (Rune rune in text.EnumerateRunes())
@@ -86,9 +85,73 @@ internal sealed class InlineLayoutEngine
     private static bool AttachesToPreviousRun(int codepoint) =>
         FontTextShaping.IsIgnorableForMissingGlyph(codepoint)
         || codepoint is >= 0xFE00 and <= 0xFE0F or >= 0xE0100 and <= 0xE01EF // variation selectors
+        || codepoint is >= 0x1F3FB and <= 0x1F3FF // emoji skin-tone modifiers
+        || codepoint is >= 0xE0020 and <= 0xE007F // tag characters (subdivision flags)
+        || codepoint is >= 0x1160 and <= 0x11FF   // Hangul jungseong/jongseong jamo
+        || codepoint is >= 0xD7B0 and <= 0xD7FF   // Hangul jamo Extended-B vowels/trailing
         || CharUnicodeInfo.GetUnicodeCategory(codepoint) is
             UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark
             or UnicodeCategory.EnclosingMark;
+
+    // Detects an emoji sequence at text[index]: regional-indicator flag pair,
+    // keycap, VS16 presentation, skin-tone, tag flag, or ZWJ chain. Such sequences
+    // must itemize to one family as a whole (the digit of a keycap or the heart of
+    // a VS16 sequence otherwise stays in the document font and never ligates).
+    private static bool TryEmojiSequence(string text, int index,
+        out int endIndex, out List<int> codepoints)
+    {
+        endIndex = index;
+        codepoints = [];
+        var runes = new List<(int Cp, int End)>();
+        int i = index;
+        while (i < text.Length && runes.Count < 16)
+        {
+            Rune.DecodeFromUtf16(text.AsSpan(i), out Rune rune, out int consumed);
+            runes.Add((rune.Value, i + consumed));
+            i += consumed;
+        }
+        if (runes.Count == 0)
+            return false;
+        int first = runes[0].Cp;
+        bool firstIsEmojiBase = first >= 0x1F000 ||
+            first is >= 0x203C and <= 0x3299 or 0x00A9 or 0x00AE;
+        int take = 0;
+        if (first is >= 0x1F1E6 and <= 0x1F1FF && runes.Count > 1 &&
+            runes[1].Cp is >= 0x1F1E6 and <= 0x1F1FF)
+        {
+            take = 2; // flag
+        }
+        else if (first is '#' or '*' or >= '0' and <= '9')
+        {
+            int k = 1;
+            if (k < runes.Count && runes[k].Cp == 0xFE0F) k++;
+            if (k < runes.Count && runes[k].Cp == 0x20E3)
+                take = k + 1; // keycap
+        }
+        else if (firstIsEmojiBase)
+        {
+            int k = 1;
+            while (k < runes.Count && runes[k].Cp is 0xFE0F or >= 0x1F3FB and <= 0x1F3FF
+                   or >= 0xE0020 and <= 0xE007F)
+                k++;
+            bool hasModifier = k > 1;
+            while (k + 1 < runes.Count && runes[k].Cp == 0x200D)
+            {
+                k += 2; // ZWJ + next base
+                hasModifier = true;
+                while (k < runes.Count && runes[k].Cp is 0xFE0F
+                       or >= 0x1F3FB and <= 0x1F3FF or >= 0xE0020 and <= 0xE007F)
+                    k++;
+            }
+            if (hasModifier)
+                take = k;
+        }
+        if (take < 2)
+            return false;
+        codepoints = runes.Take(take).Select(r => r.Cp).ToList();
+        endIndex = runes[take - 1].End;
+        return true;
+    }
 
     // Split a word (or a whole nowrap segment) into font runs by glyph coverage: each
     // codepoint resolves to the first stack family covering it, then to registered fallback
@@ -112,6 +175,27 @@ internal sealed class InlineLayoutEngine
         int i = 0;
         while (i < text.Length)
         {
+            // Emoji sequences resolve to one family as a whole.
+            if (TryEmojiSequence(text, i, out int sequenceEnd, out List<int> sequenceCps) &&
+                metrics.TryResolveSequenceFamily(box.FontFamilies, box.FontStackKey,
+                    sequenceCps, box.Bold, box.Italic, out string sequenceFamily))
+            {
+                if (currentFamily is null)
+                {
+                    currentFamily = sequenceFamily;
+                }
+                else if (sequenceFamily != currentFamily)
+                {
+                    string runText = text[runStart..i];
+                    runs.Add(new FontRun(runText, currentFamily,
+                        MeasureCharacters(box, metrics, printedForWidth(runText),
+                            currentFamily ?? box.FontFamily)));
+                    runStart = i;
+                    currentFamily = sequenceFamily;
+                }
+                i = sequenceEnd;
+                continue;
+            }
             Rune.DecodeFromUtf16(text.AsSpan(i), out Rune rune, out int consumed);
             int cp = rune.Value;
             string? family;
@@ -273,6 +357,9 @@ internal sealed class InlineLayoutEngine
                 wordWidth += metrics.GetCodepointWidth(rune.Value, run.FontFamily,
                     run.FontSize, run.Bold, run.Italic);
             }
+            if (ComplexTextShaper.NeedsShaping(text.AsSpan(range)))
+                wordWidth = metrics.MeasureTextWidth(text[range], run.FontFamily,
+                    run.FontSize, run.Bold, run.Italic);
             words.Add((range, wordWidth));
         }
         if (words.Count == 0) return true;
@@ -649,6 +736,7 @@ internal sealed class InlineLayoutEngine
                     RenderedText = word,
                     FontFamily = family,
                     Position = new Rect(wordX, wordY, wordWidth, boxHeight),
+                    BaselineY = lineY + lineAscender,
                     PageIndex = pageIndex
                 });
 
