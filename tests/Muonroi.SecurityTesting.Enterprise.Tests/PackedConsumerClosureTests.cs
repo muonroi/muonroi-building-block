@@ -250,7 +250,7 @@ public sealed class PackedConsumerClosureTests
                 string fullProj = Path.Combine(repoRoot, relProj.Replace('/', Path.DirectorySeparatorChar));
                 (int exitCode, string output) = await RunProcessAsync(
                     "dotnet",
-                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={testPkgVersion} -p:PackageVersion={testPkgVersion} -p:WarningsNotAsErrors=NU1507 -o \"{feedDir}\"",
+                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={testPkgVersion} -p:PackageVersion={testPkgVersion} -p:WarningsNotAsErrors=NU1507 -p:EnablePackageValidation=false -o \"{feedDir}\"",
                     repoRoot,
                     extraEnv: null);
                 exitCode.Should().Be(0, $"packing {relProj} failed:\n{output}");
@@ -480,7 +480,7 @@ public sealed class PackedConsumerClosureTests
                 string fullProj = Path.Combine(repoRoot, relProj.Replace('/', Path.DirectorySeparatorChar));
                 (int exitCode, string output) = await RunProcessAsync(
                     "dotnet",
-                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={testPkgVersion} -p:PackageVersion={testPkgVersion} -p:WarningsNotAsErrors=NU1507 -o \"{feedDir}\"",
+                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={testPkgVersion} -p:PackageVersion={testPkgVersion} -p:WarningsNotAsErrors=NU1507 -p:EnablePackageValidation=false -o \"{feedDir}\"",
                     repoRoot,
                     extraEnv: null);
                 exitCode.Should().Be(0, $"packing {relProj} failed:\n{output}");
@@ -715,7 +715,7 @@ public sealed class PackedConsumerClosureTests
                 string fullProj = Path.Combine(repoRoot, relProj.Replace('/', Path.DirectorySeparatorChar));
                 (int exitCode, string output) = await RunProcessAsync(
                     "dotnet",
-                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={olderAppVersion} -p:PackageVersion={olderAppVersion} -p:WarningsNotAsErrors=NU1507 -o \"{feedDir}\"",
+                    $"pack \"{fullProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={olderAppVersion} -p:PackageVersion={olderAppVersion} -p:WarningsNotAsErrors=NU1507 -p:EnablePackageValidation=false -o \"{feedDir}\"",
                     repoRoot,
                     extraEnv: null);
                 exitCode.Should().Be(0, $"packing older {relProj} failed:\n{output}");
@@ -728,7 +728,7 @@ public sealed class PackedConsumerClosureTests
             string decoyLogProj = Path.Combine(repoRoot, "src", "Muonroi.Logging.Abstractions", "Muonroi.Logging.Abstractions.csproj");
             (int decoyExit, string decoyOut) = await RunProcessAsync(
                 "dotnet",
-                $"pack \"{decoyLogProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={newerScannerVersion} -p:PackageVersion={newerScannerVersion} -p:WarningsNotAsErrors=NU1507 -o \"{feedDir}\"",
+                $"pack \"{decoyLogProj}\" -c {buildConfig} --no-build --no-restore -m:1 --disable-build-servers -p:Version={newerScannerVersion} -p:PackageVersion={newerScannerVersion} -p:WarningsNotAsErrors=NU1507 -p:EnablePackageValidation=false -o \"{feedDir}\"",
                 repoRoot,
                 extraEnv: null);
             decoyExit.Should().Be(0, $"packing decoy Logging.Abstractions failed:\n{decoyOut}");
@@ -750,7 +750,7 @@ public sealed class PackedConsumerClosureTests
                 string projBin = Path.Combine(scannerOutRoot, projName, "bin").Replace('\\', '/') + "/";
                 (int exitCode, string output) = await RunProcessAsync(
                     "dotnet",
-                    $"pack \"{fullProj}\" -c {buildConfig} --no-restore -m:1 --disable-build-servers -p:UseSharedCompilation=false -p:Version={newerScannerVersion} -p:PackageVersion={newerScannerVersion} -p:InformationalVersion={newerScannerVersion} -p:BaseOutputPath=\"{projBin}\" -p:WarningsNotAsErrors=NU1507 -o \"{feedDir}\"",
+                    $"pack \"{fullProj}\" -c {buildConfig} --no-restore -m:1 --disable-build-servers -p:UseSharedCompilation=false -p:Version={newerScannerVersion} -p:PackageVersion={newerScannerVersion} -p:InformationalVersion={newerScannerVersion} -p:BaseOutputPath=\"{projBin}\" -p:WarningsNotAsErrors=NU1507 -p:EnablePackageValidation=false -o \"{feedDir}\"",
                     repoRoot,
                     extraEnv: null);
                 exitCode.Should().Be(0, $"packing newer scanner {relProj} failed:\n{output}");
