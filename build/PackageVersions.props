@@ -93,7 +93,7 @@
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Testing'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Rules'">1.1.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Secrets'">1.0.1</VersionPrefix>
-    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting'">1.0.2</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Abstractions'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Enterprise'">1.0.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Extensions.Muonroi'">1.0.1</VersionPrefix>

@@ -603,6 +603,54 @@ public static class RuntimeFailureClassifier
         return false;
     }
 
+    private static readonly Regex DeliberateErrorCodeRegex = new(
+        @"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)+$",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Deliberate service-unavailable contract: HTTP 503 whose JSON body
+    /// carries a typed machine-readable <c>errorCode</c> (or <c>code</c>)
+    /// such as <c>pdf.enterprise_designer_unavailable</c>. This is a
+    /// handled feature/config gate, not an unhandled crash, so boundary
+    /// runners must not count it as Unhandled5xx. A bare 503, a 503 with
+    /// a stack trace, or any other 5xx still counts — the gate is not
+    /// weakened for real server errors.
+    /// </summary>
+    internal static bool IsDeliberateServiceUnavailable(
+        int statusCode, string? responseBody, out string? errorCode)
+    {
+        errorCode = null;
+        if (statusCode != StatusCodes.Status503ServiceUnavailable
+            || string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            foreach (string key in new[] { "errorCode", "code" })
+            {
+                if (doc.RootElement.TryGetProperty(key, out JsonElement el)
+                    && el.ValueKind == JsonValueKind.String
+                    && el.GetString() is { } code
+                    && DeliberateErrorCodeRegex.IsMatch(code))
+                {
+                    errorCode = code;
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     internal static bool IsDownstreamUnavailable(
         int statusCode,
         string? responseBody,

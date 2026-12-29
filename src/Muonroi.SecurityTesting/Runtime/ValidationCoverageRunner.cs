@@ -332,6 +332,17 @@ public sealed class ValidationCoverageRunner
                             }
                         }
 
+                        // Deliberate typed 503 (feature/config gate with
+                        // machine-readable errorCode) is handled, not an
+                        // unhandled crash. Bare 503 / stack-trace 503 /
+                        // any other 5xx still counts below.
+                        if (!leaksTrace
+                            && RuntimeFailureClassifier.IsDeliberateServiceUnavailable(
+                                statusCode, rawBody, out _))
+                        {
+                            continue;
+                        }
+
                         unhandledServerErrors++;
                         string responseBody = Truncate(rawBody, 400);
                         string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
@@ -1295,6 +1306,25 @@ public sealed class ValidationCoverageRunner
 
             string rawBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+            if (!leaksTrace
+                && RuntimeFailureClassifier.IsDeliberateServiceUnavailable(
+                    baseStatus, rawBody, out _))
+            {
+                return new BaselineControlOutcome(
+                    FailedWithServerError: false,
+                    RequestUrl: requestUrl,
+                    BaselineBodyObj: baselineObj,
+                    BaselinePayloadJson: baselinePayload,
+                    ProbeId: baselineProbeId,
+                    StatusSummary: $"HTTP {baseStatus} ({baseResp.StatusCode})",
+                    ResponseSnippet: string.Empty,
+                    FailureSignature: string.Empty,
+                    RootExceptionSignature: string.Empty,
+                    ProbeDiagnostics: null,
+                    TopAppFrame: null,
+                    MeshGrpcError: null,
+                    LeaksStackTrace: false);
+            }
             string snippet = Truncate(rawBody, 400);
             string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
             string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
