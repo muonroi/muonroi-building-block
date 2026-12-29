@@ -3,41 +3,141 @@
 namespace Muonroi.Pdf.Rasterizer.Internal;
 
 /// <summary>
+/// Exact-size buffer pool for canvas-sized allocations (pixels, clip mask,
+/// clip-intersection mask). ArrayPool.Shared does not retain arrays above
+/// 1 MiB, so supersampled A4 buffers (tens of MiB) would allocate on every
+/// page; this pool retains at most two buffers per size and 256 MiB total,
+/// which makes repeated same-size renders (multi-page OCR) allocation-free
+/// for the big buffers while bounding retained memory.
+/// </summary>
+internal static class CanvasBufferPool
+{
+    private static readonly object Gate = new();
+    private static readonly Dictionary<int, Stack<byte[]>> Pool = new();
+    private static long _retainedBytes;
+    private const long MaxRetainedBytes = 256L * 1024 * 1024;
+    private const int MaxPerSize = 2;
+
+    public static byte[] Rent(int length)
+    {
+        lock (Gate)
+        {
+            if (Pool.TryGetValue(length, out Stack<byte[]>? stack) && stack.Count > 0)
+            {
+                _retainedBytes -= length;
+                return stack.Pop();
+            }
+        }
+        return new byte[length];
+    }
+
+    public static void Return(byte[] buffer)
+    {
+        lock (Gate)
+        {
+            if (_retainedBytes + buffer.Length > MaxRetainedBytes) return;
+            if (!Pool.TryGetValue(buffer.Length, out Stack<byte[]>? stack))
+            {
+                stack = new Stack<byte[]>();
+                Pool[buffer.Length] = stack;
+            }
+            if (stack.Count >= MaxPerSize) return;
+            stack.Push(buffer);
+            _retainedBytes += buffer.Length;
+        }
+    }
+}
+
+/// <summary>
 /// RGBA pixel canvas in device space (origin top-left, y down) with a binary
 /// clip mask. Anti-aliasing comes from supersampling: the interpreter renders
 /// at Supersample x resolution and the result is box-downsampled.
+///
+/// Allocation profile: the clip mask is rented from
+/// <see cref="CanvasBufferPool"/> and q/Q clip snapshots are copy-on-write
+/// (a snapshot is just a reference; the mask is cloned only if a clip
+/// operator actually modifies it while a snapshot is live). Previously every
+/// q cloned a whole canvas (pixels + clip), which dominated rasterizer
+/// allocation (hundreds of MiB per A4 page). Supersampled pixel buffers are
+/// pooled and returned on <see cref="Dispose"/> after downsampling; the
+/// final 1x pixel buffer handed to the caller is never pooled.
 /// </summary>
-internal sealed class Canvas(int width, int height)
+internal sealed class Canvas : IDisposable
 {
-    public int Width { get; } = width;
-    public int Height { get; } = height;
-    public byte[] Pixels { get; } = new byte[checked(width * height * 4)];
-    public byte[] Clip { get; } = CreateFullClip(width, height);
+    private readonly List<byte[]> _rentedClips = [];
+    private readonly bool _pixelsPooled;
+    private bool _clipShared;
+    private bool _disposed;
+    private List<(double X, int Dir)>? _crossings;
 
-    private static byte[] CreateFullClip(int w, int h)
+    public Canvas(int width, int height, bool poolPixels = false)
     {
-        var clip = new byte[checked(w * h)];
-        Array.Fill(clip, (byte)255);
-        return clip;
+        Width = width;
+        Height = height;
+        int pixelBytes = checked(width * height * 4);
+        int clipBytes = checked(width * height);
+        Pixels = poolPixels ? CanvasBufferPool.Rent(pixelBytes) : new byte[pixelBytes];
+        _pixelsPooled = poolPixels;
+        Clip = CanvasBufferPool.Rent(clipBytes);
+        _rentedClips.Add(Clip);
+        Array.Fill(Clip, (byte)255);
+    }
+
+    public int Width { get; }
+    public int Height { get; }
+    public byte[] Pixels { get; }
+    public byte[] Clip { get; private set; }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (byte[] clip in _rentedClips) CanvasBufferPool.Return(clip);
+        _rentedClips.Clear();
+        if (_pixelsPooled) CanvasBufferPool.Return(Pixels);
     }
 
     public void Clear(RgbaColor color)
     {
         byte r = ToByte(color.R), g = ToByte(color.G), b = ToByte(color.B), a = ToByte(color.A);
-        for (int i = 0; i < Pixels.Length; i += 4)
+        if (Pixels.Length < 4) return;
+        Pixels[0] = r; Pixels[1] = g; Pixels[2] = b; Pixels[3] = a;
+        // Exponential doubling copy: memset-speed fill without per-pixel loop.
+        int filled = 4;
+        while (filled < Pixels.Length)
         {
-            Pixels[i] = r; Pixels[i + 1] = g; Pixels[i + 2] = b; Pixels[i + 3] = a;
+            int copy = Math.Min(filled, Pixels.Length - filled);
+            Pixels.AsSpan(0, copy).CopyTo(Pixels.AsSpan(filled));
+            filled += copy;
         }
     }
 
-    public Canvas CloneClipState()
+    /// <summary>
+    /// Copy-on-write clip snapshot for q / form / pattern save-restore.
+    /// Zero-allocation until a clip operator modifies the mask.
+    /// </summary>
+    public byte[] SnapshotClip()
     {
-        var copy = new Canvas(Width, Height);
-        Array.Copy(Clip, copy.Clip, Clip.Length);
-        return copy;
+        _clipShared = true;
+        return Clip;
     }
 
-    public void RestoreClipFrom(Canvas other) => Array.Copy(other.Clip, Clip, Clip.Length);
+    public void RestoreClip(byte[] snapshot)
+    {
+        Clip = snapshot;
+        // Conservative: another snapshot may still reference this buffer.
+        _clipShared = true;
+    }
+
+    private void EnsureClipWritable()
+    {
+        if (!_clipShared) return;
+        byte[] copy = CanvasBufferPool.Rent(Clip.Length);
+        Array.Copy(Clip, copy, Clip.Length);
+        _rentedClips.Add(copy);
+        Clip = copy;
+        _clipShared = false;
+    }
 
     internal static byte ToByte(double v) =>
         (byte)Math.Clamp(Math.Round(v * 255), 0, 255);
@@ -69,23 +169,59 @@ internal sealed class Canvas(int width, int height)
     public void FillPath(PathBuilder devicePath, RgbaColor color, bool evenOdd)
     {
         if (color.A <= 0) return;
+        byte r = ToByte(color.R), g = ToByte(color.G), b = ToByte(color.B);
+        bool opaque = color.A >= 0.999;
         Scanline(devicePath, evenOdd, (y, x0, x1) =>
         {
-            for (int x = x0; x < x1; x++) BlendPixel(x, y, color);
+            int row = y * Width;
+            if (opaque)
+            {
+                // Fast path identical to BlendPixel for alpha >= 0.999 with
+                // a fully-open clip byte; clipped pixels take the slow path.
+                for (int x = x0; x < x1; x++)
+                {
+                    int ci = row + x;
+                    if (Clip[ci] == 255)
+                    {
+                        int i = ci * 4;
+                        Pixels[i] = r;
+                        Pixels[i + 1] = g;
+                        Pixels[i + 2] = b;
+                        Pixels[i + 3] = 255;
+                    }
+                    else
+                    {
+                        BlendPixel(x, y, color);
+                    }
+                }
+            }
+            else
+            {
+                for (int x = x0; x < x1; x++) BlendPixel(x, y, color);
+            }
         });
     }
 
     /// <summary>Intersect the clip mask with a device-space path.</summary>
     public void IntersectClip(PathBuilder devicePath, bool evenOdd)
     {
-        var mask = new byte[Clip.Length];
-        Scanline(devicePath, evenOdd, (y, x0, x1) =>
+        EnsureClipWritable();
+        byte[] mask = CanvasBufferPool.Rent(Clip.Length);
+        try
         {
-            int row = y * Width;
-            for (int x = Math.Max(0, x0); x < Math.Min(Width, x1); x++) mask[row + x] = 255;
-        });
-        for (int i = 0; i < Clip.Length; i++)
-            if (mask[i] == 0) Clip[i] = 0;
+            Array.Clear(mask);
+            Scanline(devicePath, evenOdd, (y, x0, x1) =>
+            {
+                int row = y * Width;
+                for (int x = Math.Max(0, x0); x < Math.Min(Width, x1); x++) mask[row + x] = 255;
+            });
+            for (int i = 0; i < Clip.Length; i++)
+                if (mask[i] == 0) Clip[i] = 0;
+        }
+        finally
+        {
+            CanvasBufferPool.Return(mask);
+        }
     }
 
     /// <summary>Per-pixel shading fill over a device-space path (or whole clip when path is null).</summary>
@@ -121,7 +257,8 @@ internal sealed class Canvas(int width, int height)
         if (minY == double.MaxValue) return;
         int yStart = Math.Max(0, (int)Math.Floor(minY));
         int yEnd = Math.Min(Height - 1, (int)Math.Ceiling(maxY));
-        var crossings = new List<(double X, int Dir)>();
+        // Reused across fills (span callbacks never re-enter Scanline).
+        List<(double X, int Dir)> crossings = _crossings ??= new List<(double, int)>(64);
         for (int y = yStart; y <= yEnd; y++)
         {
             double yc = y + 0.5;
@@ -142,7 +279,7 @@ internal sealed class Canvas(int width, int height)
                 }
             }
             if (crossings.Count < 2) continue;
-            crossings.Sort((a, b) => a.X.CompareTo(b.X));
+            crossings.Sort(static (a, b) => a.X.CompareTo(b.X));
             if (evenOdd)
             {
                 for (int i = 0; i + 1 < crossings.Count; i += 2)
@@ -223,12 +360,17 @@ internal sealed class Canvas(int width, int height)
         return c00.Lerp(c10, fx).Lerp(c01.Lerp(c11, fx), fy);
     }
 
-    /// <summary>Box-downsample by an integer factor (supersampling resolve).</summary>
-    public Canvas Downsample(int factor)
+    /// <summary>
+    /// Box-downsample by an integer factor (supersampling resolve). Returns
+    /// the caller-owned 1x RGBA buffer directly (no intermediate canvas/clip
+    /// allocation); at factor 1 the canvas pixel buffer itself is handed out
+    /// and must not be pooled.
+    /// </summary>
+    public byte[] Downsample(int factor)
     {
-        if (factor <= 1) return this;
+        if (factor <= 1) return Pixels;
         int w = Width / factor, h = Height / factor;
-        var result = new Canvas(w, h);
+        var result = new byte[checked(w * h * 4)];
         int area = factor * factor;
         for (int y = 0; y < h; y++)
         {
@@ -245,10 +387,10 @@ internal sealed class Canvas(int width, int height)
                     }
                 }
                 int o = (y * w + x) * 4;
-                result.Pixels[o] = (byte)(r / area);
-                result.Pixels[o + 1] = (byte)(g / area);
-                result.Pixels[o + 2] = (byte)(b / area);
-                result.Pixels[o + 3] = (byte)(a / area);
+                result[o] = (byte)(r / area);
+                result[o + 1] = (byte)(g / area);
+                result[o + 2] = (byte)(b / area);
+                result[o + 3] = (byte)(a / area);
             }
         }
         return result;
@@ -300,8 +442,8 @@ internal static class StrokeBuilder
         int cap, int join, double miterLimit)
     {
         int n = pts.Count;
-        var left = new List<PointD>();
-        var right = new List<PointD>();
+        var left = new List<PointD>(n * 2);
+        var right = new List<PointD>(n * 2);
         int segments = closed ? n : n - 1;
         for (int i = 0; i < segments; i++)
         {
@@ -327,7 +469,8 @@ internal static class StrokeBuilder
                 AddJoin(right, p2, -nx, -ny, -nx2, -ny2, half, join, miterLimit);
             }
         }
-        var outline = new List<PointD>(left);
+        var outline = new List<PointD>(left.Count + right.Count + 16);
+        outline.AddRange(left);
         if (!closed && cap == 2) AddCapArc(outline, pts[^1], left[^1], right[^1], half);
         else if (!closed && cap == 1)
         {

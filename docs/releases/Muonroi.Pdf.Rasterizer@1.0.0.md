@@ -67,6 +67,14 @@ byte[] png = page.ToPng();
   pipeline).
 - Cross-checked against Poppler `pdftoppm` in Docker (SSIM 0.9854, PSNR
   28.6 dB at 150 DPI; differences are anti-aliasing/hinting).
+- Allocation: q/Q clip snapshots are copy-on-write (previously every `q`
+  cloned a whole canvas), supersampled pixel/clip/mask buffers are pooled
+  and reused across pages, glyph outlines are cached, and PNG encode
+  streams rows into the compressor. A4 invoice at 150 DPI
+  (`GC.GetAllocatedBytesForCurrentThread`, best of 5): SS=1 110.8 -> 11.1 MiB
+  and SS=2 432.3 -> 11.1 MiB allocated, 80 -> ~40 ms and 173 -> ~100 ms,
+  with byte-identical output pixels (SSIM unchanged). The remaining
+  ~11 MiB is mostly the caller-owned 8.7 MiB RGBA result.
 
 ## Upgrading
 

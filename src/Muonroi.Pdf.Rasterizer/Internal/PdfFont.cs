@@ -130,8 +130,19 @@ internal sealed class PdfFont
 
     public GlyphInfo Glyph(int code)
     {
-        string unicode = UnicodeFor(code);
         double width = WidthFor(code);
+        if (_embedded is not null && TwoByte)
+        {
+            // CID -> GID directly; Unicode is not needed to paint and
+            // resolving it per glyph was pure overhead on text-heavy pages.
+            int gid = _cidIdentity || _cidToGid is null
+                ? code
+                : code * 2 + 1 < _cidToGid.Length
+                    ? (_cidToGid[code * 2] << 8) | _cidToGid[code * 2 + 1] : 0;
+            if (width <= 0) width = _embedded.AdvanceWidth1000(gid);
+            return new GlyphInfo(_embedded, gid, width, "");
+        }
+        string unicode = UnicodeFor(code);
         if (_embedded is not null)
         {
             int gid;

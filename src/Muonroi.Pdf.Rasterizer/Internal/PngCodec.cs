@@ -11,7 +11,19 @@ internal static class PngCodec
 {
     public static byte[] EncodeRgba(byte[] rgba, int width, int height)
     {
-        using var output = new MemoryStream();
+        // Stream rows straight into the compressor: previously the raw
+        // filtered image was materialized (plus ToArray copies), allocating
+        // several full-page buffers per encode on the OCR path.
+        using var compressed = new MemoryStream();
+        using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            for (int y = 0; y < height; y++)
+            {
+                zlib.WriteByte(0); // filter None
+                zlib.Write(rgba.AsSpan(y * width * 4, width * 4));
+            }
+        }
+        using var output = new MemoryStream((int)compressed.Length + 64);
         output.Write([137, 80, 78, 71, 13, 10, 26, 10]);
         WriteChunk(output, "IHDR", w =>
         {
@@ -22,16 +34,10 @@ internal static class PngCodec
             w.WriteByte(0); w.WriteByte(0); w.WriteByte(0);
         });
         // pHYs is omitted; DPI is carried by callers out of band.
-        using var raw = new MemoryStream();
-        for (int y = 0; y < height; y++)
-        {
-            raw.WriteByte(0); // filter None
-            raw.Write(rgba, y * width * 4, width * 4);
-        }
-        using var compressed = new MemoryStream();
-        using (var zlib = new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true))
-            zlib.Write(raw.ToArray());
-        WriteChunk(output, "IDAT", w => w.Write(compressed.ToArray()));
+        if (compressed.TryGetBuffer(out ArraySegment<byte> segment))
+            WriteChunk(output, "IDAT", segment.AsSpan());
+        else
+            WriteChunk(output, "IDAT", compressed.ToArray());
         WriteChunk(output, "IEND", _ => { });
         return output.ToArray();
     }
@@ -197,13 +203,20 @@ internal static class PngCodec
     {
         using var data = new MemoryStream();
         writeData(data);
-        byte[] bytes = data.ToArray();
+        if (data.TryGetBuffer(out ArraySegment<byte> segment))
+            WriteChunk(output, type, segment.AsSpan());
+        else
+            WriteChunk(output, type, data.ToArray());
+    }
+
+    private static void WriteChunk(Stream output, string type, ReadOnlySpan<byte> bytes)
+    {
         WriteU32(output, (uint)bytes.Length);
-        byte[] typeBytes = Encoding.Latin1.GetBytes(type);
+        Span<byte> typeBytes = stackalloc byte[4];
+        Encoding.Latin1.GetBytes(type, typeBytes);
         output.Write(typeBytes);
         output.Write(bytes);
-        uint crc = Crc32(typeBytes, bytes);
-        WriteU32(output, crc);
+        WriteU32(output, Crc32(typeBytes, bytes));
     }
 
     private static void WriteU32(Stream stream, uint value)
@@ -232,7 +245,7 @@ internal static class PngCodec
         return table;
     }
 
-    private static uint Crc32(byte[] type, byte[] data)
+    private static uint Crc32(ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
     {
         uint crc = 0xFFFFFFFF;
         foreach (byte b in type) crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);

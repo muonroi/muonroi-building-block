@@ -51,7 +51,14 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
         FillSpace = ColorSpace.Parse(doc, new PdfNameVal("DeviceGray"), null),
         StrokeSpace = ColorSpace.Parse(doc, new PdfNameVal("DeviceGray"), null),
     };
-    private readonly Stack<(GraphicsState State, Canvas ClipSnapshot)> _stack = new();
+    private readonly Stack<(GraphicsState State, byte[] ClipSnapshot)> _stack = new();
+    // Reusable device-space scratch path for glyph/path fills. Contents are
+    // consumed synchronously by Canvas.FillPath/IntersectClip before reuse;
+    // paths that must survive nested Execute (tiling pattern) do not use it.
+    private readonly PathBuilder _scratch = new();
+    private ColorSpace? _deviceGray;
+    private ColorSpace? _deviceRgb;
+    private ColorSpace? _deviceCmyk;
     private PathBuilder _path = new();
     private (PathBuilder Path, bool EvenOdd)? _pendingClip;
     private Matrix _textMatrix = Matrix.Identity;
@@ -118,13 +125,13 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
         {
             // Graphics state
             case "q":
-                _stack.Push((_state.Clone(), canvas.CloneClipState()));
+                _stack.Push((_state.Clone(), canvas.SnapshotClip()));
                 break;
             case "Q":
                 if (_stack.Count > 0)
                 {
-                    (_state, Canvas clip) = _stack.Pop();
-                    canvas.RestoreClipFrom(clip);
+                    (_state, byte[] clip) = _stack.Pop();
+                    canvas.RestoreClip(clip);
                 }
                 break;
             case "cm":
@@ -176,12 +183,12 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
             case "W*": _pendingClip = (_path, true); break;
 
             // Color
-            case "g": SetColor(fill: true, "DeviceGray", [N(ops, 0)]); break;
-            case "G": SetColor(fill: false, "DeviceGray", [N(ops, 0)]); break;
-            case "rg": SetColor(fill: true, "DeviceRGB", [N(ops, 0), N(ops, 1), N(ops, 2)]); break;
-            case "RG": SetColor(fill: false, "DeviceRGB", [N(ops, 0), N(ops, 1), N(ops, 2)]); break;
-            case "k": SetColor(fill: true, "DeviceCMYK", [N(ops, 0), N(ops, 1), N(ops, 2), N(ops, 3)]); break;
-            case "K": SetColor(fill: false, "DeviceCMYK", [N(ops, 0), N(ops, 1), N(ops, 2), N(ops, 3)]); break;
+            case "g": SetColor(fill: true, "DeviceGray", N(ops, 0), 0, 0, 0, 1); break;
+            case "G": SetColor(fill: false, "DeviceGray", N(ops, 0), 0, 0, 0, 1); break;
+            case "rg": SetColor(fill: true, "DeviceRGB", N(ops, 0), N(ops, 1), N(ops, 2), 0, 3); break;
+            case "RG": SetColor(fill: false, "DeviceRGB", N(ops, 0), N(ops, 1), N(ops, 2), 0, 3); break;
+            case "k": SetColor(fill: true, "DeviceCMYK", N(ops, 0), N(ops, 1), N(ops, 2), N(ops, 3), 4); break;
+            case "K": SetColor(fill: false, "DeviceCMYK", N(ops, 0), N(ops, 1), N(ops, 2), N(ops, 3), 4); break;
             case "cs": SetColorSpace(fill: true, ops, resources); break;
             case "CS": SetColorSpace(fill: false, ops, resources); break;
             case "sc": case "scn": SetColorComponents(fill: true, ops); break;
@@ -237,7 +244,8 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
     {
         if (_pendingClip is { } clip)
         {
-            canvas.IntersectClip(clip.Path.Transformed(_state.Ctm), clip.EvenOdd);
+            clip.Path.TransformedInto(_scratch, _state.Ctm);
+            canvas.IntersectClip(_scratch, clip.EvenOdd);
             _pendingClip = null;
         }
         _path = new PathBuilder();
@@ -251,7 +259,8 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
             FillWithPattern(_path, pattern, _currentResources, evenOdd);
             return;
         }
-        canvas.FillPath(_path.Transformed(_state.Ctm), _state.FillColor, evenOdd);
+        _path.TransformedInto(_scratch, _state.Ctm);
+        canvas.FillPath(_scratch, _state.FillColor, evenOdd);
     }
 
     private void StrokePath()
@@ -259,14 +268,33 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
         if (_path.IsEmpty) return;
         PathBuilder outline = StrokeBuilder.Build(_path, _state.LineWidth,
             _state.LineCap, _state.LineJoin, _state.MiterLimit, _state.Dash, _state.DashPhase);
-        canvas.FillPath(outline.Transformed(_state.Ctm), _state.StrokeColor, evenOdd: false);
+        outline.TransformedInto(_scratch, _state.Ctm);
+        canvas.FillPath(_scratch, _state.StrokeColor, evenOdd: false);
     }
 
     private PdfDictVal? _currentResources;
 
-    private void SetColor(bool fill, string space, double[] components)
+    private void SetColor(bool fill, string space,
+        double c0, double c1, double c2, double c3, int count)
     {
-        ColorSpace parsed = ColorSpace.Parse(doc, new PdfNameVal(space), null);
+        // Device color spaces are cached per interpreter and component
+        // arrays reused in place: rg/g/k ops are per-element in generated
+        // content and previously allocated a space + array each time.
+        ColorSpace parsed = space switch
+        {
+            "DeviceGray" => _deviceGray ??=
+                ColorSpace.Parse(doc, new PdfNameVal(space), null),
+            "DeviceCMYK" => _deviceCmyk ??=
+                ColorSpace.Parse(doc, new PdfNameVal(space), null),
+            _ => _deviceRgb ??=
+                ColorSpace.Parse(doc, new PdfNameVal(space), null),
+        };
+        double[] components = fill ? _state.FillComponents : _state.StrokeComponents;
+        if (components.Length != count) components = new double[count];
+        if (count > 0) components[0] = c0;
+        if (count > 1) components[1] = c1;
+        if (count > 2) components[2] = c2;
+        if (count > 3) components[3] = c3;
         if (fill)
         {
             _state.FillSpace = parsed;
@@ -292,18 +320,25 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
 
     private void SetColorComponents(bool fill, List<PdfVal> ops)
     {
-        var numbers = ops.OfType<PdfNum>().Select(n => n.Value).ToArray();
-        string? pattern = ops.OfType<PdfNameVal>().FirstOrDefault()?.Value;
-        if (fill)
+        string? pattern = null;
+        int count = 0;
+        foreach (PdfVal op in ops)
         {
-            if (numbers.Length > 0) _state.FillComponents = numbers;
-            _state.FillPattern = pattern;
+            if (op is PdfNum) count++;
+            else if (pattern is null && op is PdfNameVal name) pattern = name.Value;
         }
-        else
+        if (count > 0)
         {
-            if (numbers.Length > 0) _state.StrokeComponents = numbers;
-            _state.StrokePattern = pattern;
+            double[] components = fill ? _state.FillComponents : _state.StrokeComponents;
+            if (components.Length != count) components = new double[count];
+            int i = 0;
+            foreach (PdfVal op in ops)
+                if (op is PdfNum num) components[i++] = num.Value;
+            if (fill) _state.FillComponents = components;
+            else _state.StrokeComponents = components;
         }
+        if (fill) _state.FillPattern = pattern;
+        else _state.StrokePattern = pattern;
     }
 
     private void ApplyExtGState(string? name, PdfDictVal? resources)
@@ -386,18 +421,28 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
     {
         PdfFont? font = _state.Font;
         if (font is null) return;
-        foreach (int code in font.Codes(bytes))
+        if (font.TwoByte)
         {
-            GlyphInfo glyph = font.Glyph(code);
-            if (_state.RenderMode != 3)
-            {
-                if (font.IsType3) PaintType3Glyph(font, code, resources);
-                else PaintGlyph(glyph);
-            }
-            double advance = glyph.Width1000 / 1000.0 * _state.FontSize + _state.CharSpace;
-            if (code == 32 && !font.TwoByte) advance += _state.WordSpace;
-            AdvanceText(advance);
+            for (int i = 0; i + 1 < bytes.Length; i += 2)
+                ShowGlyph(font, (bytes[i] << 8) | bytes[i + 1], resources);
         }
+        else
+        {
+            foreach (byte b in bytes) ShowGlyph(font, b, resources);
+        }
+    }
+
+    private void ShowGlyph(PdfFont font, int code, PdfDictVal? resources)
+    {
+        GlyphInfo glyph = font.Glyph(code);
+        if (_state.RenderMode != 3)
+        {
+            if (font.IsType3) PaintType3Glyph(font, code, resources);
+            else PaintGlyph(glyph);
+        }
+        double advance = glyph.Width1000 / 1000.0 * _state.FontSize + _state.CharSpace;
+        if (code == 32 && !font.TwoByte) advance += _state.WordSpace;
+        AdvanceText(advance);
     }
 
     private void PaintGlyph(GlyphInfo glyph)
@@ -411,18 +456,21 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
             _state.Font is { Italic: true, UsesFallback: true } ? 0.2 * scale : 0,
             scale, 0, _state.Rise);
         Matrix device = _state.Ctm.Concat(_textMatrix).Concat(glyphMatrix);
-        PathBuilder devicePath = outline.Transformed(device);
         int mode = _state.RenderMode;
         if (mode is 0 or 2 or 4 or 6)
-            canvas.FillPath(devicePath, _state.FillColor, evenOdd: false);
+        {
+            outline.TransformedInto(_scratch, device);
+            canvas.FillPath(_scratch, _state.FillColor, evenOdd: false);
+        }
         if (mode is 1 or 2 or 5 or 6)
         {
             // Stroke in user space: transform outline to user space first.
             Matrix user = _textMatrix.Concat(glyphMatrix);
-            PathBuilder userPath = outline.Transformed(user);
+            outline.TransformedInto(_scratch, user);
             double width = Math.Max(_state.LineWidth, _state.FontSize * 0.02);
-            PathBuilder stroke = StrokeBuilder.Build(userPath, width, 0, 0, 10, null, 0);
-            canvas.FillPath(stroke.Transformed(_state.Ctm), _state.StrokeColor, evenOdd: false);
+            PathBuilder stroke = StrokeBuilder.Build(_scratch, width, 0, 0, 10, null, 0);
+            stroke.TransformedInto(_scratch, _state.Ctm);
+            canvas.FillPath(_scratch, _state.StrokeColor, evenOdd: false);
         }
     }
 
@@ -501,13 +549,15 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
                 [1, 0, 0, 1, 0, 0]);
             var formMatrix = new Matrix(matrixValues[0], matrixValues[1], matrixValues[2],
                 matrixValues[3], matrixValues[4], matrixValues[5]);
-            _stack.Push((_state.Clone(), canvas.CloneClipState()));
+            _stack.Push((_state.Clone(), canvas.SnapshotClip()));
             _state.Ctm = _state.Ctm.Concat(formMatrix);
             if (doc.Box(stream.Dict.Get("BBox")) is { } bbox)
             {
+                // Transform into scratch; consumed before nested Execute.
                 var clip = new PathBuilder();
                 clip.Rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
-                canvas.IntersectClip(clip.Transformed(_state.Ctm), evenOdd: false);
+                clip.TransformedInto(_scratch, _state.Ctm);
+                canvas.IntersectClip(_scratch, evenOdd: false);
             }
             PdfDictVal? formResources = doc.ResolveDict(stream.Dict.Get("Resources")) ?? resources;
             _depth++;
@@ -515,8 +565,8 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
             finally
             {
                 _depth--;
-                (_state, Canvas clipSnapshot) = _stack.Pop();
-                canvas.RestoreClipFrom(clipSnapshot);
+                (_state, byte[] clipSnapshot) = _stack.Pop();
+                canvas.RestoreClip(clipSnapshot);
             }
         }
         // PostScript XObjects are ignored.
@@ -548,10 +598,13 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
             }
         }
         int dataStart = lexer.Pos;
-        int end = content.AsSpan(dataStart).IndexOf(" EI"u8);
-        if (end < 0) end = content.Length - dataStart;
-        byte[] data = content.AsSpan(dataStart, end).ToArray();
-        lexer.Pos = dataStart + end + 3;
+        // EI is a whitespace-delimited token ("\nEI" is as common as
+        // " EI"); unfiltered data is skipped by exact length so EI-like
+        // bytes inside the image do not terminate it early, and a missing
+        // " EI" no longer swallows the rest of the content stream.
+        int dataEnd = InlineImageDataEnd(content, dataStart, dict);
+        byte[] data = content.AsSpan(dataStart, dataEnd - dataStart).ToArray();
+        lexer.Pos = SkipEiToken(content, dataEnd);
         // Normalize abbreviated keys.
         var normalized = new Dictionary<string, PdfVal>(dict);
         void Map(string abbrev, string full)
@@ -571,6 +624,64 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
         if (image is not null)
             canvas.DrawImage(image.Rgba, image.Width, image.Height,
                 _state.Ctm, _state.FillAlpha, image.Interpolate);
+    }
+
+    private static bool IsEiDelimiter(byte b) =>
+        b is 0 or 9 or 10 or 12 or 13 or 32
+            or (byte)'(' or (byte)')' or (byte)'<' or (byte)'>'
+            or (byte)'[' or (byte)']' or (byte)'{' or (byte)'}'
+            or (byte)'/' or (byte)'%';
+
+    private static int FindEiToken(byte[] content, int from)
+    {
+        for (int i = Math.Max(0, from); i + 1 < content.Length; i++)
+        {
+            if (content[i] == (byte)'E' && content[i + 1] == (byte)'I'
+                && i > 0 && IsEiDelimiter(content[i - 1])
+                && (i + 2 >= content.Length || IsEiDelimiter(content[i + 2])))
+                return i;
+        }
+        return content.Length;
+    }
+
+    private static int SkipEiToken(byte[] content, int dataEnd)
+    {
+        int ei = FindEiToken(content, dataEnd);
+        return ei >= content.Length ? content.Length : ei + 2;
+    }
+
+    private static int InlineImageDataEnd(
+        byte[] content, int dataStart, Dictionary<string, PdfVal> dict)
+    {
+        PdfVal? Get(params string[] keys)
+        {
+            foreach (string key in keys)
+                if (dict.TryGetValue(key, out PdfVal? value)) return value;
+            return null;
+        }
+        if (Get("F", "Filter") is null)
+        {
+            long Num(PdfVal? value, long fallback) =>
+                value is PdfNum n ? (long)n.Value : fallback;
+            long width = Num(Get("W", "Width"), -1);
+            long height = Num(Get("H", "Height"), -1);
+            bool mask = Get("IM", "ImageMask") is PdfBool { Value: true };
+            long bpc = mask ? 1 : Num(Get("BPC", "BitsPerComponent"), 1);
+            long components = mask ? 1 : (Get("CS", "ColorSpace") as PdfNameVal)?.Value switch
+            {
+                "G" or "DeviceGray" or "I" or "Indexed" => 1,
+                "RGB" or "DeviceRGB" => 3,
+                "CMYK" or "DeviceCMYK" => 4,
+                _ => -1,
+            };
+            if (width > 0 && height > 0 && components > 0 && bpc > 0)
+            {
+                long length = (width * components * bpc + 7) / 8 * height;
+                if (dataStart + length <= content.Length)
+                    return (int)(dataStart + length);
+            }
+        }
+        return FindEiToken(content, dataStart);
     }
 
     private static PdfVal ExpandAbbreviations(PdfVal value) => value switch
@@ -642,7 +753,7 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
                 minY = Math.Min(minY, py); maxY = Math.Max(maxY, py);
             }
         if (minX == double.MaxValue) return;
-        Canvas clipSnapshot = canvas.CloneClipState();
+        byte[] clipSnapshot = canvas.SnapshotClip();
         GraphicsState saved = _state.Clone();
         canvas.IntersectClip(devicePath, evenOdd);
         byte[] content = doc.DecodeStream(tiling);
@@ -658,18 +769,18 @@ internal sealed class ContentInterpreter(PdfDoc doc, Canvas canvas, Matrix initi
                 _state = saved.Clone();
                 _state.Ctm = patternToDevice.Concat(Matrix.Translate(tx, ty));
                 // Clip each tile to its BBox.
-                Canvas tileClip = canvas.CloneClipState();
+                byte[] tileClip = canvas.SnapshotClip();
                 var tileBox = new PathBuilder();
                 tileBox.Rect(bbox[0], bbox[1], bbox[2] - bbox[0], bbox[3] - bbox[1]);
                 canvas.IntersectClip(tileBox.Transformed(_state.Ctm), evenOdd: false);
                 _depth++;
                 try { Execute(content, patternResources); }
                 finally { _depth--; }
-                canvas.RestoreClipFrom(tileClip);
+                canvas.RestoreClip(tileClip);
             }
         }
         _state = saved;
-        canvas.RestoreClipFrom(clipSnapshot);
+        canvas.RestoreClip(clipSnapshot);
     }
 
     private void PaintShading(string? name, PdfDictVal? resources, PathBuilder? clipPath)

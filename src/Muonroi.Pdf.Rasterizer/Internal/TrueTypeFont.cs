@@ -1,5 +1,7 @@
 // Typed Pdf* exceptions are the public error contract for untrusted-input parsing.
 #pragma warning disable MSTD0001, MSTD0002
+using System.Collections.Concurrent;
+
 namespace Muonroi.Pdf.Rasterizer.Internal;
 
 /// <summary>
@@ -12,6 +14,10 @@ internal sealed class TrueTypeFont
     private readonly byte[] _data;
     private readonly Dictionary<string, (int Offset, int Length)> _tables = new();
     private readonly Dictionary<int, int> _cmap = new();
+    // Parsed glyph outlines, shared across renders for the static fallback
+    // fonts. Cached PathBuilders are treated as immutable: painters only
+    // transform (copy) them, never mutate.
+    private readonly ConcurrentDictionary<int, PathBuilder?> _outlineCache = new();
     private readonly int[] _loca;
     private readonly ushort[] _advances;
 
@@ -88,6 +94,14 @@ internal sealed class TrueTypeFont
     private PathBuilder? GlyphOutline(int gid, int depth)
     {
         if (depth > 4 || gid < 0 || gid >= NumGlyphs) return null;
+        if (_outlineCache.TryGetValue(gid, out PathBuilder? cached)) return cached;
+        PathBuilder? outline = ComputeOutline(gid, depth);
+        _outlineCache.TryAdd(gid, outline);
+        return outline;
+    }
+
+    private PathBuilder? ComputeOutline(int gid, int depth)
+    {
         if (!_tables.TryGetValue("glyf", out var glyf)) return null;
         int start = _loca[gid], end = _loca[gid + 1];
         if (end <= start) return null;
