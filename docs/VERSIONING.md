@@ -27,12 +27,16 @@ this repository. It applies from 1.0.0 onward, with no alpha exception.
   protects their binary compatibility.
 - `EnablePackageValidation=true` for every packable package; CI passes the
   latest stable feed version as `PackageValidationBaselineVersion`, so
-  breaking changes fail at pack (CP0001/CP0002).
+  breaking changes fail at pack (CP0001/CP0002). CP0003 is suppressed
+  globally: 1.0.1 assemblies carry `AssemblyVersion 1.0.1.0` (old lockstep
+  default) and the fixed-per-MAJOR `1.0.0.0` policy would otherwise fail
+  every package's first per-package bump exactly once.
 
 ## Releasing (delta batch)
 
 - CI (`publish-all.yml`) packs only the **UNRELEASED batch**: packages whose
-  PackageVersions.props version is not yet on NuGet.org, in dependency
+  PackageVersions.props version is not yet listed on NuGet.org
+  (unlisted pre-1.0.0 versions do not count), in dependency
   order (`scripts/release-delta.py`). Pre-checks fail on: code changed since
   the baseline ref without a bump, version lower than feed, or skipping an
   unreleased patch/minor. Push has no `--skip-duplicate`; duplicates fail.

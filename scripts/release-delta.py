@@ -36,12 +36,19 @@ def packable():
 
 _FEED_CACHE = {}
 def feed_versions(pkg):
+    # Listed versions only, via the search API. The flat-container index also
+    # contains UNLISTED versions (e.g. the pre-1.0.0 clean-slate 2.x/3.x line),
+    # which would make every 1.x bump look lower than the feed latest.
     if pkg in _FEED_CACHE:
         return _FEED_CACHE[pkg]
-    url = f"https://api.nuget.org/v3-flatcontainer/{pkg.lower()}/index.json"
+    url = ("https://azuresearch-usnc.nuget.org/query"
+           f"?q=packageid:{pkg}&prerelease=true&semVerLevel=2.0.0")
     try:
         with urllib.request.urlopen(url, timeout=20) as r:
-            _FEED_CACHE[pkg] = json.load(r).get("versions", [])
+            data = json.load(r).get("data", [])
+        match = [d for d in data if d.get("id", "").lower() == pkg.lower()]
+        _FEED_CACHE[pkg] = ([v["version"] for v in match[0].get("versions", [])]
+                            if match else [])
     except Exception:
         _FEED_CACHE[pkg] = []
     return _FEED_CACHE[pkg]
