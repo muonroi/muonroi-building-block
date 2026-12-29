@@ -120,9 +120,13 @@ public sealed record PdfRenderOptions
 
     /// <summary>
     /// Optional files embedded as associated files (catalog <c>/AF</c> +
-    /// <c>/Names /EmbeddedFiles</c>). Requires <see cref="PdfAConformance.PdfA3b"/>/
-    /// <see cref="PdfAConformance.PdfA3u"/> or no PDF/A claim;
-    /// <see cref="PdfAConformance.PdfA2b"/> rejects attachments. Empty/null = none.
+    /// <c>/Names /EmbeddedFiles</c>). Arbitrary files require
+    /// <see cref="PdfAConformance.PdfA3b"/>/<see cref="PdfAConformance.PdfA3u"/>,
+    /// <see cref="PdfAConformance.PdfA4f"/> or no PDF/A claim;
+    /// <see cref="PdfAConformance.PdfA2b"/> rejects attachments and base
+    /// <see cref="PdfAConformance.PdfA4"/>/<see cref="PdfAConformance.PdfA4e"/>
+    /// only accept attachments that are themselves PDF/A conforming
+    /// (part 1, 2 or 4 identification). Empty/null = none.
     /// </summary>
     public IReadOnlyList<PdfAttachment>? Attachments { get; init; }
 
@@ -137,8 +141,29 @@ public sealed record PdfRenderOptions
     /// <summary>
     /// When <see langword="true"/>, emits PDF/UA-1 tagged structure (<c>/StructTreeRoot</c>, <c>/MarkInfo</c>,
     /// <c>/ParentTree</c>, <c>BDC</c>/<c>EMC</c> marked content, and <c>pdfuaid:part=1</c> XMP metadata).
+    /// Kept for backward compatibility; prefer <see cref="UaConformance"/>. When both are set,
+    /// <see cref="UaConformance"/> wins.
     /// </summary>
     public bool EnableTaggedPdf { get; init; }
+
+    /// <summary>
+    /// Accessible tagged-PDF level (<see cref="PdfUaConformance.PdfUa1"/> /
+    /// <see cref="PdfUaConformance.PdfUa2"/>). Setting this implies tagged output
+    /// regardless of <see cref="EnableTaggedPdf"/>. PDF/UA-2 requires an explicit
+    /// document language and title in <see cref="Metadata"/>, alternative text on
+    /// images, and header cells in data tables — violations abort with a typed
+    /// <see cref="Exceptions.PdfFormatException"/> instead of fabricating values.
+    /// </summary>
+    public PdfUaConformance UaConformance { get; init; } = PdfUaConformance.None;
+
+    /// <summary>
+    /// Print-exchange level. <see cref="PdfXConformance.PdfX4"/> emits the basic
+    /// ISO 15930-7 envelope (PDF 1.6, <c>pdfxid:GTS_PDFXVersion</c> XMP + Info,
+    /// <c>/GTS_PDFX</c> output intent with embedded ICC, TrimBox/BleedBox on every
+    /// page, no encryption). Cannot combine with PDF/A, PDF/UA-2, attachments,
+    /// Factur-X, signatures or form fields.
+    /// </summary>
+    public PdfXConformance XConformance { get; init; } = PdfXConformance.None;
 
     /// <summary>Output writer buffering/compression mode. Default: <see cref="PdfWriterMode.Buffered"/>.</summary>
     public PdfWriterMode WriterMode { get; init; } = PdfWriterMode.Buffered;

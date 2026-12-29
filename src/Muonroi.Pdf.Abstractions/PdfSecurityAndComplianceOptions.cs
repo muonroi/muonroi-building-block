@@ -91,7 +91,96 @@ public enum PdfAConformance
     /// (<c>/ToUnicode</c> CMaps, always emitted by this writer) for all text.
     /// XMP declares <c>pdfaid:part=3</c>, <c>pdfaid:conformance=U</c>.
     /// </summary>
-    PdfA3u = 3
+    PdfA3u = 3,
+
+    /// <summary>
+    /// ISO 19005-4:2020 (PDF/A-4): PDF 2.0 header, XMP <c>pdfaid:part=4</c> +
+    /// <c>pdfaid:rev=2020</c> and <b>no</b> <c>pdfaid:conformance</c> entry (the base
+    /// profile has no letter), sRGB OutputIntent, embedded subset fonts, no
+    /// encryption, and no <c>/Info</c> dictionary at all
+    /// (ISO 19005-4 §6.1.3 forbids the trailer <c>/Info</c> key without
+    /// <c>/PieceInfo</c> — title/author travel in XMP only). Embedded files are
+    /// only permitted when they are themselves PDF/A conforming (part 1, 2 or 4
+    /// identification in their XMP); use <see cref="PdfA4f"/> for arbitrary files.
+    /// </summary>
+    PdfA4 = 4,
+
+    /// <summary>
+    /// ISO 19005-4:2020 Annex B (PDF/A-4e, engineering): like <see cref="PdfA4"/>
+    /// with XMP <c>pdfaid:conformance=E</c>. The engineering extensions (3D /
+    /// RichMedia annotations) are permitted by the profile but are not generated
+    /// by this HTML/CSS writer; embedded files follow the base PDF/A-4 rule
+    /// (PDF/A-conforming documents only).
+    /// </summary>
+    PdfA4e = 5,
+
+    /// <summary>
+    /// ISO 19005-4:2020 Annex A (PDF/A-4f): like <see cref="PdfA4"/> with XMP
+    /// <c>pdfaid:conformance=F</c> plus arbitrary embedded associated files
+    /// (<see cref="PdfRenderOptions.Attachments"/>), each with <c>/F</c>, <c>/UF</c>,
+    /// <c>/Desc</c> and <c>/AFRelationship</c>, registered in the catalog <c>/AF</c>
+    /// array and the <c>/EmbeddedFiles</c> name tree.
+    /// </summary>
+    PdfA4f = 6
+}
+
+/// <summary>
+/// Accessible tagged-PDF conformance level (ISO 14289). Orthogonal to
+/// <see cref="PdfAConformance"/>: a file may claim PDF/A and PDF/UA together
+/// (e.g. PDF/A-4 + PDF/UA-2, both PDF 2.0 based).
+/// </summary>
+public enum PdfUaConformance
+{
+    /// <summary>No PDF/UA claim. Legacy behaviour: <see cref="PdfRenderOptions.EnableTaggedPdf"/> still selects <see cref="PdfUa1"/>.</summary>
+    None = 0,
+
+    /// <summary>
+    /// ISO 14289-1 (PDF/UA-1): tagged structure tree, <c>/MarkInfo /Marked true</c>,
+    /// <c>/ViewerPreferences /DisplayDocTitle true</c>, catalog <c>/Lang</c> and XMP
+    /// <c>pdfuaid:part=1</c>. Missing language/title default to <c>en-US</c> /
+    /// <c>Document</c> for backward compatibility.
+    /// </summary>
+    PdfUa1 = 1,
+
+    /// <summary>
+    /// ISO 14289-2:2024 (PDF/UA-2): PDF 2.0 header, XMP <c>pdfuaid:part=2</c> +
+    /// <c>pdfuaid:rev=2024</c>, structure elements in the PDF 2.0 standard
+    /// structure namespace (<c>http://iso.org/pdf2/ssn</c>, declared via
+    /// <c>/StructTreeRoot /Namespaces</c> and per-element <c>/NS</c>), table header
+    /// cells carrying <c>/Scope /Column</c>. Unlike PDF/UA-1 nothing is fabricated:
+    /// a missing document language (<see cref="PdfDocumentMetadata.Language"/>),
+    /// title (<see cref="PdfDocumentMetadata.Title"/>), image alternative text or
+    /// table header cell aborts the render with a typed
+    /// <see cref="Exceptions.PdfFormatException"/> (<c>PDFUA2-*</c> rule ids).
+    /// Cannot be combined with PDF/A-2/-3 or PDF/X-4 (PDF 1.x based profiles).
+    /// </summary>
+    PdfUa2 = 2
+}
+
+/// <summary>
+/// Print-exchange conformance level (ISO 15930). Basic PDF/X-4 support: see
+/// <see cref="PdfRenderOptions.XConformance"/> for exactly what is emitted and
+/// the documented limits (sRGB output intent, DeviceRGB content colours).
+/// </summary>
+public enum PdfXConformance
+{
+    /// <summary>No PDF/X claim (default).</summary>
+    None = 0,
+
+    /// <summary>
+    /// ISO 15930-7 (PDF/X-4:2010), basic profile: PDF 1.6 header, XMP
+    /// <c>pdfxid:GTS_PDFXVersion</c> = <c>PDF/X-4:2010</c> (with the pdfaExtension
+    /// schema declaration) mirrored in the <c>/Info</c> dictionary together with
+    /// <c>/Trapped /False</c>, a single <c>/OutputIntents</c> entry with
+    /// <c>/S /GTS_PDFX</c> and an embedded ICC profile, <c>/TrimBox</c> and
+    /// <c>/BleedBox</c> equal to the <c>/MediaBox</c> on every page, embedded
+    /// subset fonts, and no encryption. Attachments, Factur-X, signatures, form
+    /// fields and combination with PDF/A or PDF/UA-2 are rejected with typed
+    /// exceptions. Limit: the output intent carries the bundled sRGB profile and
+    /// page content keeps DeviceRGB colours — suitable as a structural PDF/X-4
+    /// envelope, not a CMYK press-ready workflow.
+    /// </summary>
+    PdfX4 = 1
 }
 
 /// <summary>
