@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace Muonroi.Pdf.Internal.Font;
 
 /// <summary>
@@ -9,10 +11,28 @@ namespace Muonroi.Pdf.Internal.Font;
 /// </summary>
 internal static class FontFamilyStack
 {
+    // Every text box in a document typically repeats the same one or two font-family
+    // values; parsing per box dominated table-heavy render allocations. Parsed stacks
+    // are immutable arrays, safe to share. Bounded: beyond the cap we parse uncached
+    // rather than grow without limit on adversarial unique values.
+    private const int MaxCachedStacks = 256;
+    private static readonly ConcurrentDictionary<string, IReadOnlyList<string>> Cache =
+        new(StringComparer.Ordinal);
+
     internal static IReadOnlyList<string> Parse(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
             return Array.Empty<string>();
+        if (Cache.TryGetValue(raw, out IReadOnlyList<string>? cached))
+            return cached;
+        IReadOnlyList<string> parsed = ParseUncached(raw);
+        if (Cache.Count < MaxCachedStacks)
+            Cache.TryAdd(raw, parsed);
+        return parsed;
+    }
+
+    private static IReadOnlyList<string> ParseUncached(string raw)
+    {
 
         var families = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -38,7 +58,7 @@ internal static class FontFamilyStack
                 families.Add(family);
             start = i + 1;
         }
-        return families;
+        return families.ToArray();
     }
 
     private static string Normalize(string part)

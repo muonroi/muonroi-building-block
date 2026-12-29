@@ -4,7 +4,8 @@ internal sealed class InlineBox : BoxNode
 {
     public string? Text { get; set; }
 
-    private IReadOnlyList<string> _fontFamilies = ["serif"];
+    private static readonly IReadOnlyList<string> SerifStack = ["serif"];
+    private IReadOnlyList<string> _fontFamilies = SerifStack;
     private string _fontStackKey = "serif";
 
     /// <summary>
@@ -28,7 +29,7 @@ internal sealed class InlineBox : BoxNode
     public string FontFamily
     {
         get => _fontFamilies[0];
-        set => FontFamilies = [value];
+        set => FontFamilies = value == "serif" ? SerifStack : [value];
     }
     public float FontSize { get; set; } = 12f;
     // Bold and TextTransform are inherited from BoxNode (G18 — block→inline propagation).

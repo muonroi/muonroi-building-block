@@ -53,12 +53,27 @@ internal sealed class GlyphCollector
                 // The subsetter itself determines which codepoints it can map; codepoints with
                 // no glyph in the font simply get no entry in the map (they are emitted as
                 // .notdef / 0x0000), so over-collecting here is harmless.
-                var cacheKey = (inlineBox, element.RenderedText);
-                if (!shapedCache.TryGetValue(cacheKey, out string? shaped))
-                    shapedCache[cacheKey] = shaped = FontTextShaping.Shape(element, inlineBox);
+                // Shaping is the identity for pure-LTR text (BidiReorderer fast-path),
+                // so the memo cache only earns its entries when RTL shaping actually
+                // transforms the text; caching every unique table cell was pure overhead.
+                string shaped;
+                if (!BidiReorderer.ContainsRtl(renderText.AsSpan()))
+                {
+                    shaped = renderText;
+                }
+                else
+                {
+                    var cacheKey = (inlineBox, element.RenderedText);
+                    if (!shapedCache.TryGetValue(cacheKey, out string? cachedShaped))
+                        shapedCache[cacheKey] = cachedShaped = FontTextShaping.Shape(element, inlineBox);
+                    shaped = cachedShaped;
+                }
 
-                foreach (int codepoint in FontTextShaping.Codepoints(shaped))
+                foreach (System.Text.Rune rune in shaped.EnumerateRunes())
+                {
+                    int codepoint = rune.Value;
                     counts[codepoint] = counts.TryGetValue(codepoint, out int n) ? n + 1 : 1;
+                }
 
                 // Word segments carry no inter-word spaces (the writer positions each word),
                 // but keep U+0020 in the subset when the source run contains spaces: full-text
