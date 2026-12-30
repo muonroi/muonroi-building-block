@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Muonroi">
+  <title>Muonroi</title>
+  <defs>
+    <linearGradient id="muonroi-gradient" x1="64" y1="256" x2="448" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0B4F9E"/>
+      <stop offset="0.45" stop-color="#0E7C86"/>
+      <stop offset="1" stop-color="#00D563"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="#171744"/>
+  <g fill="none" stroke="url(#muonroi-gradient)" stroke-width="26">
+    <path d="M150 326 L86 262 C44 205 62 112 140 86 C194 68 242 98 256 136 C270 98 318 68 372 86 C450 112 468 205 426 262 L362 326"/>
+    <path d="M180 162 V330 C180 365 205 390 256 436 L306 386" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M332 162 V374" stroke-linecap="round"/>
+    <path d="M180 256 H332"/>
+  </g>
+</svg>
