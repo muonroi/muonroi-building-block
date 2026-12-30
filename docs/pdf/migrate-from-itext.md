@@ -238,7 +238,7 @@ IReadOnlyList<string> texts = await PdfManipulator.ExtractTextAsync(bytes);    /
 
 // Password-protected input: decrypted on open, output unencrypted.
 byte[] opened = await PdfManipulator.ExtractPagesAsync(
-    encrypted, new[] { 0 }, new PdfOpenOptions { Password = "open-me" });
+    encrypted, new[] { 0 }, new PdfOpenOptions { Password = sampleUserPassword // generated at runtime in the sample });
 
 byte[] redacted = await PdfManipulator.RedactAsync(bytes,
     new[] { new PdfRedactionRegion(0, new PdfRect(40, 40, 220, 30)) },  // points, top-left origin

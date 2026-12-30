@@ -92,14 +92,19 @@ await using (var ms = new MemoryStream())
     Console.WriteLine($"multi: {multi.PageCount} page(s)");
 }
 
+// Sample-only credentials generated at runtime (never hardcode secrets).
+string sampleUserPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+string sampleOwnerPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+string samplePfxPassword = Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+
 // ── iText-style extras: encryption, PDF/A-3 + Factur-X, watermark ──────────
 var secured = options with
 {
     Encryption = new PdfEncryptionOptions
     {
         Algorithm = PdfEncryptionAlgorithm.Aes256,
-        UserPassword = "open-me",
-        OwnerPassword = "owner-secret",
+        UserPassword = sampleUserPassword,
+        OwnerPassword = sampleOwnerPassword,
         Permissions = PdfPermissions.Print | PdfPermissions.PrintHighQuality
     },
     Watermark = new PdfWatermark("BẢN NHÁP")
@@ -132,7 +137,7 @@ Console.WriteLine($"merged={merged.Length}B split={split.Count} first={firstPage
 
 // Password-protected input (decrypt on open; output is unencrypted):
 byte[] decrypted = await PdfManipulator.ExtractPagesAsync(
-    encrypted, new[] { 0 }, new PdfOpenOptions { Password = "open-me" });
+    encrypted, new[] { 0 }, new PdfOpenOptions { Password = sampleUserPassword });
 Console.WriteLine($"decrypted extract: {decrypted.Length}B");
 
 // Redaction + stamp/overlay:
@@ -151,12 +156,12 @@ var req = new CertificateRequest("CN=Công ty ABC, O=Công ty ABC, C=VN", rsa,
     HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
 using X509Certificate2 cert = req.CreateSelfSigned(
     DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
-byte[] pfx = cert.Export(X509ContentType.Pfx, "pfx-password");
+byte[] pfx = cert.Export(X509ContentType.Pfx, samplePfxPassword);
 
 var signOptions = new PdfSignatureOptions
 {
     CertificatePfxBytes = pfx,
-    CertificatePassword = "pfx-password",
+    CertificatePassword = samplePfxPassword,
     FieldName = "Signature1",
     Reason = "Ký hóa đơn điện tử",
     Location = "TP. Hồ Chí Minh, VN",
