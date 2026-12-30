@@ -52,9 +52,10 @@ wkhtmltopdf, no native binaries. The community engine is **Apache-2.0,
 unconditionally** (no revenue cap, no seat cap, no watermark).
 Enterprise adds the governance layer: a visual template designer bound
 to rule-engine decisions, a versioned template registry, canary
-rollout, metering and document trace. Pricing is **Community $0**,
-**Enterprise $1,499/year**, or **Enterprise + Support $4,999/year**;
-see [enterprise pricing & SLA](docs/pdf/enterprise-pricing.md).
+rollout, metering and document trace. The Community engine is free;
+Enterprise editions are quoted per deployment — see
+[pricing](https://muonroi.com/pricing) or contact us for a quote, and
+[enterprise editions & SLA](docs/pdf/enterprise-pricing.md) for terms.
 
 [![Muonroi Studio demo](docs/releases/assets/demo-1.0.0.png)](https://demo.muonroi.com)
 
@@ -126,7 +127,7 @@ Runnable samples: [Quickstart.Pdf](./samples/Quickstart.Pdf/README.md) ·
 - CSS support matrix — [docs/pdf/css-support.md](docs/pdf/css-support.md)
 - Migrating from iText — [docs/pdf/migrate-from-itext.md](docs/pdf/migrate-from-itext.md)
 - Migrating from DinkToPdf / wkhtmltopdf — [docs/pdf/migrate-from-dinktopdf.md](docs/pdf/migrate-from-dinktopdf.md)
-- Enterprise editions — [COMMERCIAL-EDITIONS.md](./COMMERCIAL-EDITIONS.md) · pricing/SLA — [docs/pdf/enterprise-pricing.md](docs/pdf/enterprise-pricing.md)
+- Enterprise editions — [COMMERCIAL-EDITIONS.md](./COMMERCIAL-EDITIONS.md) · enterprise editions/SLA — [docs/pdf/enterprise-pricing.md](docs/pdf/enterprise-pricing.md)
 
 ## Packages
 

@@ -1,9 +1,10 @@
-# Muonroi.Pdf Enterprise Pricing & SLA
+# Muonroi.Pdf Enterprise Editions & SLA
 
-Pricing approved 2026-12-29: **Community $0**, **Enterprise
-$1,499/year**, and **Enterprise + Support $4,999/year**. The SLA terms
-below are the approved terms for those tiers. Final commercial terms in
-an order or license agreement prevail if they differ from this page.
+Enterprise editions are quoted per deployment — see
+[muonroi.com/pricing](https://muonroi.com/pricing) or contact us for a
+quote. The SLA terms below are the approved terms for those tiers.
+Final commercial terms in an order or license agreement prevail if they
+differ from this page.
 
 No customers, logos, testimonials or usage numbers are claimed here.
 
@@ -22,7 +23,7 @@ governance and support, not permission to render a PDF.
 
 | | **Community** | **Enterprise** | **Enterprise + Support** |
 |---|---|---|---|
-| Price | **$0** | **$1,499 / year** | **$4,999 / year** |
+| Price | Free (Apache-2.0) | [Contact for a quote](https://muonroi.com/pricing) | [Contact for a quote](https://muonroi.com/pricing) |
 | Licensing unit | Apache-2.0 | Per production deployment / organisation | Same as Enterprise |
 | PDF engine (HTML/CSS → PDF) | ✅ | ✅ | ✅ |
 | Signing, manipulation, barcode/QR, PDF/A-3 | ✅ | ✅ | ✅ |
@@ -39,7 +40,7 @@ governance and support, not permission to render a PDF.
 
 OEM, redistribution, SaaS embedding, multi-year and volume arrangements
 are quoted separately. Regional pricing may be offered in an individual
-quote; the list prices above are in USD.
+quote.
 
 ## 3. What's gated vs. open source
 
@@ -108,7 +109,7 @@ announced at least 90 days ahead.
 
 ### 4.6 Service credits
 
-Service credits are not included in the list-price tiers. Any credits must
+Service credits are not included in the standard tiers. Any credits must
 be stated in the customer's order or license agreement.
 
 ### 4.7 Security disclosure
@@ -178,9 +179,9 @@ the live demo, the benchmark page and the conformance reports are public.
 
 Resolved 2026-12-29:
 
-- Community: **$0**.
-- Enterprise: **$1,499/year**.
-- Enterprise + Support: **$4,999/year**.
+- Community is free under Apache-2.0; Enterprise and
+  Enterprise + Support are quoted per deployment (no public list
+  prices — see [muonroi.com/pricing](https://muonroi.com/pricing)).
 - SLA severity definitions, response targets, business hours, support
   languages, exclusions, version-support window, service-credit position
   and security-acknowledgement target as stated in §4.
