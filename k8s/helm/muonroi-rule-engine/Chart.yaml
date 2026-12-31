@@ -10,9 +10,9 @@ keywords:
   - dmn
   - feel
   - multi-tenant
-home: https://github.com/muonroi/MuonroiBuildingBlock
+home: https://github.com/muonroi/muonroi-building-block
 sources:
-  - https://github.com/muonroi/MuonroiBuildingBlock
+  - https://github.com/muonroi/muonroi-building-block
 maintainers:
   - name: Muonroi Team
     email: support@muonroi.com

@@ -67,7 +67,7 @@ public sealed class SarifReportWriter
                         Driver = new SarifToolComponent
                         {
                             Name = "Muonroi.SecurityTesting",
-                            InformationUri = "https://github.com/muonroi/MuonroiBuildingBlock",
+                            InformationUri = "https://github.com/muonroi/muonroi-building-block",
                             Version = toolVersion,
                             Rules = CanonicalRules
                         }

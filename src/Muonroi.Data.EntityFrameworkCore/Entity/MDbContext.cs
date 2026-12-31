@@ -444,7 +444,7 @@ public class MDbContext : DbContext, IMUnitOfWork, IMDataContext, ITransactional
                 _logger?.Warn(
                     "[Architecture] Entity '{EntityName}' SHOULD inherit from '{BaseType}' — Benefit: Auto Audit, Soft-Delete, Snowflake ID, Multi-Tenant Security | Guide: {Guide}",
                     entityType.ClrType.Name, nameof(MEntity),
-                    "https://github.com/muonroi/MuonroiBuildingBlock/blob/main/docs/backend-guide.md#1-entity");
+                    "https://github.com/muonroi/muonroi-building-block/blob/main/docs/backend-guide.md#1-entity");
             }
 
             LambdaExpression? combinedFilter = entityType.GetQueryFilter();

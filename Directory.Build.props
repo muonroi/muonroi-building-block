@@ -16,8 +16,8 @@
     <EnforceExtendedAnalyzerRules Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.SourceGenerators'">true</EnforceExtendedAnalyzerRules>
     <!-- OSS default - commercial packages override this in their .csproj -->
     <PackageLicenseFile>LICENSE-APACHE</PackageLicenseFile>
-    <PackageProjectUrl>https://github.com/muonroi/MuonroiBuildingBlock</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/muonroi/MuonroiBuildingBlock</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/muonroi/muonroi-building-block</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/muonroi/muonroi-building-block</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <Authors>Le Anh Phi</Authors>
     <Company>Muonroi Framework</Company>

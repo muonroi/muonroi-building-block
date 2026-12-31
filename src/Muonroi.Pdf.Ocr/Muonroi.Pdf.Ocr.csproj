@@ -10,7 +10,7 @@
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageTags>pdf;ocr;searchable-pdf;vietnamese;pure-managed;muonroi</PackageTags>
     <IsAotCompatible>true</IsAotCompatible>
-    <PackageReleaseNotes>1.1.0: OCR deep - pure-managed preprocessing (deskew, median denoise, contrast stretch, autocrop, 2x upscale, Auto/Otsu/Sauvola binarization), layout lines/blocks, table extraction (ruling-line + whitespace, JSON/CSV), confidence gating drop/flag/keep, PSM modes, language pass-through. Behavior change: preprocessing on by default (opt out via PdfOcrPreprocessingOptions.None); no API removed. Full notes: docs/releases/Muonroi.Pdf.Ocr@1.1.0.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
+    <PackageReleaseNotes>1.1.1: package metadata fix - ProjectUrl/RepositoryUrl now point to github.com/muonroi/muonroi-building-block (previous link 404); no code or API changes in this patch. Previous release:  OCR deep - pure-managed preprocessing (deskew, median denoise, contrast stretch, autocrop, 2x upscale, Auto/Otsu/Sauvola binarization), layout lines/blocks, table extraction (ruling-line + whitespace, JSON/CSV), confidence gating drop/flag/keep, PSM modes, language pass-through. Behavior change: preprocessing on by default (opt out via PdfOcrPreprocessingOptions.None); no API removed. Full notes: docs/releases/Muonroi.Pdf.Ocr@1.1.0.md in github.com/muonroi/muonroi-building-block; live demo https://demo.muonroi.com</PackageReleaseNotes>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />

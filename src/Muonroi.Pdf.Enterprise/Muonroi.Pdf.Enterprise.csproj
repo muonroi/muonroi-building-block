@@ -16,7 +16,7 @@
     <SignAssembly Condition="Exists('../../Muonroi.snk')">true</SignAssembly>
     <SignAssembly Condition="!Exists('../../Muonroi.snk')">false</SignAssembly>
     <AssemblyOriginatorKeyFile Condition="Exists('../../Muonroi.snk')">../../Muonroi.snk</AssemblyOriginatorKeyFile>
-    <PackageReleaseNotes>1.1.0: designer default policy strict -> DesignerPrintPolicy (designer-print-v1, allows border-collapse/flex/grid/float/absolute, security checks kept) on the faster Muonroi.Pdf 1.1.0 engine. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf.Enterprise@1.1.0.md in github.com/muonroi/MuonroiBuildingBlock; live demo https://demo.muonroi.com</PackageReleaseNotes>
+    <PackageReleaseNotes>1.1.1: package metadata fix - ProjectUrl/RepositoryUrl now point to github.com/muonroi/muonroi-building-block (previous link 404); no code or API changes in this patch. Previous release:  designer default policy strict -> DesignerPrintPolicy (designer-print-v1, allows border-collapse/flex/grid/float/absolute, security checks kept) on the faster Muonroi.Pdf 1.1.0 engine. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf.Enterprise@1.1.0.md in github.com/muonroi/muonroi-building-block; live demo https://demo.muonroi.com</PackageReleaseNotes>
   </PropertyGroup>
   <ItemGroup>
     <!-- One-way reference: Enterprise -> OSS + Muonroi bridge. The OSS engine must never reference Enterprise (SC5). -->
