@@ -228,6 +228,8 @@ internal static class EndpointPayloadSynthesizer
         DefaultProbeDisplayName
     ];
 
+    public const string SpoofedOverpostRole = "MuonroiOverpostAdmin";
+
     private static readonly string[] UrlFieldHints =
     [
         "url",
@@ -237,7 +239,12 @@ internal static class EndpointPayloadSynthesizer
         "endpoint",
         "target",
         "redirect",
-        "destination"
+        "destination",
+        "proxy",
+        "remotehost",
+        "targethost",
+        "baseaddress",
+        "fetch"
     ];
 
     public static bool IsPublicEndpoint(MApiSecurityEndpointNode endpoint) =>
@@ -1227,8 +1234,23 @@ internal static class EndpointPayloadSynthesizer
         return false;
     }
 
-    public static bool LooksLikeUrlField(string fieldName) =>
-        UrlFieldHints.Any(hint => fieldName.Contains(hint, StringComparison.OrdinalIgnoreCase));
+    public static bool LooksLikeUrlField(string fieldName)
+    {
+        if (string.IsNullOrWhiteSpace(fieldName))
+        {
+            return false;
+        }
+
+        if (UrlFieldHints.Any(hint => fieldName.Contains(hint, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return fieldName.EndsWith("_api", StringComparison.OrdinalIgnoreCase)
+            || (fieldName.EndsWith("Api", StringComparison.OrdinalIgnoreCase)
+                && fieldName.Length > 3
+                && !fieldName.Equals("openapi", StringComparison.OrdinalIgnoreCase));
+    }
 
     public static HashSet<string> CollectSensitivePropertyNames(MApiSecurityEndpointNode endpoint, Type? bodyType = null)
     {

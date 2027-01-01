@@ -98,7 +98,7 @@
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Secrets'">1.0.2</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting'">1.1.0</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Abstractions'">1.1.0</VersionPrefix>
-    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Enterprise'">1.1.0</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Enterprise'">1.1.1</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Extensions.Muonroi'">1.0.2</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Testcontainers'">1.0.2</VersionPrefix>
     <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.ServiceDiscovery.Consul'">1.0.2</VersionPrefix>

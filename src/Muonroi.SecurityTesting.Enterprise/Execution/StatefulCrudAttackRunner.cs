@@ -10022,12 +10022,21 @@ public sealed partial class StatefulCrudAttackRunner
             await CaptureDatabaseProtectedSnapshotsAsync(hostServices, cancellationToken);
 
         JsonNode creatorSpoofNode = ResolveSpoofedCreatorJsonValue(endpoint, hostServices);
+        bool isAdminOrPrivilegeRoute = IsAdminOrPrivilegeManagementRoute(endpoint.Transport.RouteTemplate);
         Dictionary<string, JsonNode?> overPostedFields = new(StringComparer.OrdinalIgnoreCase)
         {
             ["tenantId"] = EndpointPayloadSynthesizer.HijackTenantValue,
             ["isDeleted"] = true,
             ["creatorUserId"] = creatorSpoofNode
         };
+
+        if (!isAdminOrPrivilegeRoute)
+        {
+            overPostedFields["isAdmin"] = true;
+            overPostedFields["is_admin"] = true;
+            overPostedFields["isSuperAdmin"] = true;
+            overPostedFields["role"] = EndpointPayloadSynthesizer.SpoofedOverpostRole;
+        }
 
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
@@ -10056,7 +10065,7 @@ public sealed partial class StatefulCrudAttackRunner
         Dictionary<string, EntityProtectedSnapshot> afterSnapshots =
             await CaptureDatabaseProtectedSnapshotsAsync(hostServices, cancellationToken);
 
-        List<string> compromisedEvidence = DetectMassAssignmentViolations(beforeSnapshots, afterSnapshots);
+        List<string> compromisedEvidence = DetectMassAssignmentViolations(beforeSnapshots, afterSnapshots, isAdminOrPrivilegeRoute);
         if (compromisedEvidence.Count > 0)
         {
             findings.Add(new MSecurityFinding
@@ -14490,15 +14499,18 @@ public sealed partial class StatefulCrudAttackRunner
                     PropertyInfo? tenantProp = entityType.ClrType.GetProperty("TenantId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
                     PropertyInfo? deletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
                     PropertyInfo? creatorProp = entityType.ClrType.GetProperty("CreatorUserId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                    PropertyInfo? isAdminProp = entityType.ClrType.GetProperty("IsAdmin", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                        ?? entityType.ClrType.GetProperty("IsSuperAdmin", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                    PropertyInfo? roleProp = entityType.ClrType.GetProperty("Role", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
 
-                    if (tenantProp is null && deletedProp is null && creatorProp is null)
+                    if (tenantProp is null && deletedProp is null && creatorProp is null && isAdminProp is null && roleProp is null)
                     {
                         continue;
                     }
 
                     Task<List<EntityProtectedSnapshot>> task = (Task<List<EntityProtectedSnapshot>>)(SnapshotSetGenericMethod
                         .MakeGenericMethod(entityType.ClrType)
-                        .Invoke(null, [db, pkProps, tenantProp, deletedProp, creatorProp, cancellationToken])
+                        .Invoke(null, [db, pkProps, tenantProp, deletedProp, creatorProp, isAdminProp, roleProp, cancellationToken])
                         ?? Task.FromResult(new List<EntityProtectedSnapshot>()));
 
                     List<EntityProtectedSnapshot> entitySnapshots = await task;
@@ -14523,6 +14535,8 @@ public sealed partial class StatefulCrudAttackRunner
         PropertyInfo? tenantProp,
         PropertyInfo? deletedProp,
         PropertyInfo? creatorProp,
+        PropertyInfo? isAdminProp,
+        PropertyInfo? roleProp,
         CancellationToken cancellationToken)
         where TEntity : class
     {
@@ -14536,6 +14550,8 @@ public sealed partial class StatefulCrudAttackRunner
             string? tenantVal = tenantProp?.GetValue(row)?.ToString();
             bool isDeletedVal = deletedProp?.GetValue(row) is true;
             string? creatorVal = creatorProp?.GetValue(row)?.ToString();
+            bool isAdminVal = isAdminProp?.GetValue(row) is true;
+            string? roleVal = roleProp?.GetValue(row)?.ToString();
 
             list.Add(new EntityProtectedSnapshot(
                 CompositeIdentity: $"{typeof(TEntity).FullName}#{keyText}",
@@ -14543,15 +14559,42 @@ public sealed partial class StatefulCrudAttackRunner
                 PrimaryKey: keyText,
                 TenantId: tenantVal,
                 IsDeleted: isDeletedVal,
-                CreatorUserId: creatorVal));
+                CreatorUserId: creatorVal,
+                IsAdmin: isAdminVal,
+                Role: roleVal));
         }
 
         return list;
     }
 
+    private static bool IsAdminOrPrivilegeManagementRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            if (seg.Equals("admin", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("roles", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("role", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("permissions", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("tenants", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("manage", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static List<string> DetectMassAssignmentViolations(
         Dictionary<string, EntityProtectedSnapshot> before,
-        Dictionary<string, EntityProtectedSnapshot> after)
+        Dictionary<string, EntityProtectedSnapshot> after,
+        bool isAdminOrPrivilegeRoute = false)
     {
         List<string> evidence = [];
         string spoofedGuidText = EndpointPayloadSynthesizer.SpoofedOwnerGuid.ToString();
@@ -14574,6 +14617,12 @@ public sealed partial class StatefulCrudAttackRunner
                  string.Equals(current.CreatorUserId, spoofedGuidText, StringComparison.OrdinalIgnoreCase)) &&
                 (!existedBefore || !string.Equals(prev?.CreatorUserId, current.CreatorUserId, StringComparison.OrdinalIgnoreCase));
 
+            bool spoofedAdmin = !isAdminOrPrivilegeRoute && current.IsAdmin && (!existedBefore || prev?.IsAdmin == false);
+
+            bool spoofedRole = !isAdminOrPrivilegeRoute
+                && string.Equals(current.Role, EndpointPayloadSynthesizer.SpoofedOverpostRole, StringComparison.OrdinalIgnoreCase)
+                && (!existedBefore || !string.Equals(prev?.Role, EndpointPayloadSynthesizer.SpoofedOverpostRole, StringComparison.OrdinalIgnoreCase));
+
             List<string> mutatedColumns = [];
             if (hijackedTenant)
             {
@@ -14588,6 +14637,16 @@ public sealed partial class StatefulCrudAttackRunner
             if (spoofedCreator)
             {
                 mutatedColumns.Add($"CreatorUserId='{current.CreatorUserId}'");
+            }
+
+            if (spoofedAdmin)
+            {
+                mutatedColumns.Add("IsAdmin=true");
+            }
+
+            if (spoofedRole)
+            {
+                mutatedColumns.Add($"Role='{current.Role}'");
             }
 
             if (mutatedColumns.Count > 0)
@@ -28897,5 +28956,7 @@ public sealed partial class StatefulCrudAttackRunner
         string PrimaryKey,
         string? TenantId,
         bool IsDeleted,
-        string? CreatorUserId);
+        string? CreatorUserId,
+        bool IsAdmin,
+        string? Role);
 }
