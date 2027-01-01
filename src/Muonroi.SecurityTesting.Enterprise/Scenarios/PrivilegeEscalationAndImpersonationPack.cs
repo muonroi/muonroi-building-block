@@ -151,7 +151,6 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         "signup",
         "sign-up",
         "forgot-password",
-        "reset-password",
         "otp",
         "check-otp",
         "check_otp",
