@@ -91,6 +91,11 @@ public sealed class StaticPolicyAuditor
         "revoke-token",
         "2fa",
         "mfa",
+        "otp",
+        "check-otp",
+        "check_otp",
+        "verify-otp",
+        "verify_otp",
         "logout-all"
     };
 
@@ -240,6 +245,7 @@ public sealed class StaticPolicyAuditor
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditUncheckedRecordWithOnBody(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings, serviceProvider);
+            AuditDeprecatedExposedEndpoint(endpoint, findings);
         }
 
         _logger.LogInformation(
@@ -250,6 +256,35 @@ public sealed class StaticPolicyAuditor
             findings.Count);
 
         return findings;
+    }
+
+    private static void AuditDeprecatedExposedEndpoint(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings)
+    {
+        if (!endpoint.Transport.IsDeprecated)
+        {
+            return;
+        }
+
+        string detail = string.IsNullOrWhiteSpace(endpoint.Transport.DeprecationMessage)
+            ? string.Empty
+            : $" ({endpoint.Transport.DeprecationMessage})";
+
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC005,
+            Severity = MSecuritySeverity.Medium,
+            OwaspApiCategory = "API9:2023",
+            OwaspTop10Category = "A05:2025",
+            CweId = "CWE-1059",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName ?? endpoint.EndpointId,
+            LocationMember = endpoint.Transport.ActionMethodName ?? endpoint.Transport.HttpMethod,
+            Message = $"Endpoint '{endpoint.EndpointId}' is marked [Obsolete]/deprecated{detail} yet remains publicly routable (OWASP API9 Shadow/Deprecated API).",
+            Evidence = $"IsDeprecated=true; Route={endpoint.Transport.RouteTemplate}",
+            IsRuntimeFinding = false
+        });
     }
 
     private static void AuditHostPosture(

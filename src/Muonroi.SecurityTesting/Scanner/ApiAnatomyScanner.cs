@@ -1597,6 +1597,11 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             }
         }
 
+        ObsoleteAttribute? obsoleteAttr =
+            effectiveActionMethod?.GetCustomAttribute<ObsoleteAttribute>(inherit: true)
+            ?? (cad?.ControllerTypeInfo ?? controllerType)?.GetCustomAttribute<ObsoleteAttribute>(inherit: true)
+            ?? routeEndpoint.Metadata.GetMetadata<ObsoleteAttribute>();
+
         MApiTransportMetadata transport = new()
         {
             HttpMethod = httpMethod,
@@ -1609,7 +1614,9 @@ public sealed class ApiAnatomyScanner : IApiAnatomyScanner
             ExposesSensitiveEntityDirectly = exposesSensitiveEntity,
             Parameters = parameters,
             HasUncheckedRecordWithOnBody = hasUncheckedRecordWith,
-            UncheckedRecordWithBodyParameter = uncheckedRecordWithParam
+            UncheckedRecordWithBodyParameter = uncheckedRecordWithParam,
+            IsDeprecated = obsoleteAttr is not null,
+            DeprecationMessage = obsoleteAttr?.Message
         };
 
         return (transport, requestBodyType, unwrappedResponseType, parameterPairs);

@@ -174,6 +174,17 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         allFindings.AddRange(packResult.Findings);
                     }
                 }
+
+                if (cfg.EnableAuthBruteForcePack)
+                {
+                    AuthBruteForceRateLimitPack bruteForcePack = new(_options);
+                    SecurityScenarioResult bruteResult = await bruteForcePack.ExecuteAsync(scenarioContext, cancellationToken);
+                    businessLogicProbesExecuted += bruteResult.ProbesExecuted;
+                    if (bruteResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(bruteResult.Findings);
+                    }
+                }
             }
 
             if (cfg.EnableExtendedIastSinkProbes)

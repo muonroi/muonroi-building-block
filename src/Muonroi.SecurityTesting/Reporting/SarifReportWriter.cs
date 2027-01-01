@@ -284,6 +284,15 @@ public sealed class SarifReportWriter
             "A02:2025",
             "CWE-16"),
         CreateRule(
+            MSecurityRuleIds.MSEC005,
+            "DeprecatedOrShadowApiExposed",
+            "Deprecated or [Obsolete] API endpoint remains actively routable (OWASP API9 Improper Inventory Management).",
+            "Decommission deprecated API versions or enforce explicit Sunset/blocking policies so legacy Shadow APIs cannot bypass newer security controls.",
+            "warning",
+            "API9:2023",
+            "A05:2025",
+            "CWE-1059"),
+        CreateRule(
             MSecurityRuleIds.MSEC101,
             "BrokenAuthenticationRuntimeBypass",
             "Protected endpoint accepted an anonymous, expired, revoked, invalid-algorithm, or mismatched-tenant token.",
@@ -445,6 +454,15 @@ public sealed class SarifReportWriter
             "API4:2023",
             "A04:2025",
             "CWE-770"),
+        CreateRule(
+            MSecurityRuleIds.MSEC206,
+            "AuthBruteForceOrMissingRateLimit",
+            "Authentication or OTP verification endpoint accepted repeated invalid attempts without HTTP 429 rate-limiting or account lockout.",
+            "Login, OTP verification, and password-recovery endpoints must enforce strict per-IP/per-account rate limits (HTTP 429) or progressive lockout (HTTP 423) to prevent credential stuffing and OTP brute-force attacks.",
+            "error",
+            "API2:2023",
+            "A07:2025",
+            "CWE-307"),
         CreateRule(
             MSecurityRuleIds.MSEC301,
             "DiContainerOrStartupLifecycleDefect",

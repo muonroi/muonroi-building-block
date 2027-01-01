@@ -19,6 +19,9 @@ public static class MSecurityRuleIds
     /// <summary>OSS Static: Insecure runtime posture (public Swagger, deep trace header in non-Development, lax tenant claim policy).</summary>
     public const string MSEC004 = "MSEC004";
 
+    /// <summary>OSS Static: Deprecated or shadow API endpoint (<c>[Obsolete]</c> or OpenAPI <c>deprecated: true</c>) still exposed (OWASP API9:2023).</summary>
+    public const string MSEC005 = "MSEC005";
+
     /// <summary>Enterprise Runtime: Broken Authentication (Anonymous, Expired, Revoked, InvalidAlg, or Tenant Header/Claim mismatch accepted).</summary>
     public const string MSEC101 = "MSEC101";
 
@@ -72,6 +75,9 @@ public static class MSecurityRuleIds
 
     /// <summary>Business Logic: Unbounded batch amplification, bulk array DoS, or missing rate-limiting on sensitive endpoints.</summary>
     public const string MSEC205 = "MSEC205";
+
+    /// <summary>Business Logic: Missing rate-limiting or account lockout on authentication / OTP endpoints allowing brute-force attacks (OWASP API2:2023).</summary>
+    public const string MSEC206 = "MSEC206";
 
     /// <summary>Deep Runtime Simulation: DI container or startup lifecycle defect (missing registration, captive Scoped-in-Singleton dependency, or root disposable leak).</summary>
     public const string MSEC301 = "MSEC301";
@@ -129,7 +135,8 @@ public static class MSecurityRuleIds
 
         return string.Equals(ruleId, MSEC002, StringComparison.OrdinalIgnoreCase)
             || string.Equals(ruleId, MSEC003, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(ruleId, MSEC004, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(ruleId, MSEC004, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ruleId, MSEC005, StringComparison.OrdinalIgnoreCase);
     }
 }
 
@@ -263,6 +270,12 @@ public sealed class MApiTransportMetadata
 
     /// <summary>Gets or sets the <c>[FromBody]</c> parameter name dereferenced via record <c>with</c> without a null guard, if detected.</summary>
     public string? UncheckedRecordWithBodyParameter { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the endpoint or declaring controller is marked deprecated (<see cref="ObsoleteAttribute"/> or OpenAPI <c>deprecated: true</c>).</summary>
+    public bool IsDeprecated { get; set; }
+
+    /// <summary>Gets or sets the optional deprecation message declared on <see cref="ObsoleteAttribute"/>.</summary>
+    public string? DeprecationMessage { get; set; }
 }
 
 /// <summary>

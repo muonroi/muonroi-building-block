@@ -150,7 +150,13 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         "register",
         "signup",
         "sign-up",
-        "forgot-password"
+        "forgot-password",
+        "reset-password",
+        "otp",
+        "check-otp",
+        "check_otp",
+        "verify-otp",
+        "verify_otp"
     ];
 
     private static readonly string[] SelfServiceRouteExclusions =
@@ -175,7 +181,12 @@ public sealed partial class PrivilegeEscalationAndImpersonationPack : ISecurityA
         "change-password",
         "changepassword",
         "verify",
-        "confirm"
+        "confirm",
+        "otp",
+        "check-otp",
+        "check_otp",
+        "verify-otp",
+        "verify_otp"
     ];
 
     private static readonly string[] SelfServiceCompoundPathExclusions =

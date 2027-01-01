@@ -131,6 +131,21 @@ public sealed class EnterpriseSecurityAuditOptions
     public int RaceConditionBurstSize { get; set; } = 8;
 
     /// <summary>
+    /// Gets or sets a value indicating whether the <c>MSEC206</c> authentication/OTP brute-force rate-limit pack
+    /// (<see cref="Muonroi.SecurityTesting.Enterprise.Scenarios.AuthBruteForceRateLimitPack"/>) executes during
+    /// an Enterprise audit run to verify HTTP 429 rate-limiting or lockout on login/OTP endpoints (OWASP API2:2023).
+    /// Defaults to <see langword="false"/> for opt-in compatibility with test hosts without rate-limiter middleware.
+    /// </summary>
+    public bool EnableAuthBruteForcePack { get; set; }
+
+    /// <summary>
+    /// Gets or sets the number of consecutive invalid credential/OTP requests sent per auth endpoint
+    /// during <c>MSEC206</c> brute-force verification. Values below <c>5</c> are clamped to <c>5</c>.
+    /// Defaults to <c>12</c>.
+    /// </summary>
+    public int AuthBruteForceBurstSize { get; set; } = 12;
+
+    /// <summary>
     /// Gets or sets a value indicating whether the extended Enterprise IAST sink probes
     /// (<c>MSEC108</c> expression/template injection, <c>MSEC109</c> file upload path traversal and dangerous file acceptance,
     /// and <c>MSEC110</c> PDF/HTML rendering SSRF and local file inclusion) execute during an Enterprise audit run.
