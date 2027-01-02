@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410" role="img" aria-label="Muonroi Live Interactive Demos Showcase">
+  <defs>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111E3D"/>
+      <stop offset="100%" stop-color="#0A1328"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0B4F9E"/>
+      <stop offset="50%" stop-color="#16C2A5"/>
+      <stop offset="100%" stop-color="#00D563"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="410" rx="20" fill="#070D1D" stroke="#26365E" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <text x="32" y="40" fill="#35E0B0" font-size="12" font-weight="700" letter-spacing="1.8">INTERACTIVE PRODUCTION SHOWCASE — NO SIGN-UP REQUIRED</text>
+    <text x="32" y="68" fill="#F1F5FF" font-size="24" font-weight="800">Try the live Muonroi ecosystem directly in your browser</text>
+  </g>
+
+  <!-- PANEL 1: Rule Engine Studio -->
+  <g transform="translate(32, 92)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect width="364" height="292" rx="16" fill="url(#cardBg)" stroke="#2A3E6D" stroke-width="1.2"/>
+    <rect x="0" y="0" width="364" height="4" rx="2" fill="#3B82F6"/>
+    <text x="20" y="34" fill="#62A8FF" font-size="11.5" font-weight="700" letter-spacing="1.1">DEMO.MUONROI.COM/STUDIO</text>
+    <text x="20" y="60" fill="#F1F5FF" font-size="19" font-weight="800">Visual Rule Engine Studio</text>
+    <text x="20" y="82" fill="#9EB1D1" font-size="13">Drag-and-drop workflows, FEEL tables &amp; traces</text>
+
+    <!-- Mini workflow diagram -->
+    <g transform="translate(20, 100)">
+      <rect width="324" height="126" rx="12" fill="#081022" stroke="#1E3056"/>
+      <rect x="14" y="20" width="84" height="42" rx="8" fill="#13264A" stroke="#3B82F6"/>
+      <text x="26" y="39" fill="#E8F0FF" font-size="11" font-weight="700">Cart Input</text>
+      <text x="26" y="54" fill="#93C5FD" font-size="10">600k · VIP</text>
+
+      <path d="M98 41 H120" stroke="#16C2A5" stroke-width="2" stroke-dasharray="4 3"/>
+      <rect x="120" y="20" width="88" height="42" rx="8" fill="#113142" stroke="#16C2A5"/>
+      <text x="131" y="39" fill="#E8F0FF" font-size="11" font-weight="700">FEEL Table</text>
+      <text x="131" y="54" fill="#7FE7D2" font-size="10">−15% rule</text>
+
+      <path d="M208 41 H230" stroke="#00D563" stroke-width="2" stroke-dasharray="4 3"/>
+      <rect x="230" y="20" width="80" height="42" rx="8" fill="#0D2F2A" stroke="#00D563"/>
+      <text x="240" y="39" fill="#E8F0FF" font-size="11" font-weight="700">PDF + Sign</text>
+      <text x="240" y="54" fill="#86EFAC" font-size="10">PAdES OK</text>
+
+      <rect x="14" y="76" width="296" height="36" rx="8" fill="#0E2623" stroke="#16C2A5" stroke-opacity="0.45"/>
+      <text x="26" y="98" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11" font-weight="700">PASS · 14 nodes · 30.2 ms · Full Trace ON</text>
+    </g>
+
+    <rect x="20" y="242" width="150" height="32" rx="8" fill="#16325C"/>
+    <text x="34" y="263" fill="#B6D6FF" font-size="12.5" font-weight="700">Open Live Studio →</text>
+  </g>
+
+  <!-- PANEL 2: Security Audit Explorer -->
+  <g transform="translate(418, 92)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect width="364" height="292" rx="16" fill="url(#cardBg)" stroke="#16C2A5" stroke-opacity="0.65" stroke-width="1.3"/>
+    <rect x="0" y="0" width="364" height="4" rx="2" fill="url(#accentBar)"/>
+    <text x="20" y="34" fill="#00D563" font-size="11.5" font-weight="700" letter-spacing="1.1">STUDIO/TRUST?PRODUCT=SECURITY</text>
+    <text x="20" y="60" fill="#F1F5FF" font-size="19" font-weight="800">Security Audit Explorer</text>
+    <text x="20" y="82" fill="#9EB1D1" font-size="13">Live dogfooding + OpenAPI → xUnit generator</text>
+
+    <!-- Mini audit KPIs -->
+    <g transform="translate(20, 100)">
+      <rect width="324" height="126" rx="12" fill="#081022" stroke="#1E3056"/>
+      <rect x="12" y="12" width="94" height="46" rx="8" fill="#101D3A"/>
+      <text x="22" y="33" fill="#F1F5FF" font-size="16" font-weight="800">205</text>
+      <text x="22" y="49" fill="#8FA4C8" font-size="10">Endpoints</text>
+
+      <rect x="115" y="12" width="94" height="46" rx="8" fill="#101D3A"/>
+      <text x="125" y="33" fill="#35E0B0" font-size="16" font-weight="800">37 Rules</text>
+      <text x="125" y="49" fill="#8FA4C8" font-size="10">MSEC001–313</text>
+
+      <rect x="218" y="12" width="94" height="46" rx="8" fill="#0E2822"/>
+      <text x="228" y="33" fill="#00D563" font-size="16" font-weight="800">0 / 0</text>
+      <text x="228" y="49" fill="#86EFAC" font-size="10">Findings / 5xx</text>
+
+      <rect x="12" y="68" width="300" height="46" rx="8" fill="#101D3A"/>
+      <text x="22" y="87" fill="#7FE7D2" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">10/10 OWASP crAPI · 0 False Positives</text>
+      <text x="22" y="104" fill="#9EB1D1" font-size="11">Upload swagger.json → SecurityAuditTests.cs</text>
+    </g>
+
+    <rect x="20" y="242" width="186" height="32" rx="8" fill="#0E3B39"/>
+    <text x="34" y="263" fill="#8CF3DE" font-size="12.5" font-weight="700">Try OpenAPI Analyzer →</text>
+  </g>
+
+  <!-- PANEL 3: Public PDF Tools -->
+  <g transform="translate(804, 92)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <rect width="364" height="292" rx="16" fill="url(#cardBg)" stroke="#2A3E6D" stroke-width="1.2"/>
+    <rect x="0" y="0" width="364" height="4" rx="2" fill="#16C2A5"/>
+    <text x="20" y="34" fill="#7FE7D2" font-size="11.5" font-weight="700" letter-spacing="1.1">PDF.MUONROI.COM/EN/</text>
+    <text x="20" y="60" fill="#F1F5FF" font-size="19" font-weight="800">16 Free Online PDF Tools</text>
+    <text x="20" y="82" fill="#9EB1D1" font-size="13">Powered 100% by Muonroi.Pdf (in-memory)</text>
+
+    <!-- Mini tool grid -->
+    <g transform="translate(20, 100)">
+      <rect width="324" height="126" rx="12" fill="#081022" stroke="#1E3056"/>
+      <rect x="12" y="14" width="94" height="28" rx="6" fill="#122344"/><text x="24" y="32" fill="#DBEAFE" font-size="11" font-weight="700">Edit PDF</text>
+      <rect x="115" y="14" width="94" height="28" rx="6" fill="#122344"/><text x="127" y="32" fill="#DBEAFE" font-size="11" font-weight="700">Sign VN</text>
+      <rect x="218" y="14" width="94" height="28" rx="6" fill="#122344"/><text x="230" y="32" fill="#DBEAFE" font-size="11" font-weight="700">PDF/A-4</text>
+
+      <rect x="12" y="50" width="94" height="28" rx="6" fill="#122344"/><text x="24" y="68" fill="#DBEAFE" font-size="11" font-weight="700">VN OCR</text>
+      <rect x="115" y="50" width="94" height="28" rx="6" fill="#122344"/><text x="127" y="68" fill="#DBEAFE" font-size="11" font-weight="700">Redact</text>
+      <rect x="218" y="50" width="94" height="28" rx="6" fill="#122344"/><text x="226" y="68" fill="#DBEAFE" font-size="11" font-weight="700">Word → PDF</text>
+
+      <text x="16" y="106" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11" font-weight="700">5.4 ms invoice · veraPDF PASS · Zero Chromium</text>
+    </g>
+
+    <rect x="20" y="242" width="168" height="32" rx="8" fill="#12364A"/>
+    <text x="34" y="263" fill="#9EEAF9" font-size="12.5" font-weight="700">Launch PDF Tools →</text>
+  </g>
+</svg>
