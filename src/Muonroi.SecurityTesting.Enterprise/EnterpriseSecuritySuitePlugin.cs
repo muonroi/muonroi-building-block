@@ -6,6 +6,8 @@ using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Sandbox;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise;
 
@@ -22,7 +24,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     private readonly SecurityComplianceEvidenceExporter _evidenceExporter;
     private readonly DbCommandTaintInterceptor _dbInterceptor;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<EnterpriseSecuritySuitePlugin>? _logger;
+    private readonly ILogger<EnterpriseSecuritySuitePlugin>? _logger;
     private readonly IReadOnlyList<ISecurityAttackScenario> _businessLogicPacks;
     private readonly ExpressionAndTemplateInjectionProbe _expressionInjectionProbe;
     private readonly FileUploadPathTraversalProbe _fileUploadPathTraversalProbe;
@@ -49,7 +51,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         SecurityComplianceEvidenceExporter evidenceExporter,
         DbCommandTaintInterceptor dbInterceptor,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<EnterpriseSecuritySuitePlugin>? logger = null,
+        ILogger<EnterpriseSecuritySuitePlugin>? logger = null,
         ConcurrencyRaceConditionPack? raceConditionPack = null,
         PrivilegeEscalationAndImpersonationPack? privilegeEscalationPack = null,
         WorkflowStateMachineSkippingPack? workflowStateMachinePack = null,
@@ -57,10 +59,10 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         FileUploadPathTraversalProbe? fileUploadPathTraversalProbe = null,
         PdfAndHtmlRenderingSsrfProbe? pdfAndHtmlRenderingSsrfProbe = null)
     {
-        _licenseGate = MGuard.NotNull(licenseGate);
-        _attackRunner = MGuard.NotNull(attackRunner);
-        _evidenceExporter = MGuard.NotNull(evidenceExporter);
-        _dbInterceptor = MGuard.NotNull(dbInterceptor);
+        _licenseGate = SecurityGuard.NotNull(licenseGate);
+        _attackRunner = SecurityGuard.NotNull(attackRunner);
+        _evidenceExporter = SecurityGuard.NotNull(evidenceExporter);
+        _dbInterceptor = SecurityGuard.NotNull(dbInterceptor);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
         _businessLogicPacks =
@@ -80,26 +82,48 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         IServiceScopeFactory? scopeFactory = hostContext.Services.GetService<IServiceScopeFactory>();
         if (scopeFactory is not null)
         {
             using IServiceScope licenseScope = scopeFactory.CreateScope();
-            ILicenseGuard? hostLicenseGuard = licenseScope.ServiceProvider.GetService<ILicenseGuard>();
-            _licenseGate.EnsureLicensed(hostLicenseGuard);
+            object? hostLicenseGuard = SecurityEnterpriseLicenseGate.ResolveAnyGuardFromProvider(licenseScope.ServiceProvider);
+            if (_licenseGate is SecurityEnterpriseLicenseGate concreteGate)
+            {
+                concreteGate.EnsureLicensed(hostLicenseGuard, licenseScope.ServiceProvider);
+            }
+            else
+            {
+                _licenseGate.EnsureLicensed(hostLicenseGuard);
+            }
         }
         else
         {
-            ILicenseGuard? hostLicenseGuard = hostContext.Services.GetService<ILicenseGuard>();
-            _licenseGate.EnsureLicensed(hostLicenseGuard);
+            object? hostLicenseGuard = SecurityEnterpriseLicenseGate.ResolveAnyGuardFromProvider(hostContext.Services);
+            if (_licenseGate is SecurityEnterpriseLicenseGate concreteGate)
+            {
+                concreteGate.EnsureLicensed(hostLicenseGuard, hostContext.Services);
+            }
+            else
+            {
+                _licenseGate.EnsureLicensed(hostLicenseGuard);
+            }
         }
 
         // Ensure the global EF Core DiagnosticListener bridge is active even if DbContexts were registered without explicit interceptor wiring.
         using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
+        using IDisposable outboundHttpGuard = ProcessOutboundHttpGuard.Acquire(hostContext);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (cfg.PerRequestTimeout.HasValue)
+        {
+            hostContext.Properties[SimulationPropertyKeys.PerRequestTimeout] = cfg.PerRequestTimeout.Value;
+        }
+
+        _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
+        hostContext.Properties["Muonroi.SecurityTesting.AuthAdapter"] = _attackRunner.ResolveActiveAuthAdapter(hostContext);
         PublishSimulationConfigurationProperties(hostContext, cfg);
 
         StatefulCrudAttackRunSummary summary = await _attackRunner.RunAsync(
@@ -115,6 +139,9 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         int iastProbesExecuted = summary.IastProbesExecuted;
         int businessLogicProbesExecuted = 0;
 
+        int ssrfOracleCountAfterAttackRunner = hostContext.Services.GetService<SsrfHttpSpyStore>()?.OracleVerifications.Count ?? 0;
+
+        List<SecurityOracleVerificationRecord> iastProbeOracleVerifications = [];
         if (cfg.EnableBusinessLogicScenarioPacks || cfg.EnableExtendedIastSinkProbes)
         {
             ISecurityAuthAdapter activeAuthAdapter = _attackRunner.ResolveActiveAuthAdapter(hostContext);
@@ -147,6 +174,17 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         allFindings.AddRange(packResult.Findings);
                     }
                 }
+
+                if (cfg.EnableAuthBruteForcePack)
+                {
+                    AuthBruteForceRateLimitPack bruteForcePack = new(_options);
+                    SecurityScenarioResult bruteResult = await bruteForcePack.ExecuteAsync(scenarioContext, cancellationToken);
+                    businessLogicProbesExecuted += bruteResult.ProbesExecuted;
+                    if (bruteResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(bruteResult.Findings);
+                    }
+                }
             }
 
             if (cfg.EnableExtendedIastSinkProbes)
@@ -173,7 +211,39 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                     {
                         allFindings.AddRange(probeResult.Findings);
                     }
+
+                    if (probeResult.OracleVerifications.Count > 0)
+                    {
+                        iastProbeOracleVerifications.AddRange(probeResult.OracleVerifications);
+                    }
                 }
+            }
+        }
+
+        // Aspect 4 (A4-3): Keep outbound/SQL spies active after probes and drain any delayed/background
+        // hits (e.g. rule pipelines, webhooks, restore jobs) that completed asynchronously after Phase 5.
+        SecurityTaintMarkerRegistry? markerRegistry = hostContext.Services.GetService<SecurityTaintMarkerRegistry>();
+        SsrfHttpSpyStore? liveSsrfStore = hostContext.Services.GetService<SsrfHttpSpyStore>();
+        if (markerRegistry is { Count: > 0 })
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_dbInterceptor.Findings.Count > 0)
+        {
+            allFindings.AddRange(_dbInterceptor.Findings);
+        }
+
+        if (liveSsrfStore is not null)
+        {
+            if (liveSsrfStore.Findings.Count > 0)
+            {
+                allFindings.AddRange(liveSsrfStore.Findings);
+            }
+
+            if (liveSsrfStore.OracleVerifications.Count > ssrfOracleCountAfterAttackRunner)
+            {
+                iastProbeOracleVerifications.AddRange(liveSsrfStore.OracleVerifications.Skip(ssrfOracleCountAfterAttackRunner));
             }
         }
 
@@ -227,6 +297,39 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             mergedOracleVerifications.AddRange(scenarioOracles);
         }
 
+        if (hostContext.Properties.TryGetValue(
+                WorkflowStateMachineSkippingPack.ScenarioOracleVerificationsPropertyKey,
+                out object? workflowOraclesObj) &&
+            workflowOraclesObj is IEnumerable<SecurityOracleVerificationRecord> workflowOracles)
+        {
+            mergedOracleVerifications.AddRange(workflowOracles);
+        }
+
+        if (iastProbeOracleVerifications.Count > 0)
+        {
+            mergedOracleVerifications.AddRange(iastProbeOracleVerifications);
+        }
+
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (timeoutRegistry is not null)
+        {
+            HashSet<string> existingSkipKeys = new(
+                mergedOracleVerifications
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.EndpointId}|{r.Reason}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord skipRecord in timeoutRegistry.OracleVerifications)
+            {
+                if (existingSkipKeys.Add($"{skipRecord.EndpointId}|{skipRecord.Reason}"))
+                {
+                    mergedOracleVerifications.Add(skipRecord);
+                }
+            }
+        }
+
         IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications = mergedOracleVerifications;
 
         hostContext.Properties["Muonroi.EnterpriseSecurity.PersonaProbesExecuted"] = summary.PersonaProbesExecuted;
@@ -263,11 +366,47 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
     }
 
     /// <inheritdoc />
+    public async Task<MSecurityEnterpriseRunResult?> ExecutePostSimulationRoleMatrixAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        CancellationToken cancellationToken = default)
+    {
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
+
+        EnterpriseSecurityAuditOptions cfg = _options.Value;
+        if (!cfg.EnableRuntimeRoleMatrix)
+        {
+            return null;
+        }
+
+        using EfDiagnosticTaintBridge diagnosticBridge = new(_dbInterceptor);
+        using IDisposable outboundHttpGuard = ProcessOutboundHttpGuard.Acquire(hostContext);
+
+        StatefulCrudAttackRunSummary? matrixSummary = await _attackRunner
+            .ExecuteDeferredRuntimeRoleMatrixAsync(hostContext, graph, priorFindings, cancellationToken)
+            .ConfigureAwait(false);
+        if (matrixSummary is null)
+        {
+            return null;
+        }
+
+        List<MSecurityFinding> deduplicated = DeduplicateFindings(matrixSummary.Findings);
+        return new MSecurityEnterpriseRunResult
+        {
+            Findings = deduplicated,
+            PersonaProbesExecuted = matrixSummary.PersonaProbesExecuted,
+            OracleVerifications = matrixSummary.OracleVerifications ?? []
+        };
+    }
+
+    /// <inheritdoc />
     public async Task<(string? EvidencePackFilePath, string? EvidencePackSha256)> FinalizeEvidencePackAsync(
         MSecurityAuditReport report,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(report);
+        SecurityGuard.NotNull(report);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         if (!cfg.ExportComplianceEvidencePack && string.IsNullOrWhiteSpace(report.EvidencePackFilePath))
@@ -385,28 +524,17 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
     }
 
-    private static readonly HashSet<string> TenantScopePropertyNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "TenantId",
-        "OrganizationId",
-        "SiteId",
-        "CompanyId",
-        "tenant_id",
-        "organization_id",
-        "site_id",
-        "company_id"
-    };
-
     /// <summary>
     /// Inspects host and active mesh peer EF Core models to determine whether the entity type matching
-    /// <paramref name="routeTemplate"/> exists in the EF model and defines no tenant-scoping column
-    /// (<c>TenantId</c>, <c>OrganizationId</c>, <c>SiteId</c>, or <c>CompanyId</c>), indicating a shared global catalog entity.
+    /// <paramref name="routeTemplate"/> exists in the EF model and defines no direct or required non-audit
+    /// structural tenant path via <see cref="CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath"/>,
+    /// indicating a shared global catalog entity.
     /// </summary>
     internal static bool IsSharedCatalogEntityWithoutTenantId(
         IServiceProvider hostServices,
         string? routeTemplate,
         string? targetEntityId,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (hostServices is null || string.IsNullOrWhiteSpace(routeTemplate))
         {
@@ -471,6 +599,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                         continue;
                     }
 
+                    bool isRelational = db.Database.IsRelational();
                     foreach (IEntityType entityType in entityTypes)
                     {
                         int score = ScoreEntityTypeForSharedCatalogRoute(entityType, candidateTokens);
@@ -479,7 +608,10 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
                             continue;
                         }
 
-                        bool hasTenantProp = EntityTypeHasTenantScopeProperty(entityType);
+                        bool hasTenantProp = CrossTenantOwnershipResolver.EntityHasDirectOrRequiredStructuralTenantPath(
+                            entityType,
+                            isRelational)
+                            || EntityHasCandidateIncomingTenantLinkTable(db.Model, entityType, isRelational);
                         if (score > bestScore || (score == bestScore && hasTenantProp))
                         {
                             bestScore = score;
@@ -504,11 +636,276 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         return bestScore > 0 && !bestHasTenantColumn;
     }
 
+    private static readonly HashSet<string> SharedCatalogLinkMetadataPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "createdat",
+        "createddate",
+        "createdon",
+        "creationtime",
+        "creationtimets",
+        "updatedat",
+        "updateddate",
+        "updatedon",
+        "lastmodificationtime",
+        "lastmodificationtimets",
+        "lastmodifiedat",
+        "lastmodifieddate",
+        "modifiedat",
+        "modifieddate",
+        "modifiedon",
+        "rowversion",
+        "concurrencystamp",
+        "isactive",
+        "active",
+        "status",
+        "isdeleted",
+        "deleted",
+        "isarchived",
+        "deletedat",
+        "deleteddate",
+        "deletedon",
+        "deletedutc",
+        "deletiontime",
+        "deletiontimets"
+    };
+
+    private static bool EntityHasCandidateIncomingTenantLinkTable(IModel model, IEntityType targetEntityType, bool isRelational)
+    {
+        IKey? targetPk = targetEntityType.FindPrimaryKey();
+        if (targetPk is null || targetPk.Properties.Count != 1)
+        {
+            return false;
+        }
+
+        IProperty targetPkProp = targetPk.Properties[0];
+        Type targetPkUnwrapped = Nullable.GetUnderlyingType(targetPkProp.ClrType) ?? targetPkProp.ClrType;
+        string? targetTable = isRelational ? targetEntityType.GetTableName() : null;
+
+        foreach (IEntityType candidate in model.GetEntityTypes())
+        {
+            if (candidate == targetEntityType)
+            {
+                continue;
+            }
+
+            string? candidateTable = isRelational ? candidate.GetTableName() : null;
+            if (!string.IsNullOrWhiteSpace(targetTable)
+                && !string.IsNullOrWhiteSpace(candidateTable)
+                && string.Equals(targetTable, candidateTable, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            IKey? candidatePk = candidate.FindPrimaryKey();
+            HashSet<IProperty> singleSurrogatePk = [];
+            if (candidatePk is not null && candidatePk.Properties.Count == 1)
+            {
+                singleSurrogatePk.Add(candidatePk.Properties[0]);
+            }
+
+            List<IProperty> domainProps = [];
+            foreach (IProperty prop in candidate.GetProperties())
+            {
+                if (singleSurrogatePk.Contains(prop)
+                    || prop.IsConcurrencyToken
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(prop.Name))
+                {
+                    continue;
+                }
+
+                string normalized = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(prop.Name);
+                if (SharedCatalogLinkMetadataPropertyNames.Contains(normalized))
+                {
+                    continue;
+                }
+
+                domainProps.Add(prop);
+            }
+
+            if (domainProps.Count < 2 || domainProps.Count > 4)
+            {
+                continue;
+            }
+
+            HashSet<IProperty> explicitFkPropsToTarget = [];
+            foreach (IForeignKey fk in candidate.GetForeignKeys())
+            {
+                if (fk.PrincipalEntityType == targetEntityType && fk.Properties.Count == 1)
+                {
+                    explicitFkPropsToTarget.Add(fk.Properties[0]);
+                }
+            }
+
+            foreach (IProperty refProp in domainProps)
+            {
+                Type refUnwrapped = Nullable.GetUnderlyingType(refProp.ClrType) ?? refProp.ClrType;
+                if (refUnwrapped != targetPkUnwrapped)
+                {
+                    continue;
+                }
+
+                bool matchesTargetEntity = explicitFkPropsToTarget.Contains(refProp)
+                    || DoesLinkReferencePropertyMatchTargetEntity(refProp.Name, targetEntityType, targetTable);
+                if (!matchesTargetEntity)
+                {
+                    continue;
+                }
+
+                foreach (IProperty tenantProp in domainProps)
+                {
+                    if (ReferenceEquals(refProp, tenantProp))
+                    {
+                        continue;
+                    }
+
+                    Type tenantUnwrapped = Nullable.GetUnderlyingType(tenantProp.ClrType) ?? tenantProp.ClrType;
+                    bool isEligibleTenantType = tenantUnwrapped == typeof(string)
+                        || tenantUnwrapped == typeof(Guid)
+                        || tenantUnwrapped == typeof(int)
+                        || tenantUnwrapped == typeof(long);
+                    if (!isEligibleTenantType)
+                    {
+                        continue;
+                    }
+
+                    if (CrossTenantOwnershipResolver.IsTenantColumnNameHint(tenantProp.Name)
+                        || explicitFkPropsToTarget.Contains(refProp))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool DoesLinkReferencePropertyMatchTargetEntity(
+        string refPropertyName,
+        IEntityType targetEntityType,
+        string? targetTable)
+    {
+        string normalizedRef = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(refPropertyName);
+        if (string.IsNullOrWhiteSpace(normalizedRef))
+        {
+            return false;
+        }
+
+        string refStem = normalizedRef;
+        if (refStem.EndsWith("id", StringComparison.OrdinalIgnoreCase) && refStem.Length > 2)
+        {
+            refStem = refStem[..^2];
+        }
+        else if (refStem.EndsWith("key", StringComparison.OrdinalIgnoreCase) && refStem.Length > 3)
+        {
+            refStem = refStem[..^3];
+        }
+
+        if (refStem.Length < 2)
+        {
+            return false;
+        }
+
+        string singularRefStem = SingularizeLinkToken(refStem);
+        HashSet<string> targetTokens = CollectTargetEntityNameTokens(targetEntityType.ClrType.Name, targetTable);
+        return targetTokens.Contains(refStem) || targetTokens.Contains(singularRefStem);
+    }
+
+    private static HashSet<string> CollectTargetEntityNameTokens(string clrTypeName, string? tableName)
+    {
+        HashSet<string> tokens = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddIdentifier(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return;
+            }
+
+            string normalized = CrossTenantOwnershipResolver.NormalizeColumnIdentifier(raw);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                tokens.Add(normalized);
+                tokens.Add(SingularizeLinkToken(normalized));
+            }
+
+            foreach (string part in SplitCamelOrDelimitedTokens(raw))
+            {
+                if (part.Length >= 2)
+                {
+                    tokens.Add(part);
+                    tokens.Add(SingularizeLinkToken(part));
+                }
+            }
+        }
+
+        AddIdentifier(clrTypeName);
+        AddIdentifier(tableName);
+        return tokens;
+    }
+
+    private static List<string> SplitCamelOrDelimitedTokens(string raw)
+    {
+        List<string> parts = [];
+        StringBuilder current = new();
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char ch = raw[i];
+            if (!char.IsLetterOrDigit(ch))
+            {
+                if (current.Length > 0)
+                {
+                    parts.Add(current.ToString());
+                    current.Clear();
+                }
+
+                continue;
+            }
+
+            if (current.Length > 0 && char.IsUpper(ch) && char.IsLower(raw[i - 1]))
+            {
+                parts.Add(current.ToString());
+                current.Clear();
+            }
+
+            current.Append(ch);
+        }
+
+        if (current.Length > 0)
+        {
+            parts.Add(current.ToString());
+        }
+
+        return parts;
+    }
+
+    private static string SingularizeLinkToken(string token)
+    {
+        if (token.Length <= 3)
+        {
+            return token;
+        }
+
+        if (token.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && token.Length > 4)
+        {
+            return token[..^3] + "y";
+        }
+
+        if (token.EndsWith("s", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("ss", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("us", StringComparison.OrdinalIgnoreCase))
+        {
+            return token[..^1];
+        }
+
+        return token;
+    }
+
     internal static List<MSecurityFinding> ConsolidateSharedCatalogFindings(
         IReadOnlyList<MSecurityFinding> findings,
         MApiSecurityGraph graph,
         IServiceProvider hostServices,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (findings.Count <= 1)
         {
@@ -591,8 +988,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             MSecurityFinding primary202 = endpointMsec202
                 .OrderByDescending(static f => f.Severity)
                 .First();
-            MSecuritySeverity highestSeverity = endpointMsec202
-                .Concat(endpointMsec103)
+            MSecuritySeverity consolidatedSeverity = endpointMsec202
                 .Max(static f => f.Severity);
 
             string crossTenantSummary = string.Join(
@@ -605,7 +1001,7 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
             result.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC202,
-                Severity = highestSeverity,
+                Severity = consolidatedSeverity,
                 OwaspApiCategory = primary202.OwaspApiCategory,
                 OwaspTop10Category = primary202.OwaspTop10Category,
                 CweId = primary202.CweId,
@@ -619,27 +1015,6 @@ public sealed class EnterpriseSecuritySuitePlugin : ISecuritySuiteEnterprisePlug
         }
 
         return result;
-    }
-
-    private static bool EntityTypeHasTenantScopeProperty(IEntityType entityType)
-    {
-        foreach (IProperty efProp in entityType.GetProperties())
-        {
-            if (TenantScopePropertyNames.Contains(efProp.Name))
-            {
-                return true;
-            }
-        }
-
-        foreach (PropertyInfo clrProp in entityType.ClrType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
-        {
-            if (TenantScopePropertyNames.Contains(clrProp.Name))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static List<string> ExtractSharedCatalogRouteTokens(string routeTemplate)

@@ -528,6 +528,18 @@ public sealed class Wave24PayloadPersonaAndBodyIdBolaTests
                 return new HttpResponseMessage(HttpStatusCode.Forbidden);
             }
 
+            if (req.Method == HttpMethod.Get &&
+                string.Equals(req.RequestUri?.AbsolutePath, "/api/v1/account", StringComparison.OrdinalIgnoreCase))
+            {
+                string listJson = string.Equals(auth, "Bearer owner-token", StringComparison.Ordinal)
+                    ? $$$"""{"isSuccess":true,"data":[{"userId":"{{{disposableTenantAUserId}}}"}]}"""
+                    : """{"isSuccess":true,"data":[]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(listJson, Encoding.UTF8, "application/json")
+                };
+            }
+
             string rawBody = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
             using JsonDocument doc = JsonDocument.Parse(rawBody);
             string? userId = doc.RootElement.TryGetProperty("userId", out JsonElement uidEl) ? uidEl.GetString() : null;
@@ -558,6 +570,16 @@ public sealed class Wave24PayloadPersonaAndBodyIdBolaTests
             ApplicationName = "Wave24VulnerableBodyIdBolaApp",
             Endpoints =
             [
+                new MApiSecurityEndpointNode
+                {
+                    EndpointId = "GET /api/v1/account",
+                    Transport = new MApiTransportMetadata
+                    {
+                        HttpMethod = "GET",
+                        RouteTemplate = "/api/v1/account"
+                    },
+                    EndpointAuth = new MEndpointAuthMetadata { HasAuthorizeAttribute = true, RequiresTenantIsolation = true }
+                },
                 new MApiSecurityEndpointNode
                 {
                     EndpointId = "PATCH /api/v1/account/lock-user",

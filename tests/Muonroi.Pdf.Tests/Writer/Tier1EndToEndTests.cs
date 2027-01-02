@@ -44,7 +44,10 @@ public sealed class Tier1EndToEndTests
 
         // Extract object 4 (Page 0 content stream) and decrypt with AES-256 FEK
         byte[] encryptedStream = ExtractObjectStream(pdf, objectId: 4);
-        var decryptor = new PdfAes256Encryptor(encOpts, new byte[16]);
+        byte[] u48 = Convert.FromHexString(Regex.Match(latin1, @"/U <([0-9A-Fa-f]+)>").Groups[1].Value);
+        byte[] ue32 = Convert.FromHexString(Regex.Match(latin1, @"/UE <([0-9A-Fa-f]+)>").Groups[1].Value);
+        byte[] fileKey = PdfAes256Encryptor.RecoverFileKeyWithUserPassword("user-256-pass", u48, ue32);
+        var decryptor = PdfAes256Encryptor.FromFileKey(fileKey);
         byte[] decryptedCompressed = decryptor.DecryptData(encryptedStream, objectId: 4);
         string contentOps = Encoding.ASCII.GetString(InflateZlib(decryptedCompressed));
         Assert.Contains("BT", contentOps, StringComparison.Ordinal);

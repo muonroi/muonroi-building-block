@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using Muonroi.SecurityTesting.Mesh;
 
 namespace Muonroi.SecurityTesting.Simulation;
@@ -188,44 +190,237 @@ public static class RuntimeFailureClassifier
         "info"
     ];
 
-    internal static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext)
+    public static long GetVirtualGrpcInterceptCount(IServiceProvider? services)
     {
-        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
+        VirtualGrpcDownstreamHandler? handler = services?.GetService<VirtualGrpcDownstreamHandler>();
         return handler is not null ? handler.TotalInterceptedCalls : 0L;
+    }
+
+    public static long GetVirtualGrpcInterceptCount(ISecurityTestHostContext hostContext) =>
+        GetVirtualGrpcInterceptCount(hostContext.Services);
+
+    public static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsForProbe(
+        IServiceProvider? services,
+        long interceptCountBefore,
+        string? probeCorrelationId = null,
+        string? probeTraceId = null)
+    {
+        VirtualGrpcDownstreamHandler? handler = services?.GetService<VirtualGrpcDownstreamHandler>();
+        return handler is not null
+            ? handler.GetCallsForProbe(interceptCountBefore, probeCorrelationId, probeTraceId)
+            : [];
     }
 
     internal static IReadOnlyList<CapturedGrpcCallRecord> GetVirtualGrpcCallsSince(
         ISecurityTestHostContext hostContext,
-        long interceptCountBefore)
+        long interceptCountBefore,
+        string? probeCorrelationId = null,
+        string? probeTraceId = null) =>
+        GetVirtualGrpcCallsForProbe(hostContext.Services, interceptCountBefore, probeCorrelationId, probeTraceId);
+
+    /// <summary>
+    /// Canonical oracle reason code emitted when an HTTP 5xx occurred on a request whose trace or correlation ID
+    /// matches a recorded blocked or escaped outbound call caused by the scan's own network isolation guard.
+    /// </summary>
+    public const string DependencyBlockedByScanReason = "DependencyBlockedByScan";
+
+    internal static IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? GetOutboundHttpRequests(
+        ISecurityTestHostContext? hostContext)
     {
-        VirtualGrpcDownstreamHandler? handler = hostContext.Services.GetService<VirtualGrpcDownstreamHandler>();
-        if (handler is null)
+        if (hostContext is null)
         {
-            return [];
+            return null;
         }
 
-        long countAfter = handler.TotalInterceptedCalls;
-        if (countAfter <= interceptCountBefore)
+        Sandbox.SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        if (spy is not null)
         {
-            return [];
+            return spy.AttemptedRequests;
         }
 
-        IReadOnlyList<CapturedGrpcCallRecord> captured = handler.CapturedCalls;
-        if (captured.Count == 0)
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord> propList)
         {
-            return [];
+            return propList;
         }
 
-        long rawDelta = countAfter - interceptCountBefore;
-        int takeCount = (int)Math.Min(rawDelta, captured.Count);
-        int startIndex = captured.Count - takeCount;
-        List<CapturedGrpcCallRecord> slice = new(takeCount);
-        for (int i = startIndex; i < captured.Count; i++)
+        return null;
+    }
+
+    public static int GetOutboundHttpRequestSnapshotCount(ISecurityTestHostContext? hostContext)
+        => GetOutboundHttpRequests(hostContext)?.Count ?? 0;
+
+    public static int GetOutboundHttpRequestSnapshotCount(IServiceProvider? services)
+    {
+        Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        return spy?.AttemptedRequests.Count ?? 0;
+    }
+
+    public static bool HasVirtualizedOutboundHttpForProbe(
+        ISecurityTestHostContext? hostContext,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests = GetOutboundHttpRequests(hostContext);
+        return HasVirtualizedOutboundHttpForProbe(requests, requestCountBefore, probeCorrelationId, probeTraceId);
+    }
+
+    public static bool HasVirtualizedOutboundHttpForProbe(
+        IServiceProvider? services,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        Sandbox.SandboxOutboundHttpSpy? spy = services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        return HasVirtualizedOutboundHttpForProbe(spy?.AttemptedRequests, requestCountBefore, probeCorrelationId, probeTraceId);
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when a recorded blocked outbound HTTP call (<c>WasBlocked == true</c>) or
+    /// recorded outbound escape (<see cref="SecurityOutboundEscapeRecord"/>) matches <paramref name="probeCorrelationId"/>
+    /// or <paramref name="probeTraceId"/>. Strictly tied to recorded calls by trace or correlation ID, never exception text.
+    /// </summary>
+    public static bool HasBlockedOrEscapedOutboundForProbe(
+        ISecurityTestHostContext? hostContext,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        if (hostContext is null)
         {
-            slice.Add(captured[i]);
+            return false;
         }
 
-        return slice;
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+        if (expectedCorr is null && expectedTrace is null)
+        {
+            return false;
+        }
+
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests = GetOutboundHttpRequests(hostContext);
+        if (requests is not null)
+        {
+            for (int i = requests.Count - 1; i >= 0; i--)
+            {
+                Sandbox.SandboxOutboundHttpRequestRecord rec = requests[i];
+                if (!rec.WasBlocked)
+                {
+                    continue;
+                }
+
+                if (MatchesProbeId(rec.CorrelationId, rec.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapedCalls, out object? rawEscapes)
+            && rawEscapes is IEnumerable<SecurityOutboundEscapeRecord> propEscapes)
+        {
+            foreach (SecurityOutboundEscapeRecord esc in propEscapes)
+            {
+                if (MatchesProbeId(esc.CorrelationId, esc.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        Sandbox.SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<Sandbox.SandboxOutboundHttpSpy>();
+        if (spy is not null)
+        {
+            IReadOnlyList<SecurityOutboundEscapeRecord> spyEscapes = spy.EscapedCalls;
+            for (int i = spyEscapes.Count - 1; i >= 0; i--)
+            {
+                SecurityOutboundEscapeRecord esc = spyEscapes[i];
+                if (MatchesProbeId(esc.CorrelationId, esc.TraceId, expectedCorr, expectedTrace))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesProbeId(
+        string? recordCorrelationId,
+        string? recordTraceId,
+        string? expectedCorr,
+        string? expectedTrace)
+    {
+        if (expectedCorr is not null
+            && !string.IsNullOrWhiteSpace(recordCorrelationId)
+            && string.Equals(recordCorrelationId.Trim(), expectedCorr, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (expectedTrace is not null
+            && !string.IsNullOrWhiteSpace(recordTraceId)
+            && string.Equals(recordTraceId.Trim(), expectedTrace, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasVirtualizedOutboundHttpForProbe(
+        IReadOnlyList<Sandbox.SandboxOutboundHttpRequestRecord>? requests,
+        int requestCountBefore,
+        string? probeCorrelationId,
+        string? probeTraceId)
+    {
+        if (requests is null || requests.Count <= requestCountBefore)
+        {
+            return false;
+        }
+
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+
+        for (int i = Math.Max(0, requestCountBefore); i < requests.Count; i++)
+        {
+            Sandbox.SandboxOutboundHttpRequestRecord rec = requests[i];
+            if (rec.WasBlocked)
+            {
+                continue;
+            }
+
+            if (OutboundHttpBelongsToProbe(rec, expectedCorr, expectedTrace))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool OutboundHttpBelongsToProbe(
+        Sandbox.SandboxOutboundHttpRequestRecord rec,
+        string? expectedCorrelationId,
+        string? expectedTraceId)
+    {
+        if (expectedCorrelationId is null && expectedTraceId is null)
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(rec.CorrelationId))
+        {
+            return expectedCorrelationId is not null
+                && string.Equals(rec.CorrelationId.Trim(), expectedCorrelationId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (expectedTraceId is not null && !string.IsNullOrWhiteSpace(rec.TraceId))
+        {
+            return string.Equals(rec.TraceId.Trim(), expectedTraceId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     internal static bool IsVirtualDownstreamContractArtifact(
@@ -406,6 +601,54 @@ public static class RuntimeFailureClassifier
         }
 
         return false;
+    }
+
+    private static readonly Regex DeliberateErrorCodeRegex = new(
+        @"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)+$",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Deliberate service-unavailable contract: HTTP 503 whose JSON body
+    /// carries a typed machine-readable <c>errorCode</c> (or <c>code</c>)
+    /// such as <c>pdf.enterprise_designer_unavailable</c>. This is a
+    /// handled feature/config gate, not an unhandled crash, so boundary
+    /// runners must not count it as Unhandled5xx. A bare 503, a 503 with
+    /// a stack trace, or any other 5xx still counts — the gate is not
+    /// weakened for real server errors.
+    /// </summary>
+    internal static bool IsDeliberateServiceUnavailable(
+        int statusCode, string? responseBody, out string? errorCode)
+    {
+        errorCode = null;
+        if (statusCode != StatusCodes.Status503ServiceUnavailable
+            || string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+            foreach (string key in new[] { "errorCode", "code" })
+            {
+                if (doc.RootElement.TryGetProperty(key, out JsonElement el)
+                    && el.ValueKind == JsonValueKind.String
+                    && el.GetString() is { } code
+                    && DeliberateErrorCodeRegex.IsMatch(code))
+                {
+                    errorCode = code;
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     internal static bool IsDownstreamUnavailable(
@@ -907,5 +1150,90 @@ public static class RuntimeFailureClassifier
         }
 
         return false;
+    }
+
+    private static readonly string[] SandboxBlockedDownstreamMarkers =
+    [
+        "Blocked by Muonroi SecurityTesting Outbound Sandbox",
+        "Blocked in-memory by Muonroi SsrfHttpSpyHandler",
+        "Muonroi.SsrfHttpSpyHandler",
+        "\"blockedBy\"",
+        "\"sandboxBlocked\":true",
+        "DownstreamHttpBlockedInSandbox"
+    ];
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> or <paramref name="diagnostics"/>
+    /// carries evidence that an outbound HTTP call was blocked in-memory by either the OSS sandbox handler
+    /// or the Enterprise <c>SsrfHttpSpyHandler</c>.
+    /// </summary>
+    public static bool ContainsSandboxBlockedDownstreamMarker(string? responseBody, string? diagnostics)
+    {
+        foreach (string marker in SandboxBlockedDownstreamMarkers)
+        {
+            if ((!string.IsNullOrWhiteSpace(responseBody)
+                 && responseBody.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrWhiteSpace(diagnostics)
+                    && diagnostics.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns the number of blocked (non-virtualized 403/502) outbound HTTP calls recorded on
+    /// <paramref name="hostContext"/> so callers can distinguish sandbox-blocked downstream faults
+    /// from genuine application 500 crashes and from virtualized 200 OK downstream calls.
+    /// </summary>
+    public static int GetBlockedOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            int count = 0;
+            foreach (Sandbox.SandboxOutboundHttpRequestRecord record in records)
+            {
+                if (record.WasBlocked)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Returns the number of virtualized (non-blocked 200 OK) outbound HTTP calls recorded on
+    /// <paramref name="hostContext"/> so oracles never treat synthetic downstream stub responses
+    /// as proof of a Pass or Fail verdict when no real database evidence exists (Wave 36 V1).
+    /// </summary>
+    public static int GetVirtualizedOutboundHttpCount(ISecurityTestHostContext hostContext)
+    {
+        ArgumentNullException.ThrowIfNull(hostContext);
+
+        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
+            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
+        {
+            int count = 0;
+            foreach (Sandbox.SandboxOutboundHttpRequestRecord record in records)
+            {
+                if (!record.WasBlocked)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        return 0;
     }
 }

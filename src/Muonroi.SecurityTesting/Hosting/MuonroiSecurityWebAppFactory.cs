@@ -170,6 +170,7 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
     private SqliteConnection? _sqliteConnection;
     private ISecurityDatabaseContainerHandle? _databaseContainer;
+    private IDisposable? _processOutboundHttpGuard;
     private string? _containerConnectionString;
     private string? _resolvedContainerProviderName;
     private IReadOnlyList<(string DatabaseName, string ConnectionString)> _distinctContainerDatabases = [];
@@ -202,6 +203,22 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         _properties[SandboxPropertyKeys.ScheduledJobs] = _backgroundJobSpy.ScheduledJobs;
         _properties[SandboxPropertyKeys.MessageRouterSpyInstance] = _messageRouterSpy;
         _properties[SandboxPropertyKeys.BackgroundJobSpyInstance] = _backgroundJobSpy;
+        _properties[SimulationPropertyKeys.PerRequestTimeout] = options.PerRequestTimeout;
+        _properties[SimulationPropertyKeys.MaxTimeoutsPerEndpoint] = options.MaxTimeoutsPerEndpoint;
+        _properties[SimulationPropertyKeys.TimedOutEndpointRegistry] = new SecurityEndpointTimeoutRegistry(options.MaxTimeoutsPerEndpoint);
+        _properties[SimulationPropertyKeys.OutboundEscapedCalls] = _outboundHttpSpy.EscapedCalls;
+
+        if (options.BlockProcessOutboundHttp)
+        {
+            _processOutboundHttpGuard = ProcessOutboundHttpGuard.Acquire(
+                _outboundHttpSpy,
+                this,
+                NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance);
+        }
+        else
+        {
+            _properties[SimulationPropertyKeys.OutboundEscapeMonitorActive] = false;
+        }
 
         if (options.EnableDeepRuntimeSimulation)
         {
@@ -241,12 +258,26 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
     HttpClient ISecurityTestHostContext.CreateClient() => CreateSecurityClient();
 
     /// <summary>
-    /// Creates an in-process <see cref="HttpClient"/> pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
+    /// Creates an in-process <see cref="HttpClient"/> with <see cref="WebApplicationFactoryClientOptions.AllowAutoRedirect"/>
+    /// disabled so 3xx authentication/login redirects are observed directly rather than silently followed to a 200 login page,
+    /// pre-populated with <see cref="MuonroiSecurityTestOptions.DefaultHeaders"/>.
     /// </summary>
     /// <returns>An in-process <see cref="HttpClient"/>.</returns>
     public HttpClient CreateSecurityClient()
     {
-        HttpClient client = CreateClient();
+        WebApplicationFactoryClientOptions clientOptions = new()
+        {
+            AllowAutoRedirect = false,
+            BaseAddress = ClientOptions.BaseAddress,
+            HandleCookies = ClientOptions.HandleCookies,
+            MaxAutomaticRedirections = ClientOptions.MaxAutomaticRedirections
+        };
+        HttpClient client = CreateClient(clientOptions);
+        if (SecurityEndpointTimeoutGuard.IsTimeoutEnabled(SecurityOptions.PerRequestTimeout))
+        {
+            client.Timeout = SecurityOptions.PerRequestTimeout;
+        }
+
         foreach ((string key, string value) in SecurityOptions.DefaultHeaders)
         {
             if (!client.DefaultRequestHeaders.Contains(key))
@@ -367,7 +398,10 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             ApplyHostCustomizers(services);
             if (SecurityOptions.AutoVirtualizeExternalDependencies)
             {
-                _ = ExternalDependencyAutoVirtualizer.VirtualizeExternalDependencies(services, _properties);
+                _ = ExternalDependencyAutoVirtualizer.VirtualizeExternalDependencies(
+                    services,
+                    _properties,
+                    SecurityOptions.HostConfigurationOverrides);
             }
 
             ReconfigureDatabaseProviders(services, catalog.DbContextTypes);
@@ -397,6 +431,11 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                 _properties[SecurityDatabaseProviderHelper.ContainerDatabaseMetadataPropertyKey] = dbMetadata;
             }
 
+            if (SecurityOptions.BlockProcessOutboundHttp)
+            {
+                ProcessOutboundHttpGuard.RefreshAllowedEndpoints(this, effectiveConfiguration);
+            }
+
             if (SecurityOptions.EnableDeepRuntimeSimulation)
             {
                 _properties[MiddlewareLifecycleProbe.MiddlewareObservationsPropertyKey] = _middlewareObservations;
@@ -406,6 +445,8 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
                         new MiddlewareLifecycleStartupFilter(_middlewareObservations)));
             }
 
+            services.TryAddEnumerable(
+                ServiceDescriptor.Singleton<IStartupFilter, SecurityProbeCorrelationStartupFilter>());
             services.AddMuonroiSecurityTesting();
             services.RemoveAll<MuonroiSecurityTestOptions>();
             services.AddSingleton(SecurityOptions);
@@ -913,13 +954,35 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
 
             ISecurityDatabaseContainerHandle? container = Interlocked.Exchange(ref _databaseContainer, null);
             container?.Dispose();
+
+            IDisposable? outboundGuard = Interlocked.Exchange(ref _processOutboundHttpGuard, null);
+            outboundGuard?.Dispose();
         }
     }
+
+    private int _asyncDisposeStarted;
 
     /// <inheritdoc />
     public override async ValueTask DisposeAsync()
     {
-        await base.DisposeAsync().ConfigureAwait(false);
+        if (Interlocked.Exchange(ref _asyncDisposeStarted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (NullReferenceException ex)
+        {
+            // ASP.NET Core 8 WebApplicationFactory.DisposeAsync() can throw NRE during teardown when a host/server
+            // reference was never initialized or already cleared during concurrent mesh shutdown.
+            NullLogger<MuonroiSecurityWebAppFactory<TEntryPoint>>.Instance.LogDebug(
+                ex,
+                "[MuonroiSecurityWebAppFactory] Ignoring WebApplicationFactory.DisposeAsync NullReferenceException during teardown: {Message}",
+                ex.Message);
+        }
 
         SqliteConnection? sqlite = Interlocked.Exchange(ref _sqliteConnection, null);
         if (sqlite is not null)
@@ -942,6 +1005,9 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
         {
             await container.DisposeAsync().ConfigureAwait(false);
         }
+
+        IDisposable? outboundGuard = Interlocked.Exchange(ref _processOutboundHttpGuard, null);
+        outboundGuard?.Dispose();
 
         GC.SuppressFinalize(this);
     }
@@ -2746,5 +2812,25 @@ public class MuonroiSecurityWebAppFactory<TEntryPoint> : WebApplicationFactory<T
             "Configure",
             BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static);
         return configure is not null;
+    }
+
+    /// <summary>
+    /// Exports the canonical developer-ready <c>summary.json</c> for <paramref name="report"/> (preserving
+    /// <c>Category</c>, <c>IsDevViewIncluded</c>, <c>DevViewExclusionReason</c>, <c>AffectedEndpoints</c>,
+    /// <c>AffectedPersonas</c>, and <c>Coverage.Disclosure</c>) so consumer harnesses do not drop fields.
+    /// </summary>
+    /// <param name="report">The completed security audit report.</param>
+    /// <param name="outputPath">Target file path (for example <c>summary.json</c>).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public static Task WriteCanonicalSummaryAsync(
+        MSecurityAuditReport report,
+        string outputPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+
+        Reporting.SecuritySummaryJsonWriter writer = new();
+        return writer.WriteToFileAsync(report, outputPath, cancellationToken);
     }
 }

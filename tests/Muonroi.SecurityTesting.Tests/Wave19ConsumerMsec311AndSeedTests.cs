@@ -178,10 +178,12 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         IReadOnlyList<SecurityAsyncPhaseOutcome> phases = surface.PhaseOutcomes!;
 
         SecurityAsyncPhaseOutcome bsPoison = phases.Should().ContainSingle(p => p.Phase == "BootstrappedPoisonPill").Subject;
-        bsPoison.SqlWrites.Should().BeGreaterThan(0);
+        bsPoison.SqlWrites.Should().Be(0);
         bsPoison.Details.Should().NotBeNullOrWhiteSpace();
         bsPoison.Details.Should().Contain("WriteTables=[");
         bsPoison.Details.Should().Contain("bus_infra.Published");
+        bsPoison.Details.Should().Contain("InfraBusWritesOnly=True");
+        bsPoison.Details.Should().Contain("PassiveReason=PerMessagePipelineWrite");
 
         SecurityAsyncPhaseOutcome validPhase = phases.Should().ContainSingle(p => p.Phase == "ValidEvent").Subject;
         validPhase.SqlWrites.Should().BeGreaterThan(0);
@@ -189,6 +191,9 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         validPhase.Details.Should().Contain("WriteTables=[");
         validPhase.Details.Should().Contain("bus_infra.Published");
         validPhase.Details.Should().Contain("WorkItems");
+        validPhase.Details.Should().Contain("BusinessWriteTables=[WorkItems]");
+        validPhase.Details.Should().Contain("InfraWriteTables=[bus_infra.Published]");
+        validPhase.Details.Should().Contain("PassiveReason=PerMessagePipelineWrite");
     }
 
     // =========================================================================
@@ -453,9 +458,14 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
         public Wave19SnapshotPayload? Snapshot { get; set; }
     }
 
+    public interface IIntegrationEventHandler<in TEvent>
+    {
+        Task Handle(TEvent notification, CancellationToken cancellationToken);
+    }
+
     public sealed class Wave19NullableSnapshotConsumer(
         Wave19TenantAccessor tenantAccessor,
-        Wave19ConsumerDbContext db) : INotificationHandler<Wave19SnapshotEvent>
+        Wave19ConsumerDbContext db) : IIntegrationEventHandler<Wave19SnapshotEvent>
     {
         public async Task Handle(Wave19SnapshotEvent notification, CancellationToken cancellationToken)
         {
@@ -493,7 +503,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
             services.AddDbContext<Wave19ConsumerDbContext>(o => o.UseSqlite("DataSource=:memory:"));
             services.AddScoped<Wave19TenantContext>();
             services.AddScoped<Wave19TenantAccessor>();
-            services.AddScoped<INotificationHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
+            services.AddScoped<IIntegrationEventHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
         }
 
         public void Configure(IApplicationBuilder app)
@@ -512,7 +522,7 @@ public sealed class Wave19ConsumerMsec311AndSeedTests
             services.AddDbContext<Wave19ConsumerDbContext>(o => o.UseSqlite("DataSource=:memory:"));
             services.AddScoped<Wave19TenantContext>();
             services.AddScoped<Wave19TenantAccessor>();
-            services.AddScoped<INotificationHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
+            services.AddScoped<IIntegrationEventHandler<Wave19SnapshotEvent>, Wave19NullableSnapshotConsumer>();
         }
 
         public void Configure(IApplicationBuilder app)

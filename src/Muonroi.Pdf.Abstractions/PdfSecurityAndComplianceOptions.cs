@@ -77,7 +77,110 @@ public enum PdfAConformance
     None = 0,
 
     /// <summary>ISO 19005-2 (PDF/A-2b): XMP metadata, sRGB OutputIntent ICC profile, embedded subset fonts, no encryption.</summary>
-    PdfA2b = 1
+    PdfA2b = 1,
+
+    /// <summary>
+    /// ISO 19005-3 (PDF/A-3b): like <see cref="PdfA2b"/> plus arbitrary embedded associated
+    /// files (<see cref="PdfRenderOptions.Attachments"/> / Factur-X). XMP declares
+    /// <c>pdfaid:part=3</c>, <c>pdfaid:conformance=B</c>.
+    /// </summary>
+    PdfA3b = 2,
+
+    /// <summary>
+    /// ISO 19005-3 (PDF/A-3u): like <see cref="PdfA3b"/> with Unicode mapping
+    /// (<c>/ToUnicode</c> CMaps, always emitted by this writer) for all text.
+    /// XMP declares <c>pdfaid:part=3</c>, <c>pdfaid:conformance=U</c>.
+    /// </summary>
+    PdfA3u = 3,
+
+    /// <summary>
+    /// ISO 19005-4:2020 (PDF/A-4): PDF 2.0 header, XMP <c>pdfaid:part=4</c> +
+    /// <c>pdfaid:rev=2020</c> and <b>no</b> <c>pdfaid:conformance</c> entry (the base
+    /// profile has no letter), sRGB OutputIntent, embedded subset fonts, no
+    /// encryption, and no <c>/Info</c> dictionary at all
+    /// (ISO 19005-4 §6.1.3 forbids the trailer <c>/Info</c> key without
+    /// <c>/PieceInfo</c> — title/author travel in XMP only). Embedded files are
+    /// only permitted when they are themselves PDF/A conforming (part 1, 2 or 4
+    /// identification in their XMP); use <see cref="PdfA4f"/> for arbitrary files.
+    /// </summary>
+    PdfA4 = 4,
+
+    /// <summary>
+    /// ISO 19005-4:2020 Annex B (PDF/A-4e, engineering): like <see cref="PdfA4"/>
+    /// with XMP <c>pdfaid:conformance=E</c>. The engineering extensions (3D /
+    /// RichMedia annotations) are permitted by the profile but are not generated
+    /// by this HTML/CSS writer; embedded files follow the base PDF/A-4 rule
+    /// (PDF/A-conforming documents only).
+    /// </summary>
+    PdfA4e = 5,
+
+    /// <summary>
+    /// ISO 19005-4:2020 Annex A (PDF/A-4f): like <see cref="PdfA4"/> with XMP
+    /// <c>pdfaid:conformance=F</c> plus arbitrary embedded associated files
+    /// (<see cref="PdfRenderOptions.Attachments"/>), each with <c>/F</c>, <c>/UF</c>,
+    /// <c>/Desc</c> and <c>/AFRelationship</c>, registered in the catalog <c>/AF</c>
+    /// array and the <c>/EmbeddedFiles</c> name tree.
+    /// </summary>
+    PdfA4f = 6
+}
+
+/// <summary>
+/// Accessible tagged-PDF conformance level (ISO 14289). Orthogonal to
+/// <see cref="PdfAConformance"/>: a file may claim PDF/A and PDF/UA together
+/// (e.g. PDF/A-4 + PDF/UA-2, both PDF 2.0 based).
+/// </summary>
+public enum PdfUaConformance
+{
+    /// <summary>No PDF/UA claim. Legacy behaviour: <see cref="PdfRenderOptions.EnableTaggedPdf"/> still selects <see cref="PdfUa1"/>.</summary>
+    None = 0,
+
+    /// <summary>
+    /// ISO 14289-1 (PDF/UA-1): tagged structure tree, <c>/MarkInfo /Marked true</c>,
+    /// <c>/ViewerPreferences /DisplayDocTitle true</c>, catalog <c>/Lang</c> and XMP
+    /// <c>pdfuaid:part=1</c>. Missing language/title default to <c>en-US</c> /
+    /// <c>Document</c> for backward compatibility.
+    /// </summary>
+    PdfUa1 = 1,
+
+    /// <summary>
+    /// ISO 14289-2:2024 (PDF/UA-2): PDF 2.0 header, XMP <c>pdfuaid:part=2</c> +
+    /// <c>pdfuaid:rev=2024</c>, structure elements in the PDF 2.0 standard
+    /// structure namespace (<c>http://iso.org/pdf2/ssn</c>, declared via
+    /// <c>/StructTreeRoot /Namespaces</c> and per-element <c>/NS</c>), table header
+    /// cells carrying <c>/Scope /Column</c>. Unlike PDF/UA-1 nothing is fabricated:
+    /// a missing document language (<see cref="PdfDocumentMetadata.Language"/>),
+    /// title (<see cref="PdfDocumentMetadata.Title"/>), image alternative text or
+    /// table header cell aborts the render with a typed
+    /// <see cref="Exceptions.PdfFormatException"/> (<c>PDFUA2-*</c> rule ids).
+    /// Cannot be combined with PDF/A-2/-3 or PDF/X-4 (PDF 1.x based profiles).
+    /// </summary>
+    PdfUa2 = 2
+}
+
+/// <summary>
+/// Print-exchange conformance level (ISO 15930). Basic PDF/X-4 support: see
+/// <see cref="PdfRenderOptions.XConformance"/> for exactly what is emitted and
+/// the documented limits (sRGB output intent, DeviceRGB content colours).
+/// </summary>
+public enum PdfXConformance
+{
+    /// <summary>No PDF/X claim (default).</summary>
+    None = 0,
+
+    /// <summary>
+    /// ISO 15930-7 (PDF/X-4:2010), basic profile: PDF 1.6 header, XMP
+    /// <c>pdfxid:GTS_PDFXVersion</c> = <c>PDF/X-4:2010</c> (with the pdfaExtension
+    /// schema declaration) mirrored in the <c>/Info</c> dictionary together with
+    /// <c>/Trapped /False</c>, a single <c>/OutputIntents</c> entry with
+    /// <c>/S /GTS_PDFX</c> and an embedded ICC profile, <c>/TrimBox</c> and
+    /// <c>/BleedBox</c> equal to the <c>/MediaBox</c> on every page, embedded
+    /// subset fonts, and no encryption. Attachments, Factur-X, signatures, form
+    /// fields and combination with PDF/A or PDF/UA-2 are rejected with typed
+    /// exceptions. Limit: the output intent carries the bundled sRGB profile and
+    /// page content keeps DeviceRGB colours — suitable as a structural PDF/X-4
+    /// envelope, not a CMYK press-ready workflow.
+    /// </summary>
+    PdfX4 = 1
 }
 
 /// <summary>
@@ -135,6 +238,12 @@ public sealed record PdfTimestampOptions
 
     /// <summary>Optional custom/offline TSA token provider (takes precedence over <see cref="TsaUrl"/>).</summary>
     public IPdfTsaTokenProvider? CustomProvider { get; init; }
+
+    /// <summary>Optional async TSA token provider (takes precedence over <see cref="CustomProvider"/> and <see cref="TsaUrl"/>).</summary>
+    public IPdfAsyncTsaTokenProvider? AsyncCustomProvider { get; init; }
+
+    /// <summary>Optional caller-supplied HTTP client for the TSA request (custom handler/proxy).</summary>
+    public System.Net.Http.HttpClient? HttpClient { get; init; }
 }
 
 /// <summary>
@@ -190,6 +299,64 @@ public sealed record PdfSignatureAppearance
 
     /// <summary>Show UTC signing timestamp. Default: true.</summary>
     public bool ShowDate { get; init; } = true;
+
+    /// <summary>Appearance preset. <see cref="PdfSignatureAppearancePreset.Vietnamese"/> renders red text with a green tick and Vietnamese labels.</summary>
+    public PdfSignatureAppearancePreset Preset { get; init; } = PdfSignatureAppearancePreset.Default;
+
+    /// <summary>
+    /// Custom text lines replacing the generated title/detail lines when non-empty.
+    /// Rendered with an embedded subset TrueType font (Identity-H): full Unicode.
+    /// </summary>
+    public IReadOnlyList<PdfSignatureTextLine>? TextLines { get; init; }
+
+    /// <summary>Hex color for detail text (e.g. "#c00000"). Null uses the preset/default color.</summary>
+    public string? TextColor { get; init; }
+
+    /// <summary>Hex background color. Null uses the preset/default tint; "transparent" disables the fill.</summary>
+    public string? BackgroundColor { get; init; }
+
+    /// <summary>Hex border color. Null uses <see cref="AccentColor"/>; "transparent" disables the border.</summary>
+    public string? BorderColor { get; init; }
+
+    /// <summary>Show the check-mark tick badge. Null uses the preset default (shown).</summary>
+    public bool? ShowTick { get; init; }
+
+    /// <summary>Hex tick/badge color. Null uses the preset/default (accent, or green for the Vietnamese preset).</summary>
+    public string? TickColor { get; init; }
+
+    /// <summary>Tick/badge opacity 0..1. Default: 1.</summary>
+    public float TickOpacity { get; init; } = 1f;
+
+    /// <summary>Optional stamp image (PNG or JPEG bytes) drawn inside the stamp box.</summary>
+    public byte[]? ImageBytes { get; init; }
+
+    /// <summary>Stamp image opacity 0..1. Default: 1.</summary>
+    public float ImageOpacity { get; init; } = 1f;
+
+    /// <summary>
+    /// Optional custom TrueType font bytes (.ttf) for appearance text, subset and
+    /// embedded as Identity-H. Null uses the bundled Liberation Sans.
+    /// </summary>
+    public byte[]? FontBytes { get; init; }
+
+    /// <summary>Creates the Vietnamese CA-style preset appearance (red text, green tick).</summary>
+    public static PdfSignatureAppearance Vietnamese(
+        int pageIndex = 0, float x = 36f, float y = 36f, float width = 230f, float height = 64f) =>
+        new()
+        {
+            PageIndex = pageIndex,
+            X = x,
+            Y = y,
+            Width = width,
+            Height = height,
+            Preset = PdfSignatureAppearancePreset.Vietnamese,
+            Title = "Ký bởi",
+            AccentColor = "#c00000",
+            TextColor = "#c00000",
+            TickColor = "#0a8a2a",
+            BackgroundColor = "transparent",
+            BorderColor = "transparent"
+        };
 }
 
 /// <summary>
@@ -244,4 +411,49 @@ public sealed record PdfSignatureOptions
 
     /// <summary>Optional LTV revocation &amp; chain data (<c>/DSS</c>) to upgrade signature to PAdES-LT.</summary>
     public PdfLtvValidationData? LtvValidationData { get; init; }
+
+    /// <summary>
+    /// External signer (HSM / cloud CA). When set, <see cref="CertificatePfxBytes"/> is not
+    /// required; the chain comes from <see cref="IExternalSignature.CertificateChainDer"/>.
+    /// </summary>
+    public IExternalSignature? ExternalSignature { get; init; }
+
+    /// <summary>
+    /// DER certificate chain (signing certificate first) for the two-phase deferred flow
+    /// (<c>PdfSigner.PrepareExternalSignatureAsync</c>) when no <see cref="ExternalSignature"/> is set.
+    /// </summary>
+    public IReadOnlyList<byte[]>? ExternalCertificateChainDer { get; init; }
+
+    /// <summary>Additional DER chain certificates merged with the PFX chain (deduplicated).</summary>
+    public IReadOnlyList<byte[]>? AdditionalChainCertificatesDer { get; init; }
+
+    /// <summary>Digest algorithm for byte-range hash and CMS. Default: SHA-256.</summary>
+    public PdfSignatureHashAlgorithm HashAlgorithm { get; init; } = PdfSignatureHashAlgorithm.Sha256;
+
+    /// <summary>RSA padding (RSA keys only). Default: PKCS#1 v1.5.</summary>
+    public PdfRsaSignaturePadding RsaPadding { get; init; } = PdfRsaSignaturePadding.Pkcs1;
+
+    /// <summary>Reserved <c>/Contents</c> placeholder size in bytes (1024..1048576). Default: 16384.</summary>
+    public int? ContentsPlaceholderBytes { get; init; }
+
+    /// <summary>DocMDP certification level; only valid on the first signature. Default: none.</summary>
+    public PdfCertificationLevel CertificationLevel { get; init; } = PdfCertificationLevel.None;
+
+    /// <summary>Field-lock action applied after signing. Default: none (no lock) when <see cref="LockedFieldNames"/> is empty.</summary>
+    public PdfFieldLockAction? FieldLockAction { get; init; }
+
+    /// <summary>Field names for the signature field lock (see <see cref="FieldLockAction"/>).</summary>
+    public IReadOnlyList<string>? LockedFieldNames { get; init; }
+
+    /// <summary>
+    /// Opt-in: fetch OCSP (AIA) / CRL (CDP) / issuer certificates online and embed them
+    /// in the <c>/DSS</c> (PAdES-LT). Default: false — no network access.
+    /// </summary>
+    public bool FetchRevocationOnline { get; init; }
+
+    /// <summary>Online revocation fetch settings (caps, timeout, HTTP client).</summary>
+    public PdfRevocationFetchOptions? RevocationFetch { get; init; }
+
+    /// <summary>Explicit signing time (UTC) embedded in CMS/appearance; null uses the current time.</summary>
+    public DateTimeOffset? SigningTimeUtc { get; init; }
 }

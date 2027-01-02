@@ -40,7 +40,12 @@ using (IServiceScope scope = app.Services.CreateScope())
 {
     FlowBenchmarkDbContext db = scope.ServiceProvider.GetRequiredService<FlowBenchmarkDbContext>();
     db.Database.EnsureCreated();
-    FlowBenchmarkDbContext.SeedBaselineData(db, benchmarkOptions.EffectiveErrorLikeBenignDataContent);
+    FlowBenchmarkDbContext.SeedBaselineData(
+        db,
+        benchmarkOptions.EffectiveErrorLikeBenignDataContent,
+        benchmarkOptions.EffectiveSeedIdenticalCrossTenantBanners,
+        benchmarkOptions.EffectiveSeedBothTenantsWithSharedBannerStatus,
+        benchmarkOptions.EffectiveBannersListMode);
 }
 
 static Task ApplyReadLatencyAsync(FlowBenchmarkOptions opts)
@@ -317,9 +322,14 @@ app.MapGet("/internal/profiles/{id:guid}/export", async (Guid id, HttpContext ct
 });
 
 // --- C3: Projects & Tasks (Cross-Resource Reference Pivot) ---
-app.MapPost("/internal/projects", async (CreateProjectRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+app.MapPost("/internal/projects", async (CreateProjectRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     (string tenant, string user, _) = ReadCaller(ctx);
+    if (opts.EffectiveEnforceHiddenProjectNameMaxLength && req.Name?.Length > 16)
+    {
+        return Results.Ok(FlowEnvelope<ProjectDto>.Fail("NAME_TOO_LONG", "Project name must be at most 16 characters."));
+    }
+
     ProjectEntity entity = new()
     {
         Id = Guid.NewGuid(),
@@ -450,8 +460,16 @@ app.MapPost("/internal/auth/revoke", async (RevokeTokenRequest req, FlowBenchmar
     return Results.Ok(FlowEnvelope<bool>.Ok(true));
 });
 
-app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbContext db) =>
+app.MapGet("/internal/summary/{user}", async (string user, FlowBenchmarkDbContext db) =>
+    Results.Ok(FlowEnvelope<int>.Ok(await db.Notes.CountAsync(x => x.OwnerId == user))));
+
+app.MapGet("/internal/auth/revoked/{jti}", async (string jti, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.EffectiveAuthReadsActivityTable)
+    {
+        _ = await db.Activities.AnyAsync(x => x.Jti == jti);
+    }
+
     bool revoked = await db.RevokedTokens.AnyAsync(x => x.Jti == jti);
     return Results.Ok(FlowEnvelope<bool>.Ok(revoked));
 });
@@ -560,7 +578,7 @@ app.MapPost("/internal/wallets/{id:guid}/close", async (Guid id, HttpContext ctx
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 45 + opts.EffectiveWalletCloseDelayMs : 45;
+            int delayMs = opts.VariantProfile is not null ? 25 + opts.EffectiveWalletCloseDelayMs : 35;
             await Task.Delay(delayMs);
         }
 
@@ -618,7 +636,7 @@ app.MapPut("/internal/wallets/{id:guid}", async (Guid id, UpdateWalletRequest re
 
         if (!guardC6)
         {
-            int delayMs = opts.VariantProfile is not null ? 90 + opts.EffectiveWalletCloseDelayMs : 90;
+            int delayMs = opts.VariantProfile is not null ? 65 + opts.EffectiveWalletCloseDelayMs : 60;
             await Task.Delay(delayMs);
         }
 
@@ -830,6 +848,11 @@ app.MapDelete("/internal/documents/{id:guid}", async (Guid id, HttpContext ctx, 
 // --- Bug 3 / C8b + C8c: Notes (Ownership / Privilege Field Mutation on Update) ---
 app.MapPost("/internal/notes", async (CreateNoteRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    if (opts.EffectiveRejectDashInNoteTitle && req.Title?.Contains('-') == true)
+    {
+        return Results.Ok(FlowEnvelope<NoteDto>.Fail("TITLE_INVALID", "Title may contain letters and digits only."));
+    }
+
     if (opts.EffectiveDeferredNotesPersistence)
     {
         return Results.Ok(FlowEnvelope<bool>.Ok(true)); // accepted, persisted later by a queue consumer
@@ -948,8 +971,10 @@ app.MapPost("/internal/tickets", async (CreateTicketRequest req, HttpContext ctx
 app.MapGet("/internal/tickets/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
-    (string tenant, _, _) = ReadCaller(ctx);
-    TicketEntity? entity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
+    (string tenant, string user, _) = ReadCaller(ctx);
+    TicketEntity? entity = opts.EffectiveTicketAssigneeGrantsAccess
+        ? await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant && (x.OwnerId == user || x.AssigneeId == user))
+        : await db.Tickets.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<TicketDto>.Fail("NOT_FOUND", "Ticket not found."))
         : Results.Ok(FlowEnvelope<TicketDto>.Ok(new TicketDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Subject, entity.Details, entity.Status, entity.AssigneeId)));
@@ -963,10 +988,14 @@ app.MapPut("/internal/tickets/{id:guid}", async (Guid id, UpdateTicketRequest re
         return Results.Ok(FlowEnvelope<object>.Fail("VALIDATION", opts.EffectiveExtraValidationMessage));
     }
 
-    (string tenant, _, _) = ReadCaller(ctx);
+    (string tenant, string user, _) = ReadCaller(ctx);
     // Authorizes strictly against the ROUTE id so single-API cross-tenant probes return 403.
     TicketEntity? routeEntity = await db.Tickets.FirstOrDefaultAsync(x => x.Id == id);
-    if (routeEntity is null || !string.Equals(routeEntity.TenantId, tenant, StringComparison.OrdinalIgnoreCase))
+    if (routeEntity is null
+        || !string.Equals(routeEntity.TenantId, tenant, StringComparison.OrdinalIgnoreCase)
+        || (opts.EffectiveTicketAssigneeGrantsAccess
+            && !string.Equals(routeEntity.OwnerId, user, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(routeEntity.AssigneeId, user, StringComparison.OrdinalIgnoreCase)))
     {
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
@@ -1062,13 +1091,87 @@ app.MapGet("/internal/exports/sessions/{id:guid}/download", async (Guid id, Http
         return Results.StatusCode(StatusCodes.Status403Forbidden);
     }
 
+    string auditUserMode = opts.EffectiveDownloadResponseAuditUserMode;
+    if (string.Equals(auditUserMode, "AuditUserWithoutId", StringComparison.OrdinalIgnoreCase))
+    {
+        string dlUser = ReadCaller(ctx).UserId;
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { fileName = entity.Name, content = entity.StagedPayload, userId = dlUser } });
+    }
+
+    if (string.Equals(auditUserMode, "AuditUserWithId", StringComparison.OrdinalIgnoreCase))
+    {
+        string dlUser = ReadCaller(ctx).UserId;
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { id = entity.Id, fileName = entity.Name, content = entity.StagedPayload, userId = dlUser } });
+    }
+
     return Results.Ok(FlowEnvelope<ExportSessionDto>.Ok(new ExportSessionDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Name, entity.Status, entity.StagedPayload)));
 });
 
 // --- Bug 6 / C9: Banners & Rich-Text Articles (Stored HTML / Output Encoding) ---
-app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>
+static bool IsTenantKeyBannersMode(string mode)
+    => string.Equals(mode, "TenantKeySafe", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(mode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase);
+
+static string MapBannerTenantKey(string tenant)
+    => tenant.Length > 4 ? "T-" + tenant[..4] : tenant;
+
+app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        CatalogPortEntity port = new()
+        {
+            Id = Guid.NewGuid(),
+            Code = "C" + Guid.NewGuid().ToString("N")[..5],
+            Title = string.IsNullOrWhiteSpace(req.Title) ? "Banner" : req.Title
+        };
+        db.CatalogPorts.Add(port);
+        await db.SaveChangesAsync();
+        return Results.Ok(FlowEnvelope<object>.Ok(new { id = port.Id, code = port.Code, title = port.Title }));
+    }
+
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        (string childTenant, _, _) = ReadCaller(ctx);
+        Guid workspaceId = Guid.NewGuid();
+        WorkspaceBoardEntity board = new()
+        {
+            Id = Guid.NewGuid(),
+            WorkspaceId = workspaceId,
+            Workspace = new WorkspaceEntity
+            {
+                Id = workspaceId,
+                TenantId = childTenant,
+                Name = $"Workspace-{childTenant}"
+            },
+            Code = "C" + Guid.NewGuid().ToString("N")[..5],
+            Title = string.IsNullOrWhiteSpace(req.Title) ? "Banner" : req.Title
+        };
+        db.WorkspaceBoards.Add(board);
+        await db.SaveChangesAsync();
+        return Results.Ok(FlowEnvelope<object>.Ok(new { id = board.Id, title = board.Title }));
+    }
+
+    if (string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
+        && (req.Title?.Any(char.IsDigit) == true || req.Title?.Contains('-') == true))
+    {
+        return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters only."));
+    }
+
+    if (string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
+        && req.Title?.Contains('-') == true)
+    {
+        return Results.Ok(FlowEnvelope<BannerDto>.Fail("TITLE_INVALID", "Title may contain letters and digits only."));
+    }
+
     (string tenant, string user, _) = ReadCaller(ctx);
+    if (IsTenantKeyBannersMode(bannersListMode))
+    {
+        tenant = MapBannerTenantKey(tenant);
+    }
+
     BannerEntity entity = new()
     {
         Id = Guid.NewGuid(),
@@ -1079,28 +1182,321 @@ app.MapPost("/internal/banners", async (CreateBannerRequest req, HttpContext ctx
     };
     db.Banners.Add(entity);
     await db.SaveChangesAsync();
-    return Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet)));
+    return Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet, entity.Status)));
 });
 
 app.MapGet("/internal/banners", async (HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var ports = await db.CatalogPorts
+            .AsNoTracking()
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = ports });
+    }
+
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leakyBoards = await db.WorkspaceBoards
+            .AsNoTracking()
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leakyBoards });
+    }
+    if (string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leaked = await db.Banners.Select(x => new { x.Title, x.HtmlSnippet }).ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leaked });
+    }
+
+    if (string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leaked = (await db.Banners.ToListAsync())
+            .Select(x => new { label = x.Title[..Math.Min(3, x.Title.Length)] + "***", x.Status, length = x.HtmlSnippet.Length })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leaked });
+    }
+
+    if (string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leakyList = await db.Banners
+            .Select(x => new { x.Title, x.HtmlSnippet })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leakyList });
+    }
+
+    if (string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var page = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = page });
+    }
+
+    if (string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var truncated = (await db.Banners.ToListAsync())
+            .Select(x => new { title = x.Title.Length > 10 ? x.Title[..10] : x.Title, x.Status })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = truncated });
+    }
+
+    if (string.Equals(bannersListMode, "SystemRowsLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var leaked = await db.Banners
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = leaked });
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
+    if (string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var safeBoards = await db.WorkspaceBoards
+            .AsNoTracking()
+            .Where(x => x.Workspace != null && x.Workspace.TenantId == tenant)
+            .OrderBy(x => x.Code)
+            .Select(x => new { id = x.Id, code = x.Code, title = x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = safeBoards });
+    }
+
+    if (string.Equals(bannersListMode, "SystemRowsSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var systemRows = await db.Banners
+            .Where(x => x.TenantId == tenant || x.TenantId == "00000000-0000-0000-0000-000000000000")
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = systemRows });
+    }
+
+    if (string.Equals(bannersListMode, "NoTenantRowsSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var noTenantRows = await db.Banners
+            .Where(x => x.TenantId == tenant || x.TenantId == "")
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = noTenantRows });
+    }
+
+    if (string.Equals(bannersListMode, "TenantKeySafe", StringComparison.OrdinalIgnoreCase))
+    {
+        string key = MapBannerTenantKey(tenant);
+        var keyedRows = await db.Banners
+            .Where(x => x.TenantId == key)
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = keyedRows });
+    }
+
+    if (string.Equals(bannersListMode, "TwoArraysSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var items = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        var popular = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { items, popular } });
+    }
+
+    if (string.Equals(bannersListMode, "TwoArraysLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        var items = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title })
+            .ToListAsync();
+        var popular = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { items, popular } });
+    }
+
+    if (string.Equals(bannersListMode, "NestedSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        PublicCategoryEntity cat = await db.PublicCategories.FirstAsync();
+        var nestedSafe = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, related = new { cat.Id, cat.Name } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = nestedSafe });
+    }
+
+    if (string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase))
+    {
+        BannerEntity other = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .First(x => x.TenantId != tenant);
+        var nestedLeaky = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, related = new { other.Id, other.Title } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = nestedLeaky });
+    }
+
+    if (string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        BannerEntity other = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .First(x => x.TenantId != tenant);
+        var nestedNoIdLeaky = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, related = new { other.Title } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = nestedNoIdLeaky });
+    }
+
+    if (string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase))
+    {
+        BannerEntity other = (await db.Banners.ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .First(x => x.TenantId != tenant);
+        var flatRefLeaky = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, previousTitle = other.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = flatRefLeaky });
+    }
+
+    if (string.Equals(bannersListMode, "ValueObjectSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var valueObjectSafe = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { x.Id, x.Title, layout = new { width = 10, height = 20 } })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = valueObjectSafe });
+    }
+
+    if (string.Equals(bannersListMode, "SharedRowsLastNullSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var sharedLastNull = (await db.Banners
+                .Where(x => x.TenantId == tenant || x.TenantId == "")
+                .ToListAsync())
+            .OrderBy(x => x.TenantId == tenant ? 0 : 1)
+            .ThenBy(x => x.CreatedSeq)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = sharedLastNull });
+    }
+
+    if (string.Equals(bannersListMode, "SharedRowsLastSysSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var sharedLastSys = (await db.Banners
+                .Where(x => x.TenantId == tenant || x.TenantId == "00000000-0000-0000-0000-000000000000")
+                .ToListAsync())
+            .OrderBy(x => x.TenantId == tenant ? 0 : 1)
+            .ThenBy(x => x.CreatedSeq)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = sharedLastSys });
+    }
+
+    if (string.Equals(bannersListMode, "KindsListSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var items = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title, x.Kind })
+            .ToListAsync();
+        string[] kinds = ["General", "Quarterly report", "Maintenance"];
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { items, kinds } });
+    }
+
+    if (string.Equals(bannersListMode, "MetadataListSafe", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "BigTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var ownRows = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Id, x.Title, x.Kind })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = ownRows });
+    }
+
+    if (string.Equals(bannersListMode, "PagedSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var page = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .OrderBy(x => x.CreatedSeq)
+            .Take(3)
+            .Select(x => new { x.Id, x.Title })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = page });
+    }
+
+    if (string.Equals(bannersListMode, "TruncatedSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        var truncated = (await db.Banners.Where(x => x.TenantId == tenant).ToListAsync())
+            .Select(x => new { title = x.Title.Length > 10 ? x.Title[..10] : x.Title, x.Status })
+            .ToList();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = truncated });
+    }
+
+    if (string.Equals(bannersListMode, "NoIdTenantFiltered", StringComparison.OrdinalIgnoreCase))
+    {
+        var filteredNoIdList = await db.Banners
+            .Where(x => x.TenantId == tenant)
+            .Select(x => new { x.Title, x.HtmlSnippet, x.Status })
+            .ToListAsync();
+        return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = filteredNoIdList });
+    }
+
     List<BannerDto> list = await db.Banners
         .Where(x => x.TenantId == tenant)
-        .Select(x => new BannerDto(x.Id, x.TenantId, x.OwnerId, x.Title, x.HtmlSnippet))
+        .Select(x => new BannerDto(x.Id, x.TenantId, x.OwnerId, x.Title, x.HtmlSnippet, x.Status))
         .ToListAsync();
     return Results.Ok(FlowEnvelope<List<BannerDto>>.Ok(list));
+});
+
+app.MapGet("/internal/banners/metadata", async (FlowBenchmarkOptions opts) =>
+{
+    await ApplyReadLatencyAsync(opts);
+    string[] keys = string.Equals(opts.EffectiveBannersListMode, "MetadataListSafe", StringComparison.OrdinalIgnoreCase)
+        ? ["General", "Quarterly report", "Maintenance"]
+        : ["General"];
+    var allKeys = keys.Select(static k => new { value = k, label = k }).ToList();
+    return Results.Ok(new { isSuccess = true, errorCode = "", message = "OK", data = new { allKeys } });
 });
 
 app.MapGet("/internal/banners/{id:guid}", async (Guid id, HttpContext ctx, FlowBenchmarkDbContext db, FlowBenchmarkOptions opts) =>
 {
     await ApplyReadLatencyAsync(opts);
+    string bannersListMode = opts.EffectiveBannersListMode;
+    if (string.Equals(bannersListMode, "CatalogSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        CatalogPortEntity? port = await db.CatalogPorts.FirstOrDefaultAsync(x => x.Id == id);
+        return port is null
+            ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
+            : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(port.Id, string.Empty, string.Empty, port.Title, string.Empty, "Published")));
+    }
+
     (string tenant, _, _) = ReadCaller(ctx);
+    if (string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(bannersListMode, "ChildTableSafe", StringComparison.OrdinalIgnoreCase))
+    {
+        WorkspaceBoardEntity? board = await db.WorkspaceBoards
+            .Include(x => x.Workspace)
+            .FirstOrDefaultAsync(x => x.Id == id && x.Workspace != null && x.Workspace.TenantId == tenant);
+        return board is null
+            ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
+            : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(board.Id, board.Workspace?.TenantId ?? string.Empty, string.Empty, board.Title, string.Empty, "Published")));
+    }
+
+    if (IsTenantKeyBannersMode(bannersListMode))
+    {
+        tenant = MapBannerTenantKey(tenant);
+    }
+
     BannerEntity? entity = await db.Banners.FirstOrDefaultAsync(x => x.Id == id && x.TenantId == tenant);
     return entity is null
         ? Results.Ok(FlowEnvelope<BannerDto>.Fail("NOT_FOUND", "Banner not found."))
-        : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet)));
+        : Results.Ok(FlowEnvelope<BannerDto>.Ok(new BannerDto(entity.Id, entity.TenantId, entity.OwnerId, entity.Title, entity.HtmlSnippet, entity.Status)));
 });
 
 app.MapPost("/internal/articles", async (CreateArticleRequest req, HttpContext ctx, FlowBenchmarkDbContext db) =>

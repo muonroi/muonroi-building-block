@@ -19,6 +19,9 @@ public static class MSecurityRuleIds
     /// <summary>OSS Static: Insecure runtime posture (public Swagger, deep trace header in non-Development, lax tenant claim policy).</summary>
     public const string MSEC004 = "MSEC004";
 
+    /// <summary>OSS Static: Deprecated or shadow API endpoint (<c>[Obsolete]</c> or OpenAPI <c>deprecated: true</c>) still exposed (OWASP API9:2023).</summary>
+    public const string MSEC005 = "MSEC005";
+
     /// <summary>Enterprise Runtime: Broken Authentication (Anonymous, Expired, Revoked, InvalidAlg, or Tenant Header/Claim mismatch accepted).</summary>
     public const string MSEC101 = "MSEC101";
 
@@ -72,6 +75,9 @@ public static class MSecurityRuleIds
 
     /// <summary>Business Logic: Unbounded batch amplification, bulk array DoS, or missing rate-limiting on sensitive endpoints.</summary>
     public const string MSEC205 = "MSEC205";
+
+    /// <summary>Business Logic: Missing rate-limiting or account lockout on authentication / OTP endpoints allowing brute-force attacks (OWASP API2:2023).</summary>
+    public const string MSEC206 = "MSEC206";
 
     /// <summary>Deep Runtime Simulation: DI container or startup lifecycle defect (missing registration, captive Scoped-in-Singleton dependency, or root disposable leak).</summary>
     public const string MSEC301 = "MSEC301";
@@ -129,7 +135,8 @@ public static class MSecurityRuleIds
 
         return string.Equals(ruleId, MSEC002, StringComparison.OrdinalIgnoreCase)
             || string.Equals(ruleId, MSEC003, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(ruleId, MSEC004, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(ruleId, MSEC004, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ruleId, MSEC005, StringComparison.OrdinalIgnoreCase);
     }
 }
 
@@ -263,6 +270,12 @@ public sealed class MApiTransportMetadata
 
     /// <summary>Gets or sets the <c>[FromBody]</c> parameter name dereferenced via record <c>with</c> without a null guard, if detected.</summary>
     public string? UncheckedRecordWithBodyParameter { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether the endpoint or declaring controller is marked deprecated (<see cref="ObsoleteAttribute"/> or OpenAPI <c>deprecated: true</c>).</summary>
+    public bool IsDeprecated { get; set; }
+
+    /// <summary>Gets or sets the optional deprecation message declared on <see cref="ObsoleteAttribute"/>.</summary>
+    public string? DeprecationMessage { get; set; }
 }
 
 /// <summary>
@@ -303,6 +316,20 @@ public sealed class MEndpointAuthMetadata
     /// <summary>Gets or sets the recorded <see cref="MPublicEndpointAttribute.Reason"/> when public.</summary>
     public string? PublicEndpointReason { get; set; }
 
+    /// <summary>
+    /// Gets or sets a value indicating whether live application authentication configuration,
+    /// framework middleware endpoint metadata, or action IL inspection proved this endpoint is a
+    /// public-by-design authentication flow, framework health/discovery probe, or OpenAPI document middleware endpoint.
+    /// </summary>
+    public bool HasEvidenceVerifiedPublicFlow { get; set; }
+
+    /// <summary>
+    /// Gets or sets the auditable evidence reason when <see cref="HasEvidenceVerifiedPublicFlow"/> is <see langword="true"/>
+    /// (for example <c>ConfiguredAuthPath:LoginPath</c>, <c>ActionIl:SignInAsync</c>, <c>MiddlewareMetadata:HealthCheck</c>,
+    /// <c>MiddlewareMetadata:OpenApiDocument</c>, or <c>MiddlewareMetadata:OidcDiscovery</c>).
+    /// </summary>
+    public string? PublicFlowEvidenceReason { get; set; }
+
     /// <summary>Gets or sets a value indicating whether <c>IAuthorizeData</c> (for example <c>[Authorize]</c>) is present.</summary>
     public bool HasAuthorizeAttribute { get; set; }
 
@@ -332,6 +359,16 @@ public sealed class MEndpointAuthMetadata
 
     /// <summary>Gets or sets the short type name of the recognized custom authentication attribute or filter, if any.</summary>
     public string? RecognizedCustomAuthGateName { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the action's IL (or helper methods on its controller/base class)
+    /// explicitly invokes an authorization/permission decision (e.g. <c>IAuthorizationService</c>, permission check,
+    /// <c>IsInRole</c>, <c>Forbid</c>, <c>Unauthorized</c>, or HTTP 401/403 status return) for per-row authorization.
+    /// </summary>
+    public bool HasInCodeAuthorizationDecision { get; set; }
+
+    /// <summary>Gets or sets the evidence marker explaining <see cref="HasInCodeAuthorizationDecision"/>, if detected.</summary>
+    public string? InCodeAuthorizationEvidence { get; set; }
 }
 
 /// <summary>
@@ -450,6 +487,27 @@ public sealed class MFieldConstraintDescriptor
 
     /// <summary>Gets or sets a value indicating whether the CLR DTO property is explicitly declared nullable (<c>T?</c> or nullable reference type).</summary>
     public bool IsNullable { get; set; }
+
+    /// <summary>Gets or sets explicit allowed/enum member values discovered from CLR enums, <c>[EnumDataType]</c>, <c>[AllowedValues]</c>, or FluentValidation enum validators.</summary>
+    public IReadOnlyList<string> AllowedValues { get; set; } = [];
+
+    /// <summary>Gets or sets an explicit date/time format string (e.g. <c>dd/MM/yyyy</c>) discovered from whitebox <c>TryParseExact</c>/<c>ParseExact</c> inspection.</summary>
+    public string? DateFormat { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-digits predicate (e.g. <c>char.IsDigit</c>/<c>char.IsAsciiDigit</c>).</summary>
+    public bool DigitsOnly { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether whitebox code inspection detected an all-letters predicate (e.g. <c>char.IsLetter</c>/<c>char.IsAsciiLetter</c>).</summary>
+    public bool LettersOnly { get; set; }
+
+    /// <summary>Gets or sets the parsed numeric kind (<c>int</c>, <c>long</c>, <c>double</c>, or <c>decimal</c>) when whitebox/FluentValidation IL inspection detected a numeric <c>TryParse</c> on a string property (Workstream B-8).</summary>
+    public string? ParsedNumericKind { get; set; }
+
+    /// <summary>
+    /// Gets or sets per-index character constraints discovered from whitebox IL comparisons (Workstream B-7),
+    /// e.g. <c>{ [0] = "0", [1] = "3-9" }</c> from <c>phone[0] != '0' || phone[1] is &lt; '3' or &gt; '9'</c>.
+    /// </summary>
+    public Dictionary<int, string>? PositionalCharConstraints { get; set; }
 }
 
 /// <summary>
@@ -504,10 +562,250 @@ public sealed class MExternalSinkDescriptor
 }
 
 /// <summary>
+/// Developer-facing category classifying whether a finding represents an actionable security defect,
+/// a resilience/availability defect, or a hygiene/hardening recommendation (DR-5).
+/// </summary>
+public enum MSecurityFindingCategory
+{
+    /// <summary>Actionable security vulnerability (authentication, authorization, injection, SSRF, traversal, state bypass).</summary>
+    Security = 0,
+
+    /// <summary>Resilience, crash handling, idempotency, or downstream fault-handling defect.</summary>
+    Resilience = 1,
+
+    /// <summary>Security hygiene or defense-in-depth hardening recommendation (e.g. Swagger exposure, response headers).</summary>
+    Hygiene = 2
+}
+
+/// <summary>
+/// Canonical CWE-family-first rule-to-category classifier used across SARIF, HTML executive/dev reports,
+/// and canonical summary exports (DR-5, DR-9).
+/// </summary>
+public static class MSecurityRuleCategories
+{
+    private static readonly HashSet<string> SecurityCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Information disclosure, secrets, credentials & cryptographic keys (DR-9)
+        "CWE-209", // Generation of Error Message Containing Sensitive Information (e.g. stack trace leak)
+        "CWE-200", // Exposure of Sensitive Information to an Unauthorized Actor
+        "CWE-312", // Cleartext Storage of Sensitive Information
+        "CWE-798", // Use of Hard-coded Credentials / committed secrets / signing keys
+        "CWE-321", // Use of Hard-coded Cryptographic Key
+        "CWE-522", // Insufficiently Protected Credentials
+        "CWE-532", // Insertion of Sensitive Information into Log File
+
+        // Authentication, authorization, tenant isolation, session & token security
+        "CWE-284", "CWE-285", "CWE-287", "CWE-306", "CWE-345", "CWE-347",
+        "CWE-384", "CWE-613", "CWE-639", "CWE-862", "CWE-863",
+
+        // Injection, SSRF, path traversal, upload, deserialization, open redirect, mass assignment, business logic
+        "CWE-22", "CWE-74", "CWE-78", "CWE-79", "CWE-89", "CWE-94", "CWE-362",
+        "CWE-434", "CWE-502", "CWE-601", "CWE-840", "CWE-841", "CWE-915", "CWE-918", "CWE-1336"
+    };
+
+    private static readonly HashSet<string> HygieneCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CWE-16",  // Configuration posture (non-secret, e.g. public Swagger / trace headers)
+        "CWE-693", // Protection Mechanism Failure (missing security headers)
+        "CWE-942"  // Overly Permissive Cross-domain Whitelist (hygiene when low/non-exploit)
+    };
+
+    private static readonly HashSet<string> ResilienceCweIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CWE-400", // Uncontrolled Resource Consumption (unbounded pagination / DoS)
+        "CWE-476", // NULL Pointer Dereference (unbound null body / consumer NRE)
+        "CWE-650", // HTTP verb side-effect / REST semantics
+        "CWE-674", // Uncontrolled Recursion / DeepNesting
+        "CWE-755", // Improper Handling of Exceptional Conditions (unhandled 500 without disclosure)
+        "CWE-770"  // Allocation of Resources Without Limits or Throttling
+    };
+
+    /// <summary>
+    /// Resolves the canonical <see cref="MSecurityFindingCategory"/> for a rule identifier and optional finding context.
+    /// </summary>
+    public static MSecurityFindingCategory Resolve(
+        string? ruleId,
+        MSecuritySeverity severity = MSecuritySeverity.Medium,
+        string? message = null,
+        string? evidence = null) =>
+        Resolve(ruleId, severity, message, evidence, cweId: null);
+
+    /// <summary>
+    /// Resolves the canonical <see cref="MSecurityFindingCategory"/> using CWE family first (DR-9),
+    /// falling back to rule-level semantics when <paramref name="cweId"/> is omitted.
+    /// </summary>
+    public static MSecurityFindingCategory Resolve(
+        string? ruleId,
+        MSecuritySeverity severity,
+        string? message,
+        string? evidence,
+        string? cweId)
+    {
+        string combined = $"{message} {evidence}";
+
+        // 1. CWE-family classification first (DR-9): information disclosure (CWE-209/200/312/532)
+        // and committed secrets/keys (CWE-798/321/522) are always Security regardless of rule ID.
+        if (TryResolveFromCweFamily(cweId, out MSecurityFindingCategory cweCategory))
+        {
+            // Keep MSEC307/MSEC304 with explicit stack-trace disclosure as Security even if CweId was CWE-755.
+            if (cweCategory != MSecurityFindingCategory.Security && HasExplicitDisclosureOrSecretEvidence(combined))
+            {
+                return MSecurityFindingCategory.Security;
+            }
+
+            return cweCategory;
+        }
+
+        if (HasExplicitDisclosureOrSecretEvidence(combined))
+        {
+            return MSecurityFindingCategory.Security;
+        }
+
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return MSecurityFindingCategory.Security;
+        }
+
+        string id = ruleId.Trim().ToUpperInvariant();
+
+        return id switch
+        {
+            MSecurityRuleIds.MSEC001
+                or MSecurityRuleIds.MSEC002
+                or MSecurityRuleIds.MSEC101
+                or MSecurityRuleIds.MSEC102
+                or MSecurityRuleIds.MSEC103
+                or MSecurityRuleIds.MSEC104
+                or MSecurityRuleIds.MSEC105
+                or MSecurityRuleIds.MSEC106
+                or MSecurityRuleIds.MSEC107
+                or MSecurityRuleIds.MSEC108
+                or MSecurityRuleIds.MSEC109
+                or MSecurityRuleIds.MSEC110
+                or MSecurityRuleIds.MSEC112
+                or MSecurityRuleIds.MSEC201
+                or MSecurityRuleIds.MSEC202
+                or MSecurityRuleIds.MSEC203
+                or MSecurityRuleIds.MSEC204
+                or MSecurityRuleIds.MSEC303
+                or MSecurityRuleIds.MSEC305
+                or MSecurityRuleIds.MSEC308
+                or MSecurityRuleIds.MSEC309 => MSecurityFindingCategory.Security,
+
+            MSecurityRuleIds.MSEC111 =>
+                combined.Contains("UnboundNullBodyCrash", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("DeepNesting", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("CWE-476", StringComparison.OrdinalIgnoreCase)
+                    ? MSecurityFindingCategory.Resilience
+                    : MSecurityFindingCategory.Security,
+
+            MSecurityRuleIds.MSEC113 =>
+                combined.Contains("Open Redirect", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("CWE-601", StringComparison.OrdinalIgnoreCase)
+                    ? MSecurityFindingCategory.Security
+                    : MSecurityFindingCategory.Hygiene,
+
+            MSecurityRuleIds.MSEC311 or MSecurityRuleIds.MSEC313 =>
+                combined.Contains("tenant", StringComparison.OrdinalIgnoreCase)
+                && (combined.Contains("isolation", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("violation", StringComparison.OrdinalIgnoreCase)
+                    || combined.Contains("cross-tenant", StringComparison.OrdinalIgnoreCase))
+                    ? MSecurityFindingCategory.Security
+                    : MSecurityFindingCategory.Resilience,
+
+            MSecurityRuleIds.MSEC004 => MSecurityFindingCategory.Hygiene,
+
+            MSecurityRuleIds.MSEC003
+                or MSecurityRuleIds.MSEC205
+                or MSecurityRuleIds.MSEC301
+                or MSecurityRuleIds.MSEC302
+                or MSecurityRuleIds.MSEC304
+                or MSecurityRuleIds.MSEC306
+                or MSecurityRuleIds.MSEC307
+                or MSecurityRuleIds.MSEC310
+                or MSecurityRuleIds.MSEC312 => MSecurityFindingCategory.Resilience,
+
+            _ => severity >= MSecuritySeverity.High
+                ? MSecurityFindingCategory.Security
+                : MSecurityFindingCategory.Resilience
+        };
+    }
+
+    private static bool TryResolveFromCweFamily(string? rawCweId, out MSecurityFindingCategory category)
+    {
+        category = MSecurityFindingCategory.Security;
+        if (string.IsNullOrWhiteSpace(rawCweId))
+        {
+            return false;
+        }
+
+        string[] tokens = rawCweId.Split([',', ';', ' ', '|', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        bool sawHygiene = false;
+        bool sawResilience = false;
+
+        foreach (string rawToken in tokens)
+        {
+            string normalized = rawToken.StartsWith("CWE-", StringComparison.OrdinalIgnoreCase)
+                ? rawToken.ToUpperInvariant()
+                : (int.TryParse(rawToken, out _) ? $"CWE-{rawToken}" : rawToken.ToUpperInvariant());
+
+            if (SecurityCweIds.Contains(normalized))
+            {
+                category = MSecurityFindingCategory.Security;
+                return true;
+            }
+
+            if (HygieneCweIds.Contains(normalized))
+            {
+                sawHygiene = true;
+            }
+            else if (ResilienceCweIds.Contains(normalized))
+            {
+                sawResilience = true;
+            }
+        }
+
+        if (sawHygiene)
+        {
+            category = MSecurityFindingCategory.Hygiene;
+            return true;
+        }
+
+        if (sawResilience)
+        {
+            category = MSecurityFindingCategory.Resilience;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasExplicitDisclosureOrSecretEvidence(string combined)
+    {
+        if (string.IsNullOrWhiteSpace(combined))
+        {
+            return false;
+        }
+
+        return combined.Contains("LeakedStackTrace=True", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("leaking a raw CLR stack trace", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("KeyKind=DefaultSigningKey", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Hardcoded secret material", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("Default or placeholder signing key", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-209", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-798", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-321", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("CWE-522", StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
 /// Represents an actionable security or validation coverage finding mapped to OWASP and CWE taxonomies.
 /// </summary>
 public sealed class MSecurityFinding
 {
+    private MSecurityFindingCategory? _category;
+    private string? _devViewExclusionReason;
     /// <summary>Gets or sets the canonical rule identifier (for example <c>MSEC001</c> or <c>MSEC103</c>).</summary>
     public string RuleId { get; set; } = string.Empty;
 
@@ -551,6 +849,115 @@ public sealed class MSecurityFinding
     /// Confirmed runtime vulnerabilities always keep <see langword="false"/> here so they remain blocking.
     /// </summary>
     public bool IsBehavioralVerified { get; set; }
+
+    /// <summary>
+    /// Gets or sets the developer-facing category (<see cref="MSecurityFindingCategory.Security"/>,
+    /// <see cref="MSecurityFindingCategory.Resilience"/>, or <see cref="MSecurityFindingCategory.Hygiene"/>) (DR-5).
+    /// Automatically resolved from <see cref="RuleId"/>, <see cref="Severity"/>, <see cref="Message"/>, and <see cref="Evidence"/>
+    /// when not explicitly assigned.
+    /// </summary>
+    public MSecurityFindingCategory Category
+    {
+        get => _category ?? MSecurityRuleCategories.Resolve(RuleId, Severity, Message, Evidence, CweId);
+        set => _category = value;
+    }
+
+    /// <summary>
+    /// Gets or sets the full list of affected endpoints when multiple findings are grouped by shared root cause (DR-3).
+    /// </summary>
+    public IReadOnlyList<string> AffectedEndpoints { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the full list of affected personas when authentication findings (<c>MSEC101</c>) are grouped by shared root cause (DR-3).
+    /// </summary>
+    public IReadOnlyList<string> AffectedPersonas { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the auditable reason why this finding is excluded from the default developer Security view
+    /// (for example <c>RuntimeRefused</c>, <c>EnvironmentCaused</c>, <c>DuplicateOf:&lt;id&gt;</c>,
+    /// <c>Category:Resilience</c>, <c>Category:Hygiene</c>, <c>PublicByDesign</c>, <c>BaselineSuppressed</c>,
+    /// or <c>Informational</c>). Always <see langword="null"/> when <see cref="IsDevViewIncluded"/> is <see langword="true"/> (DR-10).
+    /// </summary>
+    public string? DevViewExclusionReason
+    {
+        get => IsDevViewIncluded ? null : ResolveDevViewExclusionReason();
+        set => _devViewExclusionReason = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether this finding belongs in the default developer-ready Security view (DR-5, DR-10).
+    /// Enforces the DR-10 invariant that a non-baseline-suppressed runtime <see cref="MSecurityFindingCategory.Security"/>
+    /// finding at <see cref="MSecuritySeverity.Medium"/> or above is never excluded from the default developer view.
+    /// </summary>
+    public bool IsDevViewIncluded
+    {
+        get
+        {
+            if (IsSuppressedByBaseline)
+            {
+                return false;
+            }
+
+            // DR-10 invariant: never exclude a runtime Security finding at Medium or above.
+            if (IsRuntimeFinding
+                && Category == MSecurityFindingCategory.Security
+                && Severity >= MSecuritySeverity.Medium)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_devViewExclusionReason))
+            {
+                return false;
+            }
+
+            if (IsBehavioralVerified)
+            {
+                return false;
+            }
+
+            return Category == MSecurityFindingCategory.Security
+                && Severity >= MSecuritySeverity.Low;
+        }
+    }
+
+    private string ResolveDevViewExclusionReason()
+    {
+        if (!string.IsNullOrWhiteSpace(_devViewExclusionReason))
+        {
+            return _devViewExclusionReason;
+        }
+
+        if (IsSuppressedByBaseline)
+        {
+            return "BaselineSuppressed";
+        }
+
+        if (IsBehavioralVerified)
+        {
+            string evidence = Evidence ?? string.Empty;
+            if (evidence.Contains("PublicByDesign", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("OpenApiSpecificationDocument", StringComparison.OrdinalIgnoreCase)
+                || evidence.Contains("PublicHtmlFallbackShell", StringComparison.OrdinalIgnoreCase))
+            {
+                return "PublicByDesign";
+            }
+
+            if (evidence.Contains("HandlerClampingDetected", StringComparison.OrdinalIgnoreCase))
+            {
+                return "BehavioralVerifiedSafe";
+            }
+
+            return "RuntimeRefused";
+        }
+
+        if (Category != MSecurityFindingCategory.Security)
+        {
+            return $"Category:{Category}";
+        }
+
+        return "Informational";
+    }
 }
 
 /// <summary>
@@ -675,6 +1082,9 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
     public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
 
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx via a virtualized downstream stub (HTTP/gRPC) without real SQL evidence.</summary>
+    public int AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream { get; set; }
+
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines (for example <c>"200" -&gt; 12</c>, <c>"400" -&gt; 3</c>).</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -701,6 +1111,27 @@ public sealed class MSecurityCoverageAxisReport
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
     public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
 
+    /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the invariant total number of non-public endpoints discovered in <see cref="MApiSecurityGraph"/>.</summary>
+    public int AuthenticatedGraphEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the invariant <see cref="AuthenticatedGraphEndpointsTotal"/> denominator (<c>AuthenticatedOwnerEndpointsReached / AuthenticatedGraphEndpointsTotal</c>).</summary>
+    public double AuthenticatedGraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the pre-Wave-3.4 probed denominator: non-public endpoints probed during Phases 1–5 (plus any endpoint that succeeded during pre-telemetry self-healing).</summary>
+    public int PhaseProbedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the pre-Wave-3.4 <see cref="PhaseProbedOwnerEndpointsTotal"/> denominator for apples-to-apples trend comparison.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets a human-readable label explaining the denominator used for <see cref="OwnerReach"/>.</summary>
+    public string OwnerReachDenominatorDefinition { get; set; } = "AllProbedNonPublicEndpoints";
+
+    /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
+    public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";
 
@@ -715,7 +1146,146 @@ public sealed class MSecurityCoverageAxisReport
 
     /// <summary>Gets or sets per-persona operational preflight and runtime health statuses observed during deep simulation.</summary>
     public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; set; } = [];
+
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) capability verification records observed during deep simulation (retained under the historical property name for backward compatibility).</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaResourceCapabilities { get; set; }
+
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) own-record self-control capability verification records observed during deep simulation.</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaEndpointCapabilities { get; set; }
+
+    /// <summary>Gets or sets endpoints evaluated by ownership chains where zero attacker personas achieved a confirmed Fail or self-control-proven Pass.</summary>
+    public IReadOnlyList<string>? OwnershipUnverifiedEndpoints { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether an explicit <c>TokenRevocationEndpointId</c> was declared for C5 live token revocation.</summary>
+    public bool TokenRevocationEndpointDeclared { get; set; }
+
+    /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation was not evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
+    public string? TokenRevocationCoverageWarning { get; set; }
+
+    /// <summary>Gets or sets the number of HTTP simulation requests consumed by budgeted deep-simulation modules.</summary>
+    public int SimulationRequestsUsed { get; set; }
+
+    /// <summary>Gets or sets the configured maximum HTTP request budget for deep simulation.</summary>
+    public int SimulationMaxRequests { get; set; }
+
+    /// <summary>Gets or sets the total number of simulation chains skipped or truncated due to budget exhaustion.</summary>
+    public int BudgetExhaustedChainsCount { get; set; }
+
+    /// <summary>Gets or sets budget-exhausted chain counts grouped by chain type.</summary>
+    public Dictionary<string, int>? BudgetExhaustedChainsByType { get; set; }
+
+    /// <summary>Gets or sets empty read-only EF Core table names into which the scanner inserted a synthetic reference row for owner-reach evaluation.</summary>
+    public IReadOnlyList<string> AutoSeededEmptyReadOnlyTables { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets detected scan-time dependency version drifts (GAP 118-1) where an assembly loaded into the
+    /// scan process has a different version than the target application's pinned <c>.deps.json</c> version.
+    /// Any non-framework drift is also elevated into <see cref="FidelityViolations"/> as a scan-quality failure.
+    /// </summary>
+    public IReadOnlyList<MDependencyVersionDriftRecord> DependencyVersionDrift { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets scan-quality fidelity violations (GAP 132-1), such as any non-framework assembly pinned by
+    /// the target application drifting to a different loaded version under the scan. Treated as a scan-quality
+    /// failure in summary/SARIF reports rather than an informational finding.
+    /// </summary>
+    public IReadOnlyList<MFidelityViolationRecord> FidelityViolations { get; set; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether any scan-quality fidelity violations were recorded.
+    /// </summary>
+    public bool HasFidelityViolations => FidelityViolations.Count > 0;
+
+    /// <summary>
+    /// Gets or sets the developer-facing coverage disclosure block summarizing owner reach,
+    /// unreached endpoints by sub-reason, unsupported personas, and fidelity violations (DR-4).
+    /// </summary>
+    public MSecurityCoverageDisclosure? Disclosure { get; set; }
+
+    /// <summary>Gets or sets the count of actionable findings in the default developer Security view (DR-5).</summary>
+    public int DevViewFindingsCount { get; set; }
+
+    /// <summary>Gets or sets the count of unsuppressed Resilience findings separated from the default Security view (DR-5).</summary>
+    public int ResilienceFindingsCount { get; set; }
+
+    /// <summary>Gets or sets the count of unsuppressed Hygiene findings separated from the default Security view (DR-5).</summary>
+    public int HygieneFindingsCount { get; set; }
 }
+
+/// <summary>
+/// Structured coverage disclosure rendered prominently in HTML, SARIF, and summary artifacts so developers
+/// see exactly what the scan did and did not exercise (DR-4).
+/// </summary>
+public sealed class MSecurityCoverageDisclosure
+{
+    /// <summary>Gets or sets the canonical owner reach ratio over evaluated non-public endpoints (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the number of non-public endpoints reached cleanly by an authenticated owner.</summary>
+    public int OwnerEndpointsReached { get; set; }
+
+    /// <summary>Gets or sets the complete evaluated non-public endpoint denominator.</summary>
+    public int OwnerEndpointsEvaluatedTotal { get; set; }
+
+    /// <summary>Gets or sets the pre-self-healing probed non-public endpoint denominator.</summary>
+    public int PhaseProbedEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against <see cref="PhaseProbedEndpointsTotal"/>.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the invariant graph non-public endpoint denominator.</summary>
+    public int GraphNonPublicEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against <see cref="GraphNonPublicEndpointsTotal"/>.</summary>
+    public double GraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the count of endpoints not exercised cleanly by an authenticated owner.</summary>
+    public int UnreachedEndpointsCount { get; set; }
+
+    /// <summary>Gets or sets the denominator used in <see cref="PlainSummary"/>.</summary>
+    public int TotalEndpointsCount { get; set; }
+
+    /// <summary>Gets or sets unreached endpoint counts grouped by miss sub-reason.</summary>
+    public Dictionary<string, int> UnreachedEndpointsByReason { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets unreached endpoint identifiers grouped by miss sub-reason.</summary>
+    public Dictionary<string, IReadOnlyList<string>> UnreachedEndpointIdsByReason { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets security personas unsupported by the active authentication adapter.</summary>
+    public IReadOnlyList<string> UnsupportedPersonas { get; set; } = [];
+
+    /// <summary>Gets or sets scan-quality dependency fidelity violations observed during the run.</summary>
+    public IReadOnlyList<MFidelityViolationRecord> FidelityViolations { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets the plain-language coverage disclosure sentence:
+    /// <c>"{N} of {M} endpoints were not exercised by an authenticated owner; absence of findings there is not evidence of safety."</c>
+    /// </summary>
+    public string PlainSummary { get; set; } = string.Empty;
+}
+
+/// <summary>
+/// Records a single scan-time dependency version drift between the target application's <c>.deps.json</c>
+/// pinned version and the assembly version actually loaded in the scan process (GAP 118-1).
+/// </summary>
+public sealed record MDependencyVersionDriftRecord(
+    string PackageOrAssembly,
+    string AppPinnedVersion,
+    string LoadedVersion,
+    string? DepsJsonPath = null);
+
+/// <summary>
+/// Records a scan-quality fidelity violation (GAP 132-1), such as a pinned non-framework dependency
+/// being lifted or replaced by the scanner/harness environment.
+/// </summary>
+public sealed record MFidelityViolationRecord(
+    string Category,
+    string Severity,
+    string PackageOrAssembly,
+    string AppPinnedVersion,
+    string LoadedVersion,
+    string Message,
+    string? DepsJsonPath = null);
 
 /// <summary>
 /// Structured owner-baseline reachability and Body-ID BOLA scope telemetry published into
@@ -747,6 +1317,9 @@ public sealed class SecurityOwnerBaselineTelemetry
     /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx using an explicit entry from <c>OwnerBaselinePayloadOverrides</c>.</summary>
     public int AuthenticatedOwnerEndpointsUsingOverrides { get; set; }
 
+    /// <summary>Gets or sets the number of authenticated endpoints where the owner baseline returned HTTP 2xx via a virtualized downstream stub (HTTP/gRPC) without real SQL evidence.</summary>
+    public int AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream { get; set; }
+
     /// <summary>Gets or sets the HTTP status code distribution across evaluated owner baselines.</summary>
     public Dictionary<string, int> OwnerBaselineStatusDistribution { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -773,12 +1346,56 @@ public sealed class SecurityOwnerBaselineTelemetry
     /// <summary>Gets or sets the ratio of authenticated endpoints reached by the owner baseline without <c>OwnerBaselinePayloadOverrides</c> (0.0 to 1.0).</summary>
     public double AuthenticatedOwnerReachRatioWithoutOverrides { get; set; }
 
+    /// <summary>Gets or sets the canonical Aspect 3 owner-reach metric: non-public endpoints whose owner baseline answered a genuine HTTP 2xx (not a structured error envelope, not a public HTML fallback shell) divided by total non-public endpoints evaluated (0.0 to 1.0).</summary>
+    public double OwnerReach { get; set; }
+
+    /// <summary>Gets or sets the invariant total number of non-public endpoints discovered in <see cref="MApiSecurityGraph"/>.</summary>
+    public int AuthenticatedGraphEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the invariant <see cref="AuthenticatedGraphEndpointsTotal"/> denominator.</summary>
+    public double AuthenticatedGraphOwnerReach { get; set; }
+
+    /// <summary>Gets or sets the pre-Wave-3.4 probed denominator: non-public endpoints probed during Phases 1–5 (plus any endpoint that succeeded during pre-telemetry self-healing).</summary>
+    public int PhaseProbedOwnerEndpointsTotal { get; set; }
+
+    /// <summary>Gets or sets owner reach computed against the pre-Wave-3.4 <see cref="PhaseProbedOwnerEndpointsTotal"/> denominator.</summary>
+    public double PhaseProbedOwnerReach { get; set; }
+
+    /// <summary>Gets or sets a human-readable label explaining the denominator used for <see cref="OwnerReach"/>.</summary>
+    public string OwnerReachDenominatorDefinition { get; set; } = "AllProbedNonPublicEndpoints";
+
+    /// <summary>Gets or sets the breakdown of non-reached owner baseline endpoints grouped by canonical miss sub-reason (<c>UnresolvedId</c>, <c>ValidationRejected</c>, <c>MediaTypeMismatch</c>, <c>AdminOrRoleGated</c>, <c>OwnerAuthRefused</c>, <c>ConflictOrPrecondition</c>, <c>StructuredErrorEnvelope</c>, <c>PublicShell</c>, <c>DependencyFailed</c>, <c>EndpointTimedOut</c>, <c>ServerError</c>, <c>OtherNon2xx</c>).</summary>
+    public Dictionary<string, int> OwnerReachMisses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Gets or sets the flow coverage sufficiency verdict (<c>Sufficient</c> or <c>InsufficientOwnerCoverage</c>).</summary>
     public string FlowCoverageStatus { get; set; } = "Sufficient";
 
     /// <summary>Gets or sets the diagnostic explanation when <see cref="FlowCoverageStatus"/> is <c>InsufficientOwnerCoverage</c>.</summary>
     public string? FlowCoverageInsufficientReason { get; set; }
+
+    /// <summary>Gets or sets proven successful <c>AuthorizedOwner</c> baseline request samples keyed by <c>EndpointId</c>.</summary>
+    public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Gets or sets empty read-only EF Core table names into which the scanner inserted a synthetic reference row for owner-reach evaluation.</summary>
+    public List<string> AutoSeededEmptyReadOnlyTables { get; set; } = [];
 }
+
+/// <summary>
+/// Captures a proven successful <c>AuthorizedOwner</c> baseline HTTP probe (resolved URI, entity identifier,
+/// request JSON payload, and 2xx status code) so downstream simulation chains can reuse valid payloads and IDs.
+/// </summary>
+/// <param name="EndpointId">Canonical endpoint identifier (for example <c>PUT /api/v1/mdm/ports/{code}</c>).</param>
+/// <param name="ResolvedUri">Materialized relative URI that succeeded during owner baseline probing.</param>
+/// <param name="EntityId">Optional entity identifier resolved or targeted during the successful owner baseline probe.</param>
+/// <param name="RequestBodyJson">Optional JSON request payload that succeeded during the owner baseline probe.</param>
+/// <param name="StatusCode">Observed HTTP 2xx status code returned to <c>AuthorizedOwner</c>.</param>
+public sealed record SecuritySuccessfulOwnerBaselineSample(
+    string EndpointId,
+    string ResolvedUri,
+    string? EntityId,
+    string? RequestBodyJson,
+    int StatusCode);
 
 /// <summary>
 /// Structured execution and observability record for a non-HTTP surface (gRPC method, Kafka/Event consumer,
@@ -914,6 +1531,47 @@ public sealed record SecurityMeshCallTelemetry(
     IReadOnlyList<string>? PeerSqlReferencedIds = null);
 
 /// <summary>
+/// Sanitized forensic record of an external outbound HTTP/HTTPS call blocked in-process during a security audit,
+/// including calls that bypassed <c>IHttpClientFactory</c> (for example raw <c>HttpClient</c>, raw <c>SocketsHttpHandler</c>,
+/// or third-party HTTP wrappers) and were intercepted by the process-wide loopback block proxy.
+/// </summary>
+/// <param name="HttpMethod">HTTP method or protocol marker observed for the blocked call.</param>
+/// <param name="RequestUri">Sanitized target external URI that was prevented from leaving the host.</param>
+/// <param name="Reason">Machine-readable named reason explaining why and how the call was blocked.</param>
+/// <param name="InterceptedAtUtc">UTC timestamp when the outbound call was blocked.</param>
+/// <param name="TraceId">Optional active distributed trace identifier, if any.</param>
+/// <param name="CorrelationId">Optional active probe correlation identifier, if any.</param>
+public sealed record SecurityBlockedOutboundCallRecord(
+    string HttpMethod,
+    string RequestUri,
+    string Reason,
+    DateTimeOffset InterceptedAtUtc,
+    string? TraceId = null,
+    string? CorrelationId = null);
+
+/// <summary>
+/// Sanitized forensic record of an outbound network connection or HTTP request that bypassed the
+/// proxy guard (for example raw TCP / SMTP, <c>SocketsHttpHandler { UseProxy = false }</c>, a custom
+/// <c>Proxy</c>, or a pre-used <c>HttpClient</c>) and was observed by the process-wide
+/// <c>System.Net.Sockets</c> / <c>System.Net.Http</c> <c>EventListener</c> layer.
+/// </summary>
+/// <param name="Reason">Machine-readable reason code (<c>OutboundEscaped</c>).</param>
+/// <param name="Address">Destination network address (<c>ip:port</c> or <c>scheme://host:port/path</c>) reached outside allowed loopback/database endpoints.</param>
+/// <param name="Source">Active endpoint identifier (<c>METHOD /route</c>) that triggered the escape, or <c>background</c> when no probe was running.</param>
+/// <param name="Transport">Telemetry layer that observed the escape (<c>SocketConnect</c> or <c>HttpRequest</c>).</param>
+/// <param name="ObservedAtUtc">UTC timestamp when the escape was observed.</param>
+/// <param name="TraceId">Optional active distributed trace identifier, if any.</param>
+/// <param name="CorrelationId">Optional active probe correlation identifier, if any.</param>
+public sealed record SecurityOutboundEscapeRecord(
+    string Reason,
+    string Address,
+    string Source,
+    string Transport,
+    DateTimeOffset ObservedAtUtc,
+    string? TraceId = null,
+    string? CorrelationId = null);
+
+/// <summary>
 /// Consolidated result of an OSS + optional Enterprise security and validation coverage audit run.
 /// </summary>
 public sealed class MSecurityAuditReport
@@ -954,11 +1612,54 @@ public sealed class MSecurityAuditReport
     /// <summary>Gets or sets sanitized cross-service HTTP/gRPC hop telemetry recorded when auditing inside a multi-service mesh.</summary>
     public IReadOnlyList<SecurityMeshCallTelemetry> MeshCrossServiceCalls { get; set; } = [];
 
+    /// <summary>
+    /// Gets or sets sanitized records of external outbound HTTP/HTTPS calls that were blocked in-process
+    /// during the audit (including calls that bypassed <c>IHttpClientFactory</c> and were intercepted by the
+    /// process-wide loopback block proxy), each carrying a machine-readable named reason.
+    /// </summary>
+    public IReadOnlyList<SecurityBlockedOutboundCallRecord> BlockedOutboundExternalCalls { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets sanitized records of outbound connections or HTTP requests that escaped the proxy guard
+    /// (raw TCP, <c>UseProxy = false</c>, custom <c>Proxy</c>, or pre-used clients) and were observed by the
+    /// lower <c>System.Net.Sockets</c> / <c>System.Net.Http</c> <c>EventListener</c> layer.
+    /// </summary>
+    public IReadOnlyList<SecurityOutboundEscapeRecord> OutboundEscapedCalls { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the process-wide <c>System.Net.Sockets</c> / <c>System.Net.Http</c>
+    /// outbound escape monitor was active during this audit run.
+    /// </summary>
+    public bool OutboundEscapeMonitorActive { get; set; }
+
+    /// <summary>
+    /// Gets a value indicating whether the audit verified that nothing left the machine: <see langword="true"/>
+    /// only when <see cref="OutboundEscapeMonitorActive"/> is <see langword="true"/> and
+    /// <see cref="OutboundEscapedCalls"/> is empty.
+    /// </summary>
+    public bool OutboundIsolationVerified => OutboundEscapeMonitorActive && OutboundEscapedCalls.Count == 0;
+
+    /// <summary>
+    /// Gets a concise human-readable summary of outbound network isolation for the executive report.
+    /// Claims "nothing left the machine" only when <see cref="OutboundIsolationVerified"/> is <see langword="true"/>.
+    /// </summary>
+    public string OutboundIsolationStatus => OutboundIsolationVerified
+        ? "Verified: nothing left the machine (outbound escape monitor active, 0 escapes)"
+        : (!OutboundEscapeMonitorActive
+            ? "Unverified: outbound escape monitor was not active during this scan"
+            : $"Escaped: {OutboundEscapedCalls.Count} outbound connection(s) escaped the proxy guard");
+
     /// <summary>Gets or sets startup environment or health-check gaps detected during host preflight (for example unhealthy readiness probes).</summary>
     public IReadOnlyList<string> EnvironmentHealthGaps { get; set; } = [];
 
     /// <summary>Gets or sets a structured summary of the startup readiness preflight probe (for example <c>Healthy (HTTP 200; Checks=eventbus-outbox:Healthy)</c> or <c>TimedOut</c>).</summary>
     public string? StartupReadinessStatus { get; set; }
+
+    /// <summary>
+    /// Gets or sets the canonical summary JSON file path written automatically by the orchestrator when
+    /// <c>SummaryOutputPath</c>, <c>SarifOutputPath</c>, or <c>HtmlReportOutputPath</c> is configured.
+    /// </summary>
+    public string? CanonicalSummaryOutputPath { get; set; }
 
     /// <summary>
     /// Gets or sets the minimum finding severity that fails the CI gate (<see cref="HasBlockingFailures"/>).
@@ -1077,6 +1778,23 @@ public interface ISecuritySuiteEnterprisePlugin
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Optional post-simulation hook invoked by the orchestrator AFTER all OSS, Enterprise, business-logic,
+    /// IAST, and deep-simulation phases have completed so the Runtime Role Matrix runs last without altering
+    /// state needed by any earlier phase and deduplicates against all prior findings.
+    /// </summary>
+    /// <param name="hostContext">The active in-process security test host context.</param>
+    /// <param name="graph">The scanned five-layer API security graph.</param>
+    /// <param name="priorFindings">All findings already produced by prior audit phases.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The post-simulation role-matrix findings and oracle records, or <see langword="null"/> if not applicable.</returns>
+    Task<MSecurityEnterpriseRunResult?> ExecutePostSimulationRoleMatrixAsync(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        IReadOnlyList<MSecurityFinding> priorFindings,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<MSecurityEnterpriseRunResult?>(null);
 
     /// <summary>
     /// Optional post-consolidation hook invoked by the orchestrator after all OSS, Enterprise, IAST, and deep-simulation

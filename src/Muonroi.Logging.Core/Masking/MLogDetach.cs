@@ -1,10 +1,13 @@
+// Public only as a cross-package internal contract ([EditorBrowsable(Never)]); not consumer API.
+#pragma warning disable CS1591
 namespace Muonroi.Logging.Masking;
 
 /// <summary>
 /// Turns message args and scope values into masked, immutable values on the calling thread, so a queued
 /// record neither leaks secrets nor changes when the caller mutates an object after logging.
 /// </summary>
-internal static class MLogDetach
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class MLogDetach
 {
     private const int TemplateCacheLimit = 4096;
 
@@ -79,7 +82,7 @@ internal static class MLogDetach
         || value is decimal or DateTime or DateTimeOffset or TimeSpan or Guid or Enum;
 
     /// <summary>Rebuilds a template, passing each literal run (text between holes) through <paramref name="literal"/>.</summary>
-    internal static string MapLiterals(string template, Func<string, string> literal)
+    public static string MapLiterals(string template, Func<string, string> literal)
     {
         var result = new StringBuilder(template.Length);
         int start = 0;

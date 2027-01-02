@@ -29,6 +29,7 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
 
     private readonly bool _softDegrade;
     private readonly bool _allowModernLayout;
+    private readonly string _id = "legacy-print-v1";
 
     /// <summary>Initializes a new <see cref="LegacyPrintPolicy"/> with default strict settings.</summary>
     public LegacyPrintPolicy() : this(softDegrade: false, allowModernLayout: false) { }
@@ -50,14 +51,18 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
         }
     }
 
-    private LegacyPrintPolicy(bool softDegrade, bool allowModernLayout = false)
+    private LegacyPrintPolicy(bool softDegrade, bool allowModernLayout = false, string id = "legacy-print-v1")
     {
         _softDegrade = softDegrade;
         _allowModernLayout = allowModernLayout;
+        _id = id;
     }
 
+    internal static LegacyPrintPolicy ForDesigner() =>
+        new(softDegrade: false, allowModernLayout: true, id: "designer-print-v1");
+
     /// <inheritdoc />
-    public string Id => "legacy-print-v1";
+    public string Id => _id;
 
     /// <inheritdoc />
     public PdfPolicyLimits Limits { get; } = PdfPolicyLimits.Strict;
@@ -282,6 +287,9 @@ public sealed class LegacyPrintPolicy : IPdfCssPolicy
                     SuggestedAlternative: "Use an http or https URI."));
             }
         }
+
+        // <mr-barcode> is whitelisted with a fixed attribute set (see MrBarcodePolicyCheck).
+        MrBarcodePolicyCheck.Check(document, violations);
     }
 
     private static readonly HashSet<string> AllowedAffineFunctions =

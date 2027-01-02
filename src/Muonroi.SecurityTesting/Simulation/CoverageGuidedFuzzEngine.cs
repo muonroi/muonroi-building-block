@@ -125,6 +125,7 @@ public sealed class CoverageGuidedFuzzEngine(
         }
 
         List<MSecurityFinding> findings = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         HashSet<string> reportedCrashKeys = new(StringComparer.OrdinalIgnoreCase);
         Stopwatch totalStopwatch = Stopwatch.StartNew();
         int probesExecuted = 0;
@@ -147,7 +148,8 @@ public sealed class CoverageGuidedFuzzEngine(
             }
 
             EndpointFuzzTarget target = targets[iteration % targets.Count];
-            if (reportedCrashKeys.Contains(target.Endpoint.EndpointId))
+            if (reportedCrashKeys.Contains(target.Endpoint.EndpointId)
+                || SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, target.Endpoint.EndpointId))
             {
                 continue;
             }
@@ -161,12 +163,17 @@ public sealed class CoverageGuidedFuzzEngine(
             long virtualGrpcBefore = 0L;
             bool sendAttempted = false;
             string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+            using Activity fuzzActivity = new Activity("Muonroi.CoverageFuzzProbe")
+                .SetIdFormat(ActivityIdFormat.W3C)
+                .Start();
+            string probeTraceId = fuzzActivity.TraceId.ToString();
             int statusCode = 0;
             string responseBody = string.Empty;
             string? exceptionTypeName = null;
             string? exceptionMessage = null;
             IReadOnlyList<int> hitBranches = [];
 
+            using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, target.Endpoint.EndpointId, "AuthorizedOwner"))
             using (SecurityBranchCoverageTracker.SecurityBranchCoverageScope branchScope = SecurityBranchCoverageTracker.BeginScope())
             {
                 try
@@ -178,15 +185,38 @@ public sealed class CoverageGuidedFuzzEngine(
                             cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+                    request.Headers.Remove("X-Correlation-Id");
+                    request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeId);
+                    if (!string.IsNullOrWhiteSpace(fuzzActivity.Id))
+                    {
+                        request.Headers.Remove("traceparent");
+                        request.Headers.TryAddWithoutValidation("traceparent", fuzzActivity.Id);
+                    }
 
                     // Snapshot outbound/virtual gRPC counters strictly around SendAsync (after auth request construction).
                     outboundBefore = GetOutboundHttpCount(context.HostContext);
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
+                    (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            request,
+                            context.HostContext,
+                            target.Endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC307,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: effectiveLogger)
                         .ConfigureAwait(false);
+
+                    if (timedOut || maybeResponse is null)
+                    {
+                        continue;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
 
                     statusCode = (int)response.StatusCode;
                     responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -241,8 +271,13 @@ public sealed class CoverageGuidedFuzzEngine(
                 });
             }
 
-            bool triggeredSandboxOutboundBlock = sendAttempted
-                && GetOutboundHttpCount(context.HostContext) > outboundBefore;
+            bool triggeredCorrelatedDependencyBlock = sendAttempted
+                && RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                    context.HostContext,
+                    probeId,
+                    probeTraceId);
+            bool triggeredSandboxOutboundBlock = triggeredCorrelatedDependencyBlock
+                || (sendAttempted && GetOutboundHttpCount(context.HostContext) > outboundBefore);
             bool hitVirtualGrpc = sendAttempted
                 && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
             IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
@@ -252,6 +287,23 @@ public sealed class CoverageGuidedFuzzEngine(
             bool leaksStack = !isDevelopment && ContainsStackTrace(responseBody);
             bool isLatencyAnomaly = effectiveOptions.MaxLatencyAnomalyMilliseconds > 0
                 && reqSw.ElapsedMilliseconds >= effectiveOptions.MaxLatencyAnomalyMilliseconds;
+
+            if (isCrash && triggeredCorrelatedDependencyBlock)
+            {
+                if (reportedCrashKeys.Add(target.Endpoint.EndpointId))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC307,
+                        Persona: "AuthorizedOwner",
+                        EndpointId: target.Endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: statusCode,
+                        Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                        Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                }
+
+                continue;
+            }
 
             if (isCrash || leaksStack)
             {
@@ -265,7 +317,10 @@ public sealed class CoverageGuidedFuzzEngine(
                         ? (probeDiagnostics ?? string.Empty)
                         : $"{probeDiagnostics} {exceptionTypeName}: {exceptionMessage}";
 
-                    bool isDownstreamSandboxFault = isCrash && triggeredSandboxOutboundBlock && !leaksStack && exceptionTypeName is null;
+                    bool isDownstreamSandboxFault = isCrash
+                        && (triggeredSandboxOutboundBlock
+                            || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, combinedDiagnostics))
+                        && !leaksStack;
                     bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
                         && !leaksStack
                         && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(combinedDiagnostics, responseBody);
@@ -407,7 +462,8 @@ public sealed class CoverageGuidedFuzzEngine(
         {
             Findings = findings,
             ProbesExecuted = probesExecuted,
-            SimulationSeed = seed
+            SimulationSeed = seed,
+            OracleVerifications = oracleVerifications
         };
     }
 
@@ -930,15 +986,7 @@ public sealed class CoverageGuidedFuzzEngine(
     }
 
     private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
-    {
-        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
-            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
-        {
-            return records.Count;
-        }
-
-        return 0;
-    }
+        => RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
     private static string MaterializeRoute(string? routeTemplate)
     {
@@ -1046,9 +1094,24 @@ public sealed class CoverageGuidedFuzzEngine(
                 .ConfigureAwait(false);
             baseReq.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-            using HttpResponseMessage baseResp = await context.Client
-                .SendAsync(baseReq, cancellationToken)
+            (HttpResponseMessage? maybeBaseResp, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    baseReq,
+                    context.HostContext,
+                    target.Endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC307,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+            if (baseTimedOut || maybeBaseResp is null)
+            {
+                return (null, null, extraProbes);
+            }
+
+            using HttpResponseMessage baseResp = maybeBaseResp;
             baselineStatusCode = (int)baseResp.StatusCode;
             baselineBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             baselineCrashed = baselineStatusCode >= 500;
@@ -1135,9 +1198,24 @@ public sealed class CoverageGuidedFuzzEngine(
                                 ablationSeed,
                                 cancellationToken)
                             .ConfigureAwait(false);
-                        using HttpResponseMessage resp = await context.Client
-                            .SendAsync(req, cancellationToken)
+                        (HttpResponseMessage? maybeResp, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                req,
+                                context.HostContext,
+                                target.Endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC307,
+                                "AuthorizedOwner",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: logger)
                             .ConfigureAwait(false);
+                        if (ablationTimedOut || maybeResp is null)
+                        {
+                            return (null, null, extraProbes);
+                        }
+
+                        using HttpResponseMessage resp = maybeResp;
 
                         if ((int)resp.StatusCode < 500)
                         {

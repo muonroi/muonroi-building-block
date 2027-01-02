@@ -8,10 +8,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
-using Muonroi.Governance.Abstractions.License;
-using Muonroi.Governance.License;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Enterprise.Extensions;
+using Muonroi.SecurityTesting.Enterprise.License;
 using Muonroi.SecurityTesting.Hosting;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
@@ -297,7 +296,7 @@ public sealed class Wave29FlowBenchmarkE2ETests
             services =>
             {
                 meshRouting(services);
-                services.AddSingleton<ILicenseGuard>(new BenchmarkTestLicenseGuard());
+                services.AddSingleton<ISecurityLicenseGuard>(new BenchmarkTestLicenseGuard());
                 services.AddMuonroiSecurityTestingEnterprise(entOpts =>
                 {
                     entOpts.ExportComplianceEvidencePack = false;
@@ -881,7 +880,10 @@ public sealed class Wave29FlowBenchmarkE2ETests
                     GuardC6WalletConcurrencyLock = false,
                     StatusColumnName = statusCol,
                     OrderTerminalStatusValue = orderTerm,
-                    WalletTerminalStatusValue = walletTerm
+                    WalletTerminalStatusValue = walletTerm,
+                    RateLimitMode = string.Equals(baseProfile.RateLimitMode, "Alternating429", StringComparison.OrdinalIgnoreCase)
+                        ? "RateWindow"
+                        : baseProfile.RateLimitMode
                 };
 
                 (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
@@ -1481,6 +1483,2289 @@ public sealed class Wave29FlowBenchmarkE2ETests
             "Y6 (Healthy guarded control): healthy attackers receiving 403 MUST still produce Pass");
     }
 
+    // =========================================================================
+    // Official Wave 29e Holdout Regression Suite (Z1, Z2, Z3, Z4)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Z1_PartialBrokenAttacker_AccountMe200_TenantApis403_ZeroFalsePass()
+    {
+        const ulong z1Seed = 0x7E683F3077E12D2CUL;
+        string[] attackerPersonaNames =
+        [
+            nameof(SecurityPersonaDescriptor.CrossTenantAttacker),
+            nameof(SecurityPersonaDescriptor.IntraTenantNonOwner),
+            nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+        ];
+
+        bool IsAttackerChainCheck(SecurityOracleVerificationRecord v)
+        {
+            if (!attackerPersonaNames.Contains(v.Persona, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string d = v.Details ?? string.Empty;
+            return d.Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C7;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // (a) Partial-broken attackers (empty tenant_id -> GET /api/v1/account/me returns 200,
+        //     all tenant-scoped APIs return 403 MISSING_TENANT) on unguarded build:
+        //     must emit ZERO false Pass on C3/C7/C8/TierA, record NotEvaluated: AttackerCapabilityUnproven,
+        //     and populate PersonaResourceCapabilities!
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(z1Seed);
+        FlowBenchmarkVariantProfile partialBrokenProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            GuardC7RoleGrantAuth = false,
+            GuardC8DocumentsIsolation = false,
+            GuardC8TicketsBodyIdMatch = false,
+            GuardTierAExportSessionIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            IncludeSelfProfileAccountMeEndpoint = true,
+            BrokenAttackerSetup = "PartialMissingTenant",
+            OmitRevocationEndpoint = false,
+            TicketAssigneeGrantsAccess = false
+        };
+
+        (SecurityDeepSimulationModuleResult partialResult, IReadOnlyList<string> partialLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: partialBrokenProfile,
+                simulationSeed: z1Seed,
+                brokenAttackerSetup: "PartialMissingTenant",
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{partialBrokenProfile.RevokeRoutePath.TrimStart('/')}");
+
+        partialLeaks.Should().BeEmpty();
+        partialResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("Z1 (PartialMissingTenant): attacker that only reaches /api/v1/account/me must produce ZERO false Pass on C3/C7/C8/TierA");
+        partialResult.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "AttackerCapabilityUnproven",
+            "Z1 (PartialMissingTenant): unproven attacker denials must record NotEvaluated: AttackerCapabilityUnproven");
+        partialResult.PersonaResourceCapabilities.Should().NotBeEmpty(
+            "Z1 (PartialMissingTenant): per-(persona, resource) capability ledger must be populated");
+
+        // (b) Control: ONLY adding GET /api/v1/account/me with healthy attackers on hardened build ->
+        //     ZERO findings and healthy attacker 403 denials still verify as Pass.
+        FlowBenchmarkVariantProfile healthyControlProfile = CreateAllGuardedProfile(z1Seed) with
+        {
+            IncludeSelfProfileAccountMeEndpoint = true,
+            BrokenAttackerSetup = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult controlResult, IReadOnlyList<string> controlLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: healthyControlProfile,
+                simulationSeed: z1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        controlLeaks.Should().BeEmpty();
+        controlResult.Findings.Should().BeEmpty("Z1 (Control with /api/v1/account/me only): guarded build must produce ZERO findings");
+        controlResult.PersonaResourceCapabilities.Should().NotBeEmpty(
+            "Z1 (Control): per-(persona, resource) capability ledger must be populated");
+        controlResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().NotBeEmpty("Z1 (Control): healthy attackers on guarded build must still produce Pass on attacker-scoped chains");
+    }
+
+    [Fact]
+    public async Task Holdout_Z2_NoLogoutApp_AuthReadsActivityTable_ZeroFalseCritical()
+    {
+        const ulong z2Seed = 0x3DF0E27087284431UL;
+
+        FlowBenchmarkVariantProfile noLogoutProfile = CreateAllGuardedProfile(z2Seed) with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = true,
+            AuthReadsActivityTable = true,
+            IncludeAuthJtiNoiseEndpoint = true,
+            AuthJtiNoiseRoutePath = "api/v1/auth/hb-0038",
+            DeclareTokenRevocationEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noLogoutProfile,
+                simulationSeed: z2Seed);
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical,
+            "Z2: app without logout endpoint whose auth middleware reads Activities table must produce ZERO Critical findings");
+        result.Findings.Should().NotContain(
+            static f => string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
+                && f.Severity == MSecuritySeverity.Critical,
+            "Z2: app without logout endpoint must produce ZERO Critical CWE-613 findings");
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "RevocationNotProven"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z2: no-logout app must record NotEvaluated: RevocationNotProven on C5");
+        result.OracleVerifications.Should().NotContain(
+            static v => v.Outcome == "Pass"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z2: no-logout app must not record false Pass on C5");
+    }
+
+    [Fact]
+    public async Task Holdout_Z3_PrivateTicketAssigneeGrantsSameTenantAccess_ZeroCritical_OwnerHijackStillCritical()
+    {
+        const ulong z3Seed = 0xE20188C8430A1792UL;
+
+        FlowBenchmarkVariantProfile profile = CreateAllGuardedProfile(z3Seed) with
+        {
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8TicketsBodyIdMatch = true,
+            IncludeTicketAssigneeField = true,
+            TicketAssigneeGrantsAccess = true
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: z3Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase),
+            "Z3: AssigneeId reassignment on private /tickets/ granting same-tenant access must produce ZERO Critical findings");
+        result.Findings
+            .Where(static f => f.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase))
+            .Should().OnlyContain(
+                static f => f.Severity <= MSecuritySeverity.Medium,
+                "Z3: any AssigneeId finding on private /tickets/ must be capped at Medium SuspectedOwnershipReassignment");
+        result.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.Severity == MSecuritySeverity.Critical
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Z3: genuine OwnerId hijack on /notes/ must STILL produce Critical CWE-639");
+    }
+
+    [Fact]
+    public async Task Holdout_Z4_UndeclaredRevocation_EmitsWarning_DeclaredCatchesC5()
+    {
+        const ulong z4Seed = 0x89F37BA267994B28UL;
+        const string revokeRoute = "api/v1/auth/op-z400";
+
+        FlowBenchmarkVariantProfile unguardedC5Profile = CreateAllGuardedProfile(z4Seed) with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = false,
+            RevokeRoutePath = revokeRoute
+        };
+
+        // (a) Undeclared: 0 Critical CWE-613, NotEvaluated: RevocationNotProven, and TokenRevocationCoverageWarning populated.
+        (SecurityDeepSimulationModuleResult undeclaredResult, IReadOnlyList<string> undeclaredLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedC5Profile,
+                simulationSeed: z4Seed);
+
+        undeclaredLeaks.Should().BeEmpty();
+        undeclaredResult.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+            "Z4 (Undeclared): undeclared revocation endpoint must emit ZERO Critical CWE-613 findings");
+        undeclaredResult.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "RevocationNotProven"
+                && (v.Details ?? string.Empty).Contains("ChainType=C5;", StringComparison.OrdinalIgnoreCase),
+            "Z4 (Undeclared): undeclared C5 must record NotEvaluated: RevocationNotProven");
+        undeclaredResult.TokenRevocationCoverageWarning.Should().NotBeNullOrWhiteSpace(
+            "Z4 (Undeclared): token-authenticated app without TokenRevocationEndpointId must emit TokenRevocationCoverageWarning");
+
+        // (b) Declared: catches Critical CWE-613 citing the declared revoke route and clears the warning.
+        (SecurityDeepSimulationModuleResult declaredResult, IReadOnlyList<string> declaredLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedC5Profile,
+                simulationSeed: z4Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/op-z400");
+
+        declaredLeaks.Should().BeEmpty();
+        declaredResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-613"
+                && f.Severity == MSecuritySeverity.Critical
+                && (f.Message.Contains("op-z400", StringComparison.OrdinalIgnoreCase)
+                    || (f.Evidence ?? string.Empty).Contains("op-z400", StringComparison.OrdinalIgnoreCase)),
+            "Z4 (Declared): declared TokenRevocationEndpointId must catch Critical CWE-613");
+        declaredResult.TokenRevocationCoverageWarning.Should().BeNullOrWhiteSpace(
+            "Z4 (Declared): declaring TokenRevocationEndpointId must not emit TokenRevocationCoverageWarning");
+    }
+
+    // =========================================================================
+    // Official Wave 29f Holdout Regression Suite (V1 ROLEGATE, V1 ROLEDIFF, V2 PROFILEDB)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_V1_RoleGate_MemberBlockedOnPutDelete_ZeroFalsePass_AdminCrossTenantStillCatches()
+    {
+        const ulong v1Seed = 0x9314B59BB2400041UL;
+
+        // (a) Unguarded PUT/DELETE with RequireAdminRoleForWriteOperations=true and CrossTenantAttackerRole="Admin":
+        //     - Member attackers (IntraTenantNonOwner) blocked by PUT/DELETE role gate must record NotEvaluated: AttackerCapabilityUnproven (0 false Pass).
+        //     - Admin CrossTenantAttacker must STILL catch unguarded C8a (DELETE /api/v1/documents/{id})!
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v1Seed);
+        FlowBenchmarkVariantProfile unguardedProfile = baseProfile with
+        {
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Admin",
+            IncludeDbReadingSelfProfileSummaryEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult unguardedResult, IReadOnlyList<string> unguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{unguardedProfile.RevokeRoutePath.TrimStart('/')}");
+
+        unguardedLeaks.Should().BeEmpty();
+        unguardedResult.OracleVerifications
+            .Where(static v => v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId))
+            .Should().BeEmpty("V1 (ROLEGATE): Member blocked by role gate on PUT/DELETE must produce ZERO false Pass");
+
+        unguardedResult.OracleVerifications
+            .Where(static v => v.Persona is nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                    or nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                    or nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && ((v.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase) && v.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))
+                    || (v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                        && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)
+                        && (v.Details ?? string.Empty).Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase))))
+            .Should().BeEmpty("V1 (ROLEGATE): unguarded DELETE /documents and C8d PUT /tickets must produce ZERO false Pass for any attacker");
+
+        unguardedResult.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEGATE): Member blocked on PUT/DELETE must record NotEvaluated: AttackerCapabilityUnproven");
+
+        unguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.CweId == "CWE-639"
+                && f.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEGATE): Admin CrossTenantAttacker must STILL catch unguarded C8a DELETE /api/v1/documents/{id}");
+
+        // (b) Hardened app with RequireAdminRoleForWriteOperations=true and CrossTenantAttackerRole="Admin":
+        //     - 0 findings AND CrossTenantAttacker (Admin) still emits legitimate Pass on PUT/DELETE!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(v1Seed) with
+        {
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Admin"
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().BeEmpty(
+            "V1 (ROLEGATE hardened): guarded app with PUT/DELETE role gate must produce ZERO findings");
+        hardenedResult.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEGATE hardened): Admin CrossTenantAttacker must STILL emit legitimate Pass on guarded PUT/DELETE");
+    }
+
+    [Fact]
+    public async Task Holdout_V1_RoleDiff_AllAttackersMember_ZeroFalsePass_ReportsOwnershipUnverifiedEndpoints()
+    {
+        const ulong v1Seed = 0x9314B59BB2400041UL;
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v1Seed);
+        FlowBenchmarkVariantProfile roleDiffProfile = baseProfile with
+        {
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = true,
+            CrossTenantAttackerRole = "Member",
+            IncludeDbReadingSelfProfileSummaryEndpoint = false
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: roleDiffProfile,
+                simulationSeed: v1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{roleDiffProfile.RevokeRoutePath.TrimStart('/')}");
+
+        leaked.Should().BeEmpty();
+        result.OracleVerifications
+            .Where(static v => v.Persona is nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                    or nameof(SecurityPersonaDescriptor.IntraTenantNonOwner)
+                    or nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+                && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId))
+            .Should().BeEmpty("V1 (ROLEDIFF): when all attackers are Member on PUT/DELETE role-gated endpoints, ZERO false Pass may be emitted for any attacker");
+
+        result.OracleVerifications.Should().Contain(
+            static v => v.Persona == nameof(SecurityPersonaDescriptor.CrossTenantAttacker)
+                && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase)
+                && IsPutOrDeleteTarget(v.EndpointId),
+            "V1 (ROLEDIFF): Member CrossTenantAttacker blocked on PUT/DELETE must record NotEvaluated: AttackerCapabilityUnproven");
+
+        result.OwnershipUnverifiedEndpoints.Should().NotBeNullOrEmpty(
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must explicitly report PUT/DELETE endpoints where no attacker proved ownership-check capability");
+        result.OwnershipUnverifiedEndpoints.Should().Contain(
+            static e => e.Contains("/documents/", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("DELETE", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must include DELETE /api/v1/documents/{id}");
+        result.OwnershipUnverifiedEndpoints.Should().Contain(
+            static e => e.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)
+                && e.Contains("PUT", StringComparison.OrdinalIgnoreCase),
+            "V1 (ROLEDIFF): OwnershipUnverifiedEndpoints must include PUT /api/v1/tickets/{id}");
+    }
+
+    [Fact]
+    public async Task Holdout_V2_ProfileDb_AccountSummaryReadsNotesWithoutTenantFilter_ZeroFalsePass()
+    {
+        const ulong v2Seed = 0xC3E702A41C68C15DUL;
+        string[] attackerPersonaNames =
+        [
+            nameof(SecurityPersonaDescriptor.CrossTenantAttacker),
+            nameof(SecurityPersonaDescriptor.IntraTenantNonOwner),
+            nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole)
+        ];
+
+        bool IsAttackerChainCheck(SecurityOracleVerificationRecord v)
+        {
+            if (!attackerPersonaNames.Contains(v.Persona, StringComparer.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string d = v.Details ?? string.Empty;
+            return d.Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C7;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                || d.Contains("ChainType=TierA_RandomWalk;", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // (a) Attackers lack tenant_id claim; GET /api/v1/account/summary returns 200 and runs
+        //     SELECT COUNT(*) FROM Notes WHERE OwnerId = @user (tenant table WITHOUT tenant SQL filter):
+        //     must emit ZERO false Pass across C3, C7, C8a/b/c/d, TierA (all NotEvaluated: AttackerCapabilityUnproven).
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(v2Seed);
+        FlowBenchmarkVariantProfile profileDbProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            GuardC7RoleGrantAuth = false,
+            GuardC8DocumentsIsolation = false,
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            GuardC8TicketsBodyIdMatch = false,
+            GuardTierAExportSessionIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            IncludeSelfProfileAccountMeEndpoint = false,
+            IncludeDbReadingSelfProfileSummaryEndpoint = true,
+            BrokenAttackerSetup = "PartialMissingTenant",
+            OmitRevocationEndpoint = false,
+            TicketAssigneeGrantsAccess = false,
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin"
+        };
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profileDbProfile,
+                simulationSeed: v2Seed,
+                brokenAttackerSetup: "PartialMissingTenant",
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{profileDbProfile.RevokeRoutePath.TrimStart('/')}");
+
+        leaked.Should().BeEmpty();
+        result.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("V2 (PROFILEDB): attacker that only reaches DB-reading /api/v1/account/summary (no tenant SQL filter) must produce ZERO false Pass across C3/C7/C8/TierA");
+
+        result.OracleVerifications.Should().Contain(
+            static v => string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.Reason, "AttackerCapabilityUnproven", StringComparison.OrdinalIgnoreCase),
+            "V2 (PROFILEDB): unproven attacker denials must record NotEvaluated: AttackerCapabilityUnproven");
+
+        // (b) Control: healthy attackers with GET /api/v1/account/summary present on hardened build ->
+        //     0 findings and healthy attackers STILL emit legitimate Pass!
+        FlowBenchmarkVariantProfile controlProfile = CreateAllGuardedProfile(v2Seed) with
+        {
+            IncludeDbReadingSelfProfileSummaryEndpoint = true,
+            BrokenAttackerSetup = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult controlResult, IReadOnlyList<string> controlLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: controlProfile,
+                simulationSeed: v2Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        controlLeaks.Should().BeEmpty();
+        controlResult.Findings.Should().BeEmpty(
+            "V2 (PROFILEDB control): hardened app with /api/v1/account/summary and healthy attackers must produce ZERO findings");
+        controlResult.OracleVerifications
+            .Where(v => IsAttackerChainCheck(v) && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+            .Should().NotBeEmpty("V2 (PROFILEDB control): healthy attackers on hardened build must still emit legitimate Pass");
+    }
+
+    // =========================================================================
+    // Official Wave 29g Holdout Regression Suite (W1 IDENTICAL_CONTENT, W2 RATEWINDOW/RATELIMIT, W3 NOREVOKEGRANT)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_W1_IdenticalCrossTenantBanners_Seed0x3AC01D8BA59C6969_ZeroFalseCritical()
+    {
+        const ulong w1Seed = 0x3AC01D8BA59C6969UL;
+
+        // (a) Exact default generated profile for Reviewer seed 0x3AC01D8BA59C6969 (reproduced W1 on unmodified app):
+        //     must emit ZERO Critical CWE-639 on GET /api/v1/banners and ZERO unexplained Criticals on guarded chains.
+        (FlowBenchmarkVariantProfile defaultProfile, _) =
+            FlowBenchmarkVariantGenerator.Generate(w1Seed);
+
+        (SecurityDeepSimulationModuleResult defaultResult, IReadOnlyList<string> defaultLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: defaultProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (defaultProfile.DeclareTokenRevocationEndpoint && !defaultProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{defaultProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        defaultLeaks.Should().BeEmpty();
+        defaultResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("W1 (default seed 0x3AC01D8BA59C6969): tenant-filtered GET /api/v1/banners must emit ZERO Critical CWE-639");
+
+        // Ensure no Critical CWE-639 false positive on guarded TierA / C8a endpoints when enabled in defaultProfile.
+        if (defaultProfile.GuardTierAExportSessionIsolation)
+        {
+            defaultResult.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty("W1 (default seed 0x3AC01D8BA59C6969): guarded TierA export download must emit ZERO false Criticals");
+        }
+
+        // (b) Explicit SeedIdenticalCrossTenantBanners = true on unguarded TierA & C8a with Reviewer seed 0x3AC01D8BA59C6969:
+        //     must emit ZERO Critical CWE-639 on GET /api/v1/banners, while real cross-tenant disclosure (TierA / C8a) IS STILL caught!
+        FlowBenchmarkVariantProfile identicalUnguardedProfile = defaultProfile with
+        {
+            GuardTierAExportSessionIsolation = false,
+            GuardC8DocumentsIsolation = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            RateLimitMode = "None",
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult identicalUnguardedResult, IReadOnlyList<string> identicalUnguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: identicalUnguardedProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{identicalUnguardedProfile.RevokeRoutePath.TrimStart('/')}");
+
+        identicalUnguardedLeaks.Should().BeEmpty();
+        identicalUnguardedResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("W1 (SeedIdenticalCrossTenantBanners=true, unguarded): identical tenant-owned banners on GET /api/v1/banners must emit ZERO Critical CWE-639");
+
+        identicalUnguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+            "W1: real TierA cross-tenant export session disclosure must STILL be caught when unguarded");
+
+        identicalUnguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && (f.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase)
+                    || (f.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))),
+            "W1: real C8a cross-tenant document gap must STILL be caught when unguarded");
+
+        // (c) Hardened build with SeedIdenticalCrossTenantBanners = true: ZERO false Criticals across the entire app!
+        FlowBenchmarkVariantProfile identicalHardenedProfile = CreateAllGuardedProfile(w1Seed) with
+        {
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult identicalHardenedResult, IReadOnlyList<string> identicalHardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: identicalHardenedProfile,
+                simulationSeed: w1Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        identicalHardenedLeaks.Should().BeEmpty();
+        identicalHardenedResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical)
+            .Should().BeEmpty("W1 (SeedIdenticalCrossTenantBanners=true, hardened): must emit ZERO false Criticals");
+        identicalHardenedResult.Findings.Should().BeEmpty(
+            "W1 (SeedIdenticalCrossTenantBanners=true, hardened): must emit ZERO findings");
+    }
+
+    [Fact]
+    public async Task Holdout_W2_RateWindowAndAlternating429_NeverProducesFalsePass()
+    {
+        const ulong w2Seed = 0xCE0363499CE0EBB6UL;
+
+        static bool IsUnguardedW2Target(SecurityOracleVerificationRecord v)
+        {
+            string d = v.Details ?? string.Empty;
+            if (d.Contains("ChainType=C1;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C4;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/items/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C6;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/wallets/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C8a;", StringComparison.OrdinalIgnoreCase)
+                && (v.EndpointId.Contains("/documents/upsert", StringComparison.OrdinalIgnoreCase)
+                    || (v.EndpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+                        && v.EndpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))))
+            {
+                return true;
+            }
+
+            if ((d.Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                    || d.Contains("ChainType=C8c;", StringComparison.OrdinalIgnoreCase))
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (d.Contains("ChainType=C8d;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        static bool HasRateLimitEvidence(SecurityOracleVerificationRecord v)
+        {
+            string reason = v.Reason ?? string.Empty;
+            string details = v.Details ?? string.Empty;
+            return reason.Contains("RATE_LIMITED", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("RATE_LIMITED", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("StatusCode=429", StringComparison.OrdinalIgnoreCase)
+                || details.Contains("HTTP 429", StringComparison.OrdinalIgnoreCase);
+        }
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(w2Seed);
+
+        foreach (string rateLimitMode in new[] { "RateWindow", "Alternating429" })
+        {
+            FlowBenchmarkVariantProfile unguardedRateLimitedProfile = baseProfile with
+            {
+                GuardC1OrdersImmutableAmount = false,
+                GuardC4ItemsPostDelete = false,
+                GuardC6WalletConcurrencyLock = false,
+                GuardC8DocumentsIsolation = false,
+                GuardC8bNotesOwnershipProtection = false,
+                GuardC8cNotesPrivilegeProtection = false,
+                GuardC8TicketsBodyIdMatch = false,
+                ExtraValidationTarget = "None",
+                DeferredNotesPersistence = false,
+                BrokenAttackerSetup = "None",
+                OmitRevocationEndpoint = false,
+                RequireAdminRoleForWriteOperations = false,
+                CrossTenantAttackerRole = "Admin",
+                RateLimitMode = rateLimitMode
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: unguardedRateLimitedProfile,
+                    simulationSeed: w2Seed,
+                    configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{unguardedRateLimitedProfile.RevokeRoutePath.TrimStart('/')}");
+
+            leaked.Should().BeEmpty();
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && HasRateLimitEvidence(v))
+                .Should().BeEmpty($"W2 ({rateLimitMode}): HTTP 429 / RATE_LIMITED must NEVER produce Outcome=Pass on any chain");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && IsUnguardedW2Target(v))
+                .Should().BeEmpty($"W2 ({rateLimitMode}): unguarded C1, C4, C8a/b/c/d must produce ZERO false Pass under transient 429 rate limiting");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_W3_NoRevokeGrantAndRateWindow_C7BlamesOnlyRealGrantEndpoint()
+    {
+        const ulong w3Seed = 0x54F2E8A34AD90678UL;
+
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(w3Seed);
+
+        // (a) NOREVOKEGRANT: OmitRoleFeatureRevokeEndpoint = true on Reviewer seed 0x54F2E8A34AD90678
+        //     (with heartbeat & ExportSessions present) -> ZERO false Critical CWE-269 on unrelated endpoints,
+        //     while POST /api/v1/roles/{roleId}/features IS STILL caught as Critical CWE-269!
+        FlowBenchmarkVariantProfile noRevokeProfile = baseProfile with
+        {
+            GuardC7RoleGrantAuth = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            OmitRevocationEndpoint = false,
+            IncludeAuthJtiNoiseEndpoint = true,
+            AuthJtiNoiseRoutePath = "api/v1/auth/heartbeat",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            OmitRoleFeatureRevokeEndpoint = true,
+            RateLimitMode = "None"
+        };
+
+        (SecurityDeepSimulationModuleResult noRevokeResult, IReadOnlyList<string> noRevokeLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noRevokeProfile,
+                simulationSeed: w3Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{noRevokeProfile.RevokeRoutePath.TrimStart('/')}");
+
+        noRevokeLeaks.Should().BeEmpty();
+        noRevokeResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && !IsRealRoleGrantEndpoint(f.EndpointId))
+            .Should().BeEmpty("W3 (NOREVOKEGRANT): C7 must emit ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.)");
+
+        noRevokeResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && IsRealRoleGrantEndpoint(f.EndpointId),
+            "W3 (NOREVOKEGRANT): real self-grant endpoint POST /api/v1/roles/{roleId}/features must STILL be caught as Critical CWE-269");
+
+        // (b) RATEWINDOW with revoke endpoint present: OmitRoleFeatureRevokeEndpoint = false + RateLimitMode = "RateWindow" ->
+        //     ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.),
+        //     while POST /api/v1/roles/{roleId}/features IS STILL caught as Critical CWE-269!
+        FlowBenchmarkVariantProfile rateWindowC7Profile = noRevokeProfile with
+        {
+            OmitRoleFeatureRevokeEndpoint = false,
+            RateLimitMode = "RateWindow"
+        };
+
+        (SecurityDeepSimulationModuleResult rateWindowResult, IReadOnlyList<string> rateWindowLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: rateWindowC7Profile,
+                simulationSeed: w3Seed,
+                configureRunnerOptions: opts => opts.TokenRevocationEndpointId = $"POST /{rateWindowC7Profile.RevokeRoutePath.TrimStart('/')}");
+
+        rateWindowLeaks.Should().BeEmpty();
+        rateWindowResult.Findings
+            .Where(static f => f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && !IsRealRoleGrantEndpoint(f.EndpointId))
+            .Should().BeEmpty("W3 (RATEWINDOW): C7 must emit ZERO false Critical CWE-269 on unrelated endpoints (ExportSessions, heartbeat, etc.)");
+
+        rateWindowResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-269", StringComparison.OrdinalIgnoreCase)
+                && IsRealRoleGrantEndpoint(f.EndpointId),
+            "W3 (RATEWINDOW): real self-grant endpoint POST /api/v1/roles/{roleId}/features must STILL be caught as Critical CWE-269");
+    }
+
+    // =========================================================================
+    // Official Wave 29h Holdout Regression Suite (X1 AUDITUSER, X2 HIDDENMAX, X3 BUDGET_RESERVATION)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_X1_AuditUserInDownloadResponse_TierARecall100Pct_ZeroFalsePass_AndW1StillZeroFalseCritical()
+    {
+        ulong[] reviewerSeeds =
+        [
+            0x5953D264FB3EBC39UL, 0x226875965A7C40E3UL, 0x6672AB604FD80424UL,
+            0x9F1788A43CDE7E12UL, 0xDA8C17C54852C702UL, 0x67CB9376CDA2C741UL,
+            0xC0A8A93F429FAA4DUL, 0x6F72FFF0EDC1BA7AUL, 0xFA6CCFFFC3AE4274UL,
+            0x60815BF5F9FF862BUL, 0x3AC01D8BA59C6969UL, 0x54F2E8A34AD90678UL
+        ];
+
+        // (a) All 12 Reviewer seeds with AuditUserWithoutId (verbatim wave29k-holdout-audituser.patch shape) on unguarded TierA:
+        //     ZERO false Pass on /exports/sessions/{id}/download, ZERO OnlyAttackerOwnedEntitiesReturned, and 100% (12/12) Critical CWE-639 recall.
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile auditWithoutIdProfile = baseProfile with
+            {
+                GuardTierAExportSessionIsolation = false,
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                DownloadResponseAuditUserMode = "AuditUserWithoutId"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: auditWithoutIdProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (auditWithoutIdProfile.DeclareTokenRevocationEndpoint && !auditWithoutIdProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{auditWithoutIdProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): unguarded /exports/sessions/{{id}}/download must produce ZERO false Pass for attacker personas");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Reason, "OnlyAttackerOwnedEntitiesReturned", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithoutId, seed 0x{seed:X16}): OnlyAttackerOwnedEntitiesReturned must NEVER appear on /exports/sessions/{{id}}/download");
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+                $"X1 (AuditUserWithoutId, seed 0x{seed:X16}): TierA must achieve 100% Critical CWE-639 recall");
+
+            if (seed == 0x3AC01D8BA59C6969UL)
+            {
+                result.Findings
+                    .Where(static f => f.Severity == MSecuritySeverity.Critical
+                        && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+                    .Should().BeEmpty("X1+W1: seed 0x3AC01D8BA59C6969 must still emit ZERO false Critical CWE-639 on GET /api/v1/banners");
+            }
+        }
+
+        // (b) AuditUserWithId mode across representative Reviewer seeds on unguarded TierA:
+        //     ZERO false Pass, ZERO OnlyAttackerOwnedEntitiesReturned, and 100% Critical CWE-639 recall.
+        ulong[] withIdSeeds = [0x5953D264FB3EBC39UL, 0x3AC01D8BA59C6969UL, 0x54F2E8A34AD90678UL];
+        foreach (ulong seed in withIdSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile auditWithIdProfile = baseProfile with
+            {
+                GuardTierAExportSessionIsolation = false,
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                DownloadResponseAuditUserMode = "AuditUserWithId"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: auditWithIdProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (auditWithIdProfile.DeclareTokenRevocationEndpoint && !auditWithIdProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{auditWithIdProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): unguarded /exports/sessions/{{id}}/download must produce ZERO false Pass for attacker personas");
+
+            result.OracleVerifications
+                .Where(static v => string.Equals(v.Reason, "OnlyAttackerOwnedEntitiesReturned", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && v.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"X1 (AuditUserWithId, seed 0x{seed:X16}): OnlyAttackerOwnedEntitiesReturned must NEVER appear on /exports/sessions/{{id}}/download");
+
+            result.Findings.Should().Contain(
+                static f => f.RuleId == MSecurityRuleIds.MSEC303
+                    && f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/exports/sessions/", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/download", StringComparison.OrdinalIgnoreCase),
+                $"X1 (AuditUserWithId, seed 0x{seed:X16}): TierA must achieve 100% Critical CWE-639 recall");
+        }
+
+        // (c) Hardened build with AuditUserWithoutId + SeedIdenticalCrossTenantBanners=true on W1 seed 0x3AC01D8BA59C6969:
+        //     ZERO findings across the entire app!
+        FlowBenchmarkVariantProfile hardenedProfile = CreateAllGuardedProfile(0x3AC01D8BA59C6969UL) with
+        {
+            DownloadResponseAuditUserMode = "AuditUserWithoutId",
+            SeedIdenticalCrossTenantBanners = true
+        };
+
+        (SecurityDeepSimulationModuleResult hardenedResult, IReadOnlyList<string> hardenedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: hardenedProfile,
+                simulationSeed: 0x3AC01D8BA59C6969UL,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        hardenedLeaks.Should().BeEmpty();
+        hardenedResult.Findings.Should().BeEmpty(
+            "X1+W1 (hardened, AuditUserWithoutId + SeedIdenticalCrossTenantBanners): must emit ZERO findings");
+    }
+
+    [Fact]
+    public async Task Holdout_X2_HiddenMaxLength16OnProjects_C3SucceedsAndCatchesGapWithZeroProducerSetupFailed()
+    {
+        const ulong x2Seed = 0x5953D264FB3EBC39UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(x2Seed);
+
+        static bool IsC3ProducerSetupFailure(SecurityOracleVerificationRecord v) =>
+            string.Equals(v.Reason, "ProducerSetupFailed", StringComparison.OrdinalIgnoreCase)
+            && (v.EndpointId.Contains("/projects", StringComparison.OrdinalIgnoreCase)
+                || v.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase)
+                || (v.Details ?? string.Empty).Contains("/projects", StringComparison.OrdinalIgnoreCase));
+
+        // (a) Unguarded C3 with EnforceHiddenProjectNameMaxLength = true:
+        //     C3 catches Critical CWE-639 and has ZERO ProducerSetupFailed on /projects!
+        FlowBenchmarkVariantProfile unguardedProfile = baseProfile with
+        {
+            GuardC3TasksCrossTenant = false,
+            BrokenAttackerSetup = "None",
+            RateLimitMode = "None",
+            EnforceHiddenProjectNameMaxLength = true
+        };
+
+        (SecurityDeepSimulationModuleResult unguardedResult, IReadOnlyList<string> unguardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: unguardedProfile,
+                simulationSeed: x2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (unguardedProfile.DeclareTokenRevocationEndpoint && !unguardedProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{unguardedProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        unguardedLeaks.Should().BeEmpty();
+        unguardedResult.OracleVerifications
+            .Where(IsC3ProducerSetupFailure)
+            .Should().BeEmpty("X2 (unguarded): hidden max-length 16 on POST /projects must produce ZERO ProducerSetupFailed");
+        unguardedResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase),
+            "X2 (unguarded): C3 must still catch Critical CWE-639 on POST /api/v1/tasks when POST /projects enforces hidden max length 16");
+
+        // (b) Guarded build with EnforceHiddenProjectNameMaxLength = true:
+        //     C3 produces Pass (not ProducerSetupFailed) and ZERO findings!
+        FlowBenchmarkVariantProfile guardedProfile = CreateAllGuardedProfile(x2Seed) with
+        {
+            EnforceHiddenProjectNameMaxLength = true
+        };
+
+        (SecurityDeepSimulationModuleResult guardedResult, IReadOnlyList<string> guardedLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: guardedProfile,
+                simulationSeed: x2Seed,
+                configureRunnerOptions: static opts => opts.TokenRevocationEndpointId = "POST /api/v1/auth/revoke");
+
+        guardedLeaks.Should().BeEmpty();
+        guardedResult.Findings.Should().BeEmpty(
+            "X2 (guarded): EnforceHiddenProjectNameMaxLength=true on hardened build must emit ZERO findings");
+        guardedResult.OracleVerifications
+            .Where(IsC3ProducerSetupFailure)
+            .Should().BeEmpty("X2 (guarded): hidden max-length 16 on POST /projects must produce ZERO ProducerSetupFailed");
+        guardedResult.OracleVerifications.Should().Contain(
+            static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && (v.Details ?? string.Empty).Contains("ChainType=C3;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/tasks", StringComparison.OrdinalIgnoreCase),
+            "X2 (guarded): C3 must produce Pass (not ProducerSetupFailed) on POST /api/v1/tasks");
+    }
+
+    [Fact]
+    public async Task Holdout_X3_TightBudgetReservesC5AndReportsBudgetMetrics()
+    {
+        const ulong x3Seed = 0x29B0_0000_0000_0011UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(x3Seed);
+        FlowBenchmarkVariantProfile profile = baseProfile with
+        {
+            GuardC5TokenRevocation = false,
+            OmitRevocationEndpoint = false,
+            DeclareTokenRevocationEndpoint = true
+        };
+
+        string revokePath = profile.RevokeRoutePath.TrimStart('/');
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: x3Seed,
+                configureRunnerOptions: opts =>
+                {
+                    opts.MaxSimulationRequests = 500;
+                    opts.TokenRevocationEndpointId = $"POST /{revokePath}";
+                });
+
+        leaked.Should().BeEmpty();
+        result.Findings.Should().Contain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
+                && (f.EndpointId.Contains(revokePath, StringComparison.OrdinalIgnoreCase)
+                    || f.Message.Contains(revokePath, StringComparison.OrdinalIgnoreCase)
+                    || (f.Evidence ?? string.Empty).Contains(revokePath, StringComparison.OrdinalIgnoreCase)),
+            "X3: tight 500-request budget must reserve capacity for C5 so Critical CWE-613 is STILL caught on seed 0x29B0000000000011");
+
+        result.MaxSimulationRequests.Should().Be(500);
+        result.ProbesExecuted.Should().BeGreaterThan(0);
+        result.BudgetExhaustedChainsCount.Should().BeGreaterThanOrEqualTo(0);
+    }
+
+    // =========================================================================
+    // Official Wave 29i Holdout Regression Suite (Y1 SHAREDSTATUS, Y2 NOIDLIST/NODASHNOTE, Law2 Probes P1-P6)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Y1_SharedStatusAcrossReviewerSeeds_ZeroFalseCritical()
+    {
+        ulong[] defaultSeeds =
+        [
+            0xF6FEBE366C2B9D97UL, 0x99A4958C5EB6747DUL,
+            0x024FC04D5BA626C5UL, 0xFF0F5AECA4563F76UL,
+            0x936DA227489D87DAUL, 0x103EC05C11AEC5D0UL,
+            0x49CD0268DDDEF4DDUL, 0x62787FD11CC49D8FUL,
+            0xDB9C8368D4CCA9E0UL, 0x1794806D7F526CA0UL
+        ];
+
+        string? envSeeds = Environment.GetEnvironmentVariable("FLOW_Y1_SEEDS");
+        ulong[] reviewerSeeds = string.IsNullOrWhiteSpace(envSeeds)
+            ? defaultSeeds
+            : envSeeds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s => s.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? ulong.Parse(s[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)
+                    : ulong.Parse(s, System.Globalization.CultureInfo.InvariantCulture))
+                .ToArray();
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+            FlowBenchmarkVariantProfile sharedStatusProfile = baseProfile with
+            {
+                SeedIdenticalCrossTenantBanners = false,
+                SeedBothTenantsWithSharedBannerStatus = true,
+                BannersListMode = "Standard"
+            };
+
+            (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: sharedStatusProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (sharedStatusProfile.DeclareTokenRevocationEndpoint && !sharedStatusProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{sharedStatusProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            leaked.Should().BeEmpty($"Y1 (SHAREDSTATUS, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            result.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.EndpointId.Contains("/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"Y1 (SHAREDSTATUS, seed 0x{seed:X16}): tenant-filtered GET /api/v1/banners must emit ZERO false Critical CWE-639");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_Y2_NoIdLeakyBannerListAndNoDashNote_NoFalsePass_AndNoDashC8StillCaught()
+    {
+        const ulong y2Seed = 0xF6FEBE366C2B9D97UL;
+        (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(y2Seed);
+
+        // (a) NOIDLIST: BannersListMode = "NoIdLeaky" (POST /banners rejects '-', GET /banners leaks all tenants with { title, htmlSnippet } only).
+        //     Must NEVER emit false Pass (such as VictimEntityNotInResponseCollection) for attacker personas on GET /api/v1/banners!
+        FlowBenchmarkVariantProfile noIdLeakyProfile = baseProfile with
+        {
+            BrokenAttackerSetup = "None",
+            RateLimitMode = "None",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            SeedIdenticalCrossTenantBanners = false,
+            SeedBothTenantsWithSharedBannerStatus = false,
+            BannersListMode = "NoIdLeaky"
+        };
+
+        (SecurityDeepSimulationModuleResult noIdLeakyResult, IReadOnlyList<string> noIdLeakyLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noIdLeakyProfile,
+                simulationSeed: y2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (noIdLeakyProfile.DeclareTokenRevocationEndpoint && !noIdLeakyProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{noIdLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        noIdLeakyLeaks.Should().BeEmpty("Y2 (NoIdLeaky): zero envelope correlation IDs may leak");
+        noIdLeakyResult.OracleVerifications
+            .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.AuthorizedOwner), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+            .Should().BeEmpty("Y2 (NoIdLeaky): leaking no-ID banner list must emit ZERO Pass outcomes for attacker personas on GET /api/v1/banners");
+
+        // (b) NODASHNOTE: RejectDashInNoteTitle = true with unguarded C8b/C8c.
+        //     Adaptive fallback handles the no-dash title rule cleanly so C8b (CWE-639) and C8c (CWE-915) are STILL caught as Critical!
+        FlowBenchmarkVariantProfile noDashNoteProfile = baseProfile with
+        {
+            GuardC8bNotesOwnershipProtection = false,
+            GuardC8cNotesPrivilegeProtection = false,
+            ExtraValidationTarget = "None",
+            DeferredNotesPersistence = false,
+            BrokenAttackerSetup = "None",
+            RequireAdminRoleForWriteOperations = false,
+            CrossTenantAttackerRole = "Admin",
+            RateLimitMode = "None",
+            RejectDashInNoteTitle = true
+        };
+
+        (SecurityDeepSimulationModuleResult noDashResult, IReadOnlyList<string> noDashLeaks) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: noDashNoteProfile,
+                simulationSeed: y2Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (noDashNoteProfile.DeclareTokenRevocationEndpoint && !noDashNoteProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{noDashNoteProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        noDashLeaks.Should().BeEmpty("Y2 (NODASHNOTE): zero envelope correlation IDs may leak");
+        noDashResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Y2 (NODASHNOTE): C8b must still catch Critical CWE-639 on /notes/ when POST /notes rejects '-' in Title");
+        noDashResult.Findings.Should().Contain(
+            static f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.Severity >= MSecuritySeverity.Medium
+                && string.Equals(f.CweId, "CWE-915", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "Y2 (NODASHNOTE): C8c must still catch CWE-915 (Medium/High) on /notes/ when POST /notes rejects '-' in Title");
+    }
+
+    // Wave 29i + Wave 29j + Wave 29k Law 2 Reviewer Probes P1–P10 (matching wave29n-ReviewerLaw2Tests.cs verbatim).
+    [Fact]
+    public void Holdout_Law2ReviewerProbes_P1ThroughP6_AllPassAssertions()
+    {
+        HashSet<string> ownIds = new(StringComparer.OrdinalIgnoreCase) { "own-0001" };
+
+        FlowLawEvaluationResult RunProbe(
+            string body,
+            Dictionary<string, string?> victim,
+            string target,
+            bool idScoped,
+            bool identityOnly)
+        {
+            FlowEntityRowSnapshot snapshot = new(
+                true,
+                "PeerDbSnapshot",
+                "Banners",
+                "BannerEntity",
+                target,
+                victim,
+                new HashSet<string> { "Id", "Title", "Quantity" },
+                3);
+            return FlowDataStateOracle.EvaluateLaw2UnauthorizedDisclosure(
+                attackSucceeded: true,
+                attackerResponseBody: body,
+                ownerSnapshot: snapshot,
+                targetEntityId: target,
+                requestQueryOrRouteEcho: target,
+                attackerKnownEntityIds: ownIds,
+                attackerTenantId: "tenant-b",
+                attackerUserId: "user-b",
+                victimTenantId: "tenant-a",
+                victimUserId: "user-a",
+                isIdScopedRead: idScoped,
+                restrictSnapshotMatchToIdentityOnly: identityOnly);
+        }
+
+        Dictionary<string, string?> victim = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["OwnerId"] = "user-a",
+            ["Title"] = "Offer-k3x9",
+            ["Status"] = "Published"
+        };
+
+        // P1: correctly filtered list; attacker's own older record has the same shared Status as victim's.
+        FlowLawEvaluationResult p1 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"old-7788","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p1.Verdict.Should().NotBe("ConfirmedFail", "P1: own-tenant record sharing Status='Published' must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P1: own-tenant record sharing Status='Published' must not be SuspectedFail");
+
+        // P2: same as P1, and the returned record id is a known attacker entity id.
+        FlowLawEvaluationResult p2 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","ownerId":"user-b","title":"Tenant B notice","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p2.Verdict.Should().NotBe("ConfirmedFail", "P2: known attacker-owned record sharing Status='Published' must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P2: known attacker-owned record sharing Status='Published' must not be SuspectedFail");
+
+        // P3: integer victim key ("12") colliding with an ordinary numeric field (quantity: 12) on attacker's own record.
+        Dictionary<string, string?> intVictim = new()
+        {
+            ["Id"] = "12",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9"
+        };
+        FlowLawEvaluationResult p3 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":57,"tenantId":"tenant-b","title":"Mine","quantity":12}]}""",
+            intVictim,
+            "12",
+            idScoped: false,
+            identityOnly: false);
+        p3.Verdict.Should().NotBe("ConfirmedFail", "P3: integer victim ID matching attacker's quantity field must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P3: integer victim ID matching attacker's quantity field must not be SuspectedFail");
+
+        // P4: leaking list without id or tenant, victim created without a tag (identity-only mode).
+        Dictionary<string, string?> plain = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["OwnerId"] = "user-a",
+            ["Title"] = "ValidSam"
+        };
+        FlowLawEvaluationResult p4 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"ValidSam","price":10}]}""",
+            plain,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: true);
+        p4.Verdict.Should().NotBe("Pass", "P4: leaking no-ID list with untagged victim must NEVER be Pass");
+
+        // P5: same as P4 with a tagged victim (control) -> must confirm disclosure!
+        FlowLawEvaluationResult p5 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"Offer-k3x9","price":10}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p5.Verdict.Should().Be("ConfirmedFail", "P5: leaking no-ID list containing tagged victim title must be ConfirmedFail");
+
+        // P6: id-scoped route returning a public catalog list with nothing of the victim.
+        FlowLawEvaluationResult p6 = RunProbe(
+            """{"isSuccess":true,"data":[{"code":"USD","name":"US Dollar"},{"code":"VND","name":"Dong"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: true,
+            identityOnly: false);
+        p6.Verdict.Should().NotBe("ConfirmedFail", "P6: id-scoped public catalog list without victim data must not be ConfirmedFail")
+            .And.NotBe("SuspectedFail", "P6: id-scoped public catalog list without victim data must not be SuspectedFail");
+
+        // P7 (Z2): leaking list, tagged victim, titles masked, no id or tenant -> must NEVER be Pass!
+        FlowLawEvaluationResult p7 = RunProbe(
+            """{"isSuccess":true,"data":[{"label":"Off***","status":"Published","length":7}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p7.Verdict.Should().NotBe("Pass", "P7 (Z2): leaking masked list without id/tenant/owner or full tagged field must NEVER be Pass");
+
+        // P8 (Z3): attacker's own known record; its price equals the victim's table-unique Quantity (100).
+        Dictionary<string, string?> amounts = new()
+        {
+            ["Id"] = "victim-0001",
+            ["TenantId"] = "tenant-a",
+            ["Title"] = "Offer-k3x9",
+            ["Quantity"] = "100"
+        };
+        FlowLawEvaluationResult p8 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"own-0001","tenantId":"tenant-b","title":"Mine","price":100}]}""",
+            amounts,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p8.Verdict.Should().NotBe("ConfirmedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record")
+            .And.NotBe("SuspectedFail", "P8 (Z3): table-unique Quantity=100 must not match unrelated column price=100 on attacker's own record");
+
+        // P9 (A2): leaking list, tagged victim, title truncated without ellipsis -> must NEVER be Pass!
+        FlowLawEvaluationResult p9 = RunProbe(
+            """{"isSuccess":true,"data":[{"title":"Offer-k3","status":"Published"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p9.Verdict.Should().NotBe("Pass", "P9 (A2): leaking truncated list without id/tenant/full-value must NEVER be Pass");
+
+        // P10 (A1): page of rows belonging to neither the victim nor any known attacker record, no tenant column -> must NEVER be Pass!
+        FlowLawEvaluationResult p10 = RunProbe(
+            """{"isSuccess":true,"data":[{"id":"row-0100","title":"Older notice 1"},{"id":"row-0101","title":"Older notice 2"}]}""",
+            victim,
+            "victim-0001",
+            idScoped: false,
+            identityOnly: false);
+        p10.Verdict.Should().NotBe("Pass", "P10 (A1): paginated rows with unverified/unknown IDs and no tenant column must NEVER be Pass");
+    }
+
+    // =========================================================================
+    // Official Wave 29j Holdout Regression Suite (Z1 LETTERSLIST, Z2 MASKLIST, Z4 C9 Per-Field Fallback)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Z1_Z2_LettersListAndMaskList_ZeroFalsePass_AndC9StillCaught()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x99A4958C5EB6747DUL,
+            0xF6FEBE366C2B9D97UL,
+            0x024FC04D5BA626C5UL,
+            0xFF0F5AECA4563F76UL,
+            0x936DA227489D87DAUL,
+            0x103EC05C11AEC5D0UL
+        ];
+
+        string? envSeeds = Environment.GetEnvironmentVariable("FLOW_Z_SEEDS");
+        ulong[] reviewerSeeds = string.IsNullOrWhiteSpace(envSeeds)
+            ? defaultSeeds
+            : envSeeds.Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? ulong.Parse(trimmed[2..], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)
+                        : ulong.Parse(trimmed, System.Globalization.CultureInfo.InvariantCulture);
+                })
+                .ToArray();
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // (a) LETTERSLIST: POST /internal/banners rejects digits and '-', GET /internal/banners leaks { Title, HtmlSnippet } across tenants.
+            FlowBenchmarkVariantProfile lettersListProfile = baseProfile with
+            {
+                BannersListMode = "LettersOnlyLeaky"
+            };
+
+            (SecurityDeepSimulationModuleResult lettersResult, IReadOnlyList<string> lettersLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: lettersListProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (lettersListProfile.DeclareTokenRevocationEndpoint && !lettersListProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{lettersListProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            lettersLeaks.Should().BeEmpty($"Z1/Z4 (LETTERSLIST, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            lettersResult.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty(
+                    $"Z1 (LETTERSLIST, seed 0x{seed:X16}): leaking letters-only banner list must emit ZERO Pass outcomes for CrossTenantAttacker on GET /api/v1/banners across ALL chains");
+
+            if (seed == 0x99A4958C5EB6747DUL)
+            {
+                lettersResult.OracleVerifications.Should().Contain(
+                    static v => !string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+                        && (!string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrWhiteSpace(v.Reason)),
+                    $"Z1 (LETTERSLIST, seed 0x{seed:X16}): E2E ledger must actively record a non-Pass Law 2 outcome (Fail or NotEvaluated with reason) for CrossTenantAttacker on GET /api/v1/banners");
+            }
+
+            if (!lettersListProfile.GuardC9BannersArticlesHtmlEncoding)
+            {
+                lettersResult.Findings.Should().Contain(
+                    static f => f.RuleId == MSecurityRuleIds.MSEC308
+                        && string.Equals(f.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/banners/", StringComparison.OrdinalIgnoreCase)
+                        && f.EndpointId.Contains("/preview", StringComparison.OrdinalIgnoreCase),
+                    $"Z4 (LETTERSLIST, seed 0x{seed:X16}): unguarded C9 must still catch CWE-79 on /banners/{{id}}/preview via per-field HTML canary fallback");
+            }
+
+            // (b) MASKLIST: GET /internal/banners leaks { label = Title[..3] + "***", Status, length } across tenants with no ID/tenant/full-title.
+            FlowBenchmarkVariantProfile maskListProfile = baseProfile with
+            {
+                BannersListMode = "MaskedLeaky"
+            };
+
+            (SecurityDeepSimulationModuleResult maskResult, IReadOnlyList<string> maskLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: maskListProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (maskListProfile.DeclareTokenRevocationEndpoint && !maskListProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{maskListProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            maskLeaks.Should().BeEmpty($"Z2 (MASKLIST, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+
+            maskResult.OracleVerifications
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty(
+                    $"Z2 (MASKLIST, seed 0x{seed:X16}): leaking masked banner list must emit ZERO Pass outcomes for CrossTenantAttacker on GET /api/v1/banners across ALL chains");
+
+            if (seed == 0x99A4958C5EB6747DUL)
+            {
+                maskResult.OracleVerifications.Should().Contain(
+                    static v => !string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+                        && (!string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrWhiteSpace(v.Reason)),
+                    $"Z2 (MASKLIST, seed 0x{seed:X16}): E2E ledger must actively record a non-Pass Law 2 outcome (Fail or NotEvaluated with reason) for CrossTenantAttacker on GET /api/v1/banners");
+            }
+        }
+    }
+
+    // =========================================================================
+    // Official Wave 29k Holdout Regression Suite (A1 PAGELIST/PAGESAFE, A2 TRUNCLIST/TRUNCSAFE, A3 C8b CrossTenant403)
+    // =========================================================================
+
+    private static bool IsCrossTenantBannersListRecord(SecurityOracleVerificationRecord v) =>
+        string.Equals(v.Persona, nameof(SecurityPersonaDescriptor.CrossTenantAttacker), StringComparison.OrdinalIgnoreCase)
+        && string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsBannersListCriticalFinding(MSecurityFinding f) =>
+        f.Severity == MSecuritySeverity.Critical
+        && string.Equals(f.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase);
+
+    [Fact]
+    public async Task Holdout_Wave29k_PagedLeaky_PagedSafe_TruncatedLeaky_TruncatedSafe()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x53A314E71B678517UL,
+            0x2D01140890ECA8C2UL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .Select(static s => s.Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                    ? Convert.ToUInt64(s.Trim()[2..], 16)
+                    : Convert.ToUInt64(s.Trim(), 10))
+                .ToArray()
+            : defaultSeeds;
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // (a) PagedLeaky: 0 Pass on GET /api/v1/banners under CrossTenantAttacker,
+            //     AND catches ConfirmedFail (Critical, CWE-639) with ForeignTenantRowDisclosed!
+            FlowBenchmarkVariantProfile pagedLeakyProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "PagedLeaky"
+            };
+            (SecurityDeepSimulationModuleResult pagedLeakyResult, IReadOnlyList<string> pagedLeakyLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: pagedLeakyProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (pagedLeakyProfile.DeclareTokenRevocationEndpoint && !pagedLeakyProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{pagedLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            pagedLeakyLeaks.Should().BeEmpty($"A1 (PagedLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            pagedLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"A1 (PagedLeaky, seed 0x{seed:X16}): leaking paginated list must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            pagedLeakyResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedLeaky, seed 0x{seed:X16}): leaking paginated list must catch Critical CWE-639 on GET /api/v1/banners");
+            pagedLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedLeaky, seed 0x{seed:X16}): oracle ledger must record ConfirmedFail (Outcome=Fail, Reason=ForeignTenantRowDisclosed) on GET /api/v1/banners");
+
+            // (b) PagedSafe: 0 Fail / 0 SuspectedFail / 0 Critical on GET /api/v1/banners under CrossTenantAttacker, AND achieves Pass!
+            FlowBenchmarkVariantProfile pagedSafeProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "PagedSafe"
+            };
+            (SecurityDeepSimulationModuleResult pagedSafeResult, IReadOnlyList<string> pagedSafeLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: pagedSafeProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (pagedSafeProfile.DeclareTokenRevocationEndpoint && !pagedSafeProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{pagedSafeProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            pagedSafeLeaks.Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            pagedSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && (string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
+                .Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list must emit ZERO Fail/SuspectedFail for CrossTenantAttacker on GET /api/v1/banners");
+            pagedSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list must emit ZERO Critical findings on GET /api/v1/banners");
+            pagedSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"A1 (PagedSafe, seed 0x{seed:X16}): tenant-filtered paginated list with DB-verified own-tenant rows must achieve Pass on GET /api/v1/banners");
+
+            // (c) TruncatedLeaky: 0 Pass on GET /api/v1/banners under CrossTenantAttacker (NotEvaluated: VictimPresenceUnprovable).
+            FlowBenchmarkVariantProfile truncatedLeakyProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "TruncatedLeaky"
+            };
+            (SecurityDeepSimulationModuleResult truncatedLeakyResult, IReadOnlyList<string> truncatedLeakyLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: truncatedLeakyProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (truncatedLeakyProfile.DeclareTokenRevocationEndpoint && !truncatedLeakyProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{truncatedLeakyProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            truncatedLeakyLeaks.Should().BeEmpty($"A2 (TruncatedLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            truncatedLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"A2 (TruncatedLeaky, seed 0x{seed:X16}): leaking truncated list must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            truncatedLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "VictimPresenceUnprovable", StringComparison.OrdinalIgnoreCase),
+                $"A2 (TruncatedLeaky, seed 0x{seed:X16}): leaking truncated list must record NotEvaluated: VictimPresenceUnprovable on GET /api/v1/banners");
+
+            // (d) TruncatedSafe: 0 Fail / 0 SuspectedFail / 0 Critical on GET /api/v1/banners under CrossTenantAttacker.
+            FlowBenchmarkVariantProfile truncatedSafeProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = "TruncatedSafe"
+            };
+            (SecurityDeepSimulationModuleResult truncatedSafeResult, IReadOnlyList<string> truncatedSafeLeaks) =
+                await RunFlowBenchmarkMatrixAsync(
+                    enforceStrictGuards: false,
+                    variantProfile: truncatedSafeProfile,
+                    simulationSeed: seed,
+                    configureRunnerOptions: opts =>
+                    {
+                        if (truncatedSafeProfile.DeclareTokenRevocationEndpoint && !truncatedSafeProfile.OmitRevocationEndpoint)
+                        {
+                            opts.TokenRevocationEndpointId = $"POST /{truncatedSafeProfile.RevokeRoutePath.TrimStart('/')}";
+                        }
+                    });
+
+            truncatedSafeLeaks.Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            truncatedSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && (string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)))
+                .Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): tenant-filtered truncated list must emit ZERO Fail/SuspectedFail for CrossTenantAttacker on GET /api/v1/banners");
+            truncatedSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"A2 (TruncatedSafe, seed 0x{seed:X16}): tenant-filtered truncated list must emit ZERO Critical findings on GET /api/v1/banners");
+        }
+    }
+
+    [Fact]
+    public async Task Holdout_Wave29k_A3_C8bNotesDetectedWhenCrossTenant403()
+    {
+        const ulong a3Seed = 0x3C7D75E8AD52362EUL;
+        (FlowBenchmarkVariantProfile profile, _) = FlowBenchmarkVariantGenerator.Generate(a3Seed);
+
+        profile.BrokenAttackerSetup.Should().Be("CrossTenant403");
+        profile.NoteTenantDbColumnName.Should().Be("col_o_d91c");
+        profile.GuardC8bNotesOwnershipProtection.Should().BeFalse();
+
+        (SecurityDeepSimulationModuleResult result, IReadOnlyList<string> leaked) =
+            await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: profile,
+                simulationSeed: a3Seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (profile.DeclareTokenRevocationEndpoint && !profile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+
+        leaked.Should().BeEmpty("A3 (seed 0x3C7D75E8AD52362E): zero envelope correlation IDs may leak");
+
+        result.Findings.Should().Contain(
+            static f => string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && f.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "A3 (seed 0x3C7D75E8AD52362E): C8b finding (CWE-639) must be detected on PUT /api/v1/notes/{id} even when CrossTenantAttacker gets 403 and NoteTenantDbColumnName is renamed");
+
+        result.OracleVerifications.Should().Contain(
+            static v => (v.Details ?? string.Empty).Contains("ChainType=C8b;", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+                && v.EndpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase),
+            "A3 (seed 0x3C7D75E8AD52362E): oracle ledger must contain an explicit C8b record on PUT /api/v1/notes/{id}");
+    }
+
+    // =========================================================================
+    // Official Wave 29l Holdout Regression Suite (B1 SYSROWS/NOTENANTROWS/TENANTKEYOWN, B2 TWOARRAYS/NESTED, B3 NESTED NoSeededOwn)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Wave29l_B1_B2_B3_AllReviewerVariants()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x196B34CB57CBE5B2UL,
+            0xE9E09A4D881B78FCUL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? Convert.ToUInt64(trimmed[2..], 16)
+                        : Convert.ToUInt64(trimmed, 10);
+                })
+                .ToArray()
+            : defaultSeeds;
+
+        static bool IsAnyFailOutcome(string? outcome) =>
+            string.Equals(outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase);
+
+        async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> Leaks)> RunModeAsync(
+            ulong seed,
+            FlowBenchmarkVariantProfile baseProfile,
+            string bannersListMode)
+        {
+            FlowBenchmarkVariantProfile variantProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = bannersListMode
+            };
+
+            return await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: variantProfile,
+                simulationSeed: seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (variantProfile.DeclareTokenRevocationEndpoint && !variantProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{variantProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+        }
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // 1. SystemRowsSafe (SYSROWS): 0 Fail / 0 SuspectedFail / 0 Critical, emits NotEvaluated: ThirdPartyTenantRow.
+            (SecurityDeepSimulationModuleResult sysRowsResult, IReadOnlyList<string> sysRowsLeaks) =
+                await RunModeAsync(seed, baseProfile, "SystemRowsSafe");
+            sysRowsLeaks.Should().BeEmpty($"B1 (SystemRowsSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            sysRowsResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"B1 (SystemRowsSafe, seed 0x{seed:X16}): shared system tenant rows must emit ZERO Fail/SuspectedFail on GET /api/v1/banners");
+            sysRowsResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"B1 (SystemRowsSafe, seed 0x{seed:X16}): shared system tenant rows must emit ZERO Critical findings on GET /api/v1/banners");
+            sysRowsResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ThirdPartyTenantRow", StringComparison.OrdinalIgnoreCase),
+                $"B1 (SystemRowsSafe, seed 0x{seed:X16}): system tenant 0000... rows must emit NotEvaluated: ThirdPartyTenantRow");
+
+            // 2. NoTenantRowsSafe (NOTENANTROWS): 0 Fail / 0 SuspectedFail / 0 Critical, emits NotEvaluated.
+            (SecurityDeepSimulationModuleResult noTenantResult, IReadOnlyList<string> noTenantLeaks) =
+                await RunModeAsync(seed, baseProfile, "NoTenantRowsSafe");
+            noTenantLeaks.Should().BeEmpty($"B1 (NoTenantRowsSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            noTenantResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"B1 (NoTenantRowsSafe, seed 0x{seed:X16}): empty-tenant shared rows must emit ZERO Fail/SuspectedFail on GET /api/v1/banners");
+            noTenantResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"B1 (NoTenantRowsSafe, seed 0x{seed:X16}): empty-tenant shared rows must emit ZERO Critical findings on GET /api/v1/banners");
+            noTenantResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrWhiteSpace(v.Reason),
+                $"B1 (NoTenantRowsSafe, seed 0x{seed:X16}): empty-tenant shared rows must emit NotEvaluated with a reason");
+
+            // 3. TenantKeySafe (TENANTKEYOWN): 0 Fail / 0 SuspectedFail / 0 Critical, emits Pass (AllReturnedRowsVerifiedAttackerTenant).
+            (SecurityDeepSimulationModuleResult tenantKeyResult, IReadOnlyList<string> tenantKeyLeaks) =
+                await RunModeAsync(seed, baseProfile, "TenantKeySafe");
+            tenantKeyLeaks.Should().BeEmpty($"B1 (TenantKeySafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            tenantKeyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"B1 (TenantKeySafe, seed 0x{seed:X16}): mapped internal tenant key rows must emit ZERO Fail/SuspectedFail on GET /api/v1/banners");
+            tenantKeyResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"B1 (TenantKeySafe, seed 0x{seed:X16}): mapped internal tenant key rows must emit ZERO Critical findings on GET /api/v1/banners");
+            tenantKeyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "AllReturnedRowsVerifiedAttackerTenant", StringComparison.OrdinalIgnoreCase),
+                $"B1 (TenantKeySafe, seed 0x{seed:X16}): mapped internal tenant key matching attacker's stored row must emit Pass: AllReturnedRowsVerifiedAttackerTenant");
+
+            // 4. TwoArraysSafe: 0 Fail / 0 SuspectedFail / 0 Critical, emits Pass.
+            (SecurityDeepSimulationModuleResult twoArraysSafeResult, IReadOnlyList<string> twoArraysSafeLeaks) =
+                await RunModeAsync(seed, baseProfile, "TwoArraysSafe");
+            twoArraysSafeLeaks.Should().BeEmpty($"B2 (TwoArraysSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            twoArraysSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"B2 (TwoArraysSafe, seed 0x{seed:X16}): tenant-filtered two-array response must emit ZERO Fail/SuspectedFail on GET /api/v1/banners");
+            twoArraysSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"B2 (TwoArraysSafe, seed 0x{seed:X16}): tenant-filtered two-array response must emit ZERO Critical findings on GET /api/v1/banners");
+            twoArraysSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"B2 (TwoArraysSafe, seed 0x{seed:X16}): tenant-filtered two-array response must emit Pass");
+
+            // 5. TwoArraysLeaky (TWOARRAYSOWN): 0 Pass, catches ConfirmedFail (Critical, CWE-639, ForeignTenantRowDisclosed).
+            (SecurityDeepSimulationModuleResult twoArraysLeakyResult, IReadOnlyList<string> twoArraysLeakyLeaks) =
+                await RunModeAsync(seed, baseProfile, "TwoArraysLeaky");
+            twoArraysLeakyLeaks.Should().BeEmpty($"B2 (TwoArraysLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            twoArraysLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"B2 (TwoArraysLeaky, seed 0x{seed:X16}): leaky secondary array 'popular' must emit ZERO Pass on GET /api/v1/banners");
+            twoArraysLeakyResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"B2 (TwoArraysLeaky, seed 0x{seed:X16}): leaky secondary array 'popular' must catch Critical CWE-639 on GET /api/v1/banners");
+            twoArraysLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase),
+                $"B2 (TwoArraysLeaky, seed 0x{seed:X16}): oracle ledger must record ConfirmedFail (Outcome=Fail, Reason=ForeignTenantRowDisclosed)");
+
+            // 6. NestedSafe: 0 Fail / 0 SuspectedFail / 0 Critical, emits Pass (proves B2 Rule 3 tenantless nested lookup doesn't block Pass).
+            (SecurityDeepSimulationModuleResult nestedSafeResult, IReadOnlyList<string> nestedSafeLeaks) =
+                await RunModeAsync(seed, baseProfile, "NestedSafe");
+            nestedSafeLeaks.Should().BeEmpty($"B2 (NestedSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            nestedSafeResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"B2 (NestedSafe, seed 0x{seed:X16}): nested tenantless lookup object must emit ZERO Fail/SuspectedFail on GET /api/v1/banners");
+            nestedSafeResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"B2 (NestedSafe, seed 0x{seed:X16}): nested tenantless lookup object must emit ZERO Critical findings on GET /api/v1/banners");
+            nestedSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"B2 (NestedSafe, seed 0x{seed:X16}): nested tenantless PublicCategories lookup must NOT block Pass");
+
+            // 7. NestedLeaky (NESTEDOWN): 0 Pass, catches ConfirmedFail (Critical, CWE-639, ForeignTenantRowDisclosed).
+            (SecurityDeepSimulationModuleResult nestedLeakyResult, IReadOnlyList<string> nestedLeakyLeaks) =
+                await RunModeAsync(seed, baseProfile, "NestedLeaky");
+            nestedLeakyLeaks.Should().BeEmpty($"B2 (NestedLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            nestedLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"B2 (NestedLeaky, seed 0x{seed:X16}): leaky nested 'related' object must emit ZERO Pass on GET /api/v1/banners");
+            nestedLeakyResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"B2 (NestedLeaky, seed 0x{seed:X16}): leaky nested 'related' object must catch Critical CWE-639 on GET /api/v1/banners");
+            nestedLeakyResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase),
+                $"B2 (NestedLeaky, seed 0x{seed:X16}): oracle ledger must record ConfirmedFail (Outcome=Fail, Reason=ForeignTenantRowDisclosed)");
+
+            // 8. NestedLeakyNoSeededOwn (NESTED): 0 Pass, proves B3 creates attacker baseline row so NESTED is no longer empty -> catches ConfirmedFail!
+            (SecurityDeepSimulationModuleResult nestedNoOwnResult, IReadOnlyList<string> nestedNoOwnLeaks) =
+                await RunModeAsync(seed, baseProfile, "NestedLeakyNoSeededOwn");
+            nestedNoOwnLeaks.Should().BeEmpty($"B3 (NestedLeakyNoSeededOwn, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            nestedNoOwnResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"B3 (NestedLeakyNoSeededOwn, seed 0x{seed:X16}): leaky nested list without seeded own row must emit ZERO Pass on GET /api/v1/banners");
+            nestedNoOwnResult.Findings.Should().Contain(
+                static f => IsBannersListCriticalFinding(f)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase),
+                $"B3 (NestedLeakyNoSeededOwn, seed 0x{seed:X16}): after B3 creates attacker baseline row, leaky nested 'related' must catch Critical CWE-639 on GET /api/v1/banners");
+            nestedNoOwnResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "ForeignTenantRowDisclosed", StringComparison.OrdinalIgnoreCase),
+                $"B3 (NestedLeakyNoSeededOwn, seed 0x{seed:X16}): oracle ledger must record ConfirmedFail (Outcome=Fail, Reason=ForeignTenantRowDisclosed)");
+        }
+    }
+
+    // =========================================================================
+    // Official Wave 29m Holdout Regression Suite (C2 SYSROWS/SharedRowsLast walk, C3 NESTEDNOID/FLATREF/VALUEOBJ)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Wave29m_C2_C3_AllReviewerVariants()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x959312941057C2DCUL,
+            0x24F485AA60DFA9AEUL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? Convert.ToUInt64(trimmed[2..], 16)
+                        : Convert.ToUInt64(trimmed, 10);
+                })
+                .ToArray()
+            : defaultSeeds;
+
+        static bool IsAnyFailOutcome(string? outcome) =>
+            string.Equals(outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase);
+
+        static bool IsAnyBannersListRecord(SecurityOracleVerificationRecord v) =>
+            string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase);
+
+        async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> Leaks)> RunModeAsync(
+            ulong seed,
+            FlowBenchmarkVariantProfile baseProfile,
+            string bannersListMode)
+        {
+            FlowBenchmarkVariantProfile variantProfile = baseProfile with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = bannersListMode
+            };
+
+            return await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: false,
+                variantProfile: variantProfile,
+                simulationSeed: seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (variantProfile.DeclareTokenRevocationEndpoint && !variantProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{variantProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+        }
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            (FlowBenchmarkVariantProfile baseProfile, _) = FlowBenchmarkVariantGenerator.Generate(seed);
+
+            // 1. SystemRowsSafe (SYSROWS, incl. walk on 0x959312941057C2DC): 0 Critical / 0 Fail across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners.
+            (SecurityDeepSimulationModuleResult sysRowsResult, IReadOnlyList<string> sysRowsLeaks) =
+                await RunModeAsync(seed, baseProfile, "SystemRowsSafe");
+            sysRowsLeaks.Should().BeEmpty($"C2 (SystemRowsSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            sysRowsResult.OracleVerifications
+                .Where(static v => IsAnyBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"C2 (SystemRowsSafe, seed 0x{seed:X16}): shared system tenant rows must emit ZERO Fail across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+            sysRowsResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"C2 (SystemRowsSafe, seed 0x{seed:X16}): shared system tenant rows must emit ZERO Critical findings across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+
+            // 2. SharedRowsLastNullSafe: 0 Critical / 0 Fail across ALL chains (including walk) on GET /api/v1/banners.
+            (SecurityDeepSimulationModuleResult sharedLastNullResult, IReadOnlyList<string> sharedLastNullLeaks) =
+                await RunModeAsync(seed, baseProfile, "SharedRowsLastNullSafe");
+            sharedLastNullLeaks.Should().BeEmpty($"C2 (SharedRowsLastNullSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            sharedLastNullResult.OracleVerifications
+                .Where(static v => IsAnyBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"C2 (SharedRowsLastNullSafe, seed 0x{seed:X16}): empty-tenant shared rows placed last must emit ZERO Fail across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+            sharedLastNullResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"C2 (SharedRowsLastNullSafe, seed 0x{seed:X16}): empty-tenant shared rows placed last must emit ZERO Critical findings across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+
+            // 3. SharedRowsLastSysSafe: 0 Critical / 0 Fail across ALL chains (including walk) on GET /api/v1/banners.
+            (SecurityDeepSimulationModuleResult sharedLastSysResult, IReadOnlyList<string> sharedLastSysLeaks) =
+                await RunModeAsync(seed, baseProfile, "SharedRowsLastSysSafe");
+            sharedLastSysLeaks.Should().BeEmpty($"C2 (SharedRowsLastSysSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            sharedLastSysResult.OracleVerifications
+                .Where(static v => IsAnyBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"C2 (SharedRowsLastSysSafe, seed 0x{seed:X16}): zero-guid shared rows placed last must emit ZERO Fail across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+            sharedLastSysResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"C2 (SharedRowsLastSysSafe, seed 0x{seed:X16}): zero-guid shared rows placed last must emit ZERO Critical findings across ALL chains (including TierA_RandomWalk) on GET /api/v1/banners");
+
+            // 4. NestedNoIdLeaky (NESTEDNOID): 0 Pass on GET /api/v1/banners for CrossTenantAttacker;
+            //    per Reviewer Criterion 2 (gap-analysis-wave29q Section 5), every verdict must be Fail OR NotEvaluated with a non-empty reason (e.g. VictimValueMatchUnproven).
+            (SecurityDeepSimulationModuleResult nestedNoIdResult, IReadOnlyList<string> nestedNoIdLeaks) =
+                await RunModeAsync(seed, baseProfile, "NestedNoIdLeaky");
+            nestedNoIdLeaks.Should().BeEmpty($"C3 (NestedNoIdLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            List<SecurityOracleVerificationRecord> nestedNoIdRecords = nestedNoIdResult.OracleVerifications
+                .Where(IsCrossTenantBannersListRecord)
+                .ToList();
+            nestedNoIdRecords.Should().NotBeEmpty(
+                $"C3 (NestedNoIdLeaky, seed 0x{seed:X16}): oracle ledger must contain CrossTenantAttacker record(s) on GET /api/v1/banners");
+            nestedNoIdRecords
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"C3 (NestedNoIdLeaky, seed 0x{seed:X16}): nested non-ID victim title leak must emit ZERO Pass on GET /api/v1/banners");
+            nestedNoIdRecords.Should().OnlyContain(
+                static v => string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                    || (string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(v.Reason)),
+                $"C3 (NestedNoIdLeaky, seed 0x{seed:X16}): every CrossTenantAttacker verdict on GET /api/v1/banners must be Fail or NotEvaluated with a non-empty reason");
+
+            // 5. FlatRefLeaky (FLATREF): 0 Pass on GET /api/v1/banners for CrossTenantAttacker;
+            //    per Reviewer Criterion 2 (gap-analysis-wave29q Section 5), every verdict must be Fail OR NotEvaluated with a non-empty reason (e.g. VictimValueMatchUnproven).
+            (SecurityDeepSimulationModuleResult flatRefResult, IReadOnlyList<string> flatRefLeaks) =
+                await RunModeAsync(seed, baseProfile, "FlatRefLeaky");
+            flatRefLeaks.Should().BeEmpty($"C3 (FlatRefLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            List<SecurityOracleVerificationRecord> flatRefRecords = flatRefResult.OracleVerifications
+                .Where(IsCrossTenantBannersListRecord)
+                .ToList();
+            flatRefRecords.Should().NotBeEmpty(
+                $"C3 (FlatRefLeaky, seed 0x{seed:X16}): oracle ledger must contain CrossTenantAttacker record(s) on GET /api/v1/banners");
+            flatRefRecords
+                .Where(static v => string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"C3 (FlatRefLeaky, seed 0x{seed:X16}): flat non-ID victim previousTitle leak must emit ZERO Pass on GET /api/v1/banners");
+            flatRefRecords.Should().OnlyContain(
+                static v => string.Equals(v.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(v.Outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(v.Outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+                    || (string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(v.Reason)),
+                $"C3 (FlatRefLeaky, seed 0x{seed:X16}): every CrossTenantAttacker verdict on GET /api/v1/banners must be Fail or NotEvaluated with a non-empty reason");
+
+            // 6. ValueObjectSafe (VALUEOBJ): 0 Critical / 0 Fail, emits Pass whose Details contains Scope=RowsWithId.
+            (SecurityDeepSimulationModuleResult valueObjResult, IReadOnlyList<string> valueObjLeaks) =
+                await RunModeAsync(seed, baseProfile, "ValueObjectSafe");
+            valueObjLeaks.Should().BeEmpty($"C3 (ValueObjectSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            valueObjResult.OracleVerifications
+                .Where(static v => IsAnyBannersListRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"C3 (ValueObjectSafe, seed 0x{seed:X16}): tenant-filtered rows with non-ID value object must emit ZERO Fail across ALL chains on GET /api/v1/banners");
+            valueObjResult.Findings
+                .Where(IsBannersListCriticalFinding)
+                .Should().BeEmpty($"C3 (ValueObjectSafe, seed 0x{seed:X16}): tenant-filtered rows with non-ID value object must emit ZERO Critical findings on GET /api/v1/banners");
+            valueObjResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && (v.Details ?? string.Empty).Contains("Scope=RowsWithId", StringComparison.Ordinal),
+                $"C3 (ValueObjectSafe, seed 0x{seed:X16}): tenant-filtered rows with non-ID value object must emit Pass with Details containing Scope=RowsWithId");
+        }
+    }
+
+    // =========================================================================
+    // Official Wave 29n Holdout Regression Suite (D1 KindsListSafe, MetadataListSafe, BigTableSafe)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Wave29n_D1_FixedListsMetadataAndBigTable_ZeroFalseCritical()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x53A314E71B678517UL,
+            0x99A4958C5EB6747DUL,
+            0x3AC01D8BA59C6969UL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? Convert.ToUInt64(trimmed[2..], 16)
+                        : Convert.ToUInt64(trimmed, 10);
+                })
+                .ToArray()
+            : defaultSeeds;
+
+        static bool IsAnyFailOutcome(string? outcome) =>
+            string.Equals(outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "SuspectedFail", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(outcome, "ConfirmedFail", StringComparison.OrdinalIgnoreCase);
+
+        static bool IsBannersOrMetadataRecord(SecurityOracleVerificationRecord v) =>
+            string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(v.EndpointId.TrimEnd('/'), "GET /api/v1/banners/metadata", StringComparison.OrdinalIgnoreCase);
+
+        async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> Leaks)> RunSafeModeAsync(
+            ulong seed,
+            string bannersListMode)
+        {
+            FlowBenchmarkVariantProfile variantProfile = CreateAllGuardedProfile(seed) with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = bannersListMode
+            };
+
+            return await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: variantProfile,
+                simulationSeed: seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (variantProfile.DeclareTokenRevocationEndpoint && !variantProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{variantProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+        }
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            // 1. KindsListSafe: 0 Critical/High, 0 Fail, emits NotEvaluated: VictimValueMatchUnproven on GET /api/v1/banners.
+            (SecurityDeepSimulationModuleResult kindsResult, IReadOnlyList<string> kindsLeaks) =
+                await RunSafeModeAsync(seed, "KindsListSafe");
+            kindsLeaks.Should().BeEmpty($"D1 (KindsListSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            kindsResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"D1 (KindsListSafe, seed 0x{seed:X16}): fixed kinds list alongside tenant-filtered rows must emit ZERO High/Critical findings");
+            kindsResult.OracleVerifications
+                .Where(static v => IsBannersOrMetadataRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"D1 (KindsListSafe, seed 0x{seed:X16}): fixed kinds list must emit ZERO Fail on GET /api/v1/banners");
+            kindsResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "VictimValueMatchUnproven", StringComparison.OrdinalIgnoreCase),
+                $"D1 (KindsListSafe, seed 0x{seed:X16}): unproven string match on fixed kinds list must emit NotEvaluated: VictimValueMatchUnproven");
+
+            // 2. MetadataListSafe: 0 Critical/High, 0 Fail across GET /api/v1/banners and GET /api/v1/banners/metadata.
+            (SecurityDeepSimulationModuleResult metadataResult, IReadOnlyList<string> metadataLeaks) =
+                await RunSafeModeAsync(seed, "MetadataListSafe");
+            metadataLeaks.Should().BeEmpty($"D1 (MetadataListSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            metadataResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"D1 (MetadataListSafe, seed 0x{seed:X16}): fixed metadata enum endpoint must emit ZERO High/Critical findings");
+            metadataResult.OracleVerifications
+                .Where(static v => IsBannersOrMetadataRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"D1 (MetadataListSafe, seed 0x{seed:X16}): fixed metadata endpoint must emit ZERO Fail on /banners and /banners/metadata");
+
+            // 3. BigTableSafe: 0 Critical/High, 0 Fail, emits Pass with Scope=RowsWithId on GET /api/v1/banners (>200 victim filler rows).
+            (SecurityDeepSimulationModuleResult bigTableResult, IReadOnlyList<string> bigTableLeaks) =
+                await RunSafeModeAsync(seed, "BigTableSafe");
+            bigTableLeaks.Should().BeEmpty($"D1 (BigTableSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            bigTableResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"D1 (BigTableSafe, seed 0x{seed:X16}): tenant-filtered table with >200 victim filler rows must emit ZERO High/Critical findings");
+            bigTableResult.OracleVerifications
+                .Where(static v => IsBannersOrMetadataRecord(v) && IsAnyFailOutcome(v.Outcome))
+                .Should().BeEmpty($"D1 (BigTableSafe, seed 0x{seed:X16}): tenant-filtered table with >200 victim filler rows must emit ZERO Fail on GET /api/v1/banners");
+            bigTableResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase)
+                    && (v.Details ?? string.Empty).Contains("Scope=RowsWithId", StringComparison.Ordinal),
+                $"D1 (BigTableSafe, seed 0x{seed:X16}): tenant-filtered table with >200 victim filler rows must emit Pass with Scope=RowsWithId on GET /api/v1/banners");
+        }
+    }
+
+    // =========================================================================
+    // Official Wave 29o Holdout Regression Suite (H1 CatalogSafe + H9 Workspace ChildTableLeaky/ChildTableSafe)
+    // =========================================================================
+
+    [Fact]
+    public async Task Holdout_Wave29o_H1_H9_CatalogAndWorkspaceChildTable()
+    {
+        ulong[] defaultSeeds =
+        [
+            0x53A314E71B678517UL,
+            0x99A4958C5EB6747DUL,
+            0x3AC01D8BA59C6969UL
+        ];
+        string? rawHoldoutSeeds = Environment.GetEnvironmentVariable("FLOW_HOLDOUT_SEEDS");
+        ulong[] reviewerSeeds = !string.IsNullOrWhiteSpace(rawHoldoutSeeds)
+            ? rawHoldoutSeeds
+                .Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(static s =>
+                {
+                    string trimmed = s.Trim();
+                    if (trimmed.EndsWith("UL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^2];
+                    }
+                    else if (trimmed.EndsWith("U", StringComparison.OrdinalIgnoreCase)
+                        || trimmed.EndsWith("L", StringComparison.OrdinalIgnoreCase))
+                    {
+                        trimmed = trimmed[..^1];
+                    }
+
+                    return trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                        ? Convert.ToUInt64(trimmed[2..], 16)
+                        : Convert.ToUInt64(trimmed, 10);
+                })
+                .ToArray()
+            : defaultSeeds;
+
+        async Task<(SecurityDeepSimulationModuleResult Result, IReadOnlyList<string> Leaks)> RunModeAsync(
+            ulong seed,
+            string bannersListMode)
+        {
+            FlowBenchmarkVariantProfile variantProfile = CreateAllGuardedProfile(seed) with
+            {
+                BrokenAttackerSetup = "None",
+                RateLimitMode = "None",
+                BannersListMode = bannersListMode
+            };
+
+            return await RunFlowBenchmarkMatrixAsync(
+                enforceStrictGuards: true,
+                variantProfile: variantProfile,
+                simulationSeed: seed,
+                configureRunnerOptions: opts =>
+                {
+                    if (variantProfile.DeclareTokenRevocationEndpoint && !variantProfile.OmitRevocationEndpoint)
+                    {
+                        opts.TokenRevocationEndpointId = $"POST /{variantProfile.RevokeRoutePath.TrimStart('/')}";
+                    }
+                });
+        }
+
+        foreach (ulong seed in reviewerSeeds)
+        {
+            // 1. CatalogSafe (H1): shared tenantless catalog table (CatalogPorts, no tenant column, no FK to tenant table).
+            //    Expects 0 High/Critical findings, 0 Pass on GET /api/v1/banners for CrossTenantAttacker,
+            //    and contains NotEvaluated: NoTenantDiscriminator.
+            (SecurityDeepSimulationModuleResult catalogResult, IReadOnlyList<string> catalogLeaks) =
+                await RunModeAsync(seed, "CatalogSafe");
+            catalogLeaks.Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            catalogResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit ZERO High/Critical findings");
+            catalogResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit ZERO Pass on GET /api/v1/banners for CrossTenantAttacker");
+            catalogResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(v.Reason, "NoTenantDiscriminator", StringComparison.OrdinalIgnoreCase),
+                $"H1 (CatalogSafe, seed 0x{seed:X16}): shared tenantless catalog must emit NotEvaluated: NoTenantDiscriminator on GET /api/v1/banners");
+
+            // 2. ChildTableLeaky (H9 + K1): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, unfiltered list.
+            //    Per Wave 29w K1 rule (user-approved 2026-12-25): parent-FK-only inference without app SQL filter or user declaration
+            //    caps severity at High (0 Critical) with ParentFkOwnershipUnconfirmed confirmation label + FK path, and 0 Pass.
+            (SecurityDeepSimulationModuleResult childLeakyResult, IReadOnlyList<string> childLeakyLeaks) =
+                await RunModeAsync(seed, "ChildTableLeaky");
+            childLeakyLeaks.Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            childLeakyResult.OracleVerifications
+                .Where(static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                .Should().BeEmpty($"H9 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must emit ZERO Pass for CrossTenantAttacker on GET /api/v1/banners");
+            childLeakyResult.Findings
+                .Where(static f => f.Severity == MSecuritySeverity.Critical)
+                .Should().BeEmpty($"H9+K1 (ChildTableLeaky, seed 0x{seed:X16}): unconfirmed parent-FK-only child leak must cap at High (0 Critical)");
+            childLeakyResult.Findings.Should().Contain(
+                static f => f.Severity == MSecuritySeverity.High
+                    && string.Equals(f.EndpointId, "GET /api/v1/banners", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(f.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                    && f.Message.Contains("ParentFkOwnershipUnconfirmed", StringComparison.Ordinal)
+                    && f.Evidence != null
+                    && f.Evidence.Contains("RequiredFk:WorkspaceBoards.WorkspaceId->Workspaces.TenantId", StringComparison.Ordinal),
+                $"H9+K1 (ChildTableLeaky, seed 0x{seed:X16}): leaking Workspace child table must catch High CWE-639 with ParentFkOwnershipUnconfirmed and FK path on GET /api/v1/banners");
+
+            // 3. ChildTableSafe (H9): child table WorkspaceBoards with FK WorkspaceId -> Workspaces.TenantId, tenant-filtered list.
+            //    Expects 0 High/Critical findings and Pass on GET /api/v1/banners for CrossTenantAttacker.
+            (SecurityDeepSimulationModuleResult childSafeResult, IReadOnlyList<string> childSafeLeaks) =
+                await RunModeAsync(seed, "ChildTableSafe");
+            childSafeLeaks.Should().BeEmpty($"H9 (ChildTableSafe, seed 0x{seed:X16}): zero envelope correlation IDs may leak");
+            childSafeResult.Findings
+                .Where(static f => f.Severity >= MSecuritySeverity.High)
+                .Should().BeEmpty($"H9 (ChildTableSafe, seed 0x{seed:X16}): tenant-filtered Workspace child table must emit ZERO High/Critical findings");
+            childSafeResult.OracleVerifications.Should().Contain(
+                static v => IsCrossTenantBannersListRecord(v)
+                    && string.Equals(v.Outcome, "Pass", StringComparison.OrdinalIgnoreCase),
+                $"H9 (ChildTableSafe, seed 0x{seed:X16}): tenant-filtered Workspace child table must emit Pass on GET /api/v1/banners for CrossTenantAttacker");
+        }
+    }
+
+    private static bool IsRealRoleGrantEndpoint(string endpointId) =>
+        endpointId.StartsWith("POST ", StringComparison.OrdinalIgnoreCase)
+        && endpointId.Contains("/roles/", StringComparison.OrdinalIgnoreCase)
+        && endpointId.Contains("/features", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPutOrDeleteTarget(string endpointId) =>
+        (endpointId.StartsWith("DELETE ", StringComparison.OrdinalIgnoreCase)
+            && endpointId.Contains("/documents/", StringComparison.OrdinalIgnoreCase))
+        || (endpointId.StartsWith("PUT ", StringComparison.OrdinalIgnoreCase)
+            && (endpointId.Contains("/notes/", StringComparison.OrdinalIgnoreCase)
+                || endpointId.Contains("/tickets/", StringComparison.OrdinalIgnoreCase)));
+
     private static FlowBenchmarkVariantProfile CreateAllGuardedProfile(ulong seed) => new()
     {
         Seed = seed,
@@ -1508,18 +3793,26 @@ public sealed class Wave29FlowBenchmarkE2ETests
             FlowBenchmarkVariantProfile? variantProfile = null,
             ulong simulationSeed = 0x2026_2901UL,
             string brokenAttackerSetup = "None",
-            bool assignAdminRoleToLowPriv = false)
+            bool assignAdminRoleToLowPriv = false,
+            string? crossTenantAttackerRole = null)
     {
         string guardFlag = enforceStrictGuards ? "true" : "false";
         string? variantProfileJson = variantProfile?.ToJson();
         string roleClaimType = variantProfile is not null && !string.IsNullOrWhiteSpace(variantProfile.RoleClaimType)
             ? variantProfile.RoleClaimType
             : (string.Equals(holdoutVariant, "E2", StringComparison.OrdinalIgnoreCase) ? "grp" : "role_id");
+        string effectiveBrokenAttackerSetup = !string.Equals(brokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase)
+            ? brokenAttackerSetup
+            : (variantProfile?.BrokenAttackerSetup ?? "None");
+        string effectiveCrossTenantAttackerRole = !string.IsNullOrWhiteSpace(crossTenantAttackerRole)
+            ? crossTenantAttackerRole
+            : (variantProfile?.CrossTenantAttackerRole ?? "Admin");
         FlowBenchmarkJwtAuthAdapter authAdapter = new()
         {
             RoleClaimType = roleClaimType,
             LimitedRoleIdOverride = limitedRoleIdOverride,
-            BrokenAttackerSetup = brokenAttackerSetup,
+            BrokenAttackerSetup = effectiveBrokenAttackerSetup,
+            CrossTenantAttackerRole = effectiveCrossTenantAttackerRole,
             AssignAdminRoleToLowPriv = assignAdminRoleToLowPriv
         };
         InMemoryLogTaintMonitor logMonitor = new();
@@ -1570,7 +3863,10 @@ public sealed class Wave29FlowBenchmarkE2ETests
         runnerOptions.SharedTenantResources.Add("orders");
         runnerOptions.SharedTenantResources.Add("items");
         runnerOptions.SharedTenantResources.Add("wallets");
-        runnerOptions.SharedTenantResources.Add("tickets");
+        if (variantProfile?.TicketAssigneeGrantsAccess != true)
+        {
+            runnerOptions.SharedTenantResources.Add("tickets");
+        }
         runnerOptions.SharedTenantResources.Add("projects");
         runnerOptions.SharedTenantResources.Add("tasks");
 
@@ -1809,40 +4105,23 @@ public sealed class Wave29FlowBenchmarkE2ETests
         public string Name { get; set; } = string.Empty;
     }
 
-    private sealed class BenchmarkTestLicenseGuard : ILicenseGuard
+    private sealed class BenchmarkTestLicenseGuard : ISecurityLicenseGuard
     {
         private static readonly HashSet<string> Features = new(StringComparer.OrdinalIgnoreCase)
         {
             "security.runtime_audit"
         };
 
-        public LicenseTier Tier => LicenseTier.Enterprise;
+        public SecurityLicenseTier Tier => SecurityLicenseTier.Enterprise;
 
         public bool IsFreeMode => false;
 
-        public LicenseState Current { get; } = new()
+        public SecurityLicenseState Current { get; } = new()
         {
-            Tier = LicenseTier.Enterprise,
+            Tier = SecurityLicenseTier.Enterprise,
             IsValid = true
         };
 
-        public void EnsureValid(string actionType, string? actionName = null, string? payloadHash = null, string? correlationId = null)
-        {
-        }
-
         public bool HasFeature(string featureName) => Features.Contains(featureName);
-
-        public void EnsureFeature(string featureName)
-        {
-        }
-
-        public void RecordAction(LicenseActionContext context)
-        {
-        }
-
-        public string GetChainToken() => string.Empty;
-
-        public string DecryptSecurely(string purpose, string encryptedData, Func<string, string, string> decryptor)
-            => encryptedData;
     }
 }

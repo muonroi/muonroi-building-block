@@ -72,6 +72,77 @@ internal static class BidiReorderer
         new('\uFEF1', '\uFEF2', '\uFEF3', '\uFEF4'), // U+064A YEH
     ];
 
+    // Reverse of the shaping above: presentation-form codepoint -> logical codepoint(s).
+    // ToUnicode must map a shaped glyph back to the logical text the author wrote, so PDF
+    // text extraction/search sees U+0645 etc., not U+FEEx presentation forms. Lam-alef
+    // ligatures expand to their two logical codepoints.
+    private static readonly IReadOnlyDictionary<int, int[]> PresentationToLogical = BuildPresentationToLogical();
+
+    private static IReadOnlyDictionary<int, int[]> BuildPresentationToLogical()
+    {
+        var map = new Dictionary<int, int[]>();
+        for (int i = 0; i < ArabicTable.Length; i++)
+        {
+            ArabicForms forms = ArabicTable[i];
+            int logical = 0x0621 + i;
+            foreach (char form in new[] { forms.Isolated, forms.Final, forms.Initial, forms.Medial })
+            {
+                if (form != '\0')
+                    map.TryAdd(form, [logical]);
+            }
+        }
+
+        map['\uFEF5'] = [0x0644, 0x0622]; // LAM + ALEF MADDA (isolated)
+        map['\uFEF6'] = [0x0644, 0x0622]; // LAM + ALEF MADDA (final)
+        map['\uFEF7'] = [0x0644, 0x0623]; // LAM + ALEF HAMZA ABOVE (isolated)
+        map['\uFEF8'] = [0x0644, 0x0623]; // LAM + ALEF HAMZA ABOVE (final)
+        map['\uFEF9'] = [0x0644, 0x0625]; // LAM + ALEF HAMZA BELOW (isolated)
+        map['\uFEFA'] = [0x0644, 0x0625]; // LAM + ALEF HAMZA BELOW (final)
+        map['\uFEFB'] = [0x0644, 0x0627]; // LAM + ALEF (isolated)
+        map['\uFEFC'] = [0x0644, 0x0627]; // LAM + ALEF (final)
+        return map;
+    }
+
+    /// <summary>
+    /// If <paramref name="codepoint"/> is an Arabic presentation form produced by
+    /// <see cref="ReorderForVisualDisplay"/>, returns the logical codepoint(s) it stands for
+    /// (two for lam-alef ligatures). Used for ToUnicode so extraction yields logical text.
+    /// </summary>
+    internal static bool TryGetLogicalCodepoints(int codepoint, out IReadOnlyList<int> logical)
+    {
+        if (PresentationToLogical.TryGetValue(codepoint, out int[]? value))
+        {
+            logical = value;
+            return true;
+        }
+
+        logical = Array.Empty<int>();
+        return false;
+    }
+
+    /// <summary>
+    /// The contextual presentation forms (isolated/final/initial/medial, U+FE70..U+FEFC) that
+    /// shaping can turn an Arabic logical codepoint into, or empty for non-Arabic codepoints.
+    /// Font coverage checks must accept a face that has any of these forms even when it lacks
+    /// the logical codepoint, and vice versa.
+    /// </summary>
+    internal static IEnumerable<int> PresentationForms(int codepoint)
+    {
+        if (codepoint is < 0x0621 or > 0x064A)
+            yield break;
+        ArabicForms forms = ArabicTable[codepoint - 0x0621];
+        if (forms.Isolated != '\0') yield return forms.Isolated;
+        if (forms.Final != '\0') yield return forms.Final;
+        if (forms.Initial != '\0') yield return forms.Initial;
+        if (forms.Medial != '\0') yield return forms.Medial;
+        // Lam-alef ligatures: a face with only the ligature still renders ل/ا in context.
+        if (codepoint == 0x0644)
+        {
+            yield return 0xFEFB;
+            yield return 0xFEFC;
+        }
+    }
+
     /// <summary>
     /// Returns <see langword="true"/> if <paramref name="text"/> contains any right-to-left
     /// character (Hebrew, Arabic, Syriac, Thaana, Arabic Presentation Forms, or RLM).
@@ -177,6 +248,35 @@ internal static class BidiReorderer
 
         return new string(chars);
     }
+
+    /// <summary>
+    /// UAX #9 embedding levels per UTF-16 code unit (weak/neutral resolution and
+    /// implicit levels, without Arabic presentation-form shaping or reordering).
+    /// Glyph-level shaping assigns each glyph the level of its first cluster
+    /// codepoint and reorders glyph groups visually itself.
+    /// </summary>
+    internal static byte[] ComputeLevels(string text, bool baseRtl)
+    {
+        int len = text.Length;
+        var types = new BidiType[len];
+        for (int i = 0; i < len; i++)
+            types[i] = Classify(text[i]);
+
+        byte baseLevel = baseRtl ? (byte)1 : (byte)0;
+        BidiType baseDir = baseRtl ? BidiType.R : BidiType.L;
+        ResolveWeakTypes(types, baseDir);
+        ResolvePairedBrackets(text.ToCharArray(), types, baseDir);
+        ResolveNeutrals(types, baseDir);
+
+        var levels = new byte[len];
+        for (int i = 0; i < len; i++)
+            levels[i] = ResolveLevel(types[i], baseLevel);
+        return levels;
+    }
+
+    /// <summary>Mirrored bracket codepoint for odd embedding levels (UAX #9 L4).</summary>
+    internal static int MirrorBracketCodepoint(int codepoint) =>
+        codepoint <= 0xFFFF ? MirrorBracket((char)codepoint) : codepoint;
 
     private static bool IsRtlChar(char c) =>
         c is (>= '\u0590' and <= '\u05FF') // Hebrew

@@ -382,7 +382,12 @@ coveragereport/
 # DocFX & Documentation
 _site/
 api/
-docs/
+docs/*
+# Release notes are source, not generated docs: every release since 1.0.0
+# must ship docs/releases/<version>.md (enforced by publish-all gate).
+!docs/releases/
+!docs/releases/**
+!docs/VERSIONING.md
 !src/Muonroi.SecurityTesting/docs/
 !src/Muonroi.SecurityTesting/docs/**
 styles/
@@ -420,3 +425,5 @@ tools/MockLicenseServer/server_public_key.pem
 !/.planning/ROADMAP.md
 !/.planning/GAPS-AND-DEBT.md
 /.muonroi-flow
+!docs/pdf/
+!docs/pdf/**

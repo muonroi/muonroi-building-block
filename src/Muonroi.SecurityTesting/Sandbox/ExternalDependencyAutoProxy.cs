@@ -646,17 +646,20 @@ internal static class ExternalDependencyAutoVirtualizer
     public const string ExternalProxyCallsPropertyKey = "Muonroi.SecurityTesting.ExternalProxyCalls";
     public const string NeutralizedHostedServiceTypesPropertyKey = "Muonroi.SecurityTesting.NeutralizedHostedServiceTypes";
 
-    private static readonly string[] ExternalHostedServiceTokens =
+    private enum ExternalTransportKind
+    {
+        None = 0,
+        Redis = 1,
+        Kafka = 2,
+        MessageBroker = 3,
+        ObjectStorage = 4,
+        ExternalSdk = 5
+    }
+
+    private static readonly string[] PeriodicBackgroundJobTokens =
     [
-        "Redis",
-        "Kafka",
-        "Rabbit",
-        "MassTransit",
-        "ServiceBus",
-        "Nats",
         "Backplane",
         "EvictSubscriber",
-        "Consul",
         "KeyRotationBackgroundJob",
         "RevocationCacheRefreshJob",
         "SyncJob",
@@ -668,27 +671,16 @@ internal static class ExternalDependencyAutoVirtualizer
         "HeartbeatJob"
     ];
 
-    private static readonly string[] ExternalInterfaceTokens =
-    [
-        "Redis",
-        "Kafka",
-        "Rabbit",
-        "ServiceBus",
-        "Minio",
-        "AmazonS3",
-        "BlobStorage",
-        "OutputCacheEvict",
-        "CacheProvider",
-        "RuntimeConfigProvider",
-        "SessionManager"
-    ];
-
     public static int VirtualizeExternalDependencies(
         IServiceCollection services,
-        IDictionary<string, object?> hostProperties)
+        IDictionary<string, object?> hostProperties,
+        IEnumerable<KeyValuePair<string, string?>>? hostConfigurationOverrides = null)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(hostProperties);
+
+        bool hasLiveLoopbackKafka = HasLiveLoopbackConfigOverride(hostConfigurationOverrides, isKafka: true);
+        bool hasLiveLoopbackRedis = HasLiveLoopbackConfigOverride(hostConfigurationOverrides, isKafka: false);
 
         ConcurrentQueue<ExternalProxyCallRecord> callLog = new();
         hostProperties[ExternalProxyCallsPropertyKey] = callLog;
@@ -697,7 +689,28 @@ internal static class ExternalDependencyAutoVirtualizer
 
         int virtualizedCount = 0;
 
-        // 1. Remove external network-bound IHostedService subscribers (Redis backplanes, Kafka consumers, Consul, etc.)
+        // Build lookup of single-registered service interfaces -> implementation type for bounded transitive
+        // transport-client inspection (depth <= 3).
+        List<ServiceDescriptor> initialSnapshot = [.. services];
+        Dictionary<Type, List<ServiceDescriptor>> descriptorsByServiceType = [];
+        foreach (ServiceDescriptor d in initialSnapshot)
+        {
+            if (d.IsKeyedService)
+            {
+                continue;
+            }
+
+            if (!descriptorsByServiceType.TryGetValue(d.ServiceType, out List<ServiceDescriptor>? list))
+            {
+                list = [];
+                descriptorsByServiceType[d.ServiceType] = list;
+            }
+
+            list.Add(d);
+        }
+
+        // 1. Remove external transport-backed and periodic background-job IHostedServices so they don't block
+        //    host startup or mutate DB state asynchronously during probes.
         for (int i = services.Count - 1; i >= 0; i--)
         {
             ServiceDescriptor desc = services[i];
@@ -710,7 +723,15 @@ internal static class ExternalDependencyAutoVirtualizer
             string? implName = implType?.FullName
                 ?? desc.ImplementationFactory?.Method.DeclaringType?.FullName;
 
-            if (IsExternalHostedService(implName))
+            bool isTransportBackedHostedService =
+                TryResolveDescriptorExternalTransport(
+                    desc,
+                    descriptorsByServiceType,
+                    hasLiveLoopbackKafka,
+                    hasLiveLoopbackRedis,
+                    out _);
+
+            if (isTransportBackedHostedService || IsPeriodicBackgroundJobHostedService(implName))
             {
                 if (implType is not null && !neutralizedHostedServiceTypes.Contains(implType))
                 {
@@ -722,12 +743,13 @@ internal static class ExternalDependencyAutoVirtualizer
             }
         }
 
-        // 2. Replace external infrastructure interfaces with stateful DispatchProxy virtual doubles
-        HashSet<Type> proxiedInterfaces = [];
-        List<ServiceDescriptor> snapshot = [.. services];
-
-        foreach (ServiceDescriptor desc in snapshot)
+        // 2. Replace ONLY individual service registrations whose concrete implementation depends on a known
+        //    external network transport client (Redis multiplexer, Kafka producer/consumer, RabbitMQ/ServiceBus/NATS,
+        //    cloud object storage S3/MinIO/AzureBlob/GCS, SMTP/Consul/Elastic/raw socket) — NEVER by user type name
+        //    tokens and NEVER collapsing multi-registered interfaces (IEnumerable<T>) via RemoveAll.
+        for (int i = 0; i < services.Count; i++)
         {
+            ServiceDescriptor desc = services[i];
             if (desc.IsKeyedService)
             {
                 continue;
@@ -736,32 +758,33 @@ internal static class ExternalDependencyAutoVirtualizer
             Type serviceType = desc.ServiceType;
             if (!serviceType.IsInterface
                 || serviceType.IsGenericTypeDefinition
-                || !serviceType.IsPublic && !serviceType.IsNestedPublic
-                || proxiedInterfaces.Contains(serviceType))
+                || (!serviceType.IsPublic && !serviceType.IsNestedPublic)
+                || serviceType == typeof(IHostedService))
             {
                 continue;
             }
 
-            if (IsProtectedFrameworkOrSecurityType(serviceType)
-                || IsPreservedSqlStorageInterface(serviceType))
+            if (IsProtectedFrameworkOrSecurityType(serviceType))
             {
                 continue;
             }
 
-            string? implName = desc.ImplementationType?.FullName
-                ?? desc.ImplementationInstance?.GetType().FullName;
-
-            if (!MatchesExternalInterfaceToken(serviceType.FullName) && !MatchesExternalInterfaceToken(implName))
+            if (!TryResolveDescriptorExternalTransport(
+                desc,
+                descriptorsByServiceType,
+                hasLiveLoopbackKafka,
+                hasLiveLoopbackRedis,
+                out _))
             {
                 continue;
             }
 
             try
             {
+                // Replace ONLY this specific descriptor in-place so multi-registered interfaces preserve all
+                // in-process registrations intact for IEnumerable<T> consumers.
                 object proxy = ExternalDependencyAutoProxy.CreateForInterface(serviceType, callLog);
-                services.RemoveAll(serviceType);
-                services.AddSingleton(serviceType, proxy);
-                proxiedInterfaces.Add(serviceType);
+                services[i] = new ServiceDescriptor(serviceType, proxy);
                 virtualizedCount++;
             }
             catch (Exception ex)
@@ -777,7 +800,503 @@ internal static class ExternalDependencyAutoVirtualizer
         return virtualizedCount;
     }
 
-    private static bool IsExternalHostedService(string? typeName)
+    private static bool TryResolveDescriptorExternalTransport(
+        ServiceDescriptor descriptor,
+        Dictionary<Type, List<ServiceDescriptor>> descriptorsByServiceType,
+        bool hasLiveLoopbackKafka,
+        bool hasLiveLoopbackRedis,
+        out ExternalTransportKind transportKind)
+    {
+        transportKind = ExternalTransportKind.None;
+
+        // 1. Service interface itself is a known external transport client interface
+        //    (e.g. StackExchange.Redis.IConnectionMultiplexer, Confluent.Kafka.IProducer<,>, Amazon.S3.IAmazonS3).
+        if (IsKnownExternalTransportClientType(descriptor.ServiceType, out ExternalTransportKind serviceKind)
+            && IsEligibleForVirtualization(serviceKind, hasLiveLoopbackKafka, hasLiveLoopbackRedis))
+        {
+            transportKind = serviceKind;
+            return true;
+        }
+
+        HashSet<Type> visited = [];
+
+        // 2. Concrete implementation type or instance type.
+        Type? implType = descriptor.ImplementationType ?? descriptor.ImplementationInstance?.GetType();
+        if (implType is not null
+            && TryFindExternalTransportDependency(
+                implType,
+                descriptorsByServiceType,
+                hasLiveLoopbackKafka,
+                hasLiveLoopbackRedis,
+                depth: 0,
+                visited,
+                out ExternalTransportKind implKind))
+        {
+            transportKind = implKind;
+            return true;
+        }
+
+        // 3. Factory delegate: inspect return type and captured closure fields.
+        if (descriptor.ImplementationFactory is { } factory)
+        {
+            if (TryFindExternalTransportDependency(
+                factory.Method.ReturnType,
+                descriptorsByServiceType,
+                hasLiveLoopbackKafka,
+                hasLiveLoopbackRedis,
+                depth: 0,
+                visited,
+                out ExternalTransportKind retKind))
+            {
+                transportKind = retKind;
+                return true;
+            }
+
+            object? target = factory.Target;
+            if (target is not null)
+            {
+                foreach (FieldInfo field in target.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    Type fieldType = field.FieldType;
+                    if (TryFindExternalTransportDependency(
+                        fieldType,
+                        descriptorsByServiceType,
+                        hasLiveLoopbackKafka,
+                        hasLiveLoopbackRedis,
+                        depth: 1,
+                        visited,
+                        out ExternalTransportKind closureKind))
+                    {
+                        transportKind = closureKind;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryFindExternalTransportDependency(
+        Type candidateType,
+        Dictionary<Type, List<ServiceDescriptor>> descriptorsByServiceType,
+        bool hasLiveLoopbackKafka,
+        bool hasLiveLoopbackRedis,
+        int depth,
+        HashSet<Type> visited,
+        out ExternalTransportKind transportKind)
+    {
+        transportKind = ExternalTransportKind.None;
+
+        if (depth > 3 || candidateType == typeof(object) || candidateType.IsPrimitive || candidateType == typeof(string))
+        {
+            return false;
+        }
+
+        if (IsKnownExternalTransportClientType(candidateType, out ExternalTransportKind directKind)
+            && IsEligibleForVirtualization(directKind, hasLiveLoopbackKafka, hasLiveLoopbackRedis))
+        {
+            transportKind = directKind;
+            return true;
+        }
+
+        if (!visited.Add(candidateType))
+        {
+            return false;
+        }
+
+        // Unwrap generic wrappers such as Lazy<T>, Func<T>, IEnumerable<T>
+        if (candidateType.IsGenericType)
+        {
+            Type genericDef = candidateType.GetGenericTypeDefinition();
+            if (genericDef == typeof(Lazy<>)
+                || genericDef == typeof(Func<>)
+                || genericDef == typeof(IEnumerable<>)
+                || genericDef == typeof(IReadOnlyList<>)
+                || genericDef == typeof(IReadOnlyCollection<>))
+            {
+                foreach (Type arg in candidateType.GetGenericArguments())
+                {
+                    if (TryFindExternalTransportDependency(
+                        arg,
+                        descriptorsByServiceType,
+                        hasLiveLoopbackKafka,
+                        hasLiveLoopbackRedis,
+                        depth + 1,
+                        visited,
+                        out transportKind))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // If candidateType is a single-registered interface in the DI container, inspect its concrete implementation.
+        if (candidateType.IsInterface)
+        {
+            if (descriptorsByServiceType.TryGetValue(candidateType, out List<ServiceDescriptor>? regs)
+                && regs.Count == 1)
+            {
+                Type? registeredImpl = regs[0].ImplementationType ?? regs[0].ImplementationInstance?.GetType();
+                if (registeredImpl is not null
+                    && TryFindExternalTransportDependency(
+                        registeredImpl,
+                        descriptorsByServiceType,
+                        hasLiveLoopbackKafka,
+                        hasLiveLoopbackRedis,
+                        depth + 1,
+                        visited,
+                        out transportKind))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (candidateType.IsAbstract || candidateType.IsEnum || candidateType.IsValueType)
+        {
+            return false;
+        }
+
+        // Inspect public constructors' parameter types.
+        foreach (ConstructorInfo ctor in candidateType.GetConstructors(BindingFlags.Public | BindingFlags.Instance))
+        {
+            foreach (ParameterInfo param in ctor.GetParameters())
+            {
+                if (TryFindExternalTransportDependency(
+                    param.ParameterType,
+                    descriptorsByServiceType,
+                    hasLiveLoopbackKafka,
+                    hasLiveLoopbackRedis,
+                    depth + 1,
+                    visited,
+                    out transportKind))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Inspect declared/inherited instance fields (catches wrappers that instantiate transport clients internally
+        // and store them in private readonly fields such as IConnectionMultiplexer, IProducer<,>, MinioClient, SmtpClient).
+        foreach (FieldInfo field in candidateType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            if (IsKnownExternalTransportClientType(field.FieldType, out ExternalTransportKind fieldKind)
+                && IsEligibleForVirtualization(fieldKind, hasLiveLoopbackKafka, hasLiveLoopbackRedis))
+            {
+                transportKind = fieldKind;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsEligibleForVirtualization(
+        ExternalTransportKind kind,
+        bool hasLiveLoopbackKafka,
+        bool hasLiveLoopbackRedis)
+    {
+        if (kind == ExternalTransportKind.None)
+        {
+            return false;
+        }
+
+        if (kind == ExternalTransportKind.Kafka && hasLiveLoopbackKafka)
+        {
+            return false;
+        }
+
+        if (kind == ExternalTransportKind.Redis && hasLiveLoopbackRedis)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Identifies known external network transport client SDK types by their CLR type/namespace identity
+    /// (Redis multiplexers, Kafka producers/consumers, RabbitMQ/ServiceBus/NATS/SQS clients, cloud object
+    /// storage clients, SMTP/Consul/Elasticsearch/raw socket clients) — never by user-defined type name tokens.
+    /// </summary>
+    private static bool IsKnownExternalTransportClientType(Type type, out ExternalTransportKind kind)
+    {
+        kind = ExternalTransportKind.None;
+
+        string? ns = type.Namespace;
+        string name = type.Name;
+        if (string.IsNullOrWhiteSpace(ns))
+        {
+            return false;
+        }
+
+        // Redis clients
+        if (ns.Equals("StackExchange.Redis", StringComparison.Ordinal)
+            || ns.StartsWith("StackExchange.Redis.", StringComparison.Ordinal)
+            || ns.Equals("CSRedis", StringComparison.Ordinal)
+            || ns.StartsWith("CSRedis.", StringComparison.Ordinal)
+            || ns.Equals("FreeRedis", StringComparison.Ordinal)
+            || ns.StartsWith("FreeRedis.", StringComparison.Ordinal)
+            || ns.Equals("NRedisStack", StringComparison.Ordinal)
+            || ns.StartsWith("NRedisStack.", StringComparison.Ordinal))
+        {
+            if (name.Contains("Multiplexer", StringComparison.Ordinal)
+                || name.Contains("Database", StringComparison.Ordinal)
+                || name.Contains("Subscriber", StringComparison.Ordinal)
+                || name.Contains("Server", StringComparison.Ordinal)
+                || name.Contains("Client", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.Redis;
+                return true;
+            }
+
+            return false;
+        }
+
+        // Kafka clients
+        if (ns.Equals("Confluent.Kafka", StringComparison.Ordinal)
+            || ns.StartsWith("Confluent.Kafka.", StringComparison.Ordinal)
+            || ns.Equals("KafkaFlow", StringComparison.Ordinal)
+            || ns.StartsWith("KafkaFlow.", StringComparison.Ordinal))
+        {
+            if (name.StartsWith("IProducer", StringComparison.Ordinal)
+                || name.StartsWith("IConsumer", StringComparison.Ordinal)
+                || name.StartsWith("IAdminClient", StringComparison.Ordinal)
+                || name.StartsWith("IClient", StringComparison.Ordinal)
+                || name.StartsWith("ProducerBuilder", StringComparison.Ordinal)
+                || name.StartsWith("ConsumerBuilder", StringComparison.Ordinal)
+                || name.StartsWith("IMessageProducer", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.Kafka;
+                return true;
+            }
+
+            return false;
+        }
+
+        // Message brokers (RabbitMQ, Azure Service Bus, Azure Event Hubs, NATS, AWS SQS/SNS, MassTransit transports)
+        if (ns.Equals("RabbitMQ.Client", StringComparison.Ordinal)
+            || ns.StartsWith("RabbitMQ.Client.", StringComparison.Ordinal))
+        {
+            if (name is "IConnection" or "IConnectionFactory" or "ConnectionFactory" or "IModel" or "IChannel")
+            {
+                kind = ExternalTransportKind.MessageBroker;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("Azure.Messaging.ServiceBus", StringComparison.Ordinal)
+            || ns.Equals("Azure.Messaging.EventHubs", StringComparison.Ordinal)
+            || ns.StartsWith("Azure.Messaging.EventHubs.", StringComparison.Ordinal))
+        {
+            if (name.Contains("Client", StringComparison.Ordinal)
+                || name.Contains("Sender", StringComparison.Ordinal)
+                || name.Contains("Receiver", StringComparison.Ordinal)
+                || name.Contains("Processor", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.MessageBroker;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("NATS.Client", StringComparison.Ordinal)
+            || ns.StartsWith("NATS.Client.", StringComparison.Ordinal))
+        {
+            if (name.Contains("Connection", StringComparison.Ordinal) || name.Contains("Client", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.MessageBroker;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("Amazon.SQS", StringComparison.Ordinal)
+            || ns.Equals("Amazon.SimpleNotificationService", StringComparison.Ordinal))
+        {
+            if (name.Contains("SQS", StringComparison.Ordinal) || name.Contains("NotificationService", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.MessageBroker;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.StartsWith("MassTransit.RabbitMqTransport", StringComparison.Ordinal)
+            || ns.StartsWith("MassTransit.KafkaIntegration", StringComparison.Ordinal)
+            || ns.StartsWith("MassTransit.AzureServiceBus", StringComparison.Ordinal)
+            || ns.StartsWith("MassTransit.AmazonSqsTransport", StringComparison.Ordinal))
+        {
+            kind = ExternalTransportKind.MessageBroker;
+            return true;
+        }
+
+        // Cloud Object Storage clients (MinIO, AWS S3, Azure Blob Storage, Google Cloud Storage)
+        if (ns.Equals("Minio", StringComparison.Ordinal) || ns.StartsWith("Minio.", StringComparison.Ordinal))
+        {
+            if (name.Contains("MinioClient", StringComparison.Ordinal))
+            {
+                kind = ExternalTransportKind.ObjectStorage;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("Amazon.S3", StringComparison.Ordinal))
+        {
+            if (name is "IAmazonS3" or "AmazonS3Client")
+            {
+                kind = ExternalTransportKind.ObjectStorage;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("Azure.Storage.Blobs", StringComparison.Ordinal))
+        {
+            if (name is "BlobServiceClient" or "BlobContainerClient" or "BlobClient")
+            {
+                kind = ExternalTransportKind.ObjectStorage;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (ns.Equals("Google.Cloud.Storage.V1", StringComparison.Ordinal) && name == "StorageClient")
+        {
+            kind = ExternalTransportKind.ObjectStorage;
+            return true;
+        }
+
+        // Direct SMTP / MailKit / Consul / Elasticsearch / Raw Socket network clients
+        if ((ns.Equals("System.Net.Mail", StringComparison.Ordinal) && name == "SmtpClient")
+            || ((ns.Equals("MailKit.Net.Smtp", StringComparison.Ordinal) || ns.Equals("MailKit.Net.Imap", StringComparison.Ordinal))
+                && (name.Contains("SmtpClient", StringComparison.Ordinal) || name.Contains("ImapClient", StringComparison.Ordinal)))
+            || (ns.Equals("Consul", StringComparison.Ordinal) && name is "IConsulClient" or "ConsulClient")
+            || (ns.Equals("Elastic.Clients.Elasticsearch", StringComparison.Ordinal) && name == "ElasticsearchClient")
+            || (ns.Equals("Nest", StringComparison.Ordinal) && name is "IElasticClient" or "ElasticClient")
+            || (ns.Equals("System.Net.Sockets", StringComparison.Ordinal) && name is "TcpClient" or "UdpClient" or "Socket"))
+        {
+            kind = ExternalTransportKind.ExternalSdk;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasLiveLoopbackConfigOverride(
+        IEnumerable<KeyValuePair<string, string?>>? configOverrides,
+        bool isKafka)
+    {
+        if (configOverrides is null)
+        {
+            return false;
+        }
+
+        bool sawLoopbackHost = false;
+        bool sawPort = false;
+        bool sawDirectLoopbackEndpoint = false;
+
+        foreach (KeyValuePair<string, string?> kvp in configOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(kvp.Key) || string.IsNullOrWhiteSpace(kvp.Value))
+            {
+                continue;
+            }
+
+            string key = kvp.Key;
+            string val = kvp.Value.Trim();
+
+            if (isKafka)
+            {
+                if (key.Contains("Kafka", StringComparison.OrdinalIgnoreCase) &&
+                    (key.EndsWith(":Enable", StringComparison.OrdinalIgnoreCase) ||
+                     key.EndsWith(":Enabled", StringComparison.OrdinalIgnoreCase)) &&
+                    string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                bool isKafkaKey = key.Contains("BootstrapServers", StringComparison.OrdinalIgnoreCase)
+                    || key.Contains("Kafka", StringComparison.OrdinalIgnoreCase);
+                if (isKafkaKey && IsLoopbackAddressWithPort(val))
+                {
+                    sawDirectLoopbackEndpoint = true;
+                }
+            }
+            else
+            {
+                if (!key.Contains("Redis", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((key.EndsWith(":Enable", StringComparison.OrdinalIgnoreCase) ||
+                     key.EndsWith(":Enabled", StringComparison.OrdinalIgnoreCase)) &&
+                    string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                if (IsLoopbackAddressWithPort(val))
+                {
+                    sawDirectLoopbackEndpoint = true;
+                }
+
+                if (key.EndsWith(":Host", StringComparison.OrdinalIgnoreCase) &&
+                    (string.Equals(val, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(val, "localhost", StringComparison.OrdinalIgnoreCase)))
+                {
+                    sawLoopbackHost = true;
+                }
+                else if (key.EndsWith(":Port", StringComparison.OrdinalIgnoreCase) &&
+                         int.TryParse(val, out int port) &&
+                         port > 0)
+                {
+                    sawPort = true;
+                }
+            }
+        }
+
+        return sawDirectLoopbackEndpoint || (!isKafka && sawLoopbackHost && sawPort);
+    }
+
+    private static bool IsLoopbackAddressWithPort(string value)
+    {
+        foreach (string part in value.Split(',', ';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string normalized = part;
+            int schemeIdx = normalized.IndexOf("://", StringComparison.Ordinal);
+            if (schemeIdx >= 0)
+            {
+                normalized = normalized[(schemeIdx + 3)..];
+            }
+
+            if ((normalized.StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
+                 normalized.StartsWith("localhost:", StringComparison.OrdinalIgnoreCase)) &&
+                int.TryParse(normalized[(normalized.IndexOf(':') + 1)..].Split('/')[0], out int port) &&
+                port > 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsPeriodicBackgroundJobHostedService(string? typeName)
     {
         if (string.IsNullOrWhiteSpace(typeName))
         {
@@ -791,15 +1310,13 @@ internal static class ExternalDependencyAutoVirtualizer
             return false;
         }
 
-        // Preserve SQL outbox/inbox schema bootstrappers and storage initializers while still neutralizing
-        // direct broker consumer/backplane hosted services (Kafka, RabbitMQ, Redis, etc.).
         if (typeName.Contains("Bootstrapper", StringComparison.OrdinalIgnoreCase)
             || typeName.Contains("StorageInitializer", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
 
-        foreach (string token in ExternalHostedServiceTokens)
+        foreach (string token in PeriodicBackgroundJobTokens)
         {
             if (typeName.Contains(token, StringComparison.OrdinalIgnoreCase))
             {
@@ -825,40 +1342,5 @@ internal static class ExternalDependencyAutoVirtualizer
                 && !ns.StartsWith("Muonroi.SecurityTesting.Tests", StringComparison.Ordinal))
             || ns.StartsWith("Muonroi.Governance", StringComparison.Ordinal)
             || ns.StartsWith("Muonroi.Core.Abstractions", StringComparison.Ordinal);
-    }
-
-    private static bool IsPreservedSqlStorageInterface(Type serviceType)
-    {
-        string name = serviceType.Name;
-        if (name.Contains("Blob", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Minio", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("S3", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        return name.Contains("Inbox", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Outbox", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Storage", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("UnitOfWork", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("DbContext", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool MatchesExternalInterfaceToken(string? fullName)
-    {
-        if (string.IsNullOrWhiteSpace(fullName))
-        {
-            return false;
-        }
-
-        foreach (string token in ExternalInterfaceTokens)
-        {
-            if (fullName.Contains(token, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }

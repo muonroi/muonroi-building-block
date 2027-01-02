@@ -78,23 +78,38 @@ public sealed class SecurityScenarioContext
         }
 
         (string tenantId, string? headerTenantId, string userId) = ResolveCoordinates(persona);
+        MApiSecurityEndpointNode effectiveEndpoint = endpoint ?? new MApiSecurityEndpointNode
+        {
+            EndpointId = $"{method.Method} {relativeUri}",
+            Transport = new MApiTransportMetadata
+            {
+                HttpMethod = method.Method,
+                RouteTemplate = relativeUri
+            }
+        };
+
+        IReadOnlyList<string> requiredRoles = effectiveEndpoint.EndpointAuth.Roles.Count > 0
+            ? effectiveEndpoint.EndpointAuth.Roles
+            : effectiveEndpoint.Mediator?.Roles ?? [];
+
+        IReadOnlyList<string> requiredPermissions = effectiveEndpoint.EndpointAuth.Permissions.Count > 0
+            ? effectiveEndpoint.EndpointAuth.Permissions
+                .Select(static p => p.PermissionName)
+                .Where(static n => !string.IsNullOrWhiteSpace(n))
+                .ToList()
+            : effectiveEndpoint.Mediator?.Permissions ?? [];
+
         SecurityPersonaAuthRequest authRequest = new()
         {
             Persona = persona,
-            Endpoint = endpoint ?? new MApiSecurityEndpointNode
-            {
-                EndpointId = $"{method.Method} {relativeUri}",
-                Transport = new MApiTransportMetadata
-                {
-                    HttpMethod = method.Method,
-                    RouteTemplate = relativeUri
-                }
-            },
+            Endpoint = effectiveEndpoint,
             HostServices = HostContext.Services,
             TenantId = tenantId,
             HeaderTenantId = headerTenantId,
             UserId = userId,
-            HttpClient = Client
+            HttpClient = Client,
+            RequiredRoles = requiredRoles,
+            RequiredPermissions = requiredPermissions
         };
 
         SecurityAuthEnvelope envelope = await AuthAdapter

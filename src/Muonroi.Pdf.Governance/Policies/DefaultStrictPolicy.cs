@@ -171,6 +171,9 @@ public sealed class DefaultStrictPolicy : IPdfCssPolicy
 
         // Pass 4 (C4 fail-loud): scan for unsupported visual properties.
         ScanForUnsupportedVisualProperties(document, violations);
+
+        // Pass 5: <mr-barcode> is whitelisted with a fixed attribute set (see MrBarcodePolicyCheck).
+        MrBarcodePolicyCheck.Check(document, violations);
     }
 
     private static readonly HashSet<string> UnsupportedVisualProperties = new(StringComparer.OrdinalIgnoreCase)

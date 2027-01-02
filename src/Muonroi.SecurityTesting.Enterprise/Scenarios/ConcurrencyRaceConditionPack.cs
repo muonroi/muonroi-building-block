@@ -1,5 +1,6 @@
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Scenarios;
 
@@ -22,8 +23,15 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         "purchase",
         "coupon",
         "voucher",
+        "promo",
+        "refund",
+        "return",
         "credit",
         "debit",
+        "wallet",
+        "balance",
+        "points",
+        "plan",
         "reserve",
         "allocate"
     ];
@@ -34,6 +42,10 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         "claim",
         "coupon",
         "voucher",
+        "promo",
+        "refund",
+        "return",
+        "points",
         "checkout",
         "purchase",
         "withdraw",
@@ -51,7 +63,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<ConcurrencyRaceConditionPack>? _logger;
+    private readonly ILogger<ConcurrencyRaceConditionPack>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ConcurrencyRaceConditionPack"/> class.
@@ -60,7 +72,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public ConcurrencyRaceConditionPack(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<ConcurrencyRaceConditionPack>? logger = null)
+        ILogger<ConcurrencyRaceConditionPack>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -77,7 +89,7 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         int burstSize = Math.Max(2, cfg.RaceConditionBurstSize);
@@ -87,6 +99,12 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId)
+                || (SecurityEndpointTimeoutGuard.TryGetRegistry(context.HostContext)?.GetTimeoutCount(endpoint.EndpointId) ?? 0) > 0)
+            {
+                continue;
+            }
 
             if (!BusinessLogicScenarioHelper.IsMutatingMethod(endpoint.Transport.HttpMethod) ||
                 !BusinessLogicScenarioHelper.RouteMatchesKeywords(endpoint.Transport.RouteTemplate, TargetRouteKeywords))
@@ -141,8 +159,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
 
             BurstProbeOutcome[] outcomes = await ExecuteSimultaneousBurstAsync(
                 context.Client,
+                context.HostContext,
+                cfg,
                 preparedRequests,
                 endpoint.EndpointId,
+                persona.ToString(),
                 cancellationToken).ConfigureAwait(false);
 
             probesExecuted += outcomes.Length;
@@ -150,6 +171,23 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
             int success2xxCount = outcomes.Count(static o => o.StatusCode is >= 200 and < 300);
             int server5xxCount = outcomes.Count(static o => o.StatusCode is >= 500 and < 600);
             int exceptionCount = outcomes.Count(static o => !string.IsNullOrWhiteSpace(o.ExceptionMessage));
+
+            if (success2xxCount > 0)
+            {
+                SecurityPersonaProtectionGuard? personaGuard = SecurityPersonaProtectionGuard.TryGet(context.HostContext);
+                if (personaGuard is not null)
+                {
+                    _ = await personaGuard
+                        .VerifyCanariesAndRestoreIfLostAsync(
+                            context.HostContext,
+                            context.Client,
+                            oracleVerifications: null,
+                            findings,
+                            logger: null,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
             bool isSingleUse = BusinessLogicScenarioHelper.RouteMatchesKeywords(
                 endpoint.Transport.RouteTemplate,
                 SingleUseActionKeywords);
@@ -192,8 +230,11 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
 
     private async Task<BurstProbeOutcome[]> ExecuteSimultaneousBurstAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         List<HttpRequestMessage> requests,
         string endpointId,
+        string persona,
         CancellationToken cancellationToken)
     {
         TaskCompletionSource<bool> allWorkersReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -217,9 +258,41 @@ public sealed class ConcurrencyRaceConditionPack : ISecurityAttackScenario
                 try
                 {
                     using (request)
-                    using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
                     {
-                        return new BurstProbeOutcome((int)response.StatusCode, null);
+                        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                client,
+                                request,
+                                hostContext,
+                                endpointId,
+                                MSecurityRuleIds.MSEC201,
+                                persona,
+                                timeoutOverride: cfg.PerRequestTimeout,
+                                outerCancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                        if (timedOut || maybeResponse is null)
+                        {
+                            return new BurstProbeOutcome(null, null);
+                        }
+
+                        using HttpResponseMessage response = maybeResponse;
+                        if (SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+                        {
+                            return new BurstProbeOutcome(null, null);
+                        }
+
+                        int status = (int)response.StatusCode;
+                        if (status is >= 200 and < 300)
+                        {
+                            string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                            if (StatefulCrudAttackRunner.TryDetectStructuredErrorEnvelope(body, out _, _logger))
+                            {
+                                // DR-7: Structured error envelope (e.g. {"isSuccess":false}) inside HTTP 200 is a business refusal, not acceptance.
+                                return new BurstProbeOutcome(422, null);
+                            }
+                        }
+
+                        return new BurstProbeOutcome(status, null);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

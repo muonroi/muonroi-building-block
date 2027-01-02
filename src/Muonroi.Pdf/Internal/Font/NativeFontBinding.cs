@@ -1,16 +1,22 @@
 namespace Muonroi.Pdf.Internal.Font;
 
-/// <summary>Bind each laid-out text run to the same face used for its metrics before GID collection.</summary>
+/// <summary>
+/// Bind each laid-out text segment to the same face used for its metrics before GID collection.
+/// Binding is per element (not per shared box) because fallback itemization can send segments
+/// of one box to different families, each with its own native bold/italic availability.
+/// </summary>
 internal static class NativeFontBinding
 {
     public static Dictionary<string, TrueTypeFontFace> Bind(PositionedPageList pages, TrueTypeFontCollection fonts)
     {
         var faces = new Dictionary<string, TrueTypeFontFace>(StringComparer.Ordinal);
-        // A box can be shared by words, split lines and repeated headers.
-        foreach (var run in pages.Pages.SelectMany(p => p.Elements).Select(e => e.Source).OfType<InlineBox>().Distinct())
+        foreach (PositionedElement element in pages.Pages.SelectMany(p => p.Elements))
         {
-            if (string.IsNullOrEmpty(run.Text)) continue;
-            if (!fonts.TryGet(run.FontFamily, out var family) && !fonts.TryGet("serif", out family)) continue;
+            if (element.Source is not InlineBox run || string.IsNullOrEmpty(run.Text))
+                continue;
+            string familyName = element.ResolvedFontFamily(run);
+            if (!fonts.TryGet(familyName, out var family) && !fonts.TryGet("serif", out family))
+                continue;
             var face = family.Resolve(run.Bold, run.Italic);
             if (face is null) continue;
 
@@ -23,10 +29,13 @@ internal static class NativeFontBinding
                 _ => "Regular"
             };
             // Writer and merged-document resource tables are keyed by family name.
-            run.FontFamily = $"{family.Name}-{suffix}";
-            faces.TryAdd(run.FontFamily, face);
-            run.Bold &= !bold;
-            run.Italic &= !italic;
+            element.FontFamily = $"{family.Name}-{suffix}";
+            faces.TryAdd(element.FontFamily, face);
+            // Synthetic styling only for what the bound face does not already provide,
+            // decided per segment so a native-bold Latin run does not clear synthetic
+            // bold for a regular-only Arabic fallback run of the same box.
+            element.Bold = run.Bold && !bold;
+            element.Italic = run.Italic && !italic;
         }
         return faces;
     }

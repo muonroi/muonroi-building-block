@@ -31,7 +31,7 @@ if (useControlPlane)
     string? redisConnection = builder.Configuration.GetConnectionString("RuleEngineRedis");
     if (!string.IsNullOrWhiteSpace(redisConnection))
     {
-        builder.Services.AddMRuleEngineWithRedisHotReload(redisConnection);
+        // Redis hot-reload extension was removed before 1.0.0; control plane polls Postgres.
     }
 }
 

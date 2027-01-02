@@ -51,7 +51,7 @@ internal sealed class OwnedStyledNode : IStyledNode
             var result = new IStyledNode[nodes.Count];
             for (int i = 0; i < nodes.Count; i++)
                 result[i] = new OwnedStyledNode(nodes[i], _resolver, parent);
-            return _children = Array.AsReadOnly(result);
+            return _children = result;
         }
     }
 

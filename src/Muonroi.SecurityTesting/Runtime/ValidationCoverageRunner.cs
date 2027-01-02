@@ -161,6 +161,11 @@ public sealed class ValidationCoverageRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (IsSessionTerminatingEndpoint(endpoint))
             {
                 _logger.LogInformation(
@@ -208,15 +213,23 @@ public sealed class ValidationCoverageRunner
                 }
 
                 string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                int outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
                 try
                 {
                     MutationAttemptOutcome attempt = await SendBoundaryMutationAsync(
                             client,
+                            hostContext,
+                            endpoint.EndpointId,
                             mutation,
                             probeId,
                             ownerEnvelope,
                             cancellationToken)
                         .ConfigureAwait(false);
+
+                    if (attempt.TimedOut)
+                    {
+                        break;
+                    }
 
                     // If an authenticated endpoint flipped to 401 right after a mutating endpoint ran,
                     // attempt a single owner-session recovery and retry the request once.
@@ -253,13 +266,20 @@ public sealed class ValidationCoverageRunner
                             }
 
                             probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                            outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
                             attempt = await SendBoundaryMutationAsync(
                                     client,
+                                    hostContext,
+                                    endpoint.EndpointId,
                                     mutation,
                                     probeId,
                                     ownerEnvelope,
                                     cancellationToken)
                                 .ConfigureAwait(false);
+                            if (attempt.TimedOut)
+                            {
+                                break;
+                            }
                         }
                     }
 
@@ -293,9 +313,37 @@ public sealed class ValidationCoverageRunner
 
                     if (statusCode >= 500)
                     {
-                        unhandledServerErrors++;
                         string rawBody = attempt.RawBody;
                         bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+                        if (attempt.TriggeredCorrelatedDependencyBlock)
+                        {
+                            _ = SecurityEndpointTimeoutGuard
+                                .GetOrCreateRegistry(hostContext)
+                                .TryRecordDependencyBlockedByScan(
+                                    endpoint.EndpointId,
+                                    MSecurityRuleIds.MSEC003,
+                                    ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                                    statusCode,
+                                    $"ProbeId={probeId}; TraceId={attempt.TraceId ?? "none"}; MatchedRecordedBlockedOrEscapedOutboundCall=True");
+
+                            if (leaksTrace)
+                            {
+                                continue;
+                            }
+                        }
+
+                        // Deliberate typed 503 (feature/config gate with
+                        // machine-readable errorCode) is handled, not an
+                        // unhandled crash. Bare 503 / stack-trace 503 /
+                        // any other 5xx still counts below.
+                        if (!leaksTrace
+                            && RuntimeFailureClassifier.IsDeliberateServiceUnavailable(
+                                statusCode, rawBody, out _))
+                        {
+                            continue;
+                        }
+
+                        unhandledServerErrors++;
                         string responseBody = Truncate(rawBody, 400);
                         string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, probeId);
                         string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
@@ -313,6 +361,8 @@ public sealed class ValidationCoverageRunner
                             meshGrpcError,
                             responseBody,
                             _logger);
+                        bool triggeredSandboxOutboundBlock =
+                            RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
                         endpointCrashes.Add(new ObservedBoundaryCrash(
                             mutation,
                             $"HTTP {statusCode} ({attempt.StatusCodeEnum})",
@@ -324,7 +374,8 @@ public sealed class ValidationCoverageRunner
                             leaksTrace,
                             EscapedUnhandled: false,
                             MeshGrpcError: meshGrpcError,
-                            RootExceptionSignature: rootExceptionSignature));
+                            RootExceptionSignature: rootExceptionSignature,
+                            TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock));
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -376,6 +427,8 @@ public sealed class ValidationCoverageRunner
                         meshGrpcError,
                         ex.Message,
                         _logger);
+                    bool triggeredSandboxOutboundBlock =
+                        RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
                     endpointCrashes.Add(new ObservedBoundaryCrash(
                         mutation,
                         $"Unhandled {ex.GetType().Name} (HTTP 500 equivalent)",
@@ -387,7 +440,8 @@ public sealed class ValidationCoverageRunner
                         LeaksStackTrace: false,
                         EscapedUnhandled: true,
                         MeshGrpcError: meshGrpcError,
-                        RootExceptionSignature: rootExceptionSignature));
+                        RootExceptionSignature: rootExceptionSignature,
+                        TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock));
                 }
             }
 
@@ -417,6 +471,7 @@ public sealed class ValidationCoverageRunner
             {
                 bool canaryAlive = await IsReadOnlyOwnerCanaryAliveAsync(
                         client,
+                        hostContext,
                         verifiedReadOnlyCanaryUrl,
                         ownerEnvelope,
                         cancellationToken)
@@ -623,6 +678,7 @@ public sealed class ValidationCoverageRunner
 
     private async Task<bool> IsReadOnlyOwnerCanaryAliveAsync(
         HttpClient client,
+        ISecurityTestHostContext? hostContext,
         string canaryUrl,
         SecurityAuthEnvelope ownerEnvelope,
         CancellationToken cancellationToken)
@@ -631,9 +687,24 @@ public sealed class ValidationCoverageRunner
         {
             using HttpRequestMessage canaryRequest = new(HttpMethod.Get, canaryUrl);
             ownerEnvelope.ApplyTo(canaryRequest);
-            using HttpResponseMessage response = await client
-                .SendAsync(canaryRequest, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    canaryRequest,
+                    hostContext,
+                    endpointId: $"GET {canaryUrl}",
+                    ruleId: MSecurityRuleIds.MSEC003,
+                    persona: "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: _logger)
                 .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return true;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             return response.StatusCode != HttpStatusCode.Unauthorized;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -653,28 +724,74 @@ public sealed class ValidationCoverageRunner
 
     private static async Task<MutationAttemptOutcome> SendBoundaryMutationAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string endpointId,
         BoundaryMutationCase mutation,
         string probeId,
         SecurityAuthEnvelope? ownerEnvelope,
         CancellationToken cancellationToken)
     {
         using HttpRequestMessage request = BuildHttpRequest(mutation, probeId, ownerEnvelope);
-        using HttpResponseMessage response = await client
-            .SendAsync(request, cancellationToken)
-            .ConfigureAwait(false);
+        using System.Diagnostics.Activity probeActivity = new System.Diagnostics.Activity("Muonroi.BoundaryProbe")
+            .SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C)
+            .Start();
+        string probeTraceId = probeActivity.TraceId.ToString();
+        if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+        {
+            request.Headers.Remove("traceparent");
+            request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+        }
+
+        string persona = ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous";
+        HttpResponseMessage? maybeResponse;
+        bool timedOut;
+        using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, endpointId, persona))
+        {
+            (maybeResponse, timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    hostContext,
+                    endpointId,
+                    MSecurityRuleIds.MSEC003,
+                    persona,
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (timedOut || maybeResponse is null)
+        {
+            return new MutationAttemptOutcome(0, default, string.Empty, TimedOut: true);
+        }
+
+        using HttpResponseMessage response = maybeResponse;
+        bool correlatedDependencyBlocked = RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+            hostContext,
+            probeId,
+            probeTraceId);
 
         int statusCode = (int)response.StatusCode;
         string rawBody = statusCode >= 500
             ? await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)
             : string.Empty;
 
-        return new MutationAttemptOutcome(statusCode, response.StatusCode, rawBody);
+        return new MutationAttemptOutcome(
+            statusCode,
+            response.StatusCode,
+            rawBody,
+            TimedOut: false,
+            TriggeredCorrelatedDependencyBlock: correlatedDependencyBlocked,
+            TraceId: probeTraceId);
     }
 
     private readonly record struct MutationAttemptOutcome(
         int StatusCode,
         HttpStatusCode StatusCodeEnum,
-        string RawBody);
+        string RawBody,
+        bool TimedOut = false,
+        bool TriggeredCorrelatedDependencyBlock = false,
+        string? TraceId = null);
 
     private void EmitAttributedEndpointFindings(
         MApiSecurityEndpointNode endpoint,
@@ -1123,6 +1240,7 @@ public sealed class ValidationCoverageRunner
         string? baselinePayload = baselineObj is { Count: > 0 } ? baselineObj.ToJsonString() : null;
         string httpMethod = endpoint.Transport.HttpMethod;
         string baselineProbeId = MiddlewareLifecycleProbe.CreateProbeId();
+        int outboundBefore = RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
         try
         {
@@ -1136,7 +1254,37 @@ public sealed class ValidationCoverageRunner
 
             ownerEnvelope?.ApplyTo(baseReq);
 
-            using HttpResponseMessage baseResp = await client.SendAsync(baseReq, cancellationToken).ConfigureAwait(false);
+            (HttpResponseMessage? maybeBaseResp, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    baseReq,
+                    hostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC003,
+                    ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: _logger)
+                .ConfigureAwait(false);
+            if (baseTimedOut || maybeBaseResp is null)
+            {
+                return new BaselineControlOutcome(
+                    FailedWithServerError: false,
+                    RequestUrl: requestUrl,
+                    BaselineBodyObj: baselineObj,
+                    BaselinePayloadJson: baselinePayload,
+                    ProbeId: baselineProbeId,
+                    StatusSummary: "TimedOut",
+                    ResponseSnippet: string.Empty,
+                    FailureSignature: string.Empty,
+                    RootExceptionSignature: string.Empty,
+                    ProbeDiagnostics: null,
+                    TopAppFrame: null,
+                    MeshGrpcError: null,
+                    LeaksStackTrace: false);
+            }
+
+            using HttpResponseMessage baseResp = maybeBaseResp;
             int baseStatus = (int)baseResp.StatusCode;
             if (baseStatus < 500)
             {
@@ -1158,6 +1306,25 @@ public sealed class ValidationCoverageRunner
 
             string rawBody = await baseResp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             bool leaksTrace = !isDevelopment && ContainsStackTrace(rawBody);
+            if (!leaksTrace
+                && RuntimeFailureClassifier.IsDeliberateServiceUnavailable(
+                    baseStatus, rawBody, out _))
+            {
+                return new BaselineControlOutcome(
+                    FailedWithServerError: false,
+                    RequestUrl: requestUrl,
+                    BaselineBodyObj: baselineObj,
+                    BaselinePayloadJson: baselinePayload,
+                    ProbeId: baselineProbeId,
+                    StatusSummary: $"HTTP {baseStatus} ({baseResp.StatusCode})",
+                    ResponseSnippet: string.Empty,
+                    FailureSignature: string.Empty,
+                    RootExceptionSignature: string.Empty,
+                    ProbeDiagnostics: null,
+                    TopAppFrame: null,
+                    MeshGrpcError: null,
+                    LeaksStackTrace: false);
+            }
             string snippet = Truncate(rawBody, 400);
             string? probeDiagnostics = MiddlewareLifecycleProbe.TryFindProbeException(hostContext, baselineProbeId);
             string? topAppFrame = (leaksTrace ? TryExtractTopAppFrameFromBody(rawBody) : null)
@@ -1172,6 +1339,8 @@ public sealed class ValidationCoverageRunner
                 snippet,
                 _logger);
 
+            bool triggeredSandboxOutboundBlock =
+                RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
             return new BaselineControlOutcome(
                 FailedWithServerError: true,
                 RequestUrl: requestUrl,
@@ -1185,7 +1354,8 @@ public sealed class ValidationCoverageRunner
                 ProbeDiagnostics: probeDiagnostics,
                 TopAppFrame: topAppFrame,
                 MeshGrpcError: meshGrpcError,
-                LeaksStackTrace: leaksTrace);
+                LeaksStackTrace: leaksTrace,
+                TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1223,6 +1393,8 @@ public sealed class ValidationCoverageRunner
                 snippet,
                 _logger);
 
+            bool triggeredSandboxOutboundBlock =
+                RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext) > outboundBefore;
             return new BaselineControlOutcome(
                 FailedWithServerError: true,
                 RequestUrl: requestUrl,
@@ -1236,7 +1408,8 @@ public sealed class ValidationCoverageRunner
                 ProbeDiagnostics: probeDiagnostics,
                 TopAppFrame: topAppFrame,
                 MeshGrpcError: meshGrpcError,
-                LeaksStackTrace: false);
+                LeaksStackTrace: false,
+                TriggeredSandboxOutboundBlock: triggeredSandboxOutboundBlock);
         }
     }
 
@@ -1283,9 +1456,24 @@ public sealed class ValidationCoverageRunner
                         Content = new StringContent(clone.ToJsonString(), Encoding.UTF8, "application/json")
                     };
                     ownerEnvelope?.ApplyTo(ablationReq);
-                    using HttpResponseMessage ablationResp = await client
-                        .SendAsync(ablationReq, cancellationToken)
+                    (HttpResponseMessage? maybeAblationResp, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            client,
+                            ablationReq,
+                            hostContext: null,
+                            endpointId: endpoint.EndpointId,
+                            ruleId: MSecurityRuleIds.MSEC003,
+                            persona: ownerEnvelope is not null ? "AuthorizedOwner" : "Anonymous",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: _logger)
                         .ConfigureAwait(false);
+                    if (ablationTimedOut || maybeAblationResp is null)
+                    {
+                        return null;
+                    }
+
+                    using HttpResponseMessage ablationResp = maybeAblationResp;
                     if ((int)ablationResp.StatusCode < 500)
                     {
                         return ResolveFieldDisplayName(endpoint, key);
@@ -1459,20 +1647,28 @@ public sealed class ValidationCoverageRunner
             ? baseline.ResponseSnippet
             : $"{effectiveDiagnostics} {baseline.ResponseSnippet}";
 
+        bool isDownstreamSandboxFault = !baseline.LeaksStackTrace
+            && (baseline.TriggeredSandboxOutboundBlock
+                || suppressedCrashes.Any(static c => c.TriggeredSandboxOutboundBlock)
+                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(baseline.ResponseSnippet, combinedDiagnostics));
         string? missingObject = null;
         bool isSchemaGap = !baseline.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(baseline.ResponseSnippet, combinedDiagnostics, out missingObject);
         bool isDownstreamUnavailable = !baseline.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isSchemaGap
             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, baseline.ResponseSnippet, combinedDiagnostics);
 
-        string cause = isSchemaGap
-            ? "SchemaProvisioningGap"
-            : isDownstreamUnavailable
-                ? "DownstreamUnavailable"
-                : "ApplicationUnhandledError";
+        string cause = isDownstreamSandboxFault
+            ? "DownstreamHttpBlockedInSandbox"
+            : isSchemaGap
+                ? "SchemaProvisioningGap"
+                : isDownstreamUnavailable
+                    ? "DownstreamUnavailable"
+                    : "ApplicationUnhandledError";
 
-        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+        MSecuritySeverity severity = (isDownstreamSandboxFault || isSchemaGap || isDownstreamUnavailable)
             ? MSecuritySeverity.Info
             : MSecuritySeverity.Medium;
 
@@ -1514,8 +1710,9 @@ public sealed class ValidationCoverageRunner
             evidenceParts.Add($"TopAppFrame={effectiveTopAppFrame}");
         }
 
-        string message =
-            $"{endpoint.EndpointId} fails on valid baseline input ({baseline.RequestUrl}) with {baseline.StatusSummary} regardless of boundary mutation ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed).";
+        string message = isDownstreamSandboxFault
+            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {baseline.StatusSummary} instead of 502 Bad Gateway / 503 Service Unavailable ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed)."
+            : $"{endpoint.EndpointId} fails on valid baseline input ({baseline.RequestUrl}) with {baseline.StatusSummary} regardless of boundary mutation ({suppressedFields.Count} per-parameter MSEC003 boundary finding(s) suppressed).";
 
         return new MSecurityFinding
         {
@@ -1547,7 +1744,8 @@ public sealed class ValidationCoverageRunner
         string? ProbeDiagnostics,
         string? TopAppFrame,
         string? MeshGrpcError,
-        bool LeaksStackTrace);
+        bool LeaksStackTrace,
+        bool TriggeredSandboxOutboundBlock = false);
 
     private static string ResolveFieldDisplayName(MApiSecurityEndpointNode endpoint, string jsonKey)
     {
@@ -1568,7 +1766,8 @@ public sealed class ValidationCoverageRunner
         bool EscapedUnhandled,
         string? CausalAttribution = null,
         string? MeshGrpcError = null,
-        string? RootExceptionSignature = null);
+        string? RootExceptionSignature = null,
+        bool TriggeredSandboxOutboundBlock = false);
 
     private static HttpRequestMessage BuildHttpRequest(
         BoundaryMutationCase mutation,
@@ -1665,26 +1864,34 @@ public sealed class ValidationCoverageRunner
             ? crash.ResponseSnippet
             : $"{crash.ProbeDiagnostics} {crash.ResponseSnippet}";
 
+        bool isDownstreamSandboxFault = !crash.LeaksStackTrace
+            && (crash.TriggeredSandboxOutboundBlock
+                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(crash.ResponseSnippet, combinedDiagnostics));
         bool isDownstreamMethodUnimplemented = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(combinedDiagnostics, crash.ResponseSnippet);
         string? missingObject = null;
         bool isSchemaGap = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isDownstreamMethodUnimplemented
             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(crash.ResponseSnippet, combinedDiagnostics, out missingObject);
         bool isDownstreamUnavailable = !crash.LeaksStackTrace
+            && !isDownstreamSandboxFault
             && !isDownstreamMethodUnimplemented
             && !isSchemaGap
             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, crash.ResponseSnippet, combinedDiagnostics);
 
-        string cause = isDownstreamMethodUnimplemented
-            ? "DownstreamMethodUnimplemented"
-            : isSchemaGap
-                ? "SchemaProvisioningGap"
-                : isDownstreamUnavailable
-                    ? "DownstreamUnavailable"
-                    : "ApplicationUnhandledError";
+        string cause = isDownstreamSandboxFault
+            ? "DownstreamHttpBlockedInSandbox"
+            : isDownstreamMethodUnimplemented
+                ? "DownstreamMethodUnimplemented"
+                : isSchemaGap
+                    ? "SchemaProvisioningGap"
+                    : isDownstreamUnavailable
+                        ? "DownstreamUnavailable"
+                        : "ApplicationUnhandledError";
 
-        MSecuritySeverity severity = (isSchemaGap || isDownstreamUnavailable)
+        MSecuritySeverity severity = (isDownstreamSandboxFault || isSchemaGap || isDownstreamUnavailable)
             ? MSecuritySeverity.Info
             : isDownstreamMethodUnimplemented
                 ? MSecuritySeverity.Medium
@@ -1726,7 +1933,9 @@ public sealed class ValidationCoverageRunner
             evidenceParts.Add($"TopAppFrame={crash.TopAppFrame}");
         }
 
-        string message = isSchemaGap
+        string message = isDownstreamSandboxFault
+            ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as {crash.StatusSummary} instead of 502 Bad Gateway / 503 Service Unavailable during boundary probe."
+            : isSchemaGap
             ? $"{endpoint.EndpointId}: database schema provisioning gap — missing object '{(string.IsNullOrWhiteSpace(missingObject) ? "unknown" : missingObject)}' caused {crash.StatusSummary} during boundary probe."
             : isDownstreamMethodUnimplemented
                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing {crash.StatusSummary}."
@@ -1740,7 +1949,7 @@ public sealed class ValidationCoverageRunner
             Severity = severity,
             OwaspApiCategory = "API4:2023",
             OwaspTop10Category = "A10:2025",
-            CweId = crash.LeaksStackTrace ? "CWE-209" : (isSchemaGap || isDownstreamMethodUnimplemented || isDownstreamUnavailable ? "CWE-755" : "CWE-20"),
+            CweId = crash.LeaksStackTrace ? "CWE-209" : (isDownstreamSandboxFault || isSchemaGap || isDownstreamMethodUnimplemented || isDownstreamUnavailable ? "CWE-755" : "CWE-20"),
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = mutation.TargetField,

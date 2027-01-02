@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- NuGet packaging metadata -->
+    <PackageId>Muonroi.Pdf.Fonts.NotoArabic</PackageId>
+    <Description>Optional Noto Naskh Arabic Regular/Bold embedded font pack (SIL OFL-1.1) and IFontFallbackProvider for Muonroi.Pdf. Register with AddNotoArabicFonts() so Arabic text falls back to Naskh shaping instead of .notdef.</Description>
+    <!-- OSS: use SPDX expression — overrides the global PackageLicenseFile set in Directory.Build.props.
+         The embedded fonts themselves are OFL-1.1; the full OFL.txt ships in this package and repo. -->
+    <PackageLicenseFile></PackageLicenseFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageTags>pdf;fonts;arabic;noto;naskh;truetype;aot;zero-dependency;muonroi</PackageTags>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Muonroi.Pdf.Abstractions\Muonroi.Pdf.Abstractions.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Noto Naskh Arabic © The Noto Project Authors — SIL Open Font License 1.1 (OFL-1.1).
+         Source: https://github.com/notofonts/arabic/releases/download/NotoNaskhArabic-v2.021/NotoNaskhArabic-v2.021.zip
+         (full/ttf static Regular/Bold, glyf outlines). See README.md for SHA-256 and OFL.txt. -->
+    <EmbeddedResource Include="Resources\*.ttf"
+                      LogicalName="Muonroi.Pdf.Fonts.NotoArabic.Resources.%(Filename)%(Extension)" />
+    <None Update="OFL.txt" Pack="true" PackagePath="\" />
+  </ItemGroup>
+</Project>

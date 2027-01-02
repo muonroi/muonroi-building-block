@@ -90,6 +90,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
         context.HostContext.Properties[IlBranchSeedExtractor.BranchSeedsPropertyKey] = corpusByEndpoint;
 
         List<MSecurityFinding> findings = [];
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         HashSet<string> reportedEndpoints = new(StringComparer.OrdinalIgnoreCase);
         Stopwatch stopwatch = Stopwatch.StartNew();
         int probesExecuted = 0;
@@ -100,6 +101,11 @@ public sealed class BranchGuidedFuzzSimulationModule(
             if (probesExecuted >= maxTotalBudget || stopwatch.Elapsed >= timeBudget)
             {
                 break;
+            }
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
             }
 
             if (!corpusByEndpoint.TryGetValue(endpoint.EndpointId, out EndpointBranchSeedCorpus? corpus)
@@ -125,25 +131,62 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     break;
                 }
 
+                int outboundBefore = 0;
                 long virtualGrpcBefore = 0L;
                 bool sendAttempted = false;
+                string probeId = MiddlewareLifecycleProbe.CreateProbeId();
+                using System.Diagnostics.Activity probeActivity = new System.Diagnostics.Activity("Muonroi.BranchFuzzProbe")
+                    .SetIdFormat(System.Diagnostics.ActivityIdFormat.W3C)
+                    .Start();
+                string probeTraceId = probeActivity.TraceId.ToString();
                 try
                 {
-                    string probeId = MiddlewareLifecycleProbe.CreateProbeId();
                     using HttpRequestMessage request = await BuildRequestAsync(context, endpoint, plan, cancellationToken)
                         .ConfigureAwait(false);
                     request.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, probeId);
+                    request.Headers.Remove("X-Correlation-Id");
+                    request.Headers.TryAddWithoutValidation("X-Correlation-Id", probeId);
+                    if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+                    {
+                        request.Headers.Remove("traceparent");
+                        request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+                    }
 
                     // Snapshot outbound/virtual gRPC counters strictly around the probe request itself (after
                     // BuildRequestAsync/AuthenticateAsync completes) so auth setup calls cannot pollute the delta.
-                    int outboundBefore = GetOutboundHttpCount(context.HostContext);
+                    outboundBefore = GetOutboundHttpCount(context.HostContext);
                     virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     sendAttempted = true;
 
-                    using HttpResponseMessage response = await context.Client
-                        .SendAsync(request, cancellationToken)
-                        .ConfigureAwait(false);
-                    bool triggeredSandboxOutboundBlock = GetOutboundHttpCount(context.HostContext) > outboundBefore;
+                    HttpResponseMessage? maybeResponse;
+                    bool timedOut;
+                    using (SecurityProbeCorrelationContext.BeginScope(probeId, probeTraceId, endpoint.EndpointId, "AuthorizedOwner"))
+                    {
+                        (maybeResponse, timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                request,
+                                context.HostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC307,
+                                "AuthorizedOwner",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: effectiveLogger)
+                            .ConfigureAwait(false);
+                    }
+                    if (timedOut || maybeResponse is null)
+                    {
+                        break;
+                    }
+
+                    using HttpResponseMessage response = maybeResponse;
+                    bool triggeredCorrelatedDependencyBlock = RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                        context.HostContext,
+                        probeId,
+                        probeTraceId);
+                    bool triggeredSandboxOutboundBlock = triggeredCorrelatedDependencyBlock
+                        || GetOutboundHttpCount(context.HostContext) > outboundBefore;
                     long virtualGrpcAfter = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext);
                     bool hitVirtualGrpc = virtualGrpcAfter > virtualGrpcBefore;
                     IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
@@ -159,6 +202,23 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     bool isUnhandled5xx = statusCode >= 500;
                     bool leaksTrace = !isDevelopment && ContainsStackTrace(responseBody);
 
+                    if (isUnhandled5xx && triggeredCorrelatedDependencyBlock)
+                    {
+                        if (reportedEndpoints.Add(endpoint.EndpointId))
+                        {
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC307,
+                                Persona: "AuthorizedOwner",
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: statusCode,
+                                Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                                Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                        }
+
+                        break;
+                    }
+
                     if (isUnhandled5xx || leaksTrace)
                     {
                         reportedEndpoints.Add(endpoint.EndpointId);
@@ -166,7 +226,10 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string exceptionSegment = string.IsNullOrWhiteSpace(probeDiagnostics)
                             ? string.Empty
                             : $"; {probeDiagnostics}";
-                        bool isDownstreamSandboxFault = isUnhandled5xx && triggeredSandboxOutboundBlock && !leaksTrace;
+                        bool isDownstreamSandboxFault = isUnhandled5xx
+                            && (triggeredSandboxOutboundBlock
+                                || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, probeDiagnostics))
+                            && !leaksTrace;
                         bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
                             && !leaksTrace
                             && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(probeDiagnostics, responseBody);
@@ -366,33 +429,60 @@ public sealed class BranchGuidedFuzzSimulationModule(
 
                     if (reportedEndpoints.Add(endpoint.EndpointId))
                     {
+                        bool triggeredCorrelatedDependencyBlock = sendAttempted
+                            && RuntimeFailureClassifier.HasBlockedOrEscapedOutboundForProbe(
+                                context.HostContext,
+                                probeId,
+                                probeTraceId);
+                        if (triggeredCorrelatedDependencyBlock)
+                        {
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC307,
+                                Persona: "AuthorizedOwner",
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: 500,
+                                Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                                Details: $"ProbeId={probeId}; TraceId={probeTraceId}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                            break;
+                        }
+
+                        bool triggeredSandboxOutboundBlock = sendAttempted
+                            && GetOutboundHttpCount(context.HostContext) > outboundBefore;
                         bool hitVirtualGrpc = sendAttempted
                             && RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(context.HostContext) > virtualGrpcBefore;
                         IReadOnlyList<Mesh.CapturedGrpcCallRecord> interceptedGrpcCalls = hitVirtualGrpc
                             ? RuntimeFailureClassifier.GetVirtualGrpcCallsSince(context.HostContext, virtualGrpcBefore)
                             : [];
                         string exText = RuntimeFailureClassifier.CollectExceptionChainText(ex);
-                        bool isDownstreamMethodUnimplemented = RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(
-                            exText,
-                            null);
-                        bool isVirtualDownstreamArtifact = !isDownstreamMethodUnimplemented
+                        bool isDownstreamSandboxFault = triggeredSandboxOutboundBlock
+                            || RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(null, exText);
+                        bool isDownstreamMethodUnimplemented = !isDownstreamSandboxFault
+                            && RuntimeFailureClassifier.IsDownstreamMethodUnimplemented(
+                                exText,
+                                null);
+                        bool isVirtualDownstreamArtifact = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && RuntimeFailureClassifier.IsVirtualDownstreamContractArtifact(
                                 hitVirtualGrpc,
                                 500,
                                 null,
                                 exText,
                                 interceptedGrpcCalls);
-                        bool isDownstreamUnavailable = !isDownstreamMethodUnimplemented
+                        bool isDownstreamUnavailable = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && RuntimeFailureClassifier.IsDownstreamUnavailable(500, null, exText);
                         string? missingObject = null;
-                        bool isSchemaGap = !isDownstreamMethodUnimplemented
+                        bool isSchemaGap = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && !isDownstreamUnavailable
                             && RuntimeFailureClassifier.TryDetectSchemaProvisioningGap(null, exText, out missingObject);
                         string? missingService = null;
                         string? disabledConfigFlags = null;
-                        bool isServiceRegistrationGap = !isDownstreamMethodUnimplemented
+                        bool isServiceRegistrationGap = !isDownstreamSandboxFault
+                            && !isDownstreamMethodUnimplemented
                             && !isVirtualDownstreamArtifact
                             && !isDownstreamUnavailable
                             && !isSchemaGap
@@ -414,17 +504,19 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         string diGapSegment = isServiceRegistrationGap
                             ? $"; MissingService={missingServiceLabel}{(string.IsNullOrWhiteSpace(disabledConfigFlags) ? string.Empty : $"; DisabledConfigFlags={disabledConfigFlags}")}"
                             : string.Empty;
-                        string cause = isDownstreamMethodUnimplemented
-                            ? "DownstreamMethodUnimplemented"
-                            : isVirtualDownstreamArtifact
-                                ? "VirtualDownstreamContractArtifact"
-                                : isDownstreamUnavailable
-                                    ? "DownstreamUnavailable"
-                                    : isSchemaGap
-                                        ? "SchemaProvisioningGap"
-                                        : isServiceRegistrationGap
-                                            ? "ServiceRegistrationGap"
-                                            : "ApplicationUnhandledError";
+                        string cause = isDownstreamSandboxFault
+                            ? "DownstreamHttpBlockedInSandbox"
+                            : isDownstreamMethodUnimplemented
+                                ? "DownstreamMethodUnimplemented"
+                                : isVirtualDownstreamArtifact
+                                    ? "VirtualDownstreamContractArtifact"
+                                    : isDownstreamUnavailable
+                                        ? "DownstreamUnavailable"
+                                        : isSchemaGap
+                                            ? "SchemaProvisioningGap"
+                                            : isServiceRegistrationGap
+                                                ? "ServiceRegistrationGap"
+                                                : "ApplicationUnhandledError";
 
                         string attributedField = plan.TargetField;
                         string attributedSeedValue = plan.SeedValue;
@@ -500,7 +592,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
                         findings.Add(new MSecurityFinding
                         {
                             RuleId = MSecurityRuleIds.MSEC307,
-                            Severity = (isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
+                            Severity = (isDownstreamSandboxFault || isVirtualDownstreamArtifact || isDownstreamUnavailable || isSchemaGap)
                                 ? MSecuritySeverity.Info
                                 : isServiceRegistrationGap
                                     ? MSecuritySeverity.Low
@@ -515,7 +607,9 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             EndpointId = endpoint.EndpointId,
                             LocationType = endpoint.Transport.ControllerTypeName ?? nameof(BranchGuidedFuzzSimulationModule),
                             LocationMember = endpoint.Transport.ActionMethodName ?? attributedField,
-                            Message = isDownstreamMethodUnimplemented
+                            Message = isDownstreamSandboxFault
+                                ? $"{endpoint.EndpointId}: downstream HTTP service failure (sandbox-blocked) propagated as unhandled {ex.GetType().Name} instead of 502 Bad Gateway / 503 Service Unavailable (seed {attributedField}='{attributedSeedValue}')."
+                                : isDownstreamMethodUnimplemented
                                 ? $"{endpoint.EndpointId}: Downstream gRPC method is unimplemented (StatusCode=Unimplemented), causing HTTP 500 instead of 501/503."
                                 : isVirtualDownstreamArtifact
                                     ? $"{endpoint.EndpointId}: virtual gRPC downstream stub reply triggered a contract-parsing exception ({ex.GetType().Name}) on IL branch-seeded probe; artifact of synthetic downstream payload."
@@ -547,7 +641,8 @@ public sealed class BranchGuidedFuzzSimulationModule(
         return new SecurityDeepSimulationModuleResult
         {
             Findings = findings,
-            ProbesExecuted = probesExecuted
+            ProbesExecuted = probesExecuted,
+            OracleVerifications = oracleVerifications
         };
     }
 
@@ -827,9 +922,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                             ablationPlan,
                             cancellationToken)
                         .ConfigureAwait(false);
-                    using HttpResponseMessage ablationResponse = await context.Client
-                        .SendAsync(ablationRequest, cancellationToken)
+                    (HttpResponseMessage? maybeAblationResponse, bool ablationTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            context.Client,
+                            ablationRequest,
+                            context.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC307,
+                            "AuthorizedOwner",
+                            timeoutOverride: null,
+                            outerCancellationToken: cancellationToken,
+                            logger: logger)
                         .ConfigureAwait(false);
+                    if (ablationTimedOut || maybeAblationResponse is null)
+                    {
+                        break;
+                    }
+
+                    using HttpResponseMessage ablationResponse = maybeAblationResponse;
 
                     if ((int)ablationResponse.StatusCode < 500)
                     {
@@ -957,9 +1067,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                     .ConfigureAwait(false);
                 baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(baselineRequest, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        baselineRequest,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC307,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+                if (baseTimedOut || maybeResponse is null)
+                {
+                    return (false, new BaselineProbeOutcome(false, 0, null, string.Empty, null), extraProbes);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 int baseStatus = (int)response.StatusCode;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 string? diagnostics = baseStatus >= 500
@@ -1031,9 +1156,24 @@ public sealed class BranchGuidedFuzzSimulationModule(
                 .ConfigureAwait(false);
             baselineRequest.Headers.TryAddWithoutValidation(MiddlewareLifecycleProbe.ProbeIdHeaderName, baselineProbeId);
 
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(baselineRequest, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool baseTimedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    baselineRequest,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC307,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+            if (baseTimedOut || maybeResponse is null)
+            {
+                return new BaselineProbeOutcome(false, 0, null, string.Empty, null);
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             int statusCode = (int)response.StatusCode;
             string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             string? diagnostics = statusCode >= 500
@@ -1256,15 +1396,7 @@ public sealed class BranchGuidedFuzzSimulationModule(
     }
 
     private static int GetOutboundHttpCount(ISecurityTestHostContext hostContext)
-    {
-        if (hostContext.Properties.TryGetValue(Sandbox.SandboxPropertyKeys.OutboundHttpRequests, out object? raw)
-            && raw is IReadOnlyCollection<Sandbox.SandboxOutboundHttpRequestRecord> records)
-        {
-            return records.Count;
-        }
-
-        return 0;
-    }
+        => RuntimeFailureClassifier.GetBlockedOutboundHttpCount(hostContext);
 
     private static JsonObject CloneJsonObject(JsonObject source)
         => JsonNode.Parse(source.ToJsonString())?.AsObject() ?? new JsonObject();

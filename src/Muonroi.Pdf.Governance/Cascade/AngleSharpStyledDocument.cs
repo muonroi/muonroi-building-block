@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract.
+#pragma warning disable CS1591
 using PdfFontStyle = Muonroi.Pdf.Abstractions.FontStyle;
 using PdfFontWeight = Muonroi.Pdf.Abstractions.FontWeight;
 
@@ -30,7 +32,7 @@ internal sealed class AngleSharpStyledDocument : IStyledDocument, IPdfDocumentCo
         _fontFaces = ExtractFontFaces(document);
     }
 
-    internal OwnedDocument Document { get; }
+    public OwnedDocument Document { get; }
     internal CssRuleSet RuleSet { get; }
     internal CascadeResolver Resolver { get; }
 
@@ -64,10 +66,30 @@ internal sealed class AngleSharpStyledDocument : IStyledDocument, IPdfDocumentCo
                 string family = ff.Family.Trim('\'', '"');
                 PdfFontWeight weight = ParseFontWeight(ff.Weight);
                 PdfFontStyle style = ParseFontStyle(ff.Style);
-                list.Add(new FontFaceDeclaration(family, weight, style));
+                list.Add(new FontFaceDeclaration(family, weight, style, ParseUnicodeRanges(ff.UnicodeRange)));
             }
         }
-        return list.Distinct().ToList();
+        // Dedupe identical declarations but keep same-family slices that differ only by
+        // unicode-range (record equality cannot see inside the ranges list).
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        return list.Where(decl => seen.Add(
+            $"{decl.Family}\u001f{(int)decl.Weight}\u001f{(int)decl.Style}\u001f" +
+            (decl.UnicodeRanges is null ? "*" : string.Join(",", decl.UnicodeRanges)))).ToList();
+    }
+
+    // "U+0600-06FF, U+FE70-FEFF" -> ranges; unparseable items are dropped, and a descriptor
+    // with no parseable item at all behaves as absent (CSS drops the invalid descriptor).
+    private static IReadOnlyList<UnicodeRange>? ParseUnicodeRanges(string? descriptor)
+    {
+        if (string.IsNullOrWhiteSpace(descriptor))
+            return null;
+        var ranges = new List<UnicodeRange>();
+        foreach (string item in descriptor.Split(','))
+        {
+            if (UnicodeRange.TryParse(item, out UnicodeRange range))
+                ranges.Add(range);
+        }
+        return ranges.Count > 0 ? ranges : null;
     }
 
     private static PdfFontWeight ParseFontWeight(string? weight)

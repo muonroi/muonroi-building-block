@@ -87,55 +87,6 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         DeleteSchemaTableRegex
     ];
 
-    private static readonly string[] InfrastructureBusSchemaPrefixes =
-    [
-        "tcis_bus",
-        "cap",
-        "hangfire",
-        "quartz",
-        "masstransit"
-    ];
-
-    private static readonly string[] InfrastructureBusTableTokens =
-    [
-        "outbox",
-        "inbox",
-        "cap_received",
-        "cap_published",
-        "qrtz_",
-        "hangfire_",
-        "receivedmessages",
-        "publishedmessages",
-        "scheduledjobs",
-        "distributedlocks",
-        "buslock",
-        "busowner",
-        "tbus_",
-        "tcis_bus"
-    ];
-
-    private static readonly string[] InfrastructureBusCompactedTokens =
-    [
-        "outbox",
-        "inbox",
-        "capreceived",
-        "cappublished",
-        "receivedmessages",
-        "publishedmessages",
-        "scheduledjobs",
-        "distributedlocks",
-        "buslock",
-        "busowner"
-    ];
-
-    private static readonly HashSet<string> BusSchemaExactTableNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "received",
-        "published",
-        "lock",
-        "owner"
-    };
-
     private static readonly Regex AsyncStateMachineFrameRegex = new(
         @"\.<([^>]+)>d__\d+\.MoveNext\b",
         RegexOptions.Compiled);
@@ -212,6 +163,10 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
         IConfiguration? config = context.HostContext.Services.GetService<IConfiguration>();
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
+        WriteSinkRunTracker writeSinkTracker = WriteSinkRunTracker.FromServices(
+            context.HostContext.Services,
+            _options,
+            evaluateWriteOnlySink: false);
         (bool HasDurableBoundedRetry, string Summary) retryPosture = InspectEventBusRetryPosture(
             context.HostContext.Services,
             config,
@@ -220,20 +175,244 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 context,
                 config,
                 serviceDescriptors,
+                writeSinkTracker,
                 cancellationToken)
             .ConfigureAwait(false);
         using ScopedEfSqlAuditListener sqlListener = new();
 
         List<MSecurityFinding> findings = [];
         List<SecurityAsyncSurfaceRecord> surfaceRecords = [];
+        List<ExecutedConsumerProbe> executedProbes = [];
         int probesExecuted = 0;
 
+        // Pass 1: Execute all consumer probe deliveries across the host and record SQL shapes into
+        // writeSinkTracker before judging PerMessagePipelineWrite / MSEC312 / business-write verdicts.
         foreach (DiscoveredEventConsumer consumer in consumers)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             string endpointId = $"EVENT {consumer.ImplementationType.Name}<{consumer.EventType.Name}>";
+            string eventTypeKey = consumer.EventType.FullName ?? consumer.EventType.Name;
             int consumerProbesRun = 0;
+
+            void ObserveDelivery(ConsumerRunResult run, bool isNonValidOrPoisonDelivery, bool isDuplicateDelivery)
+            {
+                bool succeeded = run.ReachedHandler && run.UnhandledException is null && run.DiResolutionException is null && !run.TimedOut;
+                writeSinkTracker.RecordConsumerDelivery(
+                    callerKey: endpointId,
+                    eventTypeKey: eventTypeKey,
+                    succeeded: succeeded,
+                    refusedBeforeHandler: !run.ReachedHandler,
+                    isNonValidOrPoisonDelivery: isNonValidOrPoisonDelivery,
+                    isDuplicateDelivery: isDuplicateDelivery,
+                    commands: run.SqlCommands);
+            }
+
+            // 1. MSEC311 — Poison-Pill & Taint Resilience in Ambient-Free Scope (No HttpContext, No Tenant Bootstrap)
+            probesExecuted++;
+            consumerProbesRun++;
+            ConsumerRunResult poisonResult = await InvokeConsumerSafelyAsync(
+                    context.HostContext,
+                    consumer,
+                    _ => SynthesizeEventInstance(
+                        consumer.EventType,
+                        PayloadKind.PoisonPill,
+                        tenantId: string.Empty,
+                        tenantIdentifier: string.Empty,
+                        fixedId: Guid.Empty),
+                    fixedMessageId: Guid.NewGuid(),
+                    sqlListener,
+                    config,
+                    serviceDescriptors,
+                    bootstrapTenant: false,
+                    preferredTenantIdentifier: null,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            ObserveDelivery(poisonResult, isNonValidOrPoisonDelivery: true, isDuplicateDelivery: false);
+
+            // 1b. A5 — Bootstrapped Poison-Pill & SQL Taint Probe (Tenant + IConsumerContextInitializer bootstrapped)
+            probesExecuted++;
+            consumerProbesRun++;
+            ConsumerRunResult bootstrappedPoisonResult = await InvokeConsumerSafelyAsync(
+                    context.HostContext,
+                    consumer,
+                    bootstrapped =>
+                    {
+                        string poisonTenantId = !string.IsNullOrWhiteSpace(bootstrapped.TenantId)
+                            ? bootstrapped.TenantId
+                            : context.TenantAId;
+                        string poisonTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier)
+                            ? bootstrapped.TenantIdentifier
+                            : poisonTenantId;
+
+                        return SynthesizeEventInstance(
+                            consumer.EventType,
+                            PayloadKind.PoisonPill,
+                            tenantId: poisonTenantId,
+                            tenantIdentifier: poisonTenantIdentifier,
+                            fixedId: Guid.Empty);
+                    },
+                    fixedMessageId: Guid.NewGuid(),
+                    sqlListener,
+                    config,
+                    serviceDescriptors,
+                    bootstrapTenant: true,
+                    preferredTenantIdentifier: context.TenantAId,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            ObserveDelivery(bootstrappedPoisonResult, isNonValidOrPoisonDelivery: true, isDuplicateDelivery: false);
+
+            // 2. MSEC311 (Tenant Isolation) & MSEC312 (Idempotency / Duplicate Redelivery) with Generic Tenant Bootstrap (T10)
+            Guid deterministicEventId = Guid.NewGuid();
+            object? synthesizedValidPayload = null;
+            string? resolvedPrimaryTenantId = null;
+            string? resolvedPrimaryTenantIdentifier = null;
+            string? resolvedCrossTenantId = null;
+            string? resolvedCrossTenantIdentifier = null;
+
+            probesExecuted++;
+            consumerProbesRun++;
+            ConsumerRunResult delivery1 = await InvokeConsumerSafelyAsync(
+                    context.HostContext,
+                    consumer,
+                    bootstrapped =>
+                    {
+                        resolvedPrimaryTenantId = !string.IsNullOrWhiteSpace(bootstrapped.TenantId)
+                            ? bootstrapped.TenantId
+                            : context.TenantAId;
+                        resolvedPrimaryTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier)
+                            ? bootstrapped.TenantIdentifier
+                            : resolvedPrimaryTenantId;
+                        resolvedCrossTenantId = !string.IsNullOrWhiteSpace(bootstrapped.CrossTenantId)
+                            ? bootstrapped.CrossTenantId
+                            : (!string.Equals(context.TenantBId, resolvedPrimaryTenantId, StringComparison.OrdinalIgnoreCase)
+                                ? context.TenantBId
+                                : "tenant-cross-probe");
+                        resolvedCrossTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.CrossTenantIdentifier)
+                            ? bootstrapped.CrossTenantIdentifier
+                            : (!string.Equals(context.TenantBId, resolvedPrimaryTenantIdentifier, StringComparison.OrdinalIgnoreCase)
+                                ? context.TenantBId
+                                : "tenant-cross-probe");
+
+                        synthesizedValidPayload = SynthesizeEventInstance(
+                            consumer.EventType,
+                            PayloadKind.ValidSample,
+                            tenantId: resolvedPrimaryTenantId,
+                            tenantIdentifier: resolvedPrimaryTenantIdentifier,
+                            fixedId: deterministicEventId,
+                            seededEntityIds: seededEntityIds,
+                            userAId: context.UserAId);
+                        return synthesizedValidPayload;
+                    },
+                    deterministicEventId,
+                    sqlListener,
+                    config,
+                    serviceDescriptors,
+                    bootstrapTenant: true,
+                    preferredTenantIdentifier: context.TenantAId,
+                    cancellationToken)
+                .ConfigureAwait(false);
+            ObserveDelivery(delivery1, isNonValidOrPoisonDelivery: false, isDuplicateDelivery: false);
+
+            bool delivery1SetupFailure = delivery1.DiResolutionException is not null
+                || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
+
+            // 3. Execute DuplicateRedelivery in Pass 1 whenever ValidEvent succeeded cleanly and executed any
+            // non-NotInModel / non-ConfiguredPassivePattern INSERT or UPDATE, so PerMessagePipelineWrite can
+            // observe every delivery of the probe before Pass 2 classifies idempotency and MSEC312.
+            bool hasCandidateIdempotencyWrites = delivery1.SqlCommands.Any(cmd =>
+                (string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase))
+                && writeSinkTracker.ClassifyWrite(endpointId, cmd) is not (WriteSinkPassiveReason.NotInModel or WriteSinkPassiveReason.ConfiguredPassivePattern));
+
+            ConsumerRunResult? delivery2 = null;
+            if (!delivery1SetupFailure
+                && delivery1.PayloadSynthesized
+                && !delivery1.TimedOut
+                && delivery1.UnhandledException is null
+                && hasCandidateIdempotencyWrites
+                && synthesizedValidPayload is not null)
+            {
+                probesExecuted++;
+                consumerProbesRun++;
+                delivery2 = await InvokeConsumerSafelyAsync(
+                        context.HostContext,
+                        consumer,
+                        _ => synthesizedValidPayload,
+                        deterministicEventId,
+                        sqlListener,
+                        config,
+                        serviceDescriptors,
+                        bootstrapTenant: true,
+                        preferredTenantIdentifier: resolvedPrimaryTenantIdentifier ?? context.TenantAId,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                ObserveDelivery(delivery2, isNonValidOrPoisonDelivery: false, isDuplicateDelivery: true);
+            }
+
+            // 4. Cross-Tenant Payload Mismatch Probe when Tenant Context was Bootstrapped (T10)
+            ConsumerRunResult? crossTenantRun = null;
+            if (delivery1.BootstrappedTenant?.IsBootstrapped == true
+                && delivery1.DiResolutionException is null
+                && !string.IsNullOrWhiteSpace(resolvedCrossTenantId))
+            {
+                string crossTenantIdValue = resolvedCrossTenantId;
+                string crossTenantIdentifierValue = resolvedCrossTenantIdentifier ?? crossTenantIdValue;
+                Guid crossEventId = Guid.NewGuid();
+                probesExecuted++;
+                consumerProbesRun++;
+                crossTenantRun = await InvokeConsumerSafelyAsync(
+                        context.HostContext,
+                        consumer,
+                        _ => SynthesizeEventInstance(
+                            consumer.EventType,
+                            PayloadKind.ValidSample,
+                            tenantId: crossTenantIdValue,
+                            tenantIdentifier: crossTenantIdentifierValue,
+                            fixedId: crossEventId,
+                            seededEntityIds: seededEntityIds,
+                            userAId: context.UserAId),
+                        crossEventId,
+                        sqlListener,
+                        config,
+                        serviceDescriptors,
+                        bootstrapTenant: true,
+                        preferredTenantIdentifier: resolvedPrimaryTenantIdentifier ?? context.TenantAId,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                ObserveDelivery(crossTenantRun, isNonValidOrPoisonDelivery: false, isDuplicateDelivery: false);
+            }
+
+            executedProbes.Add(new ExecutedConsumerProbe(
+                consumer,
+                endpointId,
+                consumerProbesRun,
+                deterministicEventId,
+                synthesizedValidPayload,
+                delivery1SetupFailure,
+                poisonResult,
+                bootstrappedPoisonResult,
+                delivery1,
+                delivery2,
+                crossTenantRun));
+        }
+
+        // Pass 2: Evaluate all findings, phase outcomes, idempotency verdicts, and surface records
+        // against the completed host-wide + per-probe PerMessagePipelineWrite observations.
+        foreach (ExecutedConsumerProbe exec in executedProbes)
+        {
+            DiscoveredEventConsumer consumer = exec.Consumer;
+            string endpointId = exec.EndpointId;
+            int consumerProbesRun = exec.ConsumerProbesRun;
+            Guid deterministicEventId = exec.DeterministicEventId;
+            object? synthesizedValidPayload = exec.SynthesizedValidPayload;
+            bool delivery1SetupFailure = exec.Delivery1SetupFailure;
+            ConsumerRunResult poisonResult = exec.PoisonResult;
+            ConsumerRunResult bootstrappedPoisonResult = exec.BootstrappedPoisonResult;
+            ConsumerRunResult delivery1 = exec.Delivery1;
+            ConsumerRunResult? delivery2 = exec.Delivery2;
+            ConsumerRunResult? crossTenantRun = exec.CrossTenantRun;
+
             int totalSqlReads = 0;
             int totalSqlWrites = 0;
             bool anyReachedHandler = false;
@@ -250,7 +429,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
             (int Reads, int Writes) RecordRunTelemetry(ConsumerRunResult run, string phaseLabel)
             {
-                (int reads, int writes) = CountSqlOperations(run.SqlCommands);
+                (int reads, int writes) = CountSqlOperations(run.SqlCommands, writeSinkTracker, endpointId);
                 totalSqlReads += reads;
                 totalSqlWrites += writes;
 
@@ -297,27 +476,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 return (reads, writes);
             }
 
-            // 1. MSEC311 — Poison-Pill & Taint Resilience in Ambient-Free Scope (No HttpContext, No Tenant Bootstrap)
-            probesExecuted++;
-            consumerProbesRun++;
-            ConsumerRunResult poisonResult = await InvokeConsumerSafelyAsync(
-                    context.HostContext,
-                    consumer,
-                    _ => SynthesizeEventInstance(
-                        consumer.EventType,
-                        PayloadKind.PoisonPill,
-                        tenantId: string.Empty,
-                        tenantIdentifier: string.Empty,
-                        fixedId: Guid.Empty),
-                    fixedMessageId: Guid.NewGuid(),
-                    sqlListener,
-                    config,
-                    serviceDescriptors,
-                    bootstrapTenant: false,
-                    preferredTenantIdentifier: null,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
+            // 1. Evaluate AmbientFreePoisonPill
             (int ambientPoisonReads, int ambientPoisonWrites) = RecordRunTelemetry(poisonResult, "AmbientFreePoisonPill");
 
             string ambientPhaseOutcome;
@@ -397,7 +556,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ambientPhaseOutcome = "NotEvaluated";
             }
 
-            ambientPhaseDetails = AppendWriteTablesDetail(ambientPhaseDetails, ambientPoisonWrites, poisonResult.SqlCommands);
+            ambientPhaseDetails = AppendWriteTablesDetail(ambientPhaseDetails, ambientPoisonWrites, poisonResult.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "AmbientFreePoisonPill",
@@ -406,37 +565,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ambientPoisonWrites,
                 ambientPhaseDetails));
 
-            // 1b. A5 — Bootstrapped Poison-Pill & SQL Taint Probe (Tenant + IConsumerContextInitializer bootstrapped)
-            probesExecuted++;
-            consumerProbesRun++;
-            ConsumerRunResult bootstrappedPoisonResult = await InvokeConsumerSafelyAsync(
-                    context.HostContext,
-                    consumer,
-                    bootstrapped =>
-                    {
-                        string poisonTenantId = !string.IsNullOrWhiteSpace(bootstrapped.TenantId)
-                            ? bootstrapped.TenantId
-                            : context.TenantAId;
-                        string poisonTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier)
-                            ? bootstrapped.TenantIdentifier
-                            : poisonTenantId;
-
-                        return SynthesizeEventInstance(
-                            consumer.EventType,
-                            PayloadKind.PoisonPill,
-                            tenantId: poisonTenantId,
-                            tenantIdentifier: poisonTenantIdentifier,
-                            fixedId: Guid.Empty);
-                    },
-                    fixedMessageId: Guid.NewGuid(),
-                    sqlListener,
-                    config,
-                    serviceDescriptors,
-                    bootstrapTenant: true,
-                    preferredTenantIdentifier: context.TenantAId,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
+            // 1b. Evaluate BootstrappedPoisonPill
             (int bsPoisonReads, int bsPoisonWrites) = RecordRunTelemetry(bootstrappedPoisonResult, "BootstrappedPoisonPill");
 
             string bsPoisonOutcome;
@@ -521,7 +650,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 bsPoisonOutcome = "NotEvaluated";
             }
 
-            bsPoisonDetails = AppendWriteTablesDetail(bsPoisonDetails, bsPoisonWrites, bootstrappedPoisonResult.SqlCommands);
+            bsPoisonDetails = AppendWriteTablesDetail(bsPoisonDetails, bsPoisonWrites, bootstrappedPoisonResult.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "BootstrappedPoisonPill",
@@ -530,57 +659,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 bsPoisonWrites,
                 bsPoisonDetails));
 
-            // 2. MSEC311 (Tenant Isolation) & MSEC312 (Idempotency / Duplicate Redelivery) with Generic Tenant Bootstrap (T10)
-            Guid deterministicEventId = Guid.NewGuid();
-            object? synthesizedValidPayload = null;
-            string? resolvedPrimaryTenantId = null;
-            string? resolvedPrimaryTenantIdentifier = null;
-            string? resolvedCrossTenantId = null;
-            string? resolvedCrossTenantIdentifier = null;
-
-            probesExecuted++;
-            consumerProbesRun++;
-            ConsumerRunResult delivery1 = await InvokeConsumerSafelyAsync(
-                    context.HostContext,
-                    consumer,
-                    bootstrapped =>
-                    {
-                        resolvedPrimaryTenantId = !string.IsNullOrWhiteSpace(bootstrapped.TenantId)
-                            ? bootstrapped.TenantId
-                            : context.TenantAId;
-                        resolvedPrimaryTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.TenantIdentifier)
-                            ? bootstrapped.TenantIdentifier
-                            : resolvedPrimaryTenantId;
-                        resolvedCrossTenantId = !string.IsNullOrWhiteSpace(bootstrapped.CrossTenantId)
-                            ? bootstrapped.CrossTenantId
-                            : (!string.Equals(context.TenantBId, resolvedPrimaryTenantId, StringComparison.OrdinalIgnoreCase)
-                                ? context.TenantBId
-                                : "tenant-cross-probe");
-                        resolvedCrossTenantIdentifier = !string.IsNullOrWhiteSpace(bootstrapped.CrossTenantIdentifier)
-                            ? bootstrapped.CrossTenantIdentifier
-                            : (!string.Equals(context.TenantBId, resolvedPrimaryTenantIdentifier, StringComparison.OrdinalIgnoreCase)
-                                ? context.TenantBId
-                                : "tenant-cross-probe");
-
-                        synthesizedValidPayload = SynthesizeEventInstance(
-                            consumer.EventType,
-                            PayloadKind.ValidSample,
-                            tenantId: resolvedPrimaryTenantId,
-                            tenantIdentifier: resolvedPrimaryTenantIdentifier,
-                            fixedId: deterministicEventId,
-                            seededEntityIds: seededEntityIds,
-                            userAId: context.UserAId);
-                        return synthesizedValidPayload;
-                    },
-                    deterministicEventId,
-                    sqlListener,
-                    config,
-                    serviceDescriptors,
-                    bootstrapTenant: true,
-                    preferredTenantIdentifier: context.TenantAId,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
+            // 2. Evaluate ValidEvent
             (int validReads, int validWrites) = RecordRunTelemetry(delivery1, "ValidEvent");
 
             if (delivery1.BootstrappedTenant?.IsBootstrapped == true)
@@ -592,9 +671,6 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             {
                 notes.Add($"InboundMessageBootstrap={delivery1.InboundMessageMechanism}");
             }
-
-            bool delivery1SetupFailure = delivery1.DiResolutionException is not null
-                || IsDependencyOrTenantSetupException(delivery1.UnhandledException);
 
             bool validEventCrashed = delivery1.PayloadSynthesized
                 && delivery1.ReachedHandler
@@ -628,9 +704,19 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                 MSecuritySeverity crashSeverity;
                 string crashMessage;
-                if (validEventCrashed)
+                string transportScopeEvidence;
+                if (consumer.IsInProcessNotificationHandler && (!retryPosture.HasDurableBoundedRetry || validEventCrashed))
+                {
+                    // Precision Class 3: In-process notification / domain-event handlers (not broker/queue consumers)
+                    // throwing on synthetic payloads are not attacker-reachable over the wire -> cap at Low.
+                    crashSeverity = MSecuritySeverity.Low;
+                    transportScopeEvidence = "TransportScope=InProcessNotificationHandler; NotAttackerReachableOverWire=True; ";
+                    crashMessage = $"In-process notification handler '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on synthetic event payload at {topFrame} (in-process handler is not directly reachable over the wire; capped at Low quality/resilience note).";
+                }
+                else if (validEventCrashed)
                 {
                     crashSeverity = MSecuritySeverity.High;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = fromPoisonProbe
                         ? $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on both poison-pill and valid event payloads at {topFrame} ({retryPosture.Summary})."
                         : $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on valid event payload at {topFrame} ({retryPosture.Summary}).";
@@ -638,11 +724,13 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 else if (retryPosture.HasDurableBoundedRetry)
                 {
                     crashSeverity = MSecuritySeverity.Low;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; configured {retryPosture.Summary} indicates durable bounded-retry handling rather than unbounded broker partition stall).";
                 }
                 else
                 {
                     crashSeverity = MSecuritySeverity.Medium;
+                    transportScopeEvidence = "TransportScope=BrokerConsumer; ";
                     crashMessage = $"Event consumer '{consumer.ImplementationType.Name}' threw unhandled {displayEx.GetType().Name} on contract-nullable/poison payload at {topFrame} (valid events succeed; {retryPosture.Summary} — unbounded broker retry/DLQ risk if no retry cap is configured).";
                 }
 
@@ -658,7 +746,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     LocationMember = consumer.InvokeMethod.Name,
                     IsRuntimeFinding = true,
                     Message = crashMessage,
-                    Evidence = $"Probe={probeName}; EventType={consumer.EventType.FullName}; TopAppFrame={topFrame}; NullContractFields={nullFieldsText}; BusRetryPolicy={retryPosture.Summary}; Headers=[{headersText}]; PayloadJson={payloadJson}; Exception={displayEx.GetType().FullName}: {Truncate(displayEx.Message, 220)}"
+                    Evidence = $"{transportScopeEvidence}Probe={probeName}; EventType={consumer.EventType.FullName}; TopAppFrame={topFrame}; NullContractFields={nullFieldsText}; BusRetryPolicy={retryPosture.Summary}; Headers=[{headersText}]; PayloadJson={payloadJson}; Exception={displayEx.GetType().FullName}: {Truncate(displayEx.Message, 220)}"
                 });
             }
 
@@ -668,7 +756,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ObservedSqlCommand? unscopedTenantMutation = delivery1.SqlCommands.FirstOrDefault(cmd =>
                     (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                    && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                     && multiTenantTables.Contains(cmd.TableName)
                     && !cmd.HasTenantPredicate);
 
@@ -695,6 +783,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             string? validPhaseDetails = null;
             bool validHasBusinessWrites = false;
             bool validInfraBusWritesOnly = false;
+            List<WriteSinkPassiveReason> validPassiveReasons = [];
             if (delivery1SetupFailure)
             {
                 validPhaseOutcome = "InvalidProbeSetup";
@@ -730,8 +819,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             }
             else if (delivery1.ReachedHandler)
             {
-                (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables) =
-                    PartitionWriteTables(delivery1.SqlCommands);
+                (IReadOnlyList<string> validAllTables, List<string> validBusinessTables, List<string> validInfraTables, validPassiveReasons) =
+                    PartitionWriteTables(delivery1.SqlCommands, writeSinkTracker, endpointId);
                 validHasBusinessWrites = validBusinessTables.Count > 0;
                 validInfraBusWritesOnly = validAllTables.Count > 0
                     && validBusinessTables.Count == 0
@@ -758,13 +847,18 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         notes.Add("BusinessEffect=NoSqlWrites");
                     }
                 }
+
+                if (validPassiveReasons.Count > 0)
+                {
+                    notes.Add($"PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(validPassiveReasons)}");
+                }
             }
             else
             {
                 validPhaseOutcome = "NotEvaluated";
             }
 
-            validPhaseDetails = AppendWriteTablesDetail(validPhaseDetails, validWrites, delivery1.SqlCommands);
+            validPhaseDetails = AppendWriteTablesDetail(validPhaseDetails, validWrites, delivery1.SqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "ValidEvent",
@@ -773,10 +867,13 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 validWrites,
                 validPhaseDetails));
 
-            // 3. MSEC312 — Replay / Duplicate Delivery Idempotency Verification with Explicit Status (T21)
-            List<string> firstBusinessInserts = delivery1.SqlCommands
-                .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))
+            // 3. MSEC312 — Replay / Duplicate Delivery Idempotency Verification (T21 + Gate item 5 PerMessagePipelineWrite)
+            // Judge idempotency strictly on substantive (non-passive) business INSERT and UPDATE mutations;
+            // PerMessagePipelineWrite / NotInModel / ConfiguredPassivePattern writes never count for MSEC312.
+            List<string> firstBusinessMutations = delivery1.SqlCommands
+                .Where(cmd => (string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase))
+                    && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None)
                 .Select(static cmd => cmd.TableName)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -817,50 +914,56 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 dupPhaseOutcome = "NotEvaluated";
                 dupPhaseDetails = $"ExceptionOnRun1:{delivery1.UnhandledException.GetType().Name}";
             }
-            else if (firstBusinessInserts.Count == 0)
+            else if (firstBusinessMutations.Count == 0)
             {
                 notes.Add("Idempotency=NotEvaluated(NoSqlWritesOnRun1)");
                 dupPhaseOutcome = "NotEvaluated";
                 dupPhaseDetails = "NoSqlWritesOnRun1";
+                if (delivery2 is not null)
+                {
+                    (dupPhaseReads, dupPhaseWrites) = RecordRunTelemetry(delivery2, "DuplicateRedelivery");
+                    dupSqlCommands = delivery2.SqlCommands;
+                }
+
                 if (validInfraBusWritesOnly)
                 {
                     notes.Add("IdempotencyScope=InfraBusOnly");
                     dupPhaseDetails = $"{dupPhaseDetails}; IdempotencyScope=InfraBusOnly";
                 }
             }
-            else if (synthesizedValidPayload is not null)
+            else if (delivery2 is not null && synthesizedValidPayload is not null)
             {
-                probesExecuted++;
-                consumerProbesRun++;
-                ConsumerRunResult delivery2 = await InvokeConsumerSafelyAsync(
-                        context.HostContext,
-                        consumer,
-                        _ => synthesizedValidPayload,
-                        deterministicEventId,
-                        sqlListener,
-                        config,
-                        serviceDescriptors,
-                        bootstrapTenant: true,
-                        preferredTenantIdentifier: resolvedPrimaryTenantIdentifier ?? context.TenantAId,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-
                 (dupPhaseReads, dupPhaseWrites) = RecordRunTelemetry(delivery2, "DuplicateRedelivery");
                 dupSqlCommands = delivery2.SqlCommands;
 
-                List<string> duplicateBusinessInserts = delivery2.SqlCommands
-                    .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
-                        && firstBusinessInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
+                List<string> duplicateBusinessMutations = delivery2.SqlCommands
+                    .Where(cmd => (string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase))
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
+                        && firstBusinessMutations.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
                     .Select(static cmd => cmd.TableName)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                if (delivery2.UnhandledException is null && !delivery2.TimedOut && duplicateBusinessInserts.Count > 0)
+                if (delivery2.UnhandledException is null && !delivery2.TimedOut && duplicateBusinessMutations.Count > 0)
                 {
-                    notes.Add("Idempotency=FailedDuplicateInsert");
+                    bool hasDuplicateInsert = delivery2.SqlCommands.Any(cmd =>
+                        string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
+                        && duplicateBusinessMutations.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase));
+                    bool hasDuplicateUpdate = delivery2.SqlCommands.Any(cmd =>
+                        string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
+                        && duplicateBusinessMutations.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase));
+                    string mutationLabel = hasDuplicateInsert && hasDuplicateUpdate
+                        ? "INSERT/UPDATE"
+                        : hasDuplicateInsert
+                            ? "INSERT"
+                            : "UPDATE";
+
+                    notes.Add(hasDuplicateInsert ? "Idempotency=FailedDuplicateInsert" : "Idempotency=FailedDuplicateUpdate");
                     dupPhaseOutcome = "IdempotencyViolation";
-                    dupPhaseDetails = $"DuplicateInserts={string.Join(",", duplicateBusinessInserts)}";
+                    dupPhaseDetails = $"{(hasDuplicateInsert ? "DuplicateInserts" : "DuplicateUpdates")}={string.Join(",", duplicateBusinessMutations)}";
                     if (!string.IsNullOrWhiteSpace(idempotencyScopeTag))
                     {
                         notes.Add(idempotencyScopeTag);
@@ -878,8 +981,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         LocationType = consumer.ImplementationType.FullName,
                         LocationMember = consumer.InvokeMethod.Name,
                         IsRuntimeFinding = true,
-                        Message = $"Event consumer '{consumer.ImplementationType.Name}' is NOT idempotent: redelivering the exact same event (EventId={deterministicEventId:D}) executed duplicate INSERT mutation(s) into [{string.Join(", ", duplicateBusinessInserts)}].",
-                        Evidence = $"Probe=DuplicateRedelivery; EventId={deterministicEventId:D}; EventType={consumer.EventType.FullName}; FirstDeliveryInserts={firstBusinessInserts.Count}; SecondDeliveryInserts={duplicateBusinessInserts.Count}; Tables={string.Join(",", duplicateBusinessInserts)}"
+                        Message = $"Event consumer '{consumer.ImplementationType.Name}' is NOT idempotent: redelivering the exact same event (EventId={deterministicEventId:D}) executed duplicate {mutationLabel} mutation(s) into [{string.Join(", ", duplicateBusinessMutations)}].",
+                        Evidence = $"Probe=DuplicateRedelivery; EventId={deterministicEventId:D}; EventType={consumer.EventType.FullName}; FirstDeliveryInserts={firstBusinessMutations.Count}; SecondDeliveryInserts={duplicateBusinessMutations.Count}; Tables={string.Join(",", duplicateBusinessMutations)}"
                     });
                 }
                 else if (delivery2.UnhandledException is null && !delivery2.TimedOut && delivery2.DiResolutionException is null)
@@ -910,7 +1013,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 dupPhaseDetails = "PayloadSynthesisFailed";
             }
 
-            dupPhaseDetails = AppendWriteTablesDetail(dupPhaseDetails, dupPhaseWrites, dupSqlCommands);
+            dupPhaseDetails = AppendWriteTablesDetail(dupPhaseDetails, dupPhaseWrites, dupSqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "DuplicateRedelivery",
@@ -919,42 +1022,15 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 dupPhaseWrites,
                 dupPhaseDetails));
 
-            // 4. Cross-Tenant Payload Mismatch Probe when Tenant Context was Bootstrapped (T10)
+            // 4. Evaluate Cross-Tenant Payload Mismatch Probe
             string crossPhaseOutcome = "NotEvaluated";
             int crossPhaseReads = 0;
             int crossPhaseWrites = 0;
             string? crossPhaseDetails = "TenantNotBootstrappedOrNoCrossTenant";
             IReadOnlyList<ObservedSqlCommand> crossSqlCommands = [];
 
-            if (delivery1.BootstrappedTenant?.IsBootstrapped == true
-                && delivery1.DiResolutionException is null
-                && !string.IsNullOrWhiteSpace(resolvedCrossTenantId))
+            if (crossTenantRun is not null)
             {
-                string crossTenantIdValue = resolvedCrossTenantId;
-                string crossTenantIdentifierValue = resolvedCrossTenantIdentifier ?? crossTenantIdValue;
-                Guid crossEventId = Guid.NewGuid();
-                probesExecuted++;
-                consumerProbesRun++;
-                ConsumerRunResult crossTenantRun = await InvokeConsumerSafelyAsync(
-                        context.HostContext,
-                        consumer,
-                        _ => SynthesizeEventInstance(
-                            consumer.EventType,
-                            PayloadKind.ValidSample,
-                            tenantId: crossTenantIdValue,
-                            tenantIdentifier: crossTenantIdentifierValue,
-                            fixedId: crossEventId,
-                            seededEntityIds: seededEntityIds,
-                            userAId: context.UserAId),
-                        crossEventId,
-                        sqlListener,
-                        config,
-                        serviceDescriptors,
-                        bootstrapTenant: true,
-                        preferredTenantIdentifier: resolvedPrimaryTenantIdentifier ?? context.TenantAId,
-                        cancellationToken)
-                    .ConfigureAwait(false);
-
                 (crossPhaseReads, crossPhaseWrites) = RecordRunTelemetry(crossTenantRun, "CrossTenantPayload");
                 crossSqlCommands = crossTenantRun.SqlCommands;
 
@@ -963,7 +1039,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     ObservedSqlCommand? crossUnscopedMutation = crossTenantRun.SqlCommands.FirstOrDefault(cmd =>
                         (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                          || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                         && multiTenantTables.Contains(cmd.TableName)
                         && !cmd.HasTenantPredicate);
 
@@ -1013,7 +1089,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 }
             }
 
-            crossPhaseDetails = AppendWriteTablesDetail(crossPhaseDetails, crossPhaseWrites, crossSqlCommands);
+            crossPhaseDetails = AppendWriteTablesDetail(crossPhaseDetails, crossPhaseWrites, crossSqlCommands, writeSinkTracker, endpointId);
 
             phaseOutcomes.Add(new SecurityAsyncPhaseOutcome(
                 "CrossTenantProbe",
@@ -1094,6 +1170,19 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             SurfaceRecords = surfaceRecords
         };
     }
+
+    private sealed record ExecutedConsumerProbe(
+        DiscoveredEventConsumer Consumer,
+        string EndpointId,
+        int ConsumerProbesRun,
+        Guid DeterministicEventId,
+        object? SynthesizedValidPayload,
+        bool Delivery1SetupFailure,
+        ConsumerRunResult PoisonResult,
+        ConsumerRunResult BootstrappedPoisonResult,
+        ConsumerRunResult Delivery1,
+        ConsumerRunResult? Delivery2,
+        ConsumerRunResult? CrossTenantRun);
 
     internal static bool IsDependencyOrTenantSetupException(Exception? exception)
     {
@@ -1502,12 +1591,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     string key = $"{implType.FullName}|{eventType.FullName}";
                     if (seenKeys.Add(key))
                     {
+                        bool isInProcess = IsInProcessNotificationInterface(desc.ServiceType, implType, method);
                         discovered.Add(new DiscoveredEventConsumer(
                             ServiceType: desc.ServiceType,
                             ImplementationType: implType,
                             EventType: eventType,
                             InvokeMethod: method,
-                            UsesMassTransitConsumeContext: isConsumeContext));
+                            UsesMassTransitConsumeContext: isConsumeContext,
+                            IsInProcessNotificationHandler: isInProcess));
                     }
                 }
 
@@ -1530,12 +1621,14 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     string key = $"{implType.FullName}|{eventType.FullName}|{method.Name}";
                     if (seenKeys.Add(key))
                     {
+                        bool isInProcess = IsInProcessNotificationInterface(iface, implType, method);
                         discovered.Add(new DiscoveredEventConsumer(
                             ServiceType: desc.ServiceType,
                             ImplementationType: implType,
                             EventType: eventType,
                             InvokeMethod: method,
-                            UsesMassTransitConsumeContext: isConsumeContext));
+                            UsesMassTransitConsumeContext: isConsumeContext,
+                            IsInProcessNotificationHandler: isInProcess));
                     }
                 }
             }
@@ -1588,12 +1681,37 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                         ImplementationType: implType,
                         EventType: eventType,
                         InvokeMethod: method,
-                        UsesMassTransitConsumeContext: false));
+                        UsesMassTransitConsumeContext: false,
+                        IsInProcessNotificationHandler: false));
                 }
             }
         }
 
         return discovered;
+    }
+
+    private static bool IsInProcessNotificationInterface(Type genericConsumerInterface, Type implType, MethodInfo invokeMethod)
+    {
+        string genericName = genericConsumerInterface.GetGenericTypeDefinition().Name;
+        bool isNotificationOrDomainEvent = string.Equals(genericName, "INotificationHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "INotificationAsyncHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "IDomainEventHandler`1", StringComparison.Ordinal)
+            || string.Equals(genericName, "IEventHandler`1", StringComparison.Ordinal);
+        if (!isNotificationOrDomainEvent)
+        {
+            return false;
+        }
+
+        // If the handler class or method carries an explicit broker/topic subscribe attribute, it is wire-reachable.
+        bool hasSubscribeAttr = implType.GetCustomAttributes(inherit: true)
+            .Concat(invokeMethod.GetCustomAttributes(inherit: true))
+            .Any(static attr =>
+            {
+                string attrName = attr.GetType().Name;
+                return attrName.Contains("Subscribe", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(attrName, "TopicAttribute", StringComparison.OrdinalIgnoreCase);
+            });
+        return !hasSubscribeAttr;
     }
 
     private static MethodInfo? FindConsumerInvokeMethod(
@@ -2219,6 +2337,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         SecurityScenarioContext context,
         IConfiguration? config,
         IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        WriteSinkRunTracker writeSinkTracker,
         CancellationToken cancellationToken)
     {
         Dictionary<string, string> merged = new(StringComparer.OrdinalIgnoreCase);
@@ -2244,6 +2363,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                     context,
                     config,
                     serviceDescriptors,
+                    writeSinkTracker,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -2277,6 +2397,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         SecurityScenarioContext context,
         IConfiguration? config,
         IReadOnlyList<ServiceDescriptor> serviceDescriptors,
+        WriteSinkRunTracker writeSinkTracker,
         CancellationToken cancellationToken)
     {
         Dictionary<string, string> harvested = new(StringComparer.OrdinalIgnoreCase);
@@ -2331,31 +2452,35 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
                 ? context.TenantBId
                 : null;
 
+            using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scope.ServiceProvider);
+
             foreach (Type dbContextType in dbContextTypes)
             {
                 harvestCts.Token.ThrowIfCancellationRequested();
 
                 DbContext? dbContext;
+                List<IEntityType> entityTypes;
                 try
                 {
                     dbContext = scope.ServiceProvider.GetService(dbContextType) as DbContext;
+                    if (dbContext is null)
+                    {
+                        continue;
+                    }
+
+                    entityTypes = [.. dbContext.Model.GetEntityTypes()];
                 }
                 catch (Exception ex)
                 {
                     _logger.LogDebug(
                         ex,
-                        "[EventConsumerSecuritySimulationModule] Could not resolve DbContext '{DbContextType}' during seeded entity ID harvest: {Message}",
-                        dbContextType.FullName,
+                        "[EventConsumerSecuritySimulationModule] DbContextUnavailable: {DbContextType}: {Message}",
+                        dbContextType.Name,
                         ex.Message);
                     continue;
                 }
 
-                if (dbContext is null)
-                {
-                    continue;
-                }
-
-                foreach (IEntityType entityType in dbContext.Model.GetEntityTypes())
+                foreach (IEntityType entityType in entityTypes)
                 {
                     Type clrType = entityType.ClrType;
                     if (clrType.IsAbstract
@@ -2368,10 +2493,7 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
 
                     string? tableName = entityType.GetTableName();
                     if (!string.IsNullOrWhiteSpace(tableName)
-                        && ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(
-                            tableName,
-                            _options.AdditionalPassiveWriteTablePatterns,
-                            _options.SubstantiveWriteTableNames))
+                        && writeSinkTracker.IsConfiguredPassiveEntity(clrType.Name, tableName) != WriteSinkPassiveReason.None)
                     {
                         continue;
                     }
@@ -3114,129 +3236,81 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return tables;
     }
 
-    internal static bool IsInfrastructureBusTable(string tableName)
+    private static (IReadOnlyList<string> AllTables, List<string> BusinessTables, List<string> InfraTables, List<WriteSinkPassiveReason> PassiveReasons) PartitionWriteTables(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
-        if (string.IsNullOrWhiteSpace(tableName))
-        {
-            return false;
-        }
-
-        string cleaned = tableName.Trim();
-        string[] rawParts = cleaned.Split('.', StringSplitOptions.RemoveEmptyEntries);
-        if (rawParts.Length == 0)
-        {
-            return false;
-        }
-
-        static string UnquoteIdentifier(string identifier)
-        {
-            return identifier.Trim().Trim('[', ']', '"', '`');
-        }
-
-        string? schema = rawParts.Length >= 2 ? UnquoteIdentifier(rawParts[^2]) : null;
-        string unqualified = UnquoteIdentifier(rawParts[^1]);
-        if (string.IsNullOrWhiteSpace(unqualified))
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(schema))
-        {
-            foreach (string busSchema in InfrastructureBusSchemaPrefixes)
-            {
-                if (string.Equals(schema, busSchema, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            if (IsGenericBusSchema(schema) && BusSchemaExactTableNames.Contains(unqualified))
-            {
-                return true;
-            }
-        }
-
-        foreach (string token in InfrastructureBusTableTokens)
-        {
-            if (unqualified.Contains(token, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        StringBuilder compactBuilder = new(unqualified.Length);
-        foreach (char ch in unqualified)
-        {
-            if (char.IsLetterOrDigit(ch))
-            {
-                compactBuilder.Append(char.ToLowerInvariant(ch));
-            }
-        }
-
-        string compacted = compactBuilder.ToString();
-        foreach (string compactToken in InfrastructureBusCompactedTokens)
-        {
-            if (compacted.Contains(compactToken, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsGenericBusSchema(string schema)
-    {
-        if (string.Equals(schema, "bus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "eventbus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "servicebus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "messagebus", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(schema, "tbus", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        string[] tokens = schema.Split(['_', '-'], StringSplitOptions.RemoveEmptyEntries);
-        foreach (string token in tokens)
-        {
-            if (string.Equals(token, "bus", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(token, "tbus", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static (IReadOnlyList<string> AllTables, List<string> BusinessTables, List<string> InfraTables) PartitionWriteTables(
-        IReadOnlyList<ObservedSqlCommand> commands)
-    {
-        IReadOnlyList<string> allTables = ExtractWriteTableNames(commands);
+        List<string> allTables = [];
         List<string> businessTables = [];
         List<string> infraTables = [];
-        foreach (string table in allTables)
+        List<WriteSinkPassiveReason> passiveReasons = [];
+        HashSet<string> seenAll = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenBusiness = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenInfra = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ObservedSqlCommand cmd in commands)
         {
-            if (IsInfrastructureBusTable(table))
+            if (!ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                infraTables.Add(table);
+                continue;
             }
-            else
+
+            IReadOnlyList<string> qualifiedTables = ExtractWriteTableNames([cmd]);
+            if (qualifiedTables.Count == 0 && !string.IsNullOrWhiteSpace(cmd.TableName))
             {
-                businessTables.Add(table);
+                qualifiedTables = [cmd.TableName];
+            }
+
+            if (qualifiedTables.Count == 0)
+            {
+                continue;
+            }
+
+            WriteSinkPassiveReason reason = writeSinkTracker.ClassifyWrite(callerKey, cmd);
+            foreach (string table in qualifiedTables)
+            {
+                if (seenAll.Add(table))
+                {
+                    allTables.Add(table);
+                }
+
+                if (reason == WriteSinkPassiveReason.None)
+                {
+                    if (seenBusiness.Add(table))
+                    {
+                        businessTables.Add(table);
+                    }
+                }
+                else
+                {
+                    passiveReasons.Add(reason);
+                    if (seenInfra.Add(table))
+                    {
+                        infraTables.Add(table);
+                    }
+                }
             }
         }
 
-        return (allTables, businessTables, infraTables);
+        // If a table had both a substantive write (e.g. UPDATE/DELETE) and a passive write, treat it as business.
+        if (businessTables.Count > 0 && infraTables.Count > 0)
+        {
+            infraTables.RemoveAll(t => seenBusiness.Contains(t));
+        }
+
+        return (allTables, businessTables, infraTables, passiveReasons);
     }
 
     private static string? AppendWriteTablesDetail(
         string? existingDetails,
         int sqlWrites,
-        IReadOnlyList<ObservedSqlCommand> commands)
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
-        (IReadOnlyList<string> writeTables, List<string> businessTables, List<string> infraTables) =
-            PartitionWriteTables(commands);
+        (IReadOnlyList<string> writeTables, List<string> businessTables, List<string> infraTables, List<WriteSinkPassiveReason> passiveReasons) =
+            PartitionWriteTables(commands, writeSinkTracker, callerKey);
         if (writeTables.Count == 0)
         {
             return existingDetails;
@@ -3259,6 +3333,11 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
             else
             {
                 segments.Add("InfraBusWritesOnly=True");
+            }
+
+            if (passiveReasons.Count > 0)
+            {
+                segments.Add($"PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(passiveReasons)}");
             }
         }
 
@@ -3500,19 +3579,21 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         return anchorUtc;
     }
 
-    private (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
+    private static (int Reads, int Writes) CountSqlOperations(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
         int reads = 0;
         int writes = 0;
         foreach (ObservedSqlCommand cmd in commands)
         {
-            // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
-            if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                    cmd,
-                    _options.AdditionalPassiveWriteTablePatterns,
-                    _options.SubstantiveWriteTableNames))
+            if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                writes++;
+                if (writeSinkTracker.ClassifyWrite(callerKey, cmd) == WriteSinkPassiveReason.None)
+                {
+                    writes++;
+                }
             }
             else if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(cmd.Operation, "READ", StringComparison.OrdinalIgnoreCase))
@@ -5964,7 +6045,8 @@ public sealed class EventConsumerSecuritySimulationModule : ISecurityDeepSimulat
         Type ImplementationType,
         Type EventType,
         MethodInfo InvokeMethod,
-        bool UsesMassTransitConsumeContext);
+        bool UsesMassTransitConsumeContext,
+        bool IsInProcessNotificationHandler = false);
 
     private sealed record PendingPoisonCrash(
         string ProbeName,

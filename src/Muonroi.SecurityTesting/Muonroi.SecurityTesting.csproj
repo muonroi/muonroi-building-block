@@ -16,9 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="Muonroi.SecurityTesting.Extensions.Muonroi" />
     <InternalsVisibleTo Include="Muonroi.SecurityTesting.Tests" />
-    <InternalsVisibleTo Include="Muonroi.SecurityTesting.Enterprise" />
     <InternalsVisibleTo Include="Muonroi.SecurityTesting.Enterprise.Tests" />
   </ItemGroup>
 

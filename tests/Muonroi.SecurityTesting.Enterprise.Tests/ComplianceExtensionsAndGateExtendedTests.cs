@@ -192,7 +192,8 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
 
         // Register OSS sandbox filters/routers to verify removal
         services.AddSingleton<IHttpMessageHandlerBuilderFilter, SandboxHttpMessageHandlerBuilderFilter>();
-        services.AddSingleton(typeof(IMessageRouter<>), typeof(SandboxMessageRouterSpy<>));
+        Muonroi.SecurityTesting.Extensions.Muonroi.MuonroiSecurityHostCustomizer ossCustomizer = new();
+        ossCustomizer.ConfigureTestServices(services, new Dictionary<string, object?>());
 
         // Pre-register IInterceptedLogWriter as ImplementationInstance
         IInterceptedLogWriter customLogWriter = Substitute.For<IInterceptedLogWriter>();
@@ -228,15 +229,17 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
         Assert.DoesNotContain(filters, f => f is SandboxHttpMessageHandlerBuilderFilter);
         Assert.Contains(filters, f => f is SsrfHttpMessageHandlerBuilderFilter);
 
-        // TraceStore wrapped with customTraceStore2 as inner
-        SensitiveLeakTraceStoreSpy traceSpy = Assert.IsType<SensitiveLeakTraceStoreSpy>(sp.GetRequiredService<ITraceSessionStore>());
+        // TraceStore wrapped in EnterpriseDynamicSpyBridge TraceSessionStoreDispatchProxy with customTraceStore2 as inner
+        Assert.True(EnterpriseDynamicSpyBridge.IsTraceSessionStoreProxy(sp.GetRequiredService<ITraceSessionStore>()));
+        SensitiveLeakTraceStoreSpy traceSpy = sp.GetRequiredService<SensitiveLeakTraceStoreSpy>();
         Assert.Same(customTraceStore2, traceSpy.InnerStore);
 
-        // Outbox wrapped in InMemoryEventOutboxSpy
-        Assert.IsType<InMemoryEventOutboxSpy>(sp.GetRequiredService<IEventOutboxStore>());
+        // Outbox wrapped in EnterpriseDynamicSpyBridge EventOutboxDispatchProxy
+        Assert.True(EnterpriseDynamicSpyBridge.IsEventOutboxProxy(sp.GetRequiredService<IEventOutboxStore>()));
 
-        // LogWriter wrapped in SensitiveLeakLogSpy
-        Assert.IsType<SensitiveLeakLogSpy>(sp.GetRequiredService<IInterceptedLogWriter>());
+        // LogWriter wrapped in EnterpriseDynamicSpyBridge InterceptedLogWriterDispatchProxy
+        Assert.True(EnterpriseDynamicSpyBridge.IsInterceptedLogWriterProxy(sp.GetRequiredService<IInterceptedLogWriter>()));
+        Assert.NotNull(sp.GetRequiredService<SensitiveLeakLogSpy>());
 
         // DbContextOptions decorated with DbCommandTaintInterceptor
         DbContextOptions<ExtTestDbContext> decoratedOpts = sp.GetRequiredService<DbContextOptions<ExtTestDbContext>>();
@@ -248,7 +251,7 @@ public sealed class ComplianceExtensionsAndGateExtendedTests
         scopedOutboxServices.AddMuonroiSecurityTestingEnterprise();
         using ServiceProvider scopedSp = scopedOutboxServices.BuildServiceProvider();
         using IServiceScope scope = scopedSp.CreateScope();
-        Assert.IsNotType<InMemoryEventOutboxSpy>(scope.ServiceProvider.GetRequiredService<IEventOutboxStore>());
+        Assert.False(EnterpriseDynamicSpyBridge.IsEventOutboxProxy(scope.ServiceProvider.GetRequiredService<IEventOutboxStore>()));
     }
 
     [Fact]

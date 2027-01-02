@@ -1,0 +1,131 @@
+<Project>
+  <!-- Per-package SemVer single source of truth. Bump ONLY packages whose code changed.
+       Never pass global -p:Version/-p:PackageVersion (flows into ProjectReference deps).
+       Prerelease: -p:MuonroiPrereleasePackages="|PkgA|PkgB|" -p:MuonroiVersionSuffix=alpha.1
+       Baselines:  -p:MuonroiBaselineVersions="|PkgA=1.0.1|" (CI resolves per package). -->
+  <PropertyGroup>
+    <MuonroiPrereleasePackages Condition="'$(MuonroiPrereleasePackages)'==''">|</MuonroiPrereleasePackages>
+    <MuonroiBaselineVersions Condition="'$(MuonroiBaselineVersions)'==''">|</MuonroiBaselineVersions>
+  </PropertyGroup>
+  <PropertyGroup>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.AspNetCore'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.AspNetCore.Abstractions'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.AspNetCore.OpenApi'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.AspNetCore.RuleEngine'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Auth'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Auth.Abstractions'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.AuthZ'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.BackgroundJobs.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.BackgroundJobs.Hangfire'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.BackgroundJobs.Quartz'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Bff'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Billing.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.BuildingBlock.All'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.BuildingBlock.Shared'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Caching.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Caching.Memory'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Caching.Redis'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.CodeStandards'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Core'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Core.Abstractions'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.Dapper'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.Events'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.MongoDb'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.MySql'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.PostgreSQL'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.SqlServer'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Data.EntityFrameworkCore.Sqlite'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Diagnostics'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Diagnostics.Generator'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.EntityFrameworkCore.Configuration'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Experience.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Experience.Runtime'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Governance'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Governance.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Governance.Enterprise'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Grpc'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Http'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Integration.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Integration.Connectors'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Integration.Persistence'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Kubernetes'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Logging'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Logging.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Logging.Console'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Logging.Core'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mapper'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mapper.SourceGenerators'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mapping.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mediator'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mediator.Core'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Mediator.SourceGenerators'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Messaging.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Messaging.MassTransit'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Observability'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf'">1.3.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Abstractions'">1.2.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Enterprise'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Extensions.Muonroi'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.Liberation'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoArabic'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoCjk'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoEmoji'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoSansJP'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoSansKR'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Fonts.NotoColorEmoji'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Governance'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Ocr.Tesseract'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Pdf.Rasterizer'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Quota.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Resilience'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.CEP'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Core'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.DecisionTable'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.DecisionTable.Web'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.EntityFrameworkCore'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.NRules'">1.0.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Proliferation'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Proliferation.Persistence'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Runtime'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Runtime.Web'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.SourceGenerators'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.Testing'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Rules'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Secrets'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting'">1.1.0</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Abstractions'">1.1.0</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Enterprise'">1.1.1</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Extensions.Muonroi'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SecurityTesting.Testcontainers'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.ServiceDiscovery.Consul'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Services'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.SignalR'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Templating.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Templating.Scriban'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.Abstractions'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.Core'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.SiteProfile'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.SiteProfile.Grpc'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.SiteProfile.SourceGenerators'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.Tenancy.SiteProfile.Web'">1.0.2</VersionPrefix>
+    <VersionPrefix Condition="'$(MSBuildProjectName)' == 'Muonroi.UiEngine.Catalog'">1.1.1</VersionPrefix>
+  </PropertyGroup>
+  <PropertyGroup Condition="$([System.String]::Copy('$(MuonroiPrereleasePackages)').Contains('|$(MSBuildProjectName)|'))">
+    <VersionSuffix>$(MuonroiVersionSuffix)</VersionSuffix>
+  </PropertyGroup>
+  <!-- Per-package package-validation baseline. A global
+       -p:PackageValidationBaselineVersion flows into every ProjectReference,
+       so packing a package that references a brand-new package fails restore
+       (NU1101: baseline of the new package does not exist on the feed).
+       Instead CI passes the whole batch as a pipe list and each project picks
+       only its own baseline: -p:MuonroiBaselineVersions="|PkgA=1.0.1|PkgB=1.0.1|" -->
+  <PropertyGroup>
+    <_MuonroiBaselineVersion>$([System.Text.RegularExpressions.Regex]::Match('$(MuonroiBaselineVersions)', '\|$(MSBuildProjectName)=([^|]+)\|').Groups[1].Value)</_MuonroiBaselineVersion>
+    <PackageValidationBaselineVersion Condition="'$(_MuonroiBaselineVersion)' != ''">$(_MuonroiBaselineVersion)</PackageValidationBaselineVersion>
+  </PropertyGroup>
+</Project>

@@ -41,6 +41,10 @@ internal sealed class GridContainerBox : BoxNode
     /// <summary>CSS <c>column-gap</c> (resolved from <c>gap</c>/<c>column-gap</c>) in points. Default 0.</summary>
     public float ColumnGap { get; set; }
 
+    /// <summary>Symbolic gap (calc with %) resolved against the container size at layout.</summary>
+    public string? RowGapRaw { get; set; }
+    public string? ColumnGapRaw { get; set; }
+
     /// <summary>
     /// CSS <c>justify-items</c> (inline-axis alignment of items within their cell). One of
     /// <c>start</c> | <c>end</c> | <c>center</c> | <c>stretch</c>. Default <c>stretch</c> (CSS initial).

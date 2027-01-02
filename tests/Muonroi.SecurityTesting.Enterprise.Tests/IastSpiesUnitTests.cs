@@ -1,5 +1,6 @@
 using System.Net;
 using Muonroi.Core.Abstractions.SecurityTesting;
+using Muonroi.Messaging.Abstractions.Contracts;
 using Muonroi.Messaging.Abstractions.Events;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
@@ -56,8 +57,10 @@ public sealed class IastSpiesUnitTests
         string canary = leakSpy.TrackSensitiveCanary("SocialSecurityNumber");
 
         InMemoryMessageRouterSpy messageSpy = new(captureContext, leakSpy);
-        InMemoryMessageRouterSpy<CustomerExportMessage> typedRouter = new(messageSpy);
-        InMemoryEventOutboxSpy outboxSpy = new(messageSpy);
+        IMessageRouter<CustomerExportMessage> typedRouter = (IMessageRouter<CustomerExportMessage>)
+            EnterpriseDynamicSpyBridge.CreateMessageRouterProxy(typeof(IMessageRouter<CustomerExportMessage>), messageSpy);
+        IEventOutboxStore outboxSpy = (IEventOutboxStore)
+            EnterpriseDynamicSpyBridge.CreateEventOutboxProxy(typeof(IEventOutboxStore), messageSpy, innerStore: null);
         InMemoryBackgroundJobSpy jobSpy = new(captureContext, leakSpy);
 
         MApiSecurityEndpointNode endpoint = new() { EndpointId = "POST /api/v1/customers/export" };

@@ -21,10 +21,11 @@ public sealed class StaticPolicyAndBaselineTests
         IReadOnlyList<MSecurityFinding> findings = auditor.Audit(graph);
 
         // MSEC001 triggered on unprotected controller AND [AllowAnonymous] without [MPublicEndpoint]
+        // (Precision Class 1: static absence of [Authorize] is capped at Medium without runtime proof).
         findings.Should().Contain(f =>
             f.RuleId == MSecurityRuleIds.MSEC001
             && f.EndpointId == "GET /api/invoices"
-            && f.Severity == MSecuritySeverity.Critical
+            && f.Severity == MSecuritySeverity.Medium
             && f.OwaspApiCategory == "API5:2023"
             && f.OwaspTop10Category == "A01:2025"
             && f.CweId == "CWE-306");

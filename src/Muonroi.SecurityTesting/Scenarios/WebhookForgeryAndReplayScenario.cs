@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Simulation;
+
 namespace Muonroi.SecurityTesting.Scenarios;
 
 /// <summary>
@@ -62,6 +64,11 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!IsWebhookCandidate(endpoint))
             {
                 continue;
@@ -74,6 +81,7 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
             probesExecuted++;
             (bool unsignedAccepted, string unsignedSummary) = await SendWebhookProbeAsync(
                     context.Client,
+                    context.HostContext,
                     probeUrl,
                     UnsignedProbePayload,
                     headers: null,
@@ -82,6 +90,11 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
                     logger,
                     cancellationToken)
                 .ConfigureAwait(false);
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             if (unsignedAccepted)
             {
@@ -101,6 +114,7 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
 
             (bool forgedAccepted, string forgedSummary) = await SendWebhookProbeAsync(
                     context.Client,
+                    context.HostContext,
                     probeUrl,
                     ForgedProbePayload,
                     forgedHeaders,
@@ -109,6 +123,11 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
                     logger,
                     cancellationToken)
                 .ConfigureAwait(false);
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             if (forgedAccepted)
             {
@@ -130,6 +149,7 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
 
             (bool staleAccepted, string staleSummary) = await SendWebhookProbeAsync(
                     context.Client,
+                    context.HostContext,
                     probeUrl,
                     replayPayload,
                     staleReplayHeaders,
@@ -216,6 +236,7 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
 
     private static async Task<(bool Accepted, string Summary)> SendWebhookProbeAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
         string probeUrl,
         string jsonPayload,
         IReadOnlyDictionary<string, string>? headers,
@@ -239,9 +260,25 @@ public sealed class WebhookForgeryAndReplayScenario : ISecurityAttackScenario
 
         try
         {
-            using HttpResponseMessage response = await client
-                .SendAsync(request, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    hostContext,
+                    endpointId,
+                    MSecurityRuleIds.MSEC203,
+                    "Anonymous",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+
+            if (timedOut || maybeResponse is null)
+            {
+                return (false, $"{probeKind}={SecurityEndpointTimeoutGuard.RequestTimedOutReason}");
+            }
+
+            using HttpResponseMessage response = maybeResponse;
 
             int statusCode = (int)response.StatusCode;
             if (statusCode is >= 200 and <= 299)

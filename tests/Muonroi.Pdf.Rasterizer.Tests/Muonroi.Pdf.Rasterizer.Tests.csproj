@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Muonroi.Pdf\Muonroi.Pdf.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Pdf.Rasterizer\Muonroi.Pdf.Rasterizer.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Pdf.Ocr\Muonroi.Pdf.Ocr.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Pdf.Ocr.Tesseract\Muonroi.Pdf.Ocr.Tesseract.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.Pdf.Enterprise\Muonroi.Pdf.Enterprise.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+  </ItemGroup>
+</Project>

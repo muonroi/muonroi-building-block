@@ -25,6 +25,8 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
 
     public string BrokenAttackerSetup { get; init; } = "None";
 
+    public string CrossTenantAttackerRole { get; init; } = "Admin";
+
     public bool AssignAdminRoleToLowPriv { get; init; }
 
     public string ActiveOwnerJti => _activeOwnerJti;
@@ -101,7 +103,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
             SecurityPersonaDescriptor.CrossTenantAttacker => (
                 FlowBenchmarkSeedIds.AttackerUserB,
                 FlowBenchmarkSeedIds.TenantB,
-                "Admin",
+                string.IsNullOrWhiteSpace(CrossTenantAttackerRole) ? "Admin" : CrossTenantAttackerRole,
                 FlowBenchmarkSeedIds.AdminRoleB,
                 "attacker-b-jti",
                 DateTime.UtcNow.AddHours(1),
@@ -158,6 +160,7 @@ public sealed class FlowBenchmarkJwtAuthAdapter : ISecurityAuthAdapter
                     expiresUtc = DateTime.UtcNow.AddMinutes(-10);
                 }
                 else if (string.Equals(BrokenAttackerSetup, "All403", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase)
                     || (string.Equals(BrokenAttackerSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase)
                         && request.Persona == SecurityPersonaDescriptor.CrossTenantAttacker)
                     || (string.Equals(BrokenAttackerSetup, "IntraTenant403", StringComparison.OrdinalIgnoreCase)

@@ -1,32 +1,42 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 namespace Muonroi.Pdf.Governance.Dom;
 
 /// <summary>Base type for CSS rules parsed by <see cref="OwnedCssParser"/>.</summary>
-internal abstract record OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public abstract record OwnedCssRule;
 
-internal sealed record OwnedStyleRule(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedStyleRule(
     string SelectorText,
     IReadOnlyList<CssDeclaration> Declarations) : OwnedCssRule;
 
-internal sealed record OwnedImportRule(string Href) : OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedImportRule(string Href) : OwnedCssRule;
 
-internal sealed record OwnedKeyframesRule(string Name) : OwnedCssRule;
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedKeyframesRule(string Name) : OwnedCssRule;
 
-internal sealed record OwnedFontFaceRule(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedFontFaceRule(
     string Family,
     string Weight,
     string Style,
-    string? Src) : OwnedCssRule;
+    string? Src,
+    string? UnicodeRange = null) : OwnedCssRule;
 
-internal sealed record OwnedPageRuleAst(
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed record OwnedPageRuleAst(
     IReadOnlyList<CssDeclaration> Declarations,
     IReadOnlyDictionary<string, IReadOnlyList<CssDeclaration>> MarginBoxes) : OwnedCssRule;
 
-internal sealed class OwnedStyleSheet
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class OwnedStyleSheet
 {
-    internal string RawCss { get; }
-    internal IReadOnlyList<OwnedCssRule> Rules { get; }
+    public string RawCss { get; }
+    public IReadOnlyList<OwnedCssRule> Rules { get; }
 
-    internal OwnedStyleSheet(string rawCss, IReadOnlyList<OwnedCssRule> rules)
+    public OwnedStyleSheet(string rawCss, IReadOnlyList<OwnedCssRule> rules)
     {
         RawCss = rawCss;
         Rules = rules;
@@ -81,7 +91,12 @@ internal static class OwnedCssParser
             int colon = rawDecl.IndexOf(':');
             if (colon <= 0) continue;
 
-            string prop = rawDecl[..colon].Trim().ToLowerInvariant();
+            string rawProp = rawDecl[..colon].Trim();
+            // Custom property names (--*) are case-sensitive per CSS Variables 1;
+            // every other property name is ASCII case-insensitive and lowercased.
+            string prop = rawProp.StartsWith("--", StringComparison.Ordinal)
+                ? rawProp
+                : rawProp.ToLowerInvariant();
             string val = rawDecl[(colon + 1)..].Trim();
             if (prop.Length == 0 || val.Length == 0) continue;
 
@@ -187,15 +202,17 @@ internal static class OwnedCssParser
             string weight = "normal";
             string style = "normal";
             string? src = null;
+            string? unicodeRange = null;
             foreach (CssDeclaration d in decls)
             {
                 if (d.Property == "font-family") family = d.Value.Trim('\'', '"', ' ');
                 else if (d.Property == "font-weight") weight = d.Value.Trim();
                 else if (d.Property == "font-style") style = d.Value.Trim().ToLowerInvariant();
                 else if (d.Property == "src") src = d.Value;
+                else if (d.Property == "unicode-range") unicodeRange = d.Value.Trim();
             }
             if (!string.IsNullOrEmpty(family))
-                rules.Add(new OwnedFontFaceRule(family, weight, style, src));
+                rules.Add(new OwnedFontFaceRule(family, weight, style, src, unicodeRange));
         }
         else if (atName == "page")
         {

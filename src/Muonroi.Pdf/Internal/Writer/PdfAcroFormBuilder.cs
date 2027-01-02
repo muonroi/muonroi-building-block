@@ -538,7 +538,7 @@ internal sealed class PdfAcroFormBuilder
         {
             if (!cpToNewGidMap.TryGetValue(candidate.Family, out Dictionary<int, ushort>? map))
                 continue;
-            if (text.All(c => c is '\r' or '\n' || map.ContainsKey(c)))
+            if (FontTextShaping.Codepoints(text).All(cp => cp is '\r' or '\n' || map.ContainsKey(cp)))
             {
                 embedded = candidate;
                 glyphs = map;
@@ -563,8 +563,8 @@ internal sealed class PdfAcroFormBuilder
             for (int i = 0; i < lines.Length; i++)
             {
                 var hex = new StringBuilder();
-                foreach (char c in lines[i])
-                    hex.Append(glyphs.TryGetValue(c, out ushort gid) ? gid.ToString("X4") : "0000");
+                foreach (int cp in FontTextShaping.Codepoints(lines[i]))
+                    hex.Append(glyphs.TryGetValue(cp, out ushort gid) ? gid.ToString("X4") : "0000");
                 sb.Append($"1 0 0 1 3 {F(firstBaseline - i * lineHeight)} Tm <{hex}> Tj ");
             }
             sb.Append("ET Q\n");

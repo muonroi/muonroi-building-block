@@ -1,3 +1,5 @@
+// Public only as a cross-package internal contract ([EditorBrowsable(Never)]); not consumer API.
+#pragma warning disable CS1591
 namespace Muonroi.Logging.Internal;
 
 /// <summary>
@@ -5,7 +7,8 @@ namespace Muonroi.Logging.Internal;
 /// (<c>LogInformation</c>, …) pass to <see cref="ILogger.Log{TState}"/>, so records written through
 /// <see cref="IMLog"/> keep their structure instead of becoming pre-rendered text.
 /// </summary>
-internal static class MLogStateExtractor
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public static class MLogStateExtractor
 {
     private const string OriginalFormatKey = "{OriginalFormat}";
 

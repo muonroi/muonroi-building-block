@@ -1,3 +1,5 @@
+// Public only as cross-package internal contract ([EditorBrowsable(Never)]).
+#pragma warning disable CS1591
 using System.Security.Cryptography;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
@@ -98,6 +100,7 @@ public sealed class SecurityAuditOrchestrator
     private readonly ValidationCoverageRunner _validationRunner;
     private readonly SarifReportWriter _sarifWriter;
     private readonly HtmlExecutiveReportWriter _htmlWriter;
+    private readonly SecuritySummaryJsonWriter _summaryWriter;
     private readonly SecurityFindingReproducerWriter _reproducerWriter;
     private readonly ILogger<SecurityAuditOrchestrator> _logger;
 
@@ -129,6 +132,7 @@ public sealed class SecurityAuditOrchestrator
         _sarifWriter = sarifWriter ?? new SarifReportWriter();
         _logger = logger ?? NullLogger<SecurityAuditOrchestrator>.Instance;
         _htmlWriter = htmlWriter ?? new HtmlExecutiveReportWriter();
+        _summaryWriter = new SecuritySummaryJsonWriter();
         _reproducerWriter = reproducerWriter ?? new SecurityFindingReproducerWriter();
     }
 
@@ -151,6 +155,21 @@ public sealed class SecurityAuditOrchestrator
         MuonroiSecurityTestOptions effectiveOptions = options
             ?? hostContext.Services.GetService<MuonroiSecurityTestOptions>()
             ?? new MuonroiSecurityTestOptions();
+
+        hostContext.Properties[SimulationPropertyKeys.PerRequestTimeout] = effectiveOptions.PerRequestTimeout;
+        hostContext.Properties[SimulationPropertyKeys.MaxTimeoutsPerEndpoint] = effectiveOptions.MaxTimeoutsPerEndpoint;
+        _ = SecurityEndpointTimeoutGuard.GetOrCreateRegistry(hostContext);
+
+        using IDisposable? processOutboundGuard = effectiveOptions.BlockProcessOutboundHttp
+            ? ProcessOutboundHttpGuard.Acquire(hostContext, _logger)
+            : null;
+        if (effectiveOptions.BlockProcessOutboundHttp)
+        {
+            ProcessOutboundHttpGuard.RefreshAllowedEndpoints(hostContext);
+        }
+        bool outboundEscapeMonitorActive = effectiveOptions.BlockProcessOutboundHttp
+            && ProcessOutboundHttpGuard.IsEscapeMonitorActive;
+        hostContext.Properties[SimulationPropertyKeys.OutboundEscapeMonitorActive] = outboundEscapeMonitorActive;
 
         ulong effectiveSeed = SimulationSeedResolver.ResolveOrGenerate(effectiveOptions.SimulationSeed);
         hostContext.Properties[SimulationPropertyKeys.EffectiveSimulationSeed] = effectiveSeed;
@@ -260,6 +279,16 @@ public sealed class SecurityAuditOrchestrator
             _baselineStore.ApplyBaseline(allFindings, baseline);
         }
 
+        List<SecurityOracleVerificationRecord> oracleVerifications = [];
+
+        // Defect B (Aspect 2 Step 1c): Snapshot persona rows + referencing FK descendant rows, attach
+        // statement-driven immediate restore listener, and capture working per-persona GET canaries.
+        using SecurityPersonaProtectionGuard personaGuard = await SecurityPersonaProtectionGuard
+            .InitializeAsync(hostContext, graph, effectiveOptions, _logger, cancellationToken)
+            .ConfigureAwait(false);
+        personaGuard.MarkGoodCheckpoint(oracleVerifications.Count, allFindings.Count);
+        using HttpClient personaCanaryClient = hostContext.CreateClient();
+
         // 4. Run 1-at-a-time boundary mutation validation coverage runner
         int boundaryMutationsExecuted = 0;
         int boundaryMutationsPassedAuth = 0;
@@ -279,6 +308,16 @@ public sealed class SecurityAuditOrchestrator
             boundaryMutationsReachedHandler = boundaryResult.BoundaryMutationsReachedHandler;
             unhandledServerErrors = boundaryResult.UnhandledServerErrors;
             allFindings.AddRange(boundaryResult.Findings);
+
+            _ = await personaGuard
+                .VerifyCanariesAndRestoreIfLostAsync(
+                    hostContext,
+                    personaCanaryClient,
+                    oracleVerifications,
+                    allFindings,
+                    _logger,
+                    cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // 5. Optional Enterprise plugin (7-persona BOLA/BFLA, Mass Assignment, IAST sinks, Evidence Pack)
@@ -292,7 +331,6 @@ public sealed class SecurityAuditOrchestrator
         bool enterpriseActive = false;
         List<string> unsupportedPersonas = [];
         List<string> skippedRoleGatedEndpoints = [];
-        List<SecurityOracleVerificationRecord> oracleVerifications = [];
         List<SecurityAsyncSurfaceRecord> asyncSurfaceRecords = [];
 
         ISecuritySuiteEnterprisePlugin? enterprisePlugin = null;
@@ -318,6 +356,7 @@ public sealed class SecurityAuditOrchestrator
                 }
 
                 enterpriseActive = true;
+                hostContext.Properties["Muonroi.EnterpriseSecurity.DeferRuntimeRoleMatrixToPostSimulation"] = true;
                 _logger.LogInformation(
                     "[SecurityAuditOrchestrator] Executing Enterprise security plugin {PluginType}.",
                     enterprisePlugin.GetType().FullName);
@@ -346,30 +385,140 @@ public sealed class SecurityAuditOrchestrator
                 {
                     oracleVerifications.AddRange(enterpriseResult.OracleVerifications);
                 }
+
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        // 5a. Aspect 2 Step 2c: Behaviorally verify static GET MSEC202 candidates AFTER Enterprise has run
+        // (so zero-setup PersonaTokenMinter, EnterpriseSecurityAuditOptions.AuthAdapter, and auto-seeded rows
+        // are all active). Resolves active adapter identically to other checks; never returns silently.
+        if (effectiveOptions.EnableBehavioralAuthVerification)
+        {
+            try
+            {
+                await VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        graph,
+                        effectiveOptions,
+                        allFindings,
+                        oracleVerifications,
+                        personaGuard,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "BehavioralAuthVerification", ex);
             }
         }
 
         // 6. Business-Logic Attack Scenarios (custom DSL scenarios, DI-registered scenarios, and built-in OSS packs)
-        int ossScenarioProbes = await ExecuteBusinessLogicScenariosAsync(
-                hostContext,
-                graph,
-                effectiveOptions,
-                allFindings,
-                cancellationToken)
-            .ConfigureAwait(false);
+        int ossScenarioProbes = 0;
+        try
+        {
+            ossScenarioProbes = await ExecuteBusinessLogicScenariosAsync(
+                    hostContext,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordPhaseFailure(hostContext, oracleVerifications, "BusinessLogicScenarios", ex);
+        }
 
         int businessLogicProbesExecuted = enterpriseBusinessLogicProbes + preEnterpriseConsumerProbes + ossScenarioProbes;
 
+        if (ossScenarioProbes > 0)
+        {
+            try
+            {
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PersonaCanaryRestoreAfterScenarios", ex);
+            }
+        }
+
         // 7. Pluggable IAST Sink Probes (custom probes, DI-registered probes, and built-in OSS sink probes MSEC111-MSEC113)
-        int ossIastProbes = await ExecuteIastProbesAsync(
-                hostContext,
-                graph,
-                effectiveOptions,
-                allFindings,
-                cancellationToken)
-            .ConfigureAwait(false);
+        int ossIastProbes = 0;
+        try
+        {
+            ossIastProbes = await ExecuteIastProbesAsync(
+                    hostContext,
+                    graph,
+                    effectiveOptions,
+                    allFindings,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordPhaseFailure(hostContext, oracleVerifications, "IastProbes", ex);
+        }
 
         iastProbesExecuted += ossIastProbes;
+
+        if (ossIastProbes > 0)
+        {
+            try
+            {
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PersonaCanaryRestoreAfterIast", ex);
+            }
+        }
 
         // 8. Deep Runtime Simulation (DI integrity, middleware lifecycle, combinatorial flows, inside-out oracle, custom modules)
         int simulationFlowChainsExecuted = 0;
@@ -383,50 +532,181 @@ public sealed class SecurityAuditOrchestrator
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         IReadOnlyList<EndpointArchetypeSummaryRecord> endpointArchetypeSummary = [];
         IReadOnlyList<SecurityPersonaOperationalStatusRecord> personaOperationalStatuses = [];
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> personaResourceCapabilities = [];
+        IReadOnlyList<string> ownershipUnverifiedEndpoints = [];
+        bool tokenRevocationEndpointDeclared = !string.IsNullOrWhiteSpace(effectiveOptions.TokenRevocationEndpointId)
+            || (hostContext.Properties.TryGetValue(SimulationPropertyKeys.TokenRevocationEndpointId, out object? rawTokenRevokeId)
+                && rawTokenRevokeId is string rawTokenRevokeStr
+                && !string.IsNullOrWhiteSpace(rawTokenRevokeStr));
+        string? tokenRevocationCoverageWarning = null;
+        int simulationRequestsUsed = 0;
+        int simulationMaxRequests = 0;
+        int budgetExhaustedChainsCount = 0;
+        IReadOnlyDictionary<string, int> budgetExhaustedChainsByType =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (effectiveOptions.EnableDeepRuntimeSimulation)
         {
-            (
-                int flowChains,
-                int flowChainsAttempted,
-                int flowChainsCompleted,
-                int flowChainsEvaluated,
-                int simulationProbes,
-                IReadOnlyList<SecurityFlowTranscript> capturedTranscripts,
-                IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces,
-                IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
-                IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
-                IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
-                IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
-                IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses
-            ) = await ExecuteDeepSimulationAsync(
-                    hostContext,
-                    graph,
-                    effectiveOptions,
-                    allFindings,
-                    skipEventConsumerSimulation: eventConsumerSimulationExecuted,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            simulationFlowChainsExecuted = flowChains;
-            simulationFlowChainsAttempted = flowChainsAttempted;
-            simulationFlowChainsCompleted = flowChainsCompleted;
-            simulationFlowChainsEvaluated = flowChainsEvaluated;
-            businessLogicProbesExecuted += simulationProbes;
-            flowTranscripts = capturedTranscripts;
-            flowChainsByType = mergedFlowChainsByType;
-            flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
-            endpointArchetypeSummary = mergedEndpointArchetypeSummary;
-            personaOperationalStatuses = mergedPersonaOperationalStatuses;
-            if (simulationSurfaces.Count > 0)
+            try
             {
-                asyncSurfaceRecords.AddRange(simulationSurfaces);
+                (
+                    int flowChains,
+                    int flowChainsAttempted,
+                    int flowChainsCompleted,
+                    int flowChainsEvaluated,
+                    int simulationProbes,
+                    IReadOnlyList<SecurityFlowTranscript> capturedTranscripts,
+                    IReadOnlyList<SecurityAsyncSurfaceRecord> simulationSurfaces,
+                    IReadOnlyList<SecurityOracleVerificationRecord> simulationOracleVerifications,
+                    IReadOnlyDictionary<string, FlowChainTypeStats> mergedFlowChainsByType,
+                    IReadOnlyDictionary<string, int> mergedFlowGraphEdgesBySource,
+                    IReadOnlyList<EndpointArchetypeSummaryRecord> mergedEndpointArchetypeSummary,
+                    IReadOnlyList<SecurityPersonaOperationalStatusRecord> mergedPersonaOperationalStatuses,
+                    IReadOnlyList<SecurityPersonaResourceCapabilityRecord> mergedPersonaResourceCapabilities,
+                    IReadOnlyList<string> mergedOwnershipUnverifiedEndpoints,
+                    bool mergedTokenRevocationDeclared,
+                    string? mergedTokenRevocationWarning,
+                    int mergedSimulationRequestsUsed,
+                    int mergedSimulationMaxRequests,
+                    int mergedBudgetExhaustedChainsCount,
+                    IReadOnlyDictionary<string, int> mergedBudgetExhaustedChainsByType
+                ) = await ExecuteDeepSimulationAsync(
+                        hostContext,
+                        graph,
+                        effectiveOptions,
+                        allFindings,
+                        skipEventConsumerSimulation: eventConsumerSimulationExecuted,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                simulationFlowChainsExecuted = flowChains;
+                simulationFlowChainsAttempted = flowChainsAttempted;
+                simulationFlowChainsCompleted = flowChainsCompleted;
+                simulationFlowChainsEvaluated = flowChainsEvaluated;
+                businessLogicProbesExecuted += simulationProbes;
+                flowTranscripts = capturedTranscripts;
+                flowChainsByType = mergedFlowChainsByType;
+                flowGraphEdgesBySource = mergedFlowGraphEdgesBySource;
+                endpointArchetypeSummary = mergedEndpointArchetypeSummary;
+                personaOperationalStatuses = mergedPersonaOperationalStatuses;
+                personaResourceCapabilities = mergedPersonaResourceCapabilities;
+                ownershipUnverifiedEndpoints = mergedOwnershipUnverifiedEndpoints;
+                tokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared || mergedTokenRevocationDeclared;
+                tokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : mergedTokenRevocationWarning;
+                simulationRequestsUsed = mergedSimulationRequestsUsed;
+                simulationMaxRequests = mergedSimulationMaxRequests;
+                budgetExhaustedChainsCount = mergedBudgetExhaustedChainsCount;
+                budgetExhaustedChainsByType = mergedBudgetExhaustedChainsByType;
+                if (simulationSurfaces.Count > 0)
+                {
+                    asyncSurfaceRecords.AddRange(simulationSurfaces);
+                }
+
+                if (simulationOracleVerifications.Count > 0)
+                {
+                    oracleVerifications.AddRange(simulationOracleVerifications);
+                }
+
+                _ = await personaGuard
+                    .VerifyCanariesAndRestoreIfLostAsync(
+                        hostContext,
+                        personaCanaryClient,
+                        oracleVerifications,
+                        allFindings,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             }
-
-            if (simulationOracleVerifications.Count > 0)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                oracleVerifications.AddRange(simulationOracleVerifications);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "DeepRuntimeSimulation", ex);
             }
         }
+
+        // 7b. Execute deferred Enterprise Runtime Role Matrix LAST (after every other OSS, Enterprise,
+        // business-logic, IAST, and deep-simulation phase has finished) so matrix write cells can NEVER
+        // alter state needed by any other rule and findings corroborate/deduplicate cleanly against prior rules.
+        if (enterprisePlugin is not null)
+        {
+            try
+            {
+                MSecurityEnterpriseRunResult? roleMatrixResult = await enterprisePlugin
+                    .ExecutePostSimulationRoleMatrixAsync(hostContext, graph, allFindings, cancellationToken)
+                    .ConfigureAwait(false);
+                if (roleMatrixResult is not null)
+                {
+                    if (roleMatrixResult.Findings.Count > 0)
+                    {
+                        allFindings.AddRange(roleMatrixResult.Findings);
+                    }
+
+                    personaProbesExecuted += roleMatrixResult.PersonaProbesExecuted;
+                    if (roleMatrixResult.OracleVerifications.Count > 0)
+                    {
+                        oracleVerifications.AddRange(roleMatrixResult.OracleVerifications);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "PostSimulationRoleMatrix", ex);
+            }
+        }
+
+        // Merge PersonaLost fallback records emitted by SecurityPersonaProtectionGuard.
+        IReadOnlyList<SecurityOracleVerificationRecord> personaGuardRecords = personaGuard.OracleVerifications;
+        if (personaGuardRecords.Count > 0)
+        {
+            HashSet<string> existingPersonaGuardKeys = new(
+                oracleVerifications
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityPersonaProtectionGuard.PersonaLostReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.RuleId}|{r.EndpointId}|{r.Reason}|{r.Persona}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord pgRec in personaGuardRecords)
+            {
+                if (existingPersonaGuardKeys.Add($"{pgRec.RuleId}|{pgRec.EndpointId}|{pgRec.Reason}|{pgRec.Persona}"))
+                {
+                    oracleVerifications.Add(pgRec);
+                }
+            }
+        }
+
+        // Merge any per-request timeout (RequestTimedOut) and OutboundEscaped NotEvaluated records captured across all phases.
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (timeoutRegistry is not null)
+        {
+            HashSet<string> existingSkipKeys = new(
+                oracleVerifications
+                    .Where(static r =>
+                        string.Equals(r.Reason, SecurityEndpointTimeoutGuard.RequestTimedOutReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, SecurityEndpointTimeoutGuard.OutboundEscapedReason, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(r.Reason, RuntimeFailureClassifier.DependencyBlockedByScanReason, StringComparison.OrdinalIgnoreCase))
+                    .Select(static r => $"{r.RuleId}|{r.EndpointId}|{r.Reason}"),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (SecurityOracleVerificationRecord skipRecord in timeoutRegistry.OracleVerifications)
+            {
+                if (existingSkipKeys.Add($"{skipRecord.RuleId}|{skipRecord.EndpointId}|{skipRecord.Reason}"))
+                {
+                    oracleVerifications.Add(skipRecord);
+                }
+            }
+        }
+
+        List<SecurityBlockedOutboundCallRecord> blockedOutboundExternalCalls = CollectBlockedOutboundExternalCalls(hostContext);
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls = CollectOutboundEscapedCalls(hostContext);
+        bool effectiveOutboundEscapeMonitorActive = outboundEscapeMonitorActive
+            || (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapeMonitorActive, out object? rawMonActive)
+                && rawMonActive is true);
 
         // Merge SignalR surface records emitted by IAST probes (e.g. SignalRHubAuthorizationProbe)
         if (hostContext.Properties.TryGetValue(SignalRSurfaceRecordsPropertyKey, out object? rawSignalR)
@@ -440,19 +720,29 @@ public sealed class SecurityAuditOrchestrator
 
         // Reconcile any unreported HTTP 5xx middleware observations and live peer gRPC 13/2 calls
         // BEFORE consolidation so reconciled findings participate in cross-rule deduplication.
-        ReconcileUnreportedServerErrors(hostContext, graph, allFindings, meshCallsBaselineByHost, _logger);
+        ReconcileUnreportedServerErrors(hostContext, graph, allFindings, meshCallsBaselineByHost, _logger, oracleVerifications);
 
         // Deduplicate static+runtime MSEC202/MSEC111, deduplicate SchemaProvisioningGap across MSEC303+MSEC307,
         // and collapse repeated sandbox-blocked / DownstreamUnavailable Info findings.
         ConsolidateFindings(allFindings);
+
+        // Class A: Downgrade any runtime-promoted MSEC001 High to Info if the endpoint returned 401/403 for ANY
+        // persona or input during the run (proving per-row/in-code authorization) without a proven private-row leak.
+        ReconcileMsec001WithRuntimeAuthorizationEvidence(allFindings, oracleVerifications, flowTranscripts, graph);
+
+        // Dev-Ready Report reconciliation (DR-1, DR-2, DR-3):
+        // - DR-1: drop static-only authorization findings contradicted by runtime 401/403 refusal.
+        // - DR-2: convert scan-environment MSEC307 5xx into NotEvaluated: DependencyUnavailableInScan and
+        //         collapse systemic host failures (>=50% of endpoints) into one environment warning.
+        // - DR-3: group MSEC101, MSEC306, and MSEC307 findings by shared root cause.
+        DevReadyReportReconciler.Reconcile(allFindings, oracleVerifications, graph, hostContext);
 
         // Count unhandled application 5xx crashes observed across deep simulation modules as well as boundary probes
         // so Coverage.UnhandledServerErrors stays consistent with reported runtime crash findings.
         int simulationUnhandled5xx = CountSimulationUnhandledServerErrors(allFindings);
         unhandledServerErrors += simulationUnhandled5xx;
 
-        ISecurityAuthAdapter? resolvedAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? resolvedAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
         if (resolvedAuthAdapter is not null)
         {
             foreach (SecurityPersonaDescriptor persona in Enum.GetValues<SecurityPersonaDescriptor>())
@@ -503,7 +793,25 @@ public sealed class SecurityAuditOrchestrator
             flowGraphEdgesBySource,
             endpointArchetypeSummary,
             effectiveSeed,
-            personaOperationalStatuses);
+            personaOperationalStatuses,
+            personaResourceCapabilities,
+            ownershipUnverifiedEndpoints,
+            tokenRevocationEndpointDeclared,
+            tokenRevocationCoverageWarning,
+            simulationRequestsUsed,
+            simulationMaxRequests,
+            budgetExhaustedChainsCount,
+            budgetExhaustedChainsByType);
+
+        coverage.DependencyVersionDrift = DependencyVersionDriftDetector.DetectForApplication(
+            graph.ApplicationName,
+            graph.Endpoints,
+            _logger);
+        coverage.FidelityViolations = DependencyVersionDriftDetector.ToFidelityViolations(
+            coverage.DependencyVersionDrift);
+
+        // DR-4 & DR-5: Populate coverage disclosure and dev-view / resilience / hygiene counts.
+        DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(coverage, graph, allFindings);
 
         IReadOnlyList<SecurityRuntimeAssemblyProvenance> runtimeProvenance = CollectRuntimeProvenance(_logger);
         IReadOnlyList<string> environmentHealthGaps =
@@ -534,6 +842,9 @@ public sealed class SecurityAuditOrchestrator
             RuntimeProvenance = runtimeProvenance,
             OracleVerifications = oracleVerifications.AsReadOnly(),
             FinalGraphSha256 = finalGraphSha256,
+            BlockedOutboundExternalCalls = blockedOutboundExternalCalls,
+            OutboundEscapedCalls = outboundEscapedCalls,
+            OutboundEscapeMonitorActive = effectiveOutboundEscapeMonitorActive,
             EnvironmentHealthGaps = environmentHealthGaps,
             StartupReadinessStatus = startupReadinessStatus
         };
@@ -542,17 +853,38 @@ public sealed class SecurityAuditOrchestrator
         // FinalGraphSha256, and consolidated probe totals (including OSS IAST probes) before writing reports.
         if (enterprisePlugin is not null)
         {
-            (string? finalPackPath, string? finalPackSha256) = await enterprisePlugin
-                .FinalizeEvidencePackAsync(report, cancellationToken)
-                .ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(finalPackPath))
+            try
             {
-                report.EvidencePackFilePath = finalPackPath;
-                report.EvidencePackSha256 = finalPackSha256;
+                (string? finalPackPath, string? finalPackSha256) = await enterprisePlugin
+                    .FinalizeEvidencePackAsync(report, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(finalPackPath))
+                {
+                    report.EvidencePackFilePath = finalPackPath;
+                    report.EvidencePackSha256 = finalPackSha256;
+                }
+                else if (!string.IsNullOrWhiteSpace(finalPackSha256))
+                {
+                    report.EvidencePackSha256 = finalPackSha256;
+                }
             }
-            else if (!string.IsNullOrWhiteSpace(finalPackSha256))
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                report.EvidencePackSha256 = finalPackSha256;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                RecordPhaseFailure(hostContext, oracleVerifications, "FinalizeEvidencePack", ex);
+                if (hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? refreshedGapsObj)
+                    && refreshedGapsObj is IEnumerable<string> refreshedGaps)
+                {
+                    report.EnvironmentHealthGaps = refreshedGaps
+                        .Where(static g => !string.IsNullOrWhiteSpace(g))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+
+                report.OracleVerifications = oracleVerifications.AsReadOnly();
             }
         }
 
@@ -577,6 +909,21 @@ public sealed class SecurityAuditOrchestrator
             await _htmlWriter
                 .WriteToFileAsync(report, effectiveOptions.HtmlReportOutputPath, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // 11b. Export canonical developer-ready summary JSON (explicit SummaryOutputPath or collision-free sibling of SARIF/HTML)
+        string? canonicalSummaryPath = !string.IsNullOrWhiteSpace(effectiveOptions.SummaryOutputPath)
+            ? effectiveOptions.SummaryOutputPath
+            : SecuritySummaryJsonWriter.DeriveDefaultSummaryOutputPath(
+                effectiveOptions.SarifOutputPath,
+                effectiveOptions.HtmlReportOutputPath);
+        if (!string.IsNullOrWhiteSpace(canonicalSummaryPath))
+        {
+            string resolvedSummaryPath = Path.GetFullPath(canonicalSummaryPath);
+            await _summaryWriter
+                .WriteToFileAsync(report, resolvedSummaryPath, cancellationToken)
+                .ConfigureAwait(false);
+            report.CanonicalSummaryOutputPath = resolvedSummaryPath;
         }
 
         // 12. Export finding reproducer bundle when blocking failures exist
@@ -650,8 +997,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         using HttpClient scenarioClient = hostContext.CreateClient();
         SecurityScenarioContext scenarioContext = new()
@@ -751,8 +1097,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         using HttpClient probeClient = hostContext.CreateClient();
         SecurityScenarioContext probeContext = new()
@@ -933,8 +1278,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         (string resolvedTenantAId, string resolvedUserAId, string resolvedTenantBId, string resolvedUserBId) =
             await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
@@ -1004,7 +1348,15 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, FlowChainTypeStats> FlowChainsByType,
         IReadOnlyDictionary<string, int> FlowGraphEdgesBySource,
         IReadOnlyList<EndpointArchetypeSummaryRecord> EndpointArchetypeSummary,
-        IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses,
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord> PersonaResourceCapabilities,
+        IReadOnlyList<string> OwnershipUnverifiedEndpoints,
+        bool TokenRevocationEndpointDeclared,
+        string? TokenRevocationCoverageWarning,
+        int SimulationRequestsUsed,
+        int SimulationMaxRequests,
+        int BudgetExhaustedChainsCount,
+        IReadOnlyDictionary<string, int> BudgetExhaustedChainsByType
     )> ExecuteDeepSimulationAsync(
         ISecurityTestHostContext hostContext,
         MApiSecurityGraph graph,
@@ -1065,8 +1417,7 @@ public sealed class SecurityAuditOrchestrator
                 ? typedSeeded
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        ISecurityAuthAdapter? activeAuthAdapter = effectiveOptions.AuthAdapter
-            ?? hostContext.Services.GetService<ISecurityAuthAdapter>();
+        ISecurityAuthAdapter? activeAuthAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
 
         (string simTenantAId, string simUserAId, string simTenantBId, string simUserBId) =
             await ResolvePersonaIdentitiesFromAdapterAsync(activeAuthAdapter, hostContext, graph, cancellationToken).ConfigureAwait(false);
@@ -1098,6 +1449,14 @@ public sealed class SecurityAuditOrchestrator
         Dictionary<string, int> mergedFlowGraphEdgesBySource = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, EndpointArchetypeSummaryRecord> mergedArchetypesByEndpoint = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, SecurityPersonaOperationalStatusRecord> mergedPersonaStatuses = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<(string Persona, string EndpointOrFamily), SecurityPersonaResourceCapabilityRecord> mergedPersonaCapabilities = [];
+        HashSet<string> mergedOwnershipUnverifiedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        bool anyModuleTokenRevocationDeclared = false;
+        string? mergedTokenRevocationCoverageWarning = null;
+        int mergedSimulationRequestsUsed = 0;
+        int mergedSimulationMaxRequests = 0;
+        int mergedBudgetExhaustedChainsCount = 0;
+        Dictionary<string, int> mergedBudgetExhaustedChainsByType = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (ISecurityDeepSimulationModule module in modules)
         {
@@ -1218,6 +1577,79 @@ public sealed class SecurityAuditOrchestrator
                             }
                         }
                     }
+
+                    IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? moduleCaps =
+                        result.PersonaEndpointCapabilities is { Count: > 0 }
+                            ? result.PersonaEndpointCapabilities
+                            : result.PersonaResourceCapabilities;
+                    if (moduleCaps is { Count: > 0 })
+                    {
+                        foreach (SecurityPersonaResourceCapabilityRecord cap in moduleCaps)
+                        {
+                            if (string.IsNullOrWhiteSpace(cap.Persona))
+                            {
+                                continue;
+                            }
+
+                            string targetKey = !string.IsNullOrWhiteSpace(cap.EndpointId)
+                                ? cap.EndpointId.Trim()
+                                : cap.ResourceFamily.Trim();
+                            if (string.IsNullOrWhiteSpace(targetKey))
+                            {
+                                continue;
+                            }
+
+                            (string Persona, string EndpointOrFamily) capKey = (
+                                cap.Persona.ToUpperInvariant(),
+                                targetKey.ToUpperInvariant());
+                            if (!mergedPersonaCapabilities.TryGetValue(capKey, out SecurityPersonaResourceCapabilityRecord? existingCap)
+                                || (!existingCap.IsCapable && cap.IsCapable))
+                            {
+                                mergedPersonaCapabilities[capKey] = cap;
+                            }
+                        }
+                    }
+
+                    if (result.OwnershipUnverifiedEndpoints is { Count: > 0 })
+                    {
+                        foreach (string unverifiedEp in result.OwnershipUnverifiedEndpoints)
+                        {
+                            if (!string.IsNullOrWhiteSpace(unverifiedEp))
+                            {
+                                mergedOwnershipUnverifiedEndpoints.Add(unverifiedEp.Trim());
+                            }
+                        }
+                    }
+
+                    if (result.TokenRevocationEndpointDeclared)
+                    {
+                        anyModuleTokenRevocationDeclared = true;
+                        mergedTokenRevocationCoverageWarning = null;
+                    }
+                    else if (!anyModuleTokenRevocationDeclared
+                        && !string.IsNullOrWhiteSpace(result.TokenRevocationCoverageWarning))
+                    {
+                        mergedTokenRevocationCoverageWarning = result.TokenRevocationCoverageWarning;
+                    }
+
+                    if (result.MaxSimulationRequests > 0)
+                    {
+                        mergedSimulationRequestsUsed += result.ProbesExecuted;
+                        mergedSimulationMaxRequests += result.MaxSimulationRequests;
+                    }
+
+                    mergedBudgetExhaustedChainsCount += result.BudgetExhaustedChainsCount;
+                    if (result.BudgetExhaustedChainsByType is { Count: > 0 })
+                    {
+                        foreach ((string chainTypeKey, int exhaustedCount) in result.BudgetExhaustedChainsByType)
+                        {
+                            if (!string.IsNullOrWhiteSpace(chainTypeKey) && exhaustedCount > 0)
+                            {
+                                mergedBudgetExhaustedChainsByType[chainTypeKey] =
+                                    mergedBudgetExhaustedChainsByType.GetValueOrDefault(chainTypeKey) + exhaustedCount;
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1292,7 +1724,21 @@ public sealed class SecurityAuditOrchestrator
                 .ToList(),
             mergedPersonaStatuses.Values
                 .OrderBy(static p => p.Persona, StringComparer.OrdinalIgnoreCase)
-                .ToList());
+                .ToList(),
+            mergedPersonaCapabilities.Values
+                .OrderBy(static c => c.Persona, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static c => c.EndpointId, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static c => c.ResourceFamily, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            mergedOwnershipUnverifiedEndpoints
+                .OrderBy(static e => e, StringComparer.OrdinalIgnoreCase)
+                .ToList(),
+            anyModuleTokenRevocationDeclared,
+            mergedTokenRevocationCoverageWarning,
+            mergedSimulationRequestsUsed,
+            mergedSimulationMaxRequests,
+            mergedBudgetExhaustedChainsCount,
+            mergedBudgetExhaustedChainsByType);
     }
 
     private async Task<int> ExecuteAutoGrpcDownstreamVerificationAsync(
@@ -1313,6 +1759,12 @@ public sealed class SecurityAuditOrchestrator
         foreach (MApiSecurityEndpointNode endpoint in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string relativeUri = BuildAnonymousProbeUrl(endpoint);
 
             SecurityAuthEnvelope? ownerEnvelope = null;
@@ -1388,6 +1840,24 @@ public sealed class SecurityAuditOrchestrator
             {
                 throw;
             }
+            catch (OperationCanceledException ex)
+            {
+                TimeSpan timeout = SecurityEndpointTimeoutGuard.ResolveEffectiveTimeout(context.HostContext);
+                _ = SecurityEndpointTimeoutGuard
+                    .GetOrCreateRegistry(context.HostContext)
+                    .TryMarkTimedOut(
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC305,
+                        "AuthorizedOwner",
+                        timeout,
+                        relativeUri);
+                _logger.LogWarning(
+                    ex,
+                    "[SecurityAuditOrchestrator] Auto gRPC downstream verification timed out for '{EndpointId}' after {TimeoutMs}ms; recorded NotEvaluated ({Reason}) and skipping endpoint in subsequent passes.",
+                    endpoint.EndpointId,
+                    timeout.TotalMilliseconds,
+                    SecurityEndpointTimeoutGuard.RequestTimedOutReason);
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(
@@ -1413,7 +1883,7 @@ public sealed class SecurityAuditOrchestrator
             Directory.CreateDirectory(directory);
         }
 
-        string json = JsonSerializer.Serialize(graph, GraphJsonOptions);
+        string json = ArtifactPrivacyRedactor.Redact(JsonSerializer.Serialize(graph, GraphJsonOptions), logger: _logger);
         await File.WriteAllTextAsync(fullPath, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation(
@@ -1559,7 +2029,7 @@ public sealed class SecurityAuditOrchestrator
             .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint)> candidates = [];
+        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint, bool PublicByDesignOnly)> candidates = [];
         foreach (MSecurityFinding finding in findings)
         {
             if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
@@ -1569,13 +2039,25 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
-            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint)
-                || endpoint.EndpointAuth.HasAllowAnonymous)
+            if (!endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? endpoint))
             {
                 continue;
             }
 
-            candidates.Add((finding, endpoint));
+            if (endpoint.EndpointAuth.HasAllowAnonymous)
+            {
+                // DR-11: Even under MuonroiEnterprise (where [AllowAnonymous] without [MPublicEndpoint] emits MSEC001 Medium),
+                // probe GET/HEAD public-by-design candidates (/, /.well-known/*, health/live/ready) so content-verified
+                // non-data responses are excluded with DevViewExclusionReason="PublicByDesign".
+                if (IsPublicByDesignProbeCandidate(endpoint))
+                {
+                    candidates.Add((finding, endpoint, PublicByDesignOnly: true));
+                }
+
+                continue;
+            }
+
+            candidates.Add((finding, endpoint, PublicByDesignOnly: false));
         }
 
         if (candidates.Count == 0)
@@ -1587,24 +2069,46 @@ public sealed class SecurityAuditOrchestrator
         client.DefaultRequestHeaders.Authorization = null;
         _ = client.DefaultRequestHeaders.Remove("Cookie");
 
-        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint) in candidates)
+        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint, bool publicByDesignOnly) in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             string probeUrl = BuildAnonymousProbeUrl(endpoint);
             using HttpRequestMessage request = BuildAnonymousProbeRequest(endpoint.Transport.HttpMethod, probeUrl);
 
             try
             {
-                using HttpResponseMessage response = await client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC001,
+                        "Anonymous",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: _logger)
                     .ConfigureAwait(false);
 
-                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
+
+                if (!publicByDesignOnly && response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
                     int statusCode = (int)response.StatusCode;
                     finding.Severity = MSecuritySeverity.Info;
                     finding.IsBehavioralVerified = true;
+                    finding.DevViewExclusionReason = "RuntimeRefused";
                     finding.Message =
                         $"{finding.EndpointId}: Static authentication metadata was not detected, but runtime behavioral verification confirmed anonymous access is rejected (HTTP {statusCode} {response.StatusCode}) via middleware or custom filter. Register the custom gate via MuonroiSecurityTestOptions.RecognizedAuthAttributeNames, RecognizedAuthFilterTypeNames, or GlobalAuthMiddlewareEnabled to avoid static noise.";
                     finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
@@ -1615,6 +2119,136 @@ public sealed class SecurityAuditOrchestrator
                         "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info after receiving HTTP {StatusCode}.",
                         finding.EndpointId,
                         statusCode);
+                }
+                else if ((int)response.StatusCode is >= 200 and < 300
+                    || (response.StatusCode == HttpStatusCode.ServiceUnavailable
+                        && IsHealthOrReadinessRoute(endpoint.Transport.RouteTemplate)))
+                {
+                    string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                    string responseBody = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+                    // OpenAPI 3.x / Swagger 2.0 specification document returned by API doc middleware:
+                    // API specification exposure belongs to MSEC004 posture, not leaked business data (MSEC001 High).
+                    if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && IsOpenApiSpecificationDocument(responseBody, _logger))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
+                        finding.Message =
+                            $"{finding.EndpointId}: Endpoint serves an OpenAPI/Swagger specification document; downgraded static MSEC001 to Info (OpenApiSpecificationDocument).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=OpenApiSpecificationDocument; AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=OpenApiSpecificationDocument; AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (OpenApiSpecificationDocument).",
+                            finding.EndpointId);
+                    }
+                    // DR-11: Public-by-design anonymous endpoints (JWKS with public keys only, health/readiness probes,
+                    // static root landing page) carrying zero tenant/user data -> exclude with PublicByDesign.
+                    else if ((string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+                        && TryClassifyPublicByDesignResponse(
+                            endpoint.Transport.RouteTemplate,
+                            mediaType,
+                            responseBody,
+                            _logger,
+                            out string publicByDesignKind))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
+                        finding.Message =
+                            $"{finding.EndpointId}: Public-by-design endpoint ({publicByDesignKind}) carries no tenant or user data; excluded from default Security dev view (PublicByDesign).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=PublicByDesign({publicByDesignKind}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=PublicByDesign({publicByDesignKind}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification excluded public-by-design MSEC001 on {EndpointId} ({PublicKind}).",
+                            finding.EndpointId,
+                            publicByDesignKind);
+                    }
+                    // Aspect 2 Step 2b: Public static HTML SPA shell matches the real anonymous GET /
+                    // or nonexistent fallback path response verbatim (zero HTML marker heuristics).
+                    else if (string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+                        && await IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+                            client,
+                            hostContext,
+                            mediaType,
+                            responseBody,
+                            _logger,
+                            cancellationToken).ConfigureAwait(false))
+                    {
+                        finding.Severity = MSecuritySeverity.Info;
+                        finding.IsBehavioralVerified = true;
+                        finding.DevViewExclusionReason = "PublicByDesign";
+                        finding.Message =
+                            $"{finding.EndpointId}: Endpoint serves the public static HTML SPA shell (text/html with no protected API payload); downgraded static MSEC001 to Info (PublicHtmlFallbackShell).";
+                        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                            ? $"BehavioralVerification=PublicHtmlFallbackShell; AnonymousProbeUrl={probeUrl}"
+                            : $"{finding.Evidence}; BehavioralVerification=PublicHtmlFallbackShell; AnonymousProbeUrl={probeUrl}";
+
+                        _logger.LogInformation(
+                            "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (PublicHtmlFallbackShell).",
+                            finding.EndpointId);
+                    }
+                    else if (!publicByDesignOnly
+                        && (int)response.StatusCode is >= 200 and < 300
+                        && HasRuntimeAnonymousSubstantiveData(mediaType, responseBody, _logger))
+                    {
+                        // Class A: Promote to High ONLY when the action contains no authorization decision of its own
+                        // (no [Authorize], no policy/role, no authorization/permission call in IL). When an action
+                        // authorizes per row in code, anonymous 200 means the probed row is public -> at most Info.
+                        bool hasOwnAuthzDecision = endpoint.EndpointAuth.HasAuthorizeAttribute
+                            || endpoint.EndpointAuth.Policies.Count > 0
+                            || endpoint.EndpointAuth.Roles.Count > 0
+                            || endpoint.EndpointAuth.HasInCodeAuthorizationDecision;
+
+                        if (hasOwnAuthzDecision)
+                        {
+                            finding.Severity = MSecuritySeverity.Info;
+                            finding.IsBehavioralVerified = true;
+                            finding.DevViewExclusionReason = "RuntimeRefused";
+                            string authzMarker = endpoint.EndpointAuth.InCodeAuthorizationEvidence ?? "DeclaredPolicyOrRole";
+                            finding.Message =
+                                $"{finding.EndpointId}: Action enforces per-row/in-code authorization ({authzMarker}); anonymous HTTP {(int)response.StatusCode} on this row indicates public content, downgraded static MSEC001 to Info.";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=InCodePerRowAuthorization({authzMarker}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}"
+                                : $"{finding.Evidence}; BehavioralVerification=InCodePerRowAuthorization({authzMarker}; HTTP {(int)response.StatusCode}); AnonymousProbeUrl={probeUrl}";
+
+                            _logger.LogInformation(
+                                "[SecurityAuditOrchestrator] Behavioral auth verification downgraded MSEC001 on {EndpointId} to Info (InCodePerRowAuthorization: {AuthzMarker}).",
+                                finding.EndpointId,
+                                authzMarker);
+                        }
+                        else
+                        {
+                            // RO46 + Precision Class 1: Static absence of [Authorize] stays Medium without runtime proof,
+                            // but an anonymous 2xx response carrying real non-shell, non-login data from an action with
+                            // zero authorization logic IS runtime proof -> High.
+                            if (finding.Severity < MSecuritySeverity.High)
+                            {
+                                finding.Severity = MSecuritySeverity.High;
+                            }
+
+                            finding.IsRuntimeFinding = true;
+                            finding.IsBehavioralVerified = false;
+                            finding.DevViewExclusionReason = null;
+                            finding.Message =
+                                $"{finding.EndpointId}: Unauthenticated anonymous request returned HTTP {(int)response.StatusCode} with substantive data payload ({mediaType ?? "unknown"}) while lacking [Authorize] and [MPublicEndpoint(\"reason\")].";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}"
+                                : $"{finding.Evidence}; BehavioralVerification=RuntimeAnonymousDataExposed(HTTP {(int)response.StatusCode}; MediaType={mediaType ?? "unknown"}); AnonymousProbeUrl={probeUrl}";
+
+                            _logger.LogInformation(
+                                "[SecurityAuditOrchestrator] Behavioral auth verification promoted MSEC001 on {EndpointId} to High (RuntimeAnonymousDataExposed, HTTP {StatusCode}).",
+                                finding.EndpointId,
+                                (int)response.StatusCode);
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1631,6 +2265,1971 @@ public sealed class SecurityAuditOrchestrator
                     ex.Message);
             }
         }
+    }
+
+    private static readonly Regex HtmlNonVisibleBlockRegex = new(
+        @"<(head|script|style|noscript)\b[^>]*>[\s\S]*?</\1>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HtmlTagRegex = new(
+        @"<[^>]+>",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HtmlPasswordInputRegex = new(
+        @"<input\b[^>]*\btype\s*=\s*[""']?password[""']?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Determines whether an anonymous HTTP 2xx response carries concrete runtime data (not an empty shell,
+    /// not a password login form, not an error envelope, and not a trivial status/empty payload) suitable for
+    /// promoting static <c>MSEC001</c> from <c>Medium</c> to <c>High</c>.
+    /// </summary>
+    internal static bool HasRuntimeAnonymousSubstantiveData(string? mediaType, string? responseBody, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.Length == 0)
+        {
+            return false;
+        }
+
+        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            // Login / password-entry HTML pages are authentication UI, not leaked application data.
+            if (HtmlPasswordInputRegex.IsMatch(trimmed))
+            {
+                return false;
+            }
+
+            string withoutNonVisible = HtmlNonVisibleBlockRegex.Replace(trimmed, " ");
+            string visibleText = WebUtility.HtmlDecode(HtmlTagRegex.Replace(withoutNonVisible, " ")).Trim();
+            return visibleText.Length >= 8;
+        }
+
+        if (mediaType?.Contains("json", StringComparison.OrdinalIgnoreCase) == true
+            || trimmed.StartsWith('{')
+            || trimmed.StartsWith('['))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmed);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Array)
+                {
+                    return root.GetArrayLength() > 0;
+                }
+
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (IsOpenApiSpecificationObject(root))
+                    {
+                        return false;
+                    }
+
+                    int substantiveProps = 0;
+                    foreach (JsonProperty prop in root.EnumerateObject())
+                    {
+                        if ((string.Equals(prop.Name, "isSuccess", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(prop.Name, "succeeded", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(prop.Name, "success", StringComparison.OrdinalIgnoreCase))
+                            && prop.Value.ValueKind == JsonValueKind.False)
+                        {
+                            return false;
+                        }
+
+                        if (string.Equals(prop.Name, "ok", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(prop.Name, "status", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(prop.Name, "healthy", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind == JsonValueKind.String
+                            && string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                        {
+                            continue;
+                        }
+
+                        if (prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() == 0)
+                        {
+                            continue;
+                        }
+
+                        substantiveProps++;
+                    }
+
+                    return substantiveProps > 0;
+                }
+
+                return false;
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse anonymous JSON body for MSEC001 runtime proof check: {Message}",
+                    ex.Message);
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static readonly HashSet<string> HealthRouteSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "health", "healthz", "live", "livez", "ready", "readyz", "ping", "alive", "status"
+    };
+
+    private static readonly HashSet<string> AllowedHealthJsonKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "status", "ok", "healthy", "ready", "live", "alive", "checks", "entries", "results",
+        "totalDuration", "duration", "timestamp", "utcTime", "uptime", "version", "service",
+        "name", "description", "tags", "data", "dependencies", "message", "environment", "state"
+    };
+
+    private static readonly HashSet<string> AllowedRootServiceInfoKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "service", "name", "app", "application", "title", "version", "status", "message",
+        "environment", "ok", "healthy", "timestamp", "utcTime", "docs", "documentation"
+    };
+
+    private static readonly HashSet<string> SensitiveTenantOrUserDataKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tenantId", "tenant", "tenants", "userId", "user", "users", "email", "emails",
+        "username", "password", "passwordHash", "secret", "secretKey", "accessToken",
+        "refreshToken", "token", "tokens", "apiKey", "connectionString", "roles",
+        "permissions", "customers", "orders", "accounts", "records", "items", "privateKey"
+    };
+
+    private static readonly HashSet<string> PrivateJwkSingleLetterKeys = new(StringComparer.Ordinal)
+    {
+        "d", "p", "q", "k"
+    };
+
+    private static readonly HashSet<string> PrivateJwkMultiCharKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "dp", "dq", "qi", "oth", "privateKey", "secret", "passphrase"
+    };
+
+    private static bool IsPublicByDesignProbeCandidate(MApiSecurityEndpointNode endpoint)
+    {
+        if (!string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim();
+        return IsRootLandingRoute(route)
+            || IsWellKnownRoute(route)
+            || IsHealthOrReadinessRoute(route);
+    }
+
+    private static bool IsRootLandingRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().Trim('/');
+        return normalized.Length == 0
+            || string.Equals(normalized, "index.html", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalized, "index.htm", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsWellKnownRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().TrimStart('/');
+        return normalized.StartsWith(".well-known/", StringComparison.OrdinalIgnoreCase)
+            || normalized.Contains("/.well-known/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsHealthOrReadinessRoute(string? routeTemplate)
+    {
+        string normalized = (routeTemplate ?? string.Empty).Trim().Trim('/');
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        // Require the final segment (or penultimate segment before a sub-probe) to be a known health/liveness/readiness probe segment.
+        string last = segments[^1];
+        if (HealthRouteSegments.Contains(last))
+        {
+            return true;
+        }
+
+        return segments.Length >= 2
+            && (string.Equals(segments[^2], "health", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(segments[^2], "healthz", StringComparison.OrdinalIgnoreCase))
+            && !last.Contains('{');
+    }
+
+    /// <summary>
+    /// DR-11: Content-verified classifier for public-by-design anonymous endpoints (public-only JWKS/OIDC discovery,
+    /// health/readiness probes, and static root landing pages). Returns <see langword="false"/> whenever the response
+    /// carries tenant/user data or private JWK key parameters (<c>d</c>, <c>p</c>, <c>q</c>, etc.).
+    /// </summary>
+    internal static bool TryClassifyPublicByDesignResponse(
+        string? routeTemplate,
+        string? mediaType,
+        string? responseBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+        string body = responseBody ?? string.Empty;
+        string trimmed = body.Trim();
+
+        // 1. Public-only JWKS / OIDC discovery JSON (verified by content; private keys d/p/q/k NEVER excluded).
+        if (trimmed.StartsWith('{') && TryClassifyPublicJwksOrDiscoveryJson(trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        // 2. Health / liveness / readiness probe (route + content verified; zero tenant/user data).
+        if (IsHealthOrReadinessRoute(routeTemplate)
+            && TryClassifyPublicHealthPayload(mediaType, trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        // 3. Root landing page (GET / or /index.html with static landing HTML, short welcome banner, or minimal service info).
+        if (IsRootLandingRoute(routeTemplate)
+            && TryClassifyPublicRootLandingPayload(mediaType, trimmed, logger, out kind))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicJwksOrDiscoveryJson(string trimmedJson, ILogger? logger, out string kind)
+    {
+        kind = string.Empty;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmedJson);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+            {
+                return false;
+            }
+
+            // RFC 7517 JWKS: {"keys":[{ "kty": "...", ... }]} with ZERO private key parameters (d, p, q, dp, dq, qi, k, oth).
+            if (root.TryGetProperty("keys", out JsonElement keysEl) && keysEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonProperty topProp in root.EnumerateObject())
+                {
+                    if (!string.Equals(topProp.Name, "keys", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(topProp.Name, "issuer", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+
+                foreach (JsonElement keyItem in keysEl.EnumerateArray())
+                {
+                    if (keyItem.ValueKind != JsonValueKind.Object)
+                    {
+                        return false;
+                    }
+
+                    bool hasKty = false;
+                    foreach (JsonProperty kp in keyItem.EnumerateObject())
+                    {
+                        if (string.Equals(kp.Name, "kty", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasKty = true;
+                        }
+
+                        if (PrivateJwkSingleLetterKeys.Contains(kp.Name)
+                            || PrivateJwkMultiCharKeys.Contains(kp.Name))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (!hasKty)
+                    {
+                        return false;
+                    }
+                }
+
+                kind = "PublicJwksDocument";
+                return true;
+            }
+
+            // OIDC Discovery document: {"issuer": "...", "jwks_uri" | "authorization_endpoint" | "token_endpoint": "..."}
+            bool hasIssuer = root.TryGetProperty("issuer", out JsonElement issEl) && issEl.ValueKind == JsonValueKind.String;
+            bool hasOidcEndpoint = root.TryGetProperty("jwks_uri", out _)
+                || root.TryGetProperty("authorization_endpoint", out _)
+                || root.TryGetProperty("token_endpoint", out _);
+            if (hasIssuer && hasOidcEndpoint)
+            {
+                kind = "PublicOidcDiscoveryDocument";
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not parse response body while checking JWKS/OIDC shape: {Message}",
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicHealthPayload(
+        string? mediaType,
+        string trimmedBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+
+        if (trimmedBody.Length == 0)
+        {
+            kind = "HealthProbeEmpty";
+            return true;
+        }
+
+        if (trimmedBody.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+                {
+                    return false;
+                }
+
+                int propCount = 0;
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    propCount++;
+                    if (!AllowedHealthJsonKeys.Contains(prop.Name))
+                    {
+                        return false;
+                    }
+                }
+
+                if (propCount > 0)
+                {
+                    kind = "HealthProbeJson";
+                    return true;
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse health probe JSON body: {Message}",
+                    ex.Message);
+                return false;
+            }
+
+            return false;
+        }
+
+        if (trimmedBody.StartsWith('['))
+        {
+            return false;
+        }
+
+        bool isPlainOrHtml = string.IsNullOrWhiteSpace(mediaType)
+            || mediaType.Contains("text/plain", StringComparison.OrdinalIgnoreCase)
+            || mediaType.Contains("text/html", StringComparison.OrdinalIgnoreCase);
+        if (isPlainOrHtml && trimmedBody.Length <= 128 && !ContainsSensitiveInlineMarkers(trimmedBody))
+        {
+            kind = "HealthProbeText";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryClassifyPublicRootLandingPayload(
+        string? mediaType,
+        string trimmedBody,
+        ILogger? logger,
+        out string kind)
+    {
+        kind = string.Empty;
+
+        if (trimmedBody.Length == 0)
+        {
+            kind = "RootLandingEmpty";
+            return true;
+        }
+
+        if (string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase)
+            || trimmedBody.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            || trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+        {
+            if (ContainsSensitiveInlineMarkers(trimmedBody))
+            {
+                return false;
+            }
+
+            kind = "RootLandingHtml";
+            return true;
+        }
+
+        if (trimmedBody.StartsWith('{'))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    return false;
+                }
+
+                if (ContainsSensitiveTenantOrUserKeyRecursive(root, depth: 0))
+                {
+                    return false;
+                }
+
+                int propCount = 0;
+                foreach (JsonProperty prop in root.EnumerateObject())
+                {
+                    propCount++;
+                    if (!AllowedRootServiceInfoKeys.Contains(prop.Name))
+                    {
+                        return false;
+                    }
+                }
+
+                if (propCount > 0)
+                {
+                    kind = "RootLandingServiceInfoJson";
+                    return true;
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not parse root landing JSON body: {Message}",
+                    ex.Message);
+                return false;
+            }
+
+            return false;
+        }
+
+        if (trimmedBody.StartsWith('['))
+        {
+            return false;
+        }
+
+        if ((string.IsNullOrWhiteSpace(mediaType)
+                || mediaType.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
+            && trimmedBody.Length <= 200
+            && !ContainsSensitiveInlineMarkers(trimmedBody))
+        {
+            kind = "RootLandingText";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsSensitiveTenantOrUserKeyRecursive(JsonElement element, int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                if (SensitiveTenantOrUserDataKeys.Contains(prop.Name))
+                {
+                    return true;
+                }
+
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                    && ContainsSensitiveTenantOrUserKeyRecursive(prop.Value, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            int checkedCount = 0;
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (checkedCount++ >= 32)
+                {
+                    break;
+                }
+
+                if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array
+                    && ContainsSensitiveTenantOrUserKeyRecursive(item, depth + 1))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsSensitiveInlineMarkers(string text) =>
+        text.Contains("\"tenantId\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"userId\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"email\":", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"password\":", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"accessToken\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"refreshToken\"", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("\"roles\":[", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="responseBody"/> is a valid OpenAPI 3.x or Swagger 2.0
+    /// JSON specification document (<c>openapi</c>/<c>swagger</c> version string + <c>info</c> object + <c>paths</c> object).
+    /// </summary>
+    internal static bool IsOpenApiSpecificationDocument(string? responseBody, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return false;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{'))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && IsOpenApiSpecificationObject(doc.RootElement);
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not parse response body while checking OpenAPI document shape: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool IsOpenApiSpecificationObject(JsonElement root)
+    {
+        bool hasVersionString = false;
+        if (root.TryGetProperty("openapi", out JsonElement openapiProp)
+            && openapiProp.ValueKind == JsonValueKind.String
+            && openapiProp.GetString()?.StartsWith("3.", StringComparison.Ordinal) == true)
+        {
+            hasVersionString = true;
+        }
+        else if (root.TryGetProperty("swagger", out JsonElement swaggerProp)
+            && swaggerProp.ValueKind == JsonValueKind.String
+            && swaggerProp.GetString()?.StartsWith("2.", StringComparison.Ordinal) == true)
+        {
+            hasVersionString = true;
+        }
+
+        if (!hasVersionString)
+        {
+            return false;
+        }
+
+        bool hasInfo = root.TryGetProperty("info", out JsonElement infoProp)
+            && infoProp.ValueKind == JsonValueKind.Object;
+        bool hasPaths = root.TryGetProperty("paths", out JsonElement pathsProp)
+            && pathsProp.ValueKind == JsonValueKind.Object;
+        return hasInfo && hasPaths;
+    }
+
+    private const string PublicRootHtmlPropertyKey = "Muonroi.SecurityTesting.PublicRootHtml";
+    private const string PublicFallbackHtmlPropertyKey = "Muonroi.SecurityTesting.PublicFallbackHtml";
+    private const string PublicFallbackProbePath = "/__muonroi_spa_fallback_probe_9f4b2c7e";
+
+    /// <summary>
+    /// Aspect 2 Step 2b: Determines whether an HTML response is the host's real public SPA fallback shell
+    /// strictly by comparing it verbatim against the cached anonymous <c>GET /</c> body or the cached
+    /// anonymous nonexistent-path fallback body (<see cref="PublicFallbackProbePath"/>). Zero HTML marker lists.
+    /// </summary>
+    public static async Task<bool> IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+        HttpClient client,
+        ISecurityTestHostContext? hostContext,
+        string? mediaType,
+        string? htmlBody,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        if (hostContext is null
+            || string.IsNullOrWhiteSpace(htmlBody)
+            || !string.Equals(mediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string trimmed = htmlBody.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return false;
+        }
+
+        string cachedRootHtml = await GetOrFetchAnonymousPublicHtmlBaselineAsync(
+                client,
+                hostContext,
+                PublicRootHtmlPropertyKey,
+                probePath: "/",
+                endpointId: "GET /",
+                logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!string.IsNullOrEmpty(cachedRootHtml)
+            && string.Equals(trimmed, cachedRootHtml, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string cachedFallbackHtml = await GetOrFetchAnonymousPublicHtmlBaselineAsync(
+                client,
+                hostContext,
+                PublicFallbackHtmlPropertyKey,
+                probePath: PublicFallbackProbePath,
+                endpointId: $"GET {PublicFallbackProbePath}",
+                logger,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return !string.IsNullOrEmpty(cachedFallbackHtml)
+            && string.Equals(trimmed, cachedFallbackHtml, StringComparison.Ordinal);
+    }
+
+    private static async Task<string> GetOrFetchAnonymousPublicHtmlBaselineAsync(
+        HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string propertyKey,
+        string probePath,
+        string endpointId,
+        ILogger? logger,
+        CancellationToken cancellationToken)
+    {
+        if (hostContext.Properties.TryGetValue(propertyKey, out object? existing) && existing is string cached)
+        {
+            return cached;
+        }
+
+        string fetched = string.Empty;
+        try
+        {
+            using HttpRequestMessage req = new(HttpMethod.Get, probePath);
+            (HttpResponseMessage? resp, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    req,
+                    hostContext,
+                    endpointId: endpointId,
+                    ruleId: MSecurityRuleIds.MSEC001,
+                    persona: "Anonymous",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
+                .ConfigureAwait(false);
+            if (!timedOut && resp is not null)
+            {
+                using (resp)
+                {
+                    if ((int)resp.StatusCode is >= 200 and < 300
+                        && string.Equals(resp.Content.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fetched = (await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)).Trim();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Anonymous public HTML baseline probe '{ProbePath}' failed: {Message}",
+                probePath,
+                ex.Message);
+        }
+
+        hostContext.Properties[propertyKey] = fetched;
+        return fetched;
+    }
+
+    internal static ISecurityAuthAdapter? ResolveActiveAuthAdapter(
+        ISecurityTestHostContext hostContext,
+        MuonroiSecurityTestOptions? options)
+    {
+        if (options?.AuthAdapter is not null)
+        {
+            return options.AuthAdapter;
+        }
+
+        if (hostContext.Properties.TryGetValue("Muonroi.SecurityTesting.AuthAdapter", out object? propAdapter)
+            && propAdapter is ISecurityAuthAdapter contextAdapter)
+        {
+            return contextAdapter;
+        }
+
+        return hostContext.Services?.GetService<ISecurityAuthAdapter>();
+    }
+
+    private static void MarkStaticPrivilegeReadNotVerified(
+        MSecurityFinding finding,
+        string personaName,
+        int statusCode,
+        string reason,
+        string details,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        bool appendNotVerifiedToMessage = true)
+    {
+        if (appendNotVerifiedToMessage
+            && !finding.Message.Contains("not verified at runtime", StringComparison.OrdinalIgnoreCase))
+        {
+            finding.Message = $"{finding.Message} (not verified at runtime: {reason})";
+        }
+
+        string tag = $"BehavioralVerification=NotVerifiedAtRuntime({reason}); {details}";
+        finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+            ? tag
+            : $"{finding.Evidence}; {tag}";
+
+        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC202,
+            Persona: personaName,
+            EndpointId: finding.EndpointId,
+            Outcome: "NotEvaluated",
+            StatusCode: statusCode,
+            Reason: reason,
+            Details: details));
+    }
+
+    private async Task VerifyStaticPrivilegeReadFindingsBehaviorallyAsync(
+        ISecurityTestHostContext hostContext,
+        HttpClient client,
+        MApiSecurityGraph graph,
+        MuonroiSecurityTestOptions effectiveOptions,
+        List<MSecurityFinding> allFindings,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        SecurityPersonaProtectionGuard personaGuard,
+        CancellationToken cancellationToken)
+    {
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = graph.Endpoints
+            .GroupBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint)> candidates = [];
+        foreach (MSecurityFinding finding in allFindings)
+        {
+            if (finding.IsSuppressedByBaseline
+                || finding.IsRuntimeFinding
+                || finding.Severity != MSecuritySeverity.Medium
+                || !string.Equals(finding.RuleId, MSecurityRuleIds.MSEC202, StringComparison.OrdinalIgnoreCase)
+                || !endpointsById.TryGetValue(finding.EndpointId, out MApiSecurityEndpointNode? ep)
+                || !string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            candidates.Add((finding, ep));
+        }
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        ISecurityAuthAdapter? authAdapter = ResolveActiveAuthAdapter(hostContext, effectiveOptions);
+        if (authAdapter is null)
+        {
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole),
+                    statusCode: 0,
+                    reason: "NoActiveAuthAdapter",
+                    details: "No ISecurityAuthAdapter configured in options, host properties, or DI",
+                    oracleVerifications);
+            }
+
+            return;
+        }
+
+        SecurityPersonaDescriptor? lowPrivPersona = null;
+        if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.InsufficientPermissionOrRole))
+        {
+            lowPrivPersona = SecurityPersonaDescriptor.InsufficientPermissionOrRole;
+        }
+        else if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.IntraTenantNonOwner))
+        {
+            lowPrivPersona = SecurityPersonaDescriptor.IntraTenantNonOwner;
+        }
+
+        if (!lowPrivPersona.HasValue)
+        {
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: nameof(SecurityPersonaDescriptor.InsufficientPermissionOrRole),
+                    statusCode: 0,
+                    reason: "NoUnprivilegedPersonaSupported",
+                    details: $"AuthAdapter={authAdapter.SchemeName} supports neither InsufficientPermissionOrRole nor IntraTenantNonOwner",
+                    oracleVerifications);
+            }
+
+            return;
+        }
+
+        SecurityEntityOwnershipResolver ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(
+            hostContext.Services,
+            personaGuard.ParentPersonaTableNames,
+            _logger);
+
+        SecurityAuthEnvelope? lowPrivEnvelope = null;
+        string? authFailureDetail = null;
+        try
+        {
+            lowPrivEnvelope = await authAdapter.AuthenticateAsync(
+                    new SecurityPersonaAuthRequest
+                    {
+                        Persona = lowPrivPersona.Value,
+                        Endpoint = candidates[0].Endpoint,
+                        HostServices = hostContext.Services,
+                        TenantId = "tenant-a",
+                        HeaderTenantId = "tenant-a",
+                        UserId = "user-b",
+                        HttpClient = client
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            authFailureDetail = $"{ex.GetType().Name}: {ex.Message}";
+            _logger.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not authenticate {Persona} for static GET MSEC202 verification: {Message}",
+                lowPrivPersona.Value,
+                ex.Message);
+        }
+
+        if (lowPrivEnvelope is null || !lowPrivEnvelope.IsSupported)
+        {
+            string reasonDetail = authFailureDetail
+                ?? lowPrivEnvelope?.UnsupportedReason
+                ?? "AuthenticateAsync returned null or unsupported envelope";
+            foreach ((MSecurityFinding finding, _) in candidates)
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: 0,
+                    reason: "UnprivilegedPersonaAuthFailed",
+                    details: $"AuthAdapter={authAdapter.SchemeName}; Error={reasonDetail}",
+                    oracleVerifications);
+            }
+
+            return;
+        }
+
+        HashSet<string> seedCallerTokens = new(StringComparer.OrdinalIgnoreCase);
+        CollectAuthEnvelopeIdentityTokens(lowPrivEnvelope, seedCallerTokens);
+        HashSet<string> callerTokens = await ownershipResolver
+            .ExpandCallerIdentityTokensAsync(hostContext.Services, seedCallerTokens, cancellationToken)
+            .ConfigureAwait(false);
+
+        (List<string> foreignUserIds, HashSet<string> foreignUserTokens, List<string> rbacEntityIds, Dictionary<string, string> rbacCandidateSources) = await ownershipResolver
+            .ReadForeignUserAndRbacSamplesAsync(hostContext.Services, callerTokens, cancellationToken)
+            .ConfigureAwait(false);
+
+        HashSet<string> rbacGuidTokens = new(
+            rbacEntityIds.Where(static id => Guid.TryParse(id, out _)),
+            StringComparer.OrdinalIgnoreCase);
+
+        // Also include owner persona tokens (if supported) as known foreign user tokens when distinct from caller.
+        if (authAdapter.SupportsPersona(SecurityPersonaDescriptor.AuthorizedOwner))
+        {
+            try
+            {
+                SecurityAuthEnvelope ownerEnvelope = await authAdapter.AuthenticateAsync(
+                        new SecurityPersonaAuthRequest
+                        {
+                            Persona = SecurityPersonaDescriptor.AuthorizedOwner,
+                            Endpoint = candidates[0].Endpoint,
+                            HostServices = hostContext.Services,
+                            TenantId = "tenant-a",
+                            HeaderTenantId = "tenant-a",
+                            UserId = "user-a",
+                            HttpClient = client
+                        },
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (ownerEnvelope.IsSupported)
+                {
+                    HashSet<string> ownerSeeds = new(StringComparer.OrdinalIgnoreCase);
+                    CollectAuthEnvelopeIdentityTokens(ownerEnvelope, ownerSeeds);
+                    HashSet<string> ownerExpanded = await ownershipResolver
+                        .ExpandCallerIdentityTokensAsync(hostContext.Services, ownerSeeds, cancellationToken)
+                        .ConfigureAwait(false);
+                    foreach (string tok in ownerExpanded)
+                    {
+                        if (!callerTokens.Contains(tok) && (tok.Length >= 3 || Guid.TryParse(tok, out _)))
+                        {
+                            foreignUserTokens.Add(tok);
+                            if (Guid.TryParse(tok, out _)
+                                && !foreignUserIds.Any(id => string.Equals(id, tok, StringComparison.OrdinalIgnoreCase)))
+                            {
+                                foreignUserIds.Add(tok);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not authenticate AuthorizedOwner during static GET MSEC202 verification: {Message}",
+                    ex.Message);
+            }
+        }
+
+        // Order collection/list GET endpoints (no non-version route params) BEFORE parameterized GET endpoints so real
+        // role/user IDs returned by list endpoints (e.g. GET /api/v1/auth/roles, GET /api/v1/auth/users) are harvested
+        // and tried on dependent detail/child endpoints (role-permissions/{roleId}, role-users/{roleId}, users/{userId}).
+        List<(MSecurityFinding Finding, MApiSecurityEndpointNode Endpoint)> orderedCandidates = candidates
+            .OrderBy(static c => HasNonVersionRoutePlaceholder(c.Endpoint.Transport.RouteTemplate) ? 1 : 0)
+            .ThenBy(static c => c.Endpoint.EndpointId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        using ScopedEfSqlAuditListener sqlListener = new();
+        foreach ((MSecurityFinding finding, MApiSecurityEndpointNode endpoint) in orderedCandidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(hostContext, endpoint.EndpointId))
+            {
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: StatusCodes.Status408RequestTimeout,
+                    reason: SecurityEndpointTimeoutGuard.RequestTimedOutReason,
+                    details: $"Endpoint previously timed out; AuthAdapter={authAdapter.SchemeName}",
+                    oracleVerifications);
+                continue;
+            }
+
+            List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> candidateProbes = BuildPrivilegeReadProbeUrls(
+                endpoint,
+                foreignUserIds,
+                rbacEntityIds,
+                rbacCandidateSources,
+                maxCandidates: 20);
+
+            bool resolvedFinding = false;
+            int lastStatusCode = 0;
+            string lastReason = "NoProbeCandidateAvailable";
+            string lastProbeUrl = candidateProbes.Count > 0 ? candidateProbes[0].ProbeUrl : "/";
+            int lastItemCount = 0;
+            bool lastAppendNotVerified = true;
+            int attemptsMade = 0;
+            Dictionary<string, int> triedSourceCounts = new(StringComparer.OrdinalIgnoreCase);
+
+            foreach ((string probeUrl, bool targetedForeignUserId, bool targetedVerifiedForeignId, string candidateSource) in candidateProbes)
+            {
+                attemptsMade++;
+                lastProbeUrl = probeUrl;
+                triedSourceCounts[candidateSource] = triedSourceCounts.TryGetValue(candidateSource, out int sc) ? sc + 1 : 1;
+
+                try
+                {
+                    using HttpRequestMessage req = new(HttpMethod.Get, probeUrl);
+                    lowPrivEnvelope.ApplyTo(req);
+
+                    List<ObservedSqlCommand> observedSql;
+                    HttpResponseMessage? response;
+                    bool timedOut;
+                    using (sqlListener.BeginCapture(out observedSql, allowFallbackAcrossThreads: true))
+                    {
+                        (response, timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                client,
+                                req,
+                                hostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC202,
+                                lowPrivPersona.Value.ToString(),
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: _logger)
+                            .ConfigureAwait(false);
+                    }
+
+                    if (timedOut || response is null)
+                    {
+                        lastStatusCode = StatusCodes.Status408RequestTimeout;
+                        lastReason = SecurityEndpointTimeoutGuard.RequestTimedOutReason;
+                        lastAppendNotVerified = true;
+                        break;
+                    }
+
+                    using (response)
+                    {
+                        int statusCode = (int)response.StatusCode;
+                        lastStatusCode = statusCode;
+
+                        if (statusCode is 401 or 403)
+                        {
+                            finding.Severity = MSecuritySeverity.Info;
+                            finding.IsBehavioralVerified = true;
+                            finding.DevViewExclusionReason = "RuntimeRefused";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}"
+                                : $"{finding.Evidence}; BehavioralVerification=EnforcedAuthAtRuntime(HTTP {statusCode}); Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; ProbeUrl={probeUrl}";
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC202,
+                                Persona: lowPrivPersona.Value.ToString(),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Pass",
+                                StatusCode: statusCode,
+                                Reason: "EnforcedAuthAtRuntime",
+                                Details: $"ProbeUrl={probeUrl}; Attempts={attemptsMade}; AuthAdapter={authAdapter.SchemeName}"));
+                            resolvedFinding = true;
+                            break;
+                        }
+
+                        if (statusCode is < 200 or >= 300)
+                        {
+                            lastReason = $"ProbeHttp{statusCode}";
+                            lastAppendNotVerified = true;
+                            // Retry next candidate ID on 400 (e.g. UserHasNoPermissions / deleted candidate) or 404.
+                            if (statusCode is 400 or 404 && attemptsMade < candidateProbes.Count)
+                            {
+                                continue;
+                            }
+
+                            break;
+                        }
+
+                        string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                        if (string.IsNullOrWhiteSpace(body) || IsLogicalErrorEnvelopeJson(body))
+                        {
+                            lastReason = string.IsNullOrWhiteSpace(body) ? "EmptyResponseBody" : "LogicalErrorEnvelope";
+                            lastAppendNotVerified = false;
+                            if (attemptsMade < candidateProbes.Count)
+                            {
+                                continue;
+                            }
+
+                            break;
+                        }
+
+                        if (!TryParseNonPrimitiveJsonPayload(body, out string unwrappedText, out int itemCount))
+                        {
+                            lastReason = "PrimitiveOrEmptyResponse";
+                            lastItemCount = 0;
+                            lastAppendNotVerified = false;
+                            if (attemptsMade < candidateProbes.Count)
+                            {
+                                continue;
+                            }
+
+                            break;
+                        }
+
+                        lastItemCount = itemCount;
+
+                        List<string> rbacTablesRead = [];
+                        List<string> userTablesRead = [];
+                        foreach (ObservedSqlCommand sqlCmd in observedSql)
+                        {
+                            if (!string.Equals(sqlCmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            IEnumerable<string> tables = sqlCmd.Statement is not null && sqlCmd.Statement.TablesReferenced.Count > 0
+                                ? sqlCmd.Statement.TablesReferenced
+                                : string.IsNullOrWhiteSpace(sqlCmd.TableName) ? [] : [sqlCmd.TableName];
+
+                            foreach (string rawTable in tables)
+                            {
+                                TableUserOwnershipInfo? tInfo = ownershipResolver.GetTableOwnership(rawTable);
+                                if (tInfo is null)
+                                {
+                                    continue;
+                                }
+
+                                if (tInfo.IsRbacTable && !rbacTablesRead.Contains(tInfo.TableName, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    rbacTablesRead.Add(tInfo.TableName);
+                                }
+                                else if (tInfo.IsUserTable && !userTablesRead.Contains(tInfo.TableName, StringComparer.OrdinalIgnoreCase))
+                                {
+                                    userTablesRead.Add(tInfo.TableName);
+                                }
+                            }
+                        }
+
+                        // Harvest real foreign user IDs / role IDs from live HTTP 200 collection responses (ahead of
+                        // synthetic fallback IDs) AND check for multi-user directory disclosure on user-directory endpoints.
+                        (int distinctUserRecords, int foreignUserRecordsInResponse) = HarvestPrivilegeReadResponseIds(
+                            body,
+                            endpoint,
+                            userTablesRead.Count > 0,
+                            rbacTablesRead.Count > 0,
+                            callerTokens,
+                            foreignUserIds,
+                            foreignUserTokens,
+                            rbacEntityIds,
+                            rbacGuidTokens,
+                            rbacCandidateSources);
+
+                        string? matchedForeignToken = FindForeignTokenInPayload(unwrappedText, foreignUserTokens);
+                        string? matchedRbacGuid = FindForeignTokenInPayload(unwrappedText, rbacGuidTokens);
+                        bool provenForeignAccount = !string.IsNullOrWhiteSpace(matchedForeignToken);
+                        bool provenMultiUserDirectory = (userTablesRead.Count > 0 || distinctUserRecords >= 2)
+                            && (distinctUserRecords >= 2 || foreignUserRecordsInResponse >= 1);
+                        bool provenRbacDirectory = (rbacTablesRead.Count > 0 || !string.IsNullOrWhiteSpace(matchedRbacGuid)) && itemCount > 0;
+                        bool provenForeignUserScopedRead = targetedForeignUserId
+                            && (userTablesRead.Count > 0
+                                || rbacTablesRead.Count > 0
+                                || distinctUserRecords >= 1
+                                || foreignUserRecordsInResponse >= 1
+                                || (targetedVerifiedForeignId && observedSql.Count == 0))
+                            && itemCount > 0;
+
+                        if (provenForeignAccount || provenMultiUserDirectory || provenRbacDirectory || provenForeignUserScopedRead)
+                        {
+                            string proofReason = provenForeignAccount
+                                ? "ForeignAccountInResponse(TokenMatch)"
+                                : provenMultiUserDirectory
+                                    ? userTablesRead.Count > 0
+                                        ? $"ForeignUsersDirectoryRead([{string.Join(",", userTablesRead)}],DistinctUsers={distinctUserRecords},ForeignUsers={foreignUserRecordsInResponse})"
+                                        : $"ForeignUsersDirectoryRead(DistinctUsers={distinctUserRecords},ForeignUsers={foreignUserRecordsInResponse})"
+                                    : provenRbacDirectory
+                                        ? rbacTablesRead.Count > 0
+                                            ? $"RbacDirectoryRead([{string.Join(",", rbacTablesRead)}],Items={itemCount})"
+                                            : $"RbacDirectoryRead(GuidMatch,Items={itemCount})"
+                                        : $"ForeignUserScopedRead(Tables=[{string.Join(",", userTablesRead.Concat(rbacTablesRead))}],Items={itemCount})";
+
+                            string sourcesSummary = FormatCandidateSourcesSummary(triedSourceCounts);
+                            finding.Severity = MSecuritySeverity.High;
+                            finding.IsBehavioralVerified = false;
+                            finding.IsRuntimeFinding = true;
+                            finding.DevViewExclusionReason = null;
+                            finding.Message =
+                                $"{endpoint.EndpointId} returned sensitive identity/RBAC data to unprivileged persona '{lowPrivPersona.Value}' ({proofReason}).";
+                            finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                                ? $"BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]"
+                                : $"{finding.Evidence}; BehavioralVerification=RuntimeProvenPrivilegeRead; Proof={proofReason}; Persona={lowPrivPersona.Value}; AuthAdapter={authAdapter.SchemeName}; Status={statusCode}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]";
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC202,
+                                Persona: lowPrivPersona.Value.ToString(),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: statusCode,
+                                Reason: "RuntimeProvenPrivilegeRead",
+                                Details: $"Proof={proofReason}; ProbeUrl={probeUrl}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]; AuthAdapter={authAdapter.SchemeName}"));
+                            resolvedFinding = true;
+                            break;
+                        }
+
+                        lastReason = "NoForeignAccountOrRbacProof";
+                        lastAppendNotVerified = false;
+                        if (attemptsMade < candidateProbes.Count)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "[SecurityAuditOrchestrator] Static GET MSEC202 behavioral verification failed for '{EndpointId}' ({ProbeUrl}): {Message}",
+                        endpoint.EndpointId,
+                        probeUrl,
+                        ex.Message);
+                    lastStatusCode = 0;
+                    lastReason = "ProbeExecutionException";
+                    lastAppendNotVerified = true;
+                    break;
+                }
+            }
+
+            if (!resolvedFinding)
+            {
+                string sourcesSummary = FormatCandidateSourcesSummary(triedSourceCounts);
+                MarkStaticPrivilegeReadNotVerified(
+                    finding,
+                    personaName: lowPrivPersona.Value.ToString(),
+                    statusCode: lastStatusCode,
+                    reason: lastReason,
+                    details: $"ProbeUrl={lastProbeUrl}; Status={lastStatusCode}; ItemCount={lastItemCount}; Attempts={attemptsMade}; CandidateSources=[{sourcesSummary}]; AuthAdapter={authAdapter.SchemeName}",
+                    oracleVerifications,
+                    appendNotVerifiedToMessage: lastAppendNotVerified);
+            }
+        }
+    }
+
+    private static void CollectAuthEnvelopeIdentityTokens(SecurityAuthEnvelope envelope, HashSet<string> tokens)
+    {
+        if (!string.IsNullOrWhiteSpace(envelope.SubjectUserId))
+        {
+            tokens.Add(envelope.SubjectUserId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            ExtractJwtClaimsIntoTokens(envelope.BearerToken.Trim(), tokens);
+        }
+
+        if (envelope.Headers is not null)
+        {
+            foreach (string hdr in new[] { "X-User-Id", "X-Test-User", "X-Dev-User", "X-Actor-Id" })
+            {
+                if (envelope.Headers.TryGetValue(hdr, out string? v) && !string.IsNullOrWhiteSpace(v))
+                {
+                    tokens.Add(v.Trim());
+                }
+            }
+
+            if (envelope.Headers.TryGetValue("Authorization", out string? authVal)
+                && !string.IsNullOrWhiteSpace(authVal)
+                && authVal.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                ExtractJwtClaimsIntoTokens(authVal["Bearer ".Length..].Trim(), tokens);
+            }
+        }
+    }
+
+    private static void ExtractJwtClaimsIntoTokens(string jwt, HashSet<string> tokens)
+    {
+        string[] parts = jwt.Split('.');
+        if (parts.Length < 2)
+        {
+            return;
+        }
+
+        try
+        {
+            string padded = parts[1].Replace('-', '+').Replace('_', '/');
+            int mod = padded.Length % 4;
+            if (mod > 0)
+            {
+                padded += new string('=', 4 - mod);
+            }
+
+            byte[] bytes = Convert.FromBase64String(padded);
+            using JsonDocument doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (string claim in new[]
+            {
+                "sub",
+                "nameid",
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier",
+                "unique_name",
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+                "preferred_username",
+                "email",
+                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress",
+                "name",
+                "username"
+            })
+            {
+                if (doc.RootElement.TryGetProperty(claim, out JsonElement el) && el.ValueKind == JsonValueKind.String)
+                {
+                    string? v = el.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(v))
+                    {
+                        tokens.Add(v);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not decode JWT claims during static MSEC202 verification: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static bool HasNonVersionRoutePlaceholder(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        foreach (Match match in Regex.Matches(routeTemplate, @"\{([^}]+)\}"))
+        {
+            string raw = match.Groups[1].Value;
+            int colon = raw.IndexOf(':');
+            string paramName = (colon >= 0 ? raw[..colon] : raw).TrimStart('*').TrimEnd('?');
+            string constraint = colon >= 0 ? raw[(colon + 1)..] : string.Empty;
+            if (!paramName.Equals("version", StringComparison.OrdinalIgnoreCase)
+                && !constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static (int DistinctUserRecords, int ForeignUserRecords) HarvestPrivilegeReadResponseIds(
+        string body,
+        MApiSecurityEndpointNode endpoint,
+        bool readUserTable,
+        bool readRbacTable,
+        HashSet<string> callerTokens,
+        List<string> foreignUserIds,
+        HashSet<string> foreignUserTokens,
+        List<string> rbacEntityIds,
+        HashSet<string> rbacGuidTokens,
+        Dictionary<string, string> rbacCandidateSources)
+    {
+        int distinctUserRecords = 0;
+        int foreignUserRecords = 0;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            JsonElement payload = UnwrapCommonJsonEnvelopeElement(doc.RootElement);
+            List<JsonElement> objects = [];
+            if (payload.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in payload.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        objects.Add(item);
+                    }
+                }
+            }
+            else if (payload.ValueKind == JsonValueKind.Object)
+            {
+                objects.Add(payload);
+            }
+
+            if (objects.Count == 0)
+            {
+                return (0, 0);
+            }
+
+            string route = endpoint.Transport.RouteTemplate ?? string.Empty;
+            // Never harvest permission-item IDs (e.g. GET /permissions, GET /role-permissions/{roleId}) into role IDs;
+            // otherwise 20+ permission GUIDs would push real user-role join roleIds past the probe cap!
+            bool routeReturnsPermissions = route.Contains("permission", StringComparison.OrdinalIgnoreCase);
+            bool routeLooksLikeRoles = !routeReturnsPermissions
+                && (readRbacTable || route.Contains("role", StringComparison.OrdinalIgnoreCase));
+            bool routeLooksLikeUsers = readUserTable
+                || route.Contains("user", StringComparison.OrdinalIgnoreCase);
+
+            HashSet<string> seenUserRecordKeys = new(StringComparer.OrdinalIgnoreCase);
+            List<string> newlyHarvestedUserIds = [];
+            List<string> newlyHarvestedRoleIds = [];
+
+            foreach (JsonElement obj in objects)
+            {
+                string? entityIdVal = null;
+                string? userHandleVal = null;
+                string? emailVal = null;
+                bool hasUserIdentityFields = false;
+                List<string> objectIdentityTokens = [];
+
+                foreach (JsonProperty prop in obj.EnumerateObject())
+                {
+                    string? strVal = prop.Value.ValueKind == JsonValueKind.String
+                        ? prop.Value.GetString()?.Trim()
+                        : prop.Value.ValueKind == JsonValueKind.Number
+                            ? prop.Value.GetRawText().Trim()
+                            : null;
+                    if (string.IsNullOrWhiteSpace(strVal))
+                    {
+                        continue;
+                    }
+
+                    if (prop.Name.Equals("entityId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("userGuid", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("userId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("roleGuid", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("roleId", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("id", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (entityIdVal is null || (Guid.TryParse(strVal, out _) && !Guid.TryParse(entityIdVal, out _)))
+                        {
+                            entityIdVal = strVal;
+                        }
+
+                        objectIdentityTokens.Add(strVal);
+                    }
+
+                    if (prop.Name.Equals("userName", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("username", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("loginName", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("accountHandle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        userHandleVal = strVal;
+                        hasUserIdentityFields = true;
+                        objectIdentityTokens.Add(strVal);
+                    }
+                    else if (prop.Name.Equals("email", StringComparison.OrdinalIgnoreCase)
+                             || prop.Name.Equals("emailAddress", StringComparison.OrdinalIgnoreCase))
+                    {
+                        emailVal = strVal;
+                        hasUserIdentityFields = true;
+                        objectIdentityTokens.Add(strVal);
+                    }
+                }
+
+                if ((routeLooksLikeUsers || hasUserIdentityFields) && (hasUserIdentityFields || readUserTable))
+                {
+                    string? recordKey = entityIdVal ?? userHandleVal ?? emailVal;
+                    if (!string.IsNullOrWhiteSpace(recordKey) && seenUserRecordKeys.Add(recordKey))
+                    {
+                        distinctUserRecords++;
+                        bool matchesCaller = objectIdentityTokens.Any(t => callerTokens.Contains(t));
+                        if (!matchesCaller)
+                        {
+                            foreignUserRecords++;
+                            if (!string.IsNullOrWhiteSpace(entityIdVal)
+                                && !newlyHarvestedUserIds.Contains(entityIdVal, StringComparer.OrdinalIgnoreCase))
+                            {
+                                newlyHarvestedUserIds.Add(entityIdVal);
+                            }
+
+                            foreach (string tok in objectIdentityTokens)
+                            {
+                                if (tok.Length >= 3 || Guid.TryParse(tok, out _))
+                                {
+                                    foreignUserTokens.Add(tok);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if ((routeLooksLikeRoles || routeReturnsPermissions) && !hasUserIdentityFields && !string.IsNullOrWhiteSpace(entityIdVal))
+                {
+                    if (routeLooksLikeRoles && !newlyHarvestedRoleIds.Contains(entityIdVal, StringComparer.OrdinalIgnoreCase))
+                    {
+                        newlyHarvestedRoleIds.Add(entityIdVal);
+                    }
+
+                    if (Guid.TryParse(entityIdVal, out _))
+                    {
+                        rbacGuidTokens.Add(entityIdVal);
+                    }
+                }
+            }
+
+            // Prepend live API-harvested real IDs ahead of synthetic fallback IDs (e.g. 11111111-...).
+            for (int i = newlyHarvestedUserIds.Count - 1; i >= 0; i--)
+            {
+                string uid = newlyHarvestedUserIds[i];
+                foreignUserIds.RemoveAll(existing => string.Equals(existing, uid, StringComparison.OrdinalIgnoreCase));
+                foreignUserIds.Insert(0, uid);
+            }
+
+            // Insert API-harvested role IDs AFTER UserRoleJoinTable IDs (so roles with active user assignments in
+            // the DB join table always run first), while still ahead of unlinked/synthetic fallback IDs.
+            int userRolePrefixCount = 0;
+            while (userRolePrefixCount < rbacEntityIds.Count
+                && rbacCandidateSources.TryGetValue(rbacEntityIds[userRolePrefixCount], out string? existingSrc)
+                && string.Equals(existingSrc, "UserRoleJoinTable", StringComparison.OrdinalIgnoreCase))
+            {
+                userRolePrefixCount++;
+            }
+
+            for (int i = newlyHarvestedRoleIds.Count - 1; i >= 0; i--)
+            {
+                string rid = newlyHarvestedRoleIds[i];
+                if (rbacCandidateSources.TryGetValue(rid, out string? existingSrc)
+                    && string.Equals(existingSrc, "UserRoleJoinTable", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                rbacEntityIds.RemoveAll(existing => string.Equals(existing, rid, StringComparison.OrdinalIgnoreCase));
+                rbacEntityIds.Insert(Math.Min(userRolePrefixCount, rbacEntityIds.Count), rid);
+                rbacCandidateSources.TryAdd(rid, "HarvestedRoleList");
+            }
+        }
+        catch (JsonException ex)
+        {
+            // Non-JSON body already handled by caller; log at debug level for traceability.
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Could not parse JSON body while harvesting privilege-read IDs for '{Route}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+        }
+
+        return (distinctUserRecords, foreignUserRecords);
+    }
+
+    private static JsonElement UnwrapCommonJsonEnvelopeElement(JsonElement root)
+    {
+        JsonElement current = root;
+        for (int depth = 0; depth < 3 && current.ValueKind == JsonValueKind.Object; depth++)
+        {
+            bool unwrapped = false;
+            foreach (string key in new[] { "result", "data", "items", "value", "records", "list" })
+            {
+                foreach (JsonProperty prop in current.EnumerateObject())
+                {
+                    if (prop.Name.Equals(key, StringComparison.OrdinalIgnoreCase)
+                        && prop.Value.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+                    {
+                        current = prop.Value;
+                        unwrapped = true;
+                        break;
+                    }
+                }
+
+                if (unwrapped)
+                {
+                    break;
+                }
+            }
+
+            if (!unwrapped)
+            {
+                break;
+            }
+        }
+
+        return current;
+    }
+
+    private static string FormatCandidateSourcesSummary(Dictionary<string, int> sourceCounts)
+    {
+        if (sourceCounts.Count == 0)
+        {
+            return "None";
+        }
+
+        return string.Join(
+            ",",
+            sourceCounts
+                .OrderByDescending(static kv => kv.Value)
+                .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(static kv => $"{kv.Key}:{kv.Value}"));
+    }
+
+    private static List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> BuildPrivilegeReadProbeUrls(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyList<string> foreignUserIds,
+        IReadOnlyList<string> rbacEntityIds,
+        IReadOnlyDictionary<string, string> rbacCandidateSources,
+        int maxCandidates)
+    {
+        string route = endpoint.Transport.RouteTemplate ?? "/";
+        if (!route.StartsWith('/'))
+        {
+            route = "/" + route;
+        }
+
+        if (!HasNonVersionRoutePlaceholder(route))
+        {
+            (string singleUrl, bool targeted, bool verified, string src) = BuildPrivilegeReadProbeUrl(
+                endpoint,
+                foreignUserIds,
+                rbacEntityIds,
+                rbacCandidateSources,
+                candidateIndex: 0);
+            return [(singleUrl, targeted, verified, src)];
+        }
+
+        List<(string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource)> urls = [];
+        HashSet<string> seenUrls = new(StringComparer.OrdinalIgnoreCase);
+
+        for (int idx = 0; idx < maxCandidates; idx++)
+        {
+            (string url, bool targeted, bool verified, string src) = BuildPrivilegeReadProbeUrl(
+                endpoint,
+                foreignUserIds,
+                rbacEntityIds,
+                rbacCandidateSources,
+                candidateIndex: idx);
+            if (seenUrls.Add(url))
+            {
+                urls.Add((url, targeted, verified, src));
+            }
+        }
+
+        return urls;
+    }
+
+    private static (string ProbeUrl, bool TargetedForeignUserId, bool TargetedVerifiedForeignId, string CandidateSource) BuildPrivilegeReadProbeUrl(
+        MApiSecurityEndpointNode endpoint,
+        IReadOnlyList<string> foreignUserIds,
+        IReadOnlyList<string> rbacEntityIds,
+        IReadOnlyDictionary<string, string> rbacCandidateSources,
+        int candidateIndex = 0)
+    {
+        string route = endpoint.Transport.RouteTemplate ?? "/";
+        if (!route.StartsWith('/'))
+        {
+            route = "/" + route;
+        }
+
+        bool targetedForeignUserId = false;
+        bool targetedVerifiedForeignId = false;
+        string candidateSource = "NoRouteParam";
+        string resolved = Regex.Replace(
+            route,
+            @"\{([^}]+)\}",
+            match =>
+            {
+                string raw = match.Groups[1].Value;
+                int colon = raw.IndexOf(':');
+                string paramName = (colon >= 0 ? raw[..colon] : raw).TrimStart('*').TrimEnd('?');
+                string constraint = colon >= 0 ? raw[(colon + 1)..] : string.Empty;
+
+                if (paramName.Equals("version", StringComparison.OrdinalIgnoreCase)
+                    || constraint.Contains("apiVersion", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "1";
+                }
+
+                bool requiresGuid = constraint.Contains("guid", StringComparison.OrdinalIgnoreCase);
+                bool requiresInt = constraint.Contains("int", StringComparison.OrdinalIgnoreCase)
+                    || constraint.Contains("long", StringComparison.OrdinalIgnoreCase);
+
+                bool isUserParam = paramName.Contains("user", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("account", StringComparison.OrdinalIgnoreCase)
+                    || (paramName.Equals("id", StringComparison.OrdinalIgnoreCase)
+                        && route.Contains("user", StringComparison.OrdinalIgnoreCase));
+
+                if (isUserParam)
+                {
+                    string? pickedUser = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid, requiresInt);
+                    if (!string.IsNullOrWhiteSpace(pickedUser))
+                    {
+                        targetedForeignUserId = true;
+                        targetedVerifiedForeignId = !IsSyntheticFallbackCandidateId(pickedUser);
+                        candidateSource = targetedVerifiedForeignId ? "ForeignUserTable" : "Synthetic";
+                        return Uri.EscapeDataString(pickedUser);
+                    }
+                }
+
+                bool isRbacParam = paramName.Contains("role", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                    || (paramName.Equals("id", StringComparison.OrdinalIgnoreCase)
+                        && (route.Contains("role", StringComparison.OrdinalIgnoreCase)
+                            || route.Contains("permission", StringComparison.OrdinalIgnoreCase)));
+
+                if (isRbacParam)
+                {
+                    string? pickedRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid, requiresInt);
+                    if (!string.IsNullOrWhiteSpace(pickedRbac))
+                    {
+                        candidateSource = rbacCandidateSources.TryGetValue(pickedRbac, out string? src)
+                            ? src
+                            : IsSyntheticFallbackCandidateId(pickedRbac)
+                                ? "Synthetic"
+                                : "RbacTable";
+                        return Uri.EscapeDataString(pickedRbac);
+                    }
+                }
+
+                if (requiresGuid)
+                {
+                    string? fromUser = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: true, requiresInt: false);
+                    if (!string.IsNullOrWhiteSpace(fromUser))
+                    {
+                        candidateSource = IsSyntheticFallbackCandidateId(fromUser) ? "Synthetic" : "ForeignUserTable";
+                        return Uri.EscapeDataString(fromUser);
+                    }
+
+                    string? fromRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: true, requiresInt: false);
+                    if (!string.IsNullOrWhiteSpace(fromRbac))
+                    {
+                        candidateSource = rbacCandidateSources.TryGetValue(fromRbac, out string? src) ? src : "RbacTable";
+                        return Uri.EscapeDataString(fromRbac);
+                    }
+
+                    candidateSource = "Synthetic";
+                    return "11111111-1111-1111-1111-111111111111";
+                }
+
+                if (requiresInt)
+                {
+                    string? fromUser = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: true);
+                    if (!string.IsNullOrWhiteSpace(fromUser))
+                    {
+                        candidateSource = IsSyntheticFallbackCandidateId(fromUser) ? "Synthetic" : "ForeignUserTable";
+                        return Uri.EscapeDataString(fromUser);
+                    }
+
+                    string? fromRbac = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: true);
+                    if (!string.IsNullOrWhiteSpace(fromRbac))
+                    {
+                        candidateSource = rbacCandidateSources.TryGetValue(fromRbac, out string? src) ? src : "RbacTable";
+                        return Uri.EscapeDataString(fromRbac);
+                    }
+
+                    candidateSource = "Synthetic";
+                    return "1";
+                }
+
+                string? fallback = PickCompatibleCandidateId(foreignUserIds, candidateIndex, requiresGuid: false, requiresInt: false);
+                if (!string.IsNullOrWhiteSpace(fallback))
+                {
+                    candidateSource = IsSyntheticFallbackCandidateId(fallback) ? "Synthetic" : "ForeignUserTable";
+                    return Uri.EscapeDataString(fallback);
+                }
+
+                string? rbacFallback = PickCompatibleCandidateId(rbacEntityIds, candidateIndex, requiresGuid: false, requiresInt: false);
+                if (!string.IsNullOrWhiteSpace(rbacFallback))
+                {
+                    candidateSource = rbacCandidateSources.TryGetValue(rbacFallback, out string? src) ? src : "RbacTable";
+                    return Uri.EscapeDataString(rbacFallback);
+                }
+
+                candidateSource = "Synthetic";
+                return "1";
+            });
+
+        return (resolved, targetedForeignUserId, targetedVerifiedForeignId, candidateSource);
+    }
+
+    private static bool IsSyntheticFallbackCandidateId(string candidateId)
+    {
+        if (string.IsNullOrWhiteSpace(candidateId))
+        {
+            return true;
+        }
+
+        string trimmed = candidateId.Trim();
+        return trimmed.Equals("11111111-1111-1111-1111-111111111111", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("22222222-2222-2222-2222-222222222222", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("00000000-0000-0000-0000-000000000000", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("00000000-0000-0000-0000-000000000001", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? PickCompatibleCandidateId(
+        IReadOnlyList<string> candidates,
+        int candidateIndex,
+        bool requiresGuid,
+        bool requiresInt)
+    {
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        List<string> filtered = [];
+        foreach (string id in candidates)
+        {
+            if (requiresGuid && !Guid.TryParse(id, out _))
+            {
+                continue;
+            }
+
+            if (requiresInt && !long.TryParse(id, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+            {
+                continue;
+            }
+
+            filtered.Add(id);
+        }
+
+        if (filtered.Count == 0)
+        {
+            return null;
+        }
+
+        return filtered[Math.Min(candidateIndex, filtered.Count - 1)];
+    }
+
+    private static bool IsLogicalErrorEnvelopeJson(string body)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            foreach (string flag in new[] { "isOK", "isOk", "isSuccess", "success", "ok" })
+            {
+                if (doc.RootElement.TryGetProperty(flag, out JsonElement el)
+                    && el.ValueKind == JsonValueKind.False)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Non-JSON body in IsLogicalErrorEnvelopeJson: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool TryParseNonPrimitiveJsonPayload(string body, out string unwrappedText, out int itemCount)
+    {
+        unwrappedText = string.Empty;
+        itemCount = 0;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(body);
+            JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
+            if (!unwrapped.HasValue)
+            {
+                return false;
+            }
+
+            JsonElement el = unwrapped.Value;
+            if (el.ValueKind == JsonValueKind.Array)
+            {
+                itemCount = el.GetArrayLength();
+                if (itemCount == 0)
+                {
+                    return false;
+                }
+
+                unwrappedText = el.GetRawText();
+                return true;
+            }
+
+            if (el.ValueKind == JsonValueKind.Object)
+            {
+                // Unwrap common paginated { items: [...] } or { data: [...] } collections if empty.
+                foreach (string colProp in new[] { "items", "records", "results", "users", "roles", "permissions" })
+                {
+                    if (el.TryGetProperty(colProp, out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+                    {
+                        itemCount = arr.GetArrayLength();
+                        if (itemCount == 0)
+                        {
+                            return false;
+                        }
+
+                        unwrappedText = arr.GetRawText();
+                        return true;
+                    }
+                }
+
+                int propCount = el.EnumerateObject().Count();
+                if (propCount == 0)
+                {
+                    return false;
+                }
+
+                itemCount = propCount;
+                unwrappedText = el.GetRawText();
+                return true;
+            }
+
+            return false;
+        }
+        catch (JsonException ex)
+        {
+            NullLogger.Instance.LogDebug(
+                ex,
+                "[SecurityAuditOrchestrator] Non-JSON body in TryParseNonPrimitiveJsonPayload: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static string? FindForeignTokenInPayload(string payloadText, HashSet<string> foreignUserTokens)
+    {
+        if (string.IsNullOrWhiteSpace(payloadText) || foreignUserTokens.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (string tok in foreignUserTokens)
+        {
+            if (string.IsNullOrWhiteSpace(tok))
+            {
+                continue;
+            }
+
+            // Avoid matching bare 1-2 digit numeric IDs anywhere in JSON; require GUIDs or >= 3-char handles/emails
+            // (or exact JSON-quoted string value match).
+            bool isGuid = Guid.TryParse(tok, out _);
+            bool isHandleOrEmail = !long.TryParse(tok, out _) && tok.Length >= 3;
+            if ((isGuid || isHandleOrEmail)
+                && payloadText.Contains(tok, StringComparison.OrdinalIgnoreCase))
+            {
+                return tok;
+            }
+        }
+
+        return null;
     }
 
     private static HttpRequestMessage BuildAnonymousProbeRequest(string httpMethod, string probeUrl)
@@ -1727,7 +4326,15 @@ public sealed class SecurityAuditOrchestrator
         IReadOnlyDictionary<string, int>? flowGraphEdgesBySource = null,
         IReadOnlyList<EndpointArchetypeSummaryRecord>? endpointArchetypeSummary = null,
         ulong simulationSeed = 0UL,
-        IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null)
+        IReadOnlyList<SecurityPersonaOperationalStatusRecord>? personaOperationalStatuses = null,
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? personaResourceCapabilities = null,
+        IReadOnlyList<string>? ownershipUnverifiedEndpoints = null,
+        bool tokenRevocationEndpointDeclared = false,
+        string? tokenRevocationCoverageWarning = null,
+        int simulationRequestsUsed = 0,
+        int simulationMaxRequests = 0,
+        int budgetExhaustedChainsCount = 0,
+        IReadOnlyDictionary<string, int>? budgetExhaustedChainsByType = null)
     {
         int grpcDiscovered = 0;
         int grpcProbed = 0;
@@ -1934,6 +4541,7 @@ public sealed class SecurityAuditOrchestrator
         int ownerTotal = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsTotal ?? 0;
         int ownerReached = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReached ?? 0;
         int ownerUsingOverrides = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsUsingOverrides ?? 0;
+        int ownerReachedViaVirtualDownstream = ownerBaselineTelemetry?.AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream ?? 0;
         int ownerReachedWithoutOverrides = ownerBaselineTelemetry is not null
             && (ownerBaselineTelemetry.AuthenticatedOwnerEndpointsReachedWithoutOverrides > 0
                 || ownerBaselineTelemetry.AuthenticatedOwnerEndpointsUsingOverrides > 0
@@ -2025,8 +4633,20 @@ public sealed class SecurityAuditOrchestrator
             AuthenticatedOwnerEndpointsReached = ownerReached,
             AuthenticatedOwnerEndpointsReachedWithoutOverrides = ownerReachedWithoutOverrides,
             AuthenticatedOwnerEndpointsUsingOverrides = ownerUsingOverrides,
+            AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = ownerReachedViaVirtualDownstream,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
+            OwnerReach = ownerBaselineTelemetry is not null && ownerBaselineTelemetry.AuthenticatedOwnerEndpointsTotal > 0
+                ? ownerBaselineTelemetry.OwnerReach
+                : ownerReachRatio,
+            AuthenticatedGraphEndpointsTotal = ownerBaselineTelemetry?.AuthenticatedGraphEndpointsTotal ?? 0,
+            AuthenticatedGraphOwnerReach = ownerBaselineTelemetry?.AuthenticatedGraphOwnerReach ?? 0.0,
+            PhaseProbedOwnerEndpointsTotal = ownerBaselineTelemetry?.PhaseProbedOwnerEndpointsTotal ?? ownerTotal,
+            PhaseProbedOwnerReach = ownerBaselineTelemetry?.PhaseProbedOwnerReach ?? ownerReachRatio,
+            OwnerReachDenominatorDefinition = ownerBaselineTelemetry?.OwnerReachDenominatorDefinition ?? "AllProbedNonPublicEndpoints",
+            OwnerReachMisses = ownerBaselineTelemetry?.OwnerReachMisses is { Count: > 0 }
+                ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerReachMisses, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             FlowCoverageStatus = flowCoverageStatus,
             FlowCoverageInsufficientReason = flowCoverageInsufficientReason,
             SimulationSeed = simulationSeed,
@@ -2034,6 +4654,23 @@ public sealed class SecurityAuditOrchestrator
             PersonaOperationalStatuses = personaOperationalStatuses is not null
                 ? [.. personaOperationalStatuses]
                 : [],
+            PersonaResourceCapabilities = personaResourceCapabilities is not null
+                ? [.. personaResourceCapabilities]
+                : [],
+            PersonaEndpointCapabilities = personaResourceCapabilities is not null
+                ? [.. personaResourceCapabilities]
+                : [],
+            OwnershipUnverifiedEndpoints = ownershipUnverifiedEndpoints is not null
+                ? [.. ownershipUnverifiedEndpoints]
+                : [],
+            TokenRevocationEndpointDeclared = tokenRevocationEndpointDeclared,
+            TokenRevocationCoverageWarning = tokenRevocationEndpointDeclared ? null : tokenRevocationCoverageWarning,
+            SimulationRequestsUsed = simulationRequestsUsed,
+            SimulationMaxRequests = simulationMaxRequests,
+            BudgetExhaustedChainsCount = budgetExhaustedChainsCount,
+            BudgetExhaustedChainsByType = budgetExhaustedChainsByType is not null
+                ? new Dictionary<string, int>(budgetExhaustedChainsByType, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
             OwnerBaselineStatusDistribution = ownerBaselineTelemetry is not null
                 ? new Dictionary<string, int>(ownerBaselineTelemetry.OwnerBaselineStatusDistribution, StringComparer.OrdinalIgnoreCase)
                 : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
@@ -2042,6 +4679,9 @@ public sealed class SecurityAuditOrchestrator
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
             BodyIdBolaCandidateEndpoints = ownerBaselineTelemetry is not null
                 ? [.. ownerBaselineTelemetry.BodyIdBolaCandidateEndpoints]
+                : [],
+            AutoSeededEmptyReadOnlyTables = ownerBaselineTelemetry?.AutoSeededEmptyReadOnlyTables is { Count: > 0 }
+                ? [.. ownerBaselineTelemetry.AutoSeededEmptyReadOnlyTables]
                 : []
         };
     }
@@ -2095,7 +4735,7 @@ public sealed class SecurityAuditOrchestrator
                 string[] tables = tableList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 if (tables.Length > 0)
                 {
-                    return tables.Any(static t => !EventConsumerSecuritySimulationModule.IsInfrastructureBusTable(t));
+                    return true;
                 }
             }
         }
@@ -2185,7 +4825,8 @@ public sealed class SecurityAuditOrchestrator
         MApiSecurityGraph graph,
         List<MSecurityFinding> allFindings,
         IReadOnlyDictionary<SecurityMeshHost, int>? meshCallsBaselineByHost,
-        ILogger? logger)
+        ILogger? logger,
+        List<SecurityOracleVerificationRecord>? oracleVerifications = null)
     {
         ArgumentNullException.ThrowIfNull(hostContext);
         ArgumentNullException.ThrowIfNull(graph);
@@ -2202,11 +4843,13 @@ public sealed class SecurityAuditOrchestrator
             .Where(static c => !c.IsVirtualized && IsGrpcInternalOrUnknownStatus(c.GrpcStatus))
             .ToList();
         List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests = ReadSandboxOutboundHttpRequests(hostContext);
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls = CollectOutboundEscapedCalls(hostContext);
         IReadOnlyList<CapturedGrpcCallRecord> virtualGrpcCalls =
             services?.GetService<VirtualGrpcDownstreamHandler>()?.CapturedCalls ?? [];
 
         // Step A: Reconcile all HTTP >= 500 observations from MiddlewareLifecycleProbe.
         List<Unreported5xxCandidate> stepACandidates = [];
+        HashSet<string> recordedScanBlockedEndpoints = new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MiddlewareLifecycleObservation obs in observations)
         {
@@ -2223,6 +4866,11 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
+            if (IsObservationForTimedOutEndpoint(hostContext, graph, obs))
+            {
+                continue;
+            }
+
             List<NormalizedMeshCall> correlatedLiveMeshCalls = FindCorrelatedMeshCalls(obs, allMeshCalls);
             NormalizedMeshCall? correlatedLiveGrpcInternal = correlatedLiveMeshCalls
                 .FirstOrDefault(static c => !c.IsVirtualized && IsGrpcInternalOrUnknownStatus(c.GrpcStatus));
@@ -2232,6 +4880,31 @@ public sealed class SecurityAuditOrchestrator
             string responseBody = obs.ResponseBodySnippet ?? string.Empty;
             string diagnostics = BuildObservationDiagnostics(obs);
             bool leaksStack = !isDevelopment && ContainsReconciledStackTrace(responseBody);
+
+            // A 5xx whose trace/correlation ID matches a recorded blocked or escaped outbound call is caused
+            // by the scan itself (even when the app formats a stack trace in the 500 body): record NotEvaluated
+            // with reason DependencyBlockedByScan and never emit a High finding.
+            bool correlatedBlockedOrEscaped = correlatedLiveGrpcInternal is null
+                && HasRecordedBlockedOrEscapedOutboundForObservation(obs, sandboxOutboundRequests, outboundEscapedCalls);
+            if (correlatedBlockedOrEscaped)
+            {
+                MApiSecurityEndpointNode? blockedEndpoint = TryMatchEndpoint(graph, obs.Method, obs.Path);
+                string blockedEndpointId = blockedEndpoint?.EndpointId
+                    ?? $"{obs.Method.Trim().ToUpperInvariant()} {NormalizeRequestPath(obs.Path)}";
+                if (oracleVerifications is not null && recordedScanBlockedEndpoints.Add(blockedEndpointId))
+                {
+                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC307,
+                        Persona: "Unknown",
+                        EndpointId: blockedEndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: obs.StatusCode,
+                        Reason: RuntimeFailureClassifier.DependencyBlockedByScanReason,
+                        Details: $"TraceId={obs.TraceId ?? "none"}; ProbeId={obs.ProbeId ?? "none"}; MatchedRecordedBlockedOrEscapedOutboundCall=True"));
+                }
+
+                continue;
+            }
 
             bool isSandboxBlocked = !leaksStack
                 && correlatedLiveGrpcInternal is null
@@ -2787,27 +5460,88 @@ public sealed class SecurityAuditOrchestrator
         return [];
     }
 
+    private static bool HasRecordedBlockedOrEscapedOutboundForObservation(
+        MiddlewareLifecycleObservation obs,
+        List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests,
+        List<SecurityOutboundEscapeRecord> outboundEscapedCalls)
+    {
+        string? obsTrace = string.IsNullOrWhiteSpace(obs.TraceId) ? null : obs.TraceId.Trim();
+        string? obsProbe = string.IsNullOrWhiteSpace(obs.ProbeId) ? null : obs.ProbeId.Trim();
+        if (obsTrace is null && obsProbe is null)
+        {
+            return false;
+        }
+
+        foreach (SandboxOutboundHttpRequestRecord req in sandboxOutboundRequests)
+        {
+            if (!req.WasBlocked)
+            {
+                continue;
+            }
+
+            if ((obsTrace is not null
+                    && !string.IsNullOrWhiteSpace(req.TraceId)
+                    && string.Equals(req.TraceId.Trim(), obsTrace, StringComparison.OrdinalIgnoreCase))
+                || (obsProbe is not null
+                    && !string.IsNullOrWhiteSpace(req.CorrelationId)
+                    && string.Equals(req.CorrelationId.Trim(), obsProbe, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        foreach (SecurityOutboundEscapeRecord esc in outboundEscapedCalls)
+        {
+            if ((obsTrace is not null
+                    && !string.IsNullOrWhiteSpace(esc.TraceId)
+                    && string.Equals(esc.TraceId.Trim(), obsTrace, StringComparison.OrdinalIgnoreCase))
+                || (obsProbe is not null
+                    && !string.IsNullOrWhiteSpace(esc.CorrelationId)
+                    && string.Equals(esc.CorrelationId.Trim(), obsProbe, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsObservationSandboxBlocked(
         MiddlewareLifecycleObservation obs,
         string diagnostics,
         string responseBody,
         List<SandboxOutboundHttpRequestRecord> sandboxOutboundRequests)
     {
-        if (diagnostics.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase)
-            || diagnostics.Contains("DownstreamHttpBlockedInSandbox", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("\"sandboxBlocked\":true", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("Blocked by Muonroi SecurityTesting Outbound Sandbox", StringComparison.OrdinalIgnoreCase))
+        if (RuntimeFailureClassifier.ContainsSandboxBlockedDownstreamMarker(responseBody, diagnostics))
         {
             return true;
         }
 
-        if (sandboxOutboundRequests.Count == 0 || obs.ObservedAtUtc == default)
+        if (sandboxOutboundRequests.Count == 0)
+        {
+            return false;
+        }
+
+        // Z2: Exact TraceId correlation between an HTTP 500 observation and a sandbox-blocked outbound call
+        // proves the 500 occurred on a trace whose outbound HTTP dependency was blocked by the scanner
+        // (regardless of how the app wrapped the 403/502 error message).
+        if (!string.IsNullOrWhiteSpace(obs.TraceId)
+            && sandboxOutboundRequests.Any(r =>
+                r.WasBlocked
+                && !string.IsNullOrWhiteSpace(r.TraceId)
+                && string.Equals(r.TraceId, obs.TraceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (obs.ObservedAtUtc == default)
         {
             return false;
         }
 
         bool hasNearbySandboxBlock = sandboxOutboundRequests.Any(r =>
-            r.InterceptedAtUtc != default
+            r.WasBlocked
+            && r.InterceptedAtUtc != default
             && r.InterceptedAtUtc <= obs.ObservedAtUtc.AddMilliseconds(100)
             && r.InterceptedAtUtc >= obs.ObservedAtUtc.AddSeconds(-2));
 
@@ -2819,8 +5553,12 @@ public sealed class SecurityAuditOrchestrator
         return string.IsNullOrWhiteSpace(obs.DownstreamExceptionType)
             || diagnostics.Contains("HttpRequestException", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("BadGateway", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)
+            || diagnostics.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase)
             || diagnostics.Contains("502", StringComparison.OrdinalIgnoreCase)
-            || responseBody.Contains("BadGateway", StringComparison.OrdinalIgnoreCase);
+            || responseBody.Contains("BadGateway", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)
+            || responseBody.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<CapturedGrpcCallRecord> FindNearbyVirtualGrpcCalls(
@@ -3220,6 +5958,16 @@ public sealed class SecurityAuditOrchestrator
                 continue;
             }
 
+            // Z3: Support inline placeholder segments such as "v{version:apiVersion}" matching "v1"
+            // so reconciled 5xx observations map back to the canonical route template instead of splitting
+            // into per-concrete-ID endpoints (e.g. "jobtitle/-1" vs "jobtitle/{id:long}").
+            if (MatchesInlinePlaceholderSegment(tSeg, pSeg))
+            {
+                ti++;
+                pi++;
+                continue;
+            }
+
             return false;
         }
 
@@ -3244,6 +5992,26 @@ public sealed class SecurityAuditOrchestrator
 
     private static bool IsRoutePlaceholderSegment(string segment)
         => segment.Length >= 3 && segment[0] == '{' && segment[^1] == '}';
+
+    private static bool MatchesInlinePlaceholderSegment(string templateSegment, string pathSegment)
+    {
+        int openBrace = templateSegment.IndexOf('{');
+        int closeBrace = openBrace >= 0 ? templateSegment.LastIndexOf('}') : -1;
+        if (openBrace < 0 || closeBrace <= openBrace)
+        {
+            return false;
+        }
+
+        string prefix = templateSegment[..openBrace];
+        string suffix = templateSegment[(closeBrace + 1)..];
+        if (pathSegment.Length < prefix.Length + suffix.Length + 1)
+        {
+            return false;
+        }
+
+        return pathSegment.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            && pathSegment.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static bool IsCatchAllPlaceholder(string segment)
         => IsRoutePlaceholderSegment(segment) && segment.Length >= 4 && segment[1] == '*';
@@ -4549,6 +7317,234 @@ public sealed class SecurityAuditOrchestrator
 
         string value = evidence[start..end].Trim();
         return string.IsNullOrWhiteSpace(value) ? null : value;
+    }
+
+    private static List<SecurityBlockedOutboundCallRecord> CollectBlockedOutboundExternalCalls(
+        ISecurityTestHostContext hostContext)
+    {
+        List<SecurityBlockedOutboundCallRecord> result = [];
+        IReadOnlyList<SandboxOutboundHttpRequestRecord>? requests = RuntimeFailureClassifier.GetOutboundHttpRequests(hostContext);
+        if (requests is null || requests.Count == 0)
+        {
+            return result;
+        }
+
+        foreach (SandboxOutboundHttpRequestRecord req in requests)
+        {
+            if (!req.WasBlocked)
+            {
+                continue;
+            }
+
+            string sanitizedUri;
+            try
+            {
+                sanitizedUri = req.RequestUri.IsAbsoluteUri
+                    ? req.RequestUri.GetLeftPart(UriPartial.Path)
+                    : req.RequestUri.OriginalString;
+            }
+            catch (Exception ex)
+            {
+                NullLogger<SecurityAuditOrchestrator>.Instance.LogDebug(
+                    ex,
+                    "[SecurityAuditOrchestrator] Could not sanitize blocked outbound URI '{Original}': {Message}",
+                    req.RequestUri.OriginalString,
+                    ex.Message);
+                sanitizedUri = req.RequestUri.OriginalString;
+            }
+
+            result.Add(new SecurityBlockedOutboundCallRecord(
+                HttpMethod: req.HttpMethod,
+                RequestUri: sanitizedUri,
+                Reason: !string.IsNullOrWhiteSpace(req.BlockReason)
+                    ? req.BlockReason
+                    : "BlockedByHttpClientFactorySandbox",
+                InterceptedAtUtc: req.InterceptedAtUtc,
+                TraceId: req.TraceId,
+                CorrelationId: req.CorrelationId));
+        }
+
+        return result;
+    }
+
+    private static List<SecurityOutboundEscapeRecord> CollectOutboundEscapedCalls(
+        ISecurityTestHostContext hostContext)
+    {
+        List<SecurityOutboundEscapeRecord> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AppendFrom(IEnumerable<SecurityOutboundEscapeRecord>? source)
+        {
+            if (source is null)
+            {
+                return;
+            }
+
+            foreach (SecurityOutboundEscapeRecord rec in source)
+            {
+                string key = $"{rec.ObservedAtUtc.UtcTicks}|{rec.Transport}|{rec.Address}|{rec.Source}";
+                if (seen.Add(key))
+                {
+                    result.Add(rec);
+                }
+            }
+        }
+
+        if (hostContext.Properties.TryGetValue(SimulationPropertyKeys.OutboundEscapedCalls, out object? rawProp)
+            && rawProp is IEnumerable<SecurityOutboundEscapeRecord> propList)
+        {
+            AppendFrom(propList);
+        }
+
+        SandboxOutboundHttpSpy? spy = hostContext.Services?.GetService<SandboxOutboundHttpSpy>();
+        if (spy is not null)
+        {
+            AppendFrom(spy.EscapedCalls);
+        }
+
+        return result;
+    }
+
+    private static bool IsObservationForTimedOutEndpoint(
+        ISecurityTestHostContext hostContext,
+        MApiSecurityGraph graph,
+        MiddlewareLifecycleObservation obs)
+    {
+        SecurityEndpointTimeoutRegistry? registry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        if (registry is null || registry.TimedOutEndpointIds.Count == 0)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(obs.Method) && !string.IsNullOrWhiteSpace(obs.Path))
+        {
+            string directId = $"{obs.Method.Trim().ToUpperInvariant()} {NormalizeRequestPath(obs.Path)}";
+            if (registry.IsTimedOut(directId))
+            {
+                return true;
+            }
+        }
+
+        MApiSecurityEndpointNode? matched = TryMatchEndpoint(graph, obs.Method, obs.Path);
+        return matched is not null && registry.IsTimedOut(matched.EndpointId);
+    }
+
+    private void RecordPhaseFailure(
+        ISecurityTestHostContext hostContext,
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        string phaseName,
+        Exception ex)
+    {
+        string entry = $"PhaseFailed: {phaseName}: {ex.Message}";
+        _logger.LogError(ex, "[SecurityAuditOrchestrator] {Entry}", entry);
+
+        List<string> merged = [];
+        if (hostContext.Properties.TryGetValue(EnvironmentHealthGapsPropertyKey, out object? existing))
+        {
+            if (existing is IEnumerable<string> existingGaps)
+            {
+                foreach (string item in existingGaps)
+                {
+                    if (!string.IsNullOrWhiteSpace(item)
+                        && !merged.Contains(item, StringComparer.OrdinalIgnoreCase))
+                    {
+                        merged.Add(item);
+                    }
+                }
+            }
+            else if (existing is string singleGap && !string.IsNullOrWhiteSpace(singleGap))
+            {
+                merged.Add(singleGap);
+            }
+        }
+
+        if (!merged.Contains(entry, StringComparer.OrdinalIgnoreCase))
+        {
+            merged.Add(entry);
+        }
+
+        hostContext.Properties[EnvironmentHealthGapsPropertyKey] = merged;
+
+        oracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: "MSEC000",
+            Persona: "Orchestrator",
+            EndpointId: $"Phase:{phaseName}",
+            Outcome: "NotEvaluated",
+            StatusCode: 0,
+            Reason: "PhaseFailed",
+            Details: entry));
+    }
+
+    private void ReconcileMsec001WithRuntimeAuthorizationEvidence(
+        List<MSecurityFinding> findings,
+        IReadOnlyList<SecurityOracleVerificationRecord> oracleVerifications,
+        IReadOnlyList<SecurityFlowTranscript> flowTranscripts,
+        MApiSecurityGraph graph)
+    {
+        HashSet<string> endpointsWith401Or403 = new(StringComparer.OrdinalIgnoreCase);
+        foreach (SecurityOracleVerificationRecord rec in oracleVerifications)
+        {
+            if (rec.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden
+                && !string.IsNullOrWhiteSpace(rec.EndpointId))
+            {
+                endpointsWith401Or403.Add(rec.EndpointId);
+            }
+        }
+
+        foreach (SecurityFlowTranscript transcript in flowTranscripts)
+        {
+            foreach (SecurityFlowStepRecord step in transcript.OriginalSteps)
+            {
+                if (step.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden)
+                {
+                    MApiSecurityEndpointNode? matched = TryMatchEndpoint(graph, step.Method, step.RequestUri);
+                    if (matched is not null && !string.IsNullOrWhiteSpace(matched.EndpointId))
+                    {
+                        endpointsWith401Or403.Add(matched.EndpointId);
+                    }
+                }
+            }
+        }
+
+        if (endpointsWith401Or403.Count == 0)
+        {
+            return;
+        }
+
+        HashSet<string> provenPrivateLeakEndpoints = new(
+            findings
+                .Where(static f =>
+                    !f.IsSuppressedByBaseline
+                    && f.Severity >= MSecuritySeverity.High
+                    && (string.Equals(f.RuleId, MSecurityRuleIds.MSEC103, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.RuleId, MSecurityRuleIds.MSEC102, StringComparison.OrdinalIgnoreCase)))
+                .Select(static f => f.EndpointId),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (MSecurityFinding finding in findings)
+        {
+            if (!string.Equals(finding.RuleId, MSecurityRuleIds.MSEC001, StringComparison.OrdinalIgnoreCase)
+                || finding.IsSuppressedByBaseline
+                || finding.Severity < MSecuritySeverity.High
+                || string.IsNullOrWhiteSpace(finding.EndpointId))
+            {
+                continue;
+            }
+
+            if (endpointsWith401Or403.Contains(finding.EndpointId)
+                && !provenPrivateLeakEndpoints.Contains(finding.EndpointId))
+            {
+                finding.Severity = MSecuritySeverity.Info;
+                finding.IsBehavioralVerified = true;
+                finding.DevViewExclusionReason = "RuntimeRefused";
+                finding.Evidence = string.IsNullOrWhiteSpace(finding.Evidence)
+                    ? "Reconciled=RuntimePerRowAuthorizationObserved(401/403)"
+                    : $"{finding.Evidence}; Reconciled=RuntimePerRowAuthorizationObserved(401/403)";
+                _logger.LogInformation(
+                    "[SecurityAuditOrchestrator] Downgraded MSEC001 on {EndpointId} to Info because runtime probes observed HTTP 401/403 per-row authorization.",
+                    finding.EndpointId);
+            }
+        }
     }
 }
 

@@ -549,9 +549,9 @@ public sealed class SecurityFindingReproducerWriter
         string curlPath = Path.Combine(fullDirectory, "reproduce.sh");
         string xunitPath = Path.Combine(fullDirectory, "SecurityRegressionReproducerTests.cs");
 
-        string httpContent = BuildHttpFile(report, baseUrl);
-        string curlContent = BuildCurlScript(report, baseUrl);
-        string xunitContent = BuildXunitRegressionClass(report);
+        string httpContent = ArtifactPrivacyRedactor.Redact(BuildHttpFile(report, baseUrl), logger: _logger);
+        string curlContent = ArtifactPrivacyRedactor.Redact(BuildCurlScript(report, baseUrl), logger: _logger);
+        string xunitContent = ArtifactPrivacyRedactor.Redact(BuildXunitRegressionClass(report), logger: _logger);
 
         await File.WriteAllTextAsync(httpPath, httpContent, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(curlPath, curlContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken).ConfigureAwait(false);

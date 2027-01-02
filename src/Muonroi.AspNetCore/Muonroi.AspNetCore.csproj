@@ -3,8 +3,6 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
     <Description>ASP.NET Core integration: auto-CRUD controllers, middleware pipeline, license protection, and Muonroi hosting extensions.</Description>
   </PropertyGroup>
   <ItemGroup>
@@ -12,6 +10,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.Logging\Muonroi.Logging.csproj" />
+    <ProjectReference Include="..\Muonroi.Auth.Abstractions\Muonroi.Auth.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.AspNetCore.Abstractions\Muonroi.AspNetCore.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.Core\Muonroi.Core.csproj" />
     <ProjectReference Include="..\Muonroi.Tenancy.Abstractions\Muonroi.Tenancy.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.Tenancy.Core\Muonroi.Tenancy.Core.csproj" />

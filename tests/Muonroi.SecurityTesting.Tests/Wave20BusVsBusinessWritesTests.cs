@@ -17,46 +17,31 @@ namespace Muonroi.SecurityTesting.Tests;
 public sealed class Wave20BusVsBusinessWritesTests
 {
     // =========================================================================
-    // 1. IsInfrastructureBusTable Unit Matrix
+    // 1. Model-and-Statement Write-Sink Classification (Gate item 5: zero table-name lists)
     // =========================================================================
 
     [Theory]
-    [InlineData("tcis_bus.Inbox", true)]
-    [InlineData("tcis_bus.Published", true)]
-    [InlineData("[tcis_bus].[Lock]", true)]
-    [InlineData("cap.Received", true)]
-    [InlineData("cap.Published", true)]
-    [InlineData("hangfire.Job", true)]
-    [InlineData("quartz.Triggers", true)]
-    [InlineData("masstransit.InboxState", true)]
-    [InlineData("OutboxMessages", true)]
-    [InlineData("tcis_bus_inbox", true)]
-    [InlineData("dbo.cap_received", true)]
-    [InlineData("dbo.cap_published", true)]
-    [InlineData("dbo.QRTZ_TRIGGERS", true)]
-    [InlineData("dbo.Hangfire_State", true)]
-    [InlineData("dbo.ReceivedMessages", true)]
-    [InlineData("dbo.PublishedMessages", true)]
-    [InlineData("dbo.ScheduledJobs", true)]
-    [InlineData("dbo.DistributedLocks", true)]
-    [InlineData("dbo.BusLock", true)]
-    [InlineData("dbo.BusOwner", true)]
-    [InlineData("dbo.tbus_state", true)]
-    [InlineData("bus_infra.Published", true)]
-    [InlineData("event_bus.Owner", true)]
-    [InlineData("dbo.PortCalls", false)]
-    [InlineData("dbo.PortCallAudits", false)]
-    [InlineData("notification.Notification", false)]
-    [InlineData("dbo.VesselVisits", false)]
-    [InlineData("dbo.Orders", false)]
-    [InlineData("dbo.Received", false)]
-    [InlineData("dbo.Published", false)]
-    [InlineData("business.Published", false)]
-    [InlineData("", false)]
-    [InlineData("   ", false)]
-    public void D3_IsInfrastructureBusTable_ClassifiesBusVsBusinessTablesAccurately(string tableName, bool expected)
+    [InlineData("tcis_bus.Inbox", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("tcis_bus.Published", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("[tcis_bus].[Lock]", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("cap.Received", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("OutboxMessages", WriteSinkPassiveReason.NotInModel)]
+    [InlineData("dbo.Orders", WriteSinkPassiveReason.None)]
+    public void D3_WriteSinkClassifier_SeparatesUnmappedBusTablesFromMappedDomainTables_ZeroNameList(
+        string tableName,
+        WriteSinkPassiveReason expectedReason)
     {
-        EventConsumerSecuritySimulationModule.IsInfrastructureBusTable(tableName).Should().Be(expected);
+        ServiceCollection services = new();
+        services.AddDbContext<Wave20ConsumerDbContext>(opt => opt.UseInMemoryDatabase($"wave20-sink-{Guid.NewGuid():N}"));
+        using ServiceProvider sp = services.BuildServiceProvider();
+        WriteSinkRunTracker tracker = WriteSinkRunTracker.FromServices(sp);
+
+        ObservedSqlCommand insertCmd = new("INSERT", tableName, $"INSERT INTO {tableName} (Id) VALUES (@p0)", false, DateTimeOffset.UtcNow);
+        tracker.ClassifyWrite("consumer", insertCmd).Should().Be(expectedReason);
+
+        // Existing-row mutations (UPDATE/DELETE) ALWAYS count as substantive regardless of table name.
+        ObservedSqlCommand deleteCmd = new("DELETE", tableName, $"DELETE FROM {tableName} WHERE Id = @p0", false, DateTimeOffset.UtcNow);
+        tracker.ClassifyWrite("consumer", deleteCmd).Should().Be(WriteSinkPassiveReason.None);
     }
 
     // =========================================================================
@@ -113,21 +98,23 @@ public sealed class Wave20BusVsBusinessWritesTests
         inboxOutboxValid.Details.Should().Contain("InfraBusWritesOnly=True");
         inboxOutboxValid.Details.Should().NotContain("BusinessWriteTables=[");
 
-        // Consumer B: writes ONLY to tcis_bus.Inbox + tcis_bus.Published (SqlWrites > 0 via Published)
+        // Consumer B: writes ONLY to tcis_bus.Inbox + tcis_bus.Published (both NotInModel under Gate item 5)
         SecurityAsyncSurfaceRecord busPublishedSurface = result.SurfaceRecords.Should().ContainSingle(r =>
             r.ServiceName == nameof(Wave20BusPublishedOnlyConsumer)).Subject;
         busPublishedSurface.Status.Should().Be("ReachedHandler");
         busPublishedSurface.Notes.Should().NotBeNullOrWhiteSpace();
         busPublishedSurface.Notes.Should().Contain("BusinessEffect=InfraBusWritesOnly");
+        busPublishedSurface.Notes.Should().Contain("PassiveReason=NotInModel");
         SecurityAsyncPhaseOutcome busPublishedValid = busPublishedSurface.PhaseOutcomes!
             .Should().ContainSingle(p => p.Phase == "ValidEvent").Subject;
-        busPublishedValid.Outcome.Should().Be("Completed");
-        busPublishedValid.SqlWrites.Should().BeGreaterThan(0);
+        busPublishedValid.Outcome.Should().Be("CompletedNoBusinessEffect");
+        busPublishedValid.SqlWrites.Should().Be(0);
         busPublishedValid.Details.Should().NotBeNullOrWhiteSpace();
         busPublishedValid.Details.Should().Contain("WriteTables=[");
         busPublishedValid.Details.Should().Contain("tcis_bus.Inbox");
         busPublishedValid.Details.Should().Contain("tcis_bus.Published");
         busPublishedValid.Details.Should().Contain("InfraBusWritesOnly=True");
+        busPublishedValid.Details.Should().Contain("PassiveReason=NotInModel");
         busPublishedValid.Details.Should().NotContain("BusinessWriteTables=[");
 
         // Consumer C: writes to dbo.Orders + OutboxMessages (business + infra write)
@@ -161,7 +148,7 @@ public sealed class Wave20BusVsBusinessWritesTests
 
         coverage.EventConsumersDiscovered.Should().Be(3);
         coverage.EventConsumersCompleted.Should().Be(3);
-        coverage.EventConsumersCompletedWithWrites.Should().Be(2); // BusPublishedOnly + OrdersAndOutbox
+        coverage.EventConsumersCompletedWithWrites.Should().Be(1); // OrdersAndOutbox only (bus-only consumers have 0 substantive business writes)
         coverage.EventConsumersCompletedWithBusinessWrites.Should().Be(1); // OrdersAndOutbox only
     }
 
@@ -270,7 +257,7 @@ public sealed class Wave20BusVsBusinessWritesTests
                 Notes = "BusinessEffect=InfraBusWritesOnly",
                 PhaseOutcomes = null
             },
-            // Wave 19 record with WriteTables=[tcis_bus.Published] before InfraBusWritesOnly=True flag existed
+            // Record tagged InfraBusWritesOnly=True; PassiveReason=NotInModel (zero hardcoded table-name lists)
             new()
             {
                 SurfaceKind = "EventConsumer",
@@ -284,7 +271,7 @@ public sealed class Wave20BusVsBusinessWritesTests
                         "Completed",
                         SqlReads: 0,
                         SqlWrites: 1,
-                        Details: "WriteTables=[tcis_bus.Published]")
+                        Details: "WriteTables=[tcis_bus.Published]; InfraBusWritesOnly=True; PassiveReason=NotInModel")
                 ]
             }
         ];
@@ -385,10 +372,36 @@ public sealed class Wave20BusVsBusinessWritesTests
         public string Name { get; set; } = string.Empty;
     }
 
+    public sealed class Wave20OrderEntity
+    {
+        public string Id { get; set; } = string.Empty;
+        public string TenantId { get; set; } = string.Empty;
+        public string Code { get; set; } = string.Empty;
+    }
+
+    public sealed class Wave20OrderLineEntity
+    {
+        public int Id { get; set; }
+        public string OrderId { get; set; } = string.Empty;
+        public Wave20OrderEntity? Order { get; set; }
+    }
+
     public sealed class Wave20ConsumerDbContext(DbContextOptions<Wave20ConsumerDbContext> options)
         : DbContext(options)
     {
         public DbSet<Wave20DummyEntity> DummyEntities => Set<Wave20DummyEntity>();
+        public DbSet<Wave20OrderEntity> Orders => Set<Wave20OrderEntity>();
+        public DbSet<Wave20OrderLineEntity> OrderLines => Set<Wave20OrderLineEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Wave20OrderEntity>().ToTable("Orders");
+            modelBuilder.Entity<Wave20OrderLineEntity>(b =>
+            {
+                b.ToTable("OrderLines");
+                b.HasOne(l => l.Order).WithMany().HasForeignKey(l => l.OrderId);
+            });
+        }
     }
 
     public sealed class Wave20InboxOutboxEvent

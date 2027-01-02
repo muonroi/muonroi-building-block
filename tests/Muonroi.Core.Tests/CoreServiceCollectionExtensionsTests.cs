@@ -1,4 +1,3 @@
-using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Muonroi.Core.Abstractions.Configuration;
 using Muonroi.Core.Abstractions.Context;
@@ -39,7 +38,9 @@ public class CoreServiceCollectionExtensionsTests
 
         using ServiceProvider provider = services.BuildServiceProvider();
         provider.GetRequiredService<ILoggerFactory>().Should().NotBeNull();
-        provider.GetRequiredService<IHttpContextAccessor>().Should().NotBeNull();
+        // Core-purity: AddCoreServices no longer registers ASP.NET Core services
+        // (IHttpContextAccessor/ProblemDetails) or the Muonroi.Logging implementation.
+        services.Should().NotContain(sd => sd.ServiceType.Name == "IHttpContextAccessor");
         provider.GetRequiredService<IMJsonSerializeService>().Should().NotBeNull();
         provider.GetRequiredService<IMDateTimeService>().Should().BeOfType<MDateTimeService>();
         provider.GetRequiredService<ISystemExecutionContextAccessor>().Should().NotBeNull();

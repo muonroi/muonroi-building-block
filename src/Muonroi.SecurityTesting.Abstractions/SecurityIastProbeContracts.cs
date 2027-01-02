@@ -10,6 +10,9 @@ public sealed class SecurityIastProbeResult
 
     /// <summary>Gets or sets the number of live sink probes executed.</summary>
     public int ProbesExecuted { get; init; }
+
+    /// <summary>Gets or sets optional oracle verification records (for example <c>NotEvaluated</c> proof reasons) emitted by the sink probe.</summary>
+    public IReadOnlyList<SecurityOracleVerificationRecord> OracleVerifications { get; init; } = [];
 }
 
 /// <summary>

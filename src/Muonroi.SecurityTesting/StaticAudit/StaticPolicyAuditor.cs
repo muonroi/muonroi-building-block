@@ -91,6 +91,11 @@ public sealed class StaticPolicyAuditor
         "revoke-token",
         "2fa",
         "mfa",
+        "otp",
+        "check-otp",
+        "check_otp",
+        "verify-otp",
+        "verify_otp",
         "logout-all"
     };
 
@@ -240,6 +245,7 @@ public sealed class StaticPolicyAuditor
             AuditEntityBoundaryExposure(endpoint, findings);
             AuditUncheckedRecordWithOnBody(endpoint, findings);
             AuditValidationAndPaginationDrift(endpoint, findings, serviceProvider);
+            AuditDeprecatedExposedEndpoint(endpoint, findings);
         }
 
         _logger.LogInformation(
@@ -250,6 +256,35 @@ public sealed class StaticPolicyAuditor
             findings.Count);
 
         return findings;
+    }
+
+    private static void AuditDeprecatedExposedEndpoint(
+        MApiSecurityEndpointNode endpoint,
+        List<MSecurityFinding> findings)
+    {
+        if (!endpoint.Transport.IsDeprecated)
+        {
+            return;
+        }
+
+        string detail = string.IsNullOrWhiteSpace(endpoint.Transport.DeprecationMessage)
+            ? string.Empty
+            : $" ({endpoint.Transport.DeprecationMessage})";
+
+        findings.Add(new MSecurityFinding
+        {
+            RuleId = MSecurityRuleIds.MSEC005,
+            Severity = MSecuritySeverity.Medium,
+            OwaspApiCategory = "API9:2023",
+            OwaspTop10Category = "A05:2025",
+            CweId = "CWE-1059",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName ?? endpoint.EndpointId,
+            LocationMember = endpoint.Transport.ActionMethodName ?? endpoint.Transport.HttpMethod,
+            Message = $"Endpoint '{endpoint.EndpointId}' is marked [Obsolete]/deprecated{detail} yet remains publicly routable (OWASP API9 Shadow/Deprecated API).",
+            Evidence = $"IsDeprecated=true; Route={endpoint.Transport.RouteTemplate}",
+            IsRuntimeFinding = false
+        });
     }
 
     private static void AuditHostPosture(
@@ -411,7 +446,7 @@ public sealed class StaticPolicyAuditor
         List<MSecurityFinding> findings)
     {
         MEndpointAuthMetadata auth = endpoint.EndpointAuth;
-        if (auth.HasPublicEndpointAttribute || IsStandardInfrastructurePublicRoute(endpoint.Transport.RouteTemplate))
+        if (auth.HasPublicEndpointAttribute || PublicEndpointRouteClassifier.IsPublicByDesignForMissingAuth(endpoint))
         {
             return;
         }
@@ -436,12 +471,12 @@ public sealed class StaticPolicyAuditor
         {
             string reasonDetail = auth.HasAllowAnonymous
                 ? "Endpoint applies [AllowAnonymous] without a justifying [MPublicEndpoint(\"reason\")] declaration."
-                : "Endpoint lacks [Authorize], Muonroi permission attributes, and Mediator [MAuthorize] without [MPublicEndpoint(\"reason\")].";
+                : "Endpoint lacks [Authorize], Muonroi permission attributes, and Mediator [MAuthorize] without [MPublicEndpoint(\"reason\")] (static candidate capped at Medium without runtime proof of sensitive action or data).";
 
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC001,
-                Severity = MSecuritySeverity.Critical,
+                Severity = MSecuritySeverity.Medium,
                 OwaspApiCategory = "API5:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-306",
@@ -510,14 +545,14 @@ public sealed class StaticPolicyAuditor
             findings.Add(new MSecurityFinding
             {
                 RuleId = MSecurityRuleIds.MSEC202,
-                Severity = MSecuritySeverity.High,
+                Severity = MSecuritySeverity.Medium,
                 OwaspApiCategory = "API5:2023",
                 OwaspTop10Category = "A01:2025",
                 CweId = "CWE-862",
                 EndpointId = endpoint.EndpointId,
                 LocationType = endpoint.Transport.ControllerTypeName,
                 LocationMember = endpoint.Transport.ActionMethodName,
-                Message = $"{endpoint.EndpointId} is a sensitive identity/RBAC directory read endpoint guarded solely by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to enumerate users, roles, or permissions.",
+                Message = $"{endpoint.EndpointId} is a sensitive identity/RBAC directory read endpoint guarded solely by bare [Authorize] with no role, policy, or permission requirement (static candidate; requires runtime proof of foreign account or RBAC disclosure for High).",
                 Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedDirectorySegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
                 IsRuntimeFinding = false
             });
@@ -548,14 +583,14 @@ public sealed class StaticPolicyAuditor
         findings.Add(new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC202,
-            Severity = MSecuritySeverity.High,
+            Severity = MSecuritySeverity.Medium,
             OwaspApiCategory = "API5:2023",
             OwaspTop10Category = "A01:2025",
             CweId = "CWE-862",
             EndpointId = endpoint.EndpointId,
             LocationType = endpoint.Transport.ControllerTypeName,
             LocationMember = endpoint.Transport.ActionMethodName,
-            Message = $"{endpoint.EndpointId} is a mutating identity or privilege-management endpoint guarded only by bare [Authorize] with no role, policy, or permission requirement, allowing any authenticated user to invoke it.",
+            Message = $"{endpoint.EndpointId} is a mutating identity or privilege-management endpoint guarded only by bare [Authorize] with no role, policy, or permission requirement (static candidate; requires runtime proof of foreign-row or RBAC mutation for High/Critical).",
             Evidence = $"HttpMethod={endpoint.Transport.HttpMethod}; MatchedSegment={matchedSegment}; HasAuthorize=true; Roles=0; Policies=0; Permissions=0; MediatorHasMAuthorize=false",
             IsRuntimeFinding = false
         });
@@ -626,7 +661,7 @@ public sealed class StaticPolicyAuditor
         findings.Add(new MSecurityFinding
         {
             RuleId = MSecurityRuleIds.MSEC202,
-            Severity = hasPrivilegedFields ? MSecuritySeverity.Critical : MSecuritySeverity.High,
+            Severity = hasPrivilegedFields ? MSecuritySeverity.Critical : MSecuritySeverity.Medium,
             OwaspApiCategory = "API6:2023",
             OwaspTop10Category = hasPrivilegedFields ? "A01:2025" : "A07:2025",
             CweId = hasPrivilegedFields ? "CWE-915" : "CWE-306",
@@ -2240,27 +2275,6 @@ public sealed class StaticPolicyAuditor
         0x1D or 0x1E => 0,
         _ => -1
     };
-
-    private static bool IsStandardInfrastructurePublicRoute(string? routeTemplate)
-    {
-        if (string.IsNullOrWhiteSpace(routeTemplate))
-        {
-            return false;
-        }
-
-        string normalized = routeTemplate.Trim();
-        if (!normalized.StartsWith('/'))
-        {
-            normalized = "/" + normalized;
-        }
-
-        return string.Equals(normalized, "/", StringComparison.Ordinal)
-            || normalized.StartsWith("/.well-known/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/health", StringComparison.OrdinalIgnoreCase)
-            || normalized.StartsWith("/health/", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/grpc/live", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalized, "/grpc/ready", StringComparison.OrdinalIgnoreCase);
-    }
 
     private static string ExtractLeafPropertyName(string fieldPath)
     {

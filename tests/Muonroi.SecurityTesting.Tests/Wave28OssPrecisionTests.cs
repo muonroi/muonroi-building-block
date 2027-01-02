@@ -137,7 +137,7 @@ public sealed class Wave28OssPrecisionTests
     }
 
     [Fact]
-    public void Deliverable1_SummarizeCommands_HandlesMergeAndExcludesPassiveTables()
+    public void Deliverable1_SummarizeCommands_HandlesMergeAndExcludesPassiveWriteOnlySinkInserts()
     {
         List<ObservedSqlCommand> commands =
         [
@@ -145,22 +145,30 @@ public sealed class Wave28OssPrecisionTests
             new("INSERT", "Orders", "INSERT INTO Orders (Id) VALUES (@id)", true, DateTimeOffset.UtcNow, ["22222222-2222-2222-2222-222222222222"]),
             new("UPDATE", "Orders", "UPDATE Orders SET Status = 'Paid' WHERE Id = @id", true, DateTimeOffset.UtcNow, ["33333333-3333-3333-3333-333333333333"]),
             new("MERGE", "Orders", "MERGE INTO Orders USING ... WHERE Id = @id", true, DateTimeOffset.UtcNow, ["44444444-4444-4444-4444-444444444444"]),
-            new("DELETE", "AuditLogs", "DELETE FROM AuditLogs WHERE Id = @id", true, DateTimeOffset.UtcNow, ["55555555-5555-5555-5555-555555555555"])
+            new("INSERT", "AuditLogs", "INSERT INTO AuditLogs (Id) VALUES (@id)", true, DateTimeOffset.UtcNow, ["55555555-5555-5555-5555-555555555555"]),
+            new("DELETE", "AuditLogs", "DELETE FROM AuditLogs WHERE Id = @id", true, DateTimeOffset.UtcNow, ["66666666-6666-6666-6666-666666666666"])
         ];
 
         ScopedSqlCommandSummary summary = ScopedEfSqlAuditListener.SummarizeCommands(
             commands,
-            SecurityMeshHost.IsPassiveInfrastructureTable);
+            cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(cmd.TableName, "AuditLogs", StringComparison.OrdinalIgnoreCase)
+                    ? WriteSinkPassiveReason.WriteOnlySink
+                    : WriteSinkPassiveReason.None);
 
         summary.ReadCount.Should().Be(1);
-        summary.WriteCount.Should().Be(3);
+        // Gate item 5 Rule 1: DELETE FROM AuditLogs counts as substantive; only pure INSERT to WriteOnlySink is passive.
+        summary.WriteCount.Should().Be(4);
         summary.InsertCount.Should().Be(1);
         summary.UpdateCount.Should().Be(1);
-        summary.DeleteCount.Should().Be(1);
+        summary.DeleteCount.Should().Be(2);
+        summary.PassiveWriteCount.Should().Be(1);
+        summary.PassiveWriteReasons.Should().Equal([WriteSinkPassiveReason.WriteOnlySink]);
         summary.InsertReferencedIds.Should().Equal(["22222222-2222-2222-2222-222222222222"]);
         summary.MutationReferencedIds.Should().Equal([
             "33333333-3333-3333-3333-333333333333",
-            "44444444-4444-4444-4444-444444444444"
+            "44444444-4444-4444-4444-444444444444",
+            "66666666-6666-6666-6666-666666666666"
         ]);
         summary.MutationReferencedIds.Should().NotContain("11111111-1111-1111-1111-111111111111");
         summary.MutationReferencedIds.Should().NotContain("22222222-2222-2222-2222-222222222222");

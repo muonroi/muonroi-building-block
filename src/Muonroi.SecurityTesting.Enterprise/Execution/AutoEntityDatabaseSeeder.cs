@@ -1,4 +1,8 @@
+using System.Data;
+using System.Runtime.CompilerServices;
+using Microsoft.EntityFrameworkCore.Storage;
 using Muonroi.SecurityTesting.Enterprise.Iast;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Execution;
 
@@ -8,9 +12,43 @@ namespace Muonroi.SecurityTesting.Enterprise.Execution;
 /// by <c>TenantA</c>/<c>UserA</c> into empty tables so downstream BOLA (<c>MSEC103</c>), Update, Delete, and
 /// Flow Matrix probes operate against genuine persisted rows rather than empty-table 404s.
 /// </summary>
-internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? logger = null) : ISecurityDataSeeder
+internal sealed class AutoEntityDatabaseSeeder(ILogger<AutoEntityDatabaseSeeder>? logger = null) : ISecurityDataSeeder
 {
-    private readonly IMLog<AutoEntityDatabaseSeeder>? _logger = logger;
+    private readonly ILogger<AutoEntityDatabaseSeeder>? _logger = logger;
+    private readonly object _diagnosticSync = new();
+    private readonly List<string> _lastUnavailableDbContexts = [];
+    private readonly Dictionary<string, int> _lastConstraintFailureCountsByTable = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Diagnostic entries (<c>DbContextUnavailable: &lt;type&gt;: &lt;reason&gt;</c>) recorded during the most recent
+    /// <see cref="SeedAsync"/> run for any registered <see cref="DbContext"/> whose model or connection could not be
+    /// initialized outside an active request scope.
+    /// </summary>
+    public IReadOnlyList<string> LastUnavailableDbContexts
+    {
+        get
+        {
+            lock (_diagnosticSync)
+            {
+                return [.. _lastUnavailableDbContexts];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Count of constraint/save failures encountered per table during the most recent <see cref="SeedAsync"/> run.
+    /// Seeding stops after the first failure for any given table across all contexts (max count = 1 per table).
+    /// </summary>
+    public IReadOnlyDictionary<string, int> LastConstraintFailureCountsByTable
+    {
+        get
+        {
+            lock (_diagnosticSync)
+            {
+                return new Dictionary<string, int>(_lastConstraintFailureCountsByTable, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+    }
 
     private static readonly HashSet<string> SkippedEntityTokens = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -36,7 +74,13 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         string userAId,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(serviceProvider);
+        SecurityGuard.NotNull(serviceProvider);
+
+        lock (_diagnosticSync)
+        {
+            _lastUnavailableDbContexts.Clear();
+            _lastConstraintFailureCountsByTable.Clear();
+        }
 
         Dictionary<string, string> seeded = new(StringComparer.OrdinalIgnoreCase);
         RegisteredDbContextRegistry? registry = serviceProvider.GetService<RegisteredDbContextRegistry>();
@@ -46,34 +90,46 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         }
 
         Dictionary<Type, object> seededPrimaryKeysByClrType = [];
+        HashSet<string> populatedOrFailedTables = new(StringComparer.OrdinalIgnoreCase);
         Guid deterministicUserGuid = Guid.TryParse(userAId, out Guid parsedUser)
             ? parsedUser
             : CreateDeterministicGuid(userAId);
+
+        using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(serviceProvider);
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
 
         foreach (Type dbContextType in registry.DbContextTypes)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             DbContext? db;
+            List<IEntityType> orderedEntities;
             try
             {
                 db = serviceProvider.GetService(dbContextType) as DbContext;
+                if (db is null)
+                {
+                    continue;
+                }
+
+                // Isolate model compilation and relational connection lookup per DbContext so a per-request
+                // DbContext without a configured provider outside a request is recorded and skipped cleanly.
+                orderedEntities = TopologicalSortEntityTypes(db.Model.GetEntityTypes());
+                if (db.Database.IsRelational())
+                {
+                    _ = db.Database.GetDbConnection();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                _logger?.Debug(
-                    "[AutoEntityDatabaseSeeder] Could not resolve DbContext '{DbContextType}': {Message}",
-                    dbContextType.Name,
-                    ex.Message);
+                RecordUnavailableDbContext(dbContextType, ex.Message);
                 continue;
             }
 
-            if (db is null)
-            {
-                continue;
-            }
-
-            List<IEntityType> orderedEntities = TopologicalSortEntityTypes(db.Model.GetEntityTypes());
             foreach (IEntityType entityType in orderedEntities)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -82,12 +138,28 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                     continue;
                 }
 
-                // 1. Check if table already contains a row (e.g., from app seeders); harvest its PK directly.
-                object? existingPk = TryReadExistingPrimaryKey(db, entityType);
-                if (existingPk is not null)
+                string tableKey = ResolveTableKey(entityType);
+                if (populatedOrFailedTables.Contains(tableKey))
                 {
-                    seededPrimaryKeysByClrType[entityType.ClrType] = existingPk;
-                    RecordSeededKey(seeded, entityType, existingPk);
+                    continue;
+                }
+
+                // 1. Check if the physical table already contains a row (bypassing EF global query filters on
+                // relational providers so install-populated tables are NEVER re-inserted into).
+                (bool hasAnyRow, object? existingPk) = await TryReadExistingTableStateAsync(
+                    db,
+                    entityType,
+                    userAId,
+                    cancellationToken).ConfigureAwait(false);
+                if (hasAnyRow)
+                {
+                    populatedOrFailedTables.Add(tableKey);
+                    if (existingPk is not null)
+                    {
+                        seededPrimaryKeysByClrType[entityType.ClrType] = existingPk;
+                        RecordSeededKey(seeded, entityType, existingPk);
+                    }
+
                     continue;
                 }
 
@@ -107,6 +179,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 {
                     db.Add(entity);
                     await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    populatedOrFailedTables.Add(tableKey);
 
                     object? pkValue = ExtractPrimaryKeyValue(entity, entityType);
                     if (pkValue is not null)
@@ -121,10 +194,14 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 }
                 catch (Exception ex)
                 {
-                    // Safely detach failed entity so subsequent independent tables can still seed cleanly.
+                    // Safely detach failed entity, record the failure count, and stop after the first failure
+                    // for this table across all DbContexts so shared modular tables are never retried.
                     db.ChangeTracker.Clear();
+                    populatedOrFailedTables.Add(tableKey);
+                    IncrementConstraintFailureCount(tableKey);
                     _logger?.Debug(
-                        "[AutoEntityDatabaseSeeder] Skipped entity '{EntityType}' due to schema/constraint requirement: {Message}",
+                        "[AutoEntityDatabaseSeeder] Skipped table '{TableKey}' ({EntityType}) after first schema/constraint failure: {Message}",
+                        tableKey,
                         entityType.ClrType.Name,
                         ex.Message);
                 }
@@ -134,7 +211,106 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         return seeded;
     }
 
-    private static bool ShouldAttemptSeed(IEntityType entityType)
+    /// <summary>
+    /// Seeds a single synthetic valid row into an empty EF Core entity table (for example a read-only reference/lookup
+    /// table with no POST creator API), supporting private primary-key constructors and EF Core MaxLength constraints.
+    /// </summary>
+    internal async Task<object?> TrySeedSingleEmptyEntityAsync(
+        DbContext db,
+        IEntityType entityType,
+        string tenantAId,
+        string userAId,
+        IReadOnlySet<string>? routeParameterHints,
+        CancellationToken cancellationToken,
+        HashSet<string>? failedTables = null)
+    {
+        SecurityGuard.NotNull(db);
+        SecurityGuard.NotNull(entityType);
+
+        if (!ShouldAttemptSeed(entityType, allowNonParameterlessConstructor: true))
+        {
+            return null;
+        }
+
+        string tableKey = ResolveTableKey(entityType);
+        if (failedTables is not null && failedTables.Contains(tableKey))
+        {
+            return null;
+        }
+
+        using IDisposable suppressSql = ScopedEfSqlAuditListener.BeginSuppression();
+
+        // Verify the physical table is genuinely empty (bypassing global query filters) before inserting.
+        (bool hasAnyRow, _) = await TryReadExistingTableStateAsync(db, entityType, userAId, cancellationToken).ConfigureAwait(false);
+        if (hasAnyRow)
+        {
+            return null;
+        }
+
+        Guid deterministicUserGuid = Guid.TryParse(userAId, out Guid parsedUser)
+            ? parsedUser
+            : CreateDeterministicGuid(userAId);
+
+        Dictionary<Type, object> existingPrincipalPks = [];
+        foreach (IForeignKey fk in entityType.GetForeignKeys())
+        {
+            if (fk.PrincipalEntityType == entityType || fk.Properties.Count != 1)
+            {
+                continue;
+            }
+
+            (_, object? principalPk) = await TryReadExistingTableStateAsync(
+                db,
+                fk.PrincipalEntityType,
+                userAId,
+                cancellationToken).ConfigureAwait(false);
+            if (principalPk is not null)
+            {
+                existingPrincipalPks[fk.PrincipalEntityType.ClrType] = principalPk;
+            }
+            else if (fk.IsRequired)
+            {
+                return null;
+            }
+        }
+
+        object? entity = TryConstructMinimalEntity(
+            entityType,
+            tenantAId,
+            userAId,
+            deterministicUserGuid,
+            existingPrincipalPks,
+            routeParameterHints);
+        if (entity is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            db.Add(entity);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return entity;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            db.ChangeTracker.Clear();
+            failedTables?.Add(tableKey);
+            IncrementConstraintFailureCount(tableKey);
+            _logger?.Debug(
+                "[AutoEntityDatabaseSeeder] Synthetic empty-table seed skipped for table '{TableKey}' ({EntityType}) after first constraint failure: {Message}",
+                tableKey,
+                entityType.ClrType.Name,
+                ex.Message);
+            return null;
+        }
+    }
+
+    private static bool ShouldAttemptSeed(IEntityType entityType, bool allowNonParameterlessConstructor = false)
     {
         Type clr = entityType.ClrType;
         if (clr.IsAbstract || clr.IsValueType || entityType.IsOwned())
@@ -159,6 +335,11 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
             {
                 return false;
             }
+        }
+
+        if (allowNonParameterlessConstructor)
+        {
+            return true;
         }
 
         return clr.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes) is not null;
@@ -200,7 +381,229 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         return sorted;
     }
 
-    private object? TryReadExistingPrimaryKey(DbContext db, IEntityType entityType)
+    private void RecordUnavailableDbContext(Type dbContextType, string reason)
+    {
+        string entry = $"DbContextUnavailable: {dbContextType.Name}: {reason}";
+        lock (_diagnosticSync)
+        {
+            if (!_lastUnavailableDbContexts.Contains(entry, StringComparer.Ordinal))
+            {
+                _lastUnavailableDbContexts.Add(entry);
+            }
+        }
+
+        _logger?.Warn(
+            "[AutoEntityDatabaseSeeder] {Entry}",
+            entry);
+    }
+
+    private void IncrementConstraintFailureCount(string tableKey)
+    {
+        lock (_diagnosticSync)
+        {
+            _lastConstraintFailureCountsByTable[tableKey] =
+                _lastConstraintFailureCountsByTable.TryGetValue(tableKey, out int current)
+                    ? current + 1
+                    : 1;
+        }
+    }
+
+    private static string ResolveTableKey(IEntityType entityType)
+    {
+        string? tableName = entityType.GetTableName();
+        if (string.IsNullOrWhiteSpace(tableName))
+        {
+            return entityType.ClrType.Name;
+        }
+
+        string? schema = entityType.GetSchema();
+        return string.IsNullOrWhiteSpace(schema)
+            ? tableName
+            : $"{schema}.{tableName}";
+    }
+
+    private async Task<(bool HasAnyRow, object? ExistingPk)> TryReadExistingTableStateAsync(
+        DbContext db,
+        IEntityType entityType,
+        string? preferredUserAId,
+        CancellationToken cancellationToken)
+    {
+        if (db.Database.IsRelational())
+        {
+            string? tableName = entityType.GetTableName();
+            IProperty? pkProp = entityType.FindPrimaryKey()?.Properties.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(tableName) && pkProp is not null)
+            {
+                string? schema = entityType.GetSchema();
+                StoreObjectIdentifier storeObj = StoreObjectIdentifier.Table(tableName, schema);
+                string pkColumn = pkProp.GetColumnName(storeObj) ?? pkProp.GetColumnName() ?? pkProp.Name;
+
+                try
+                {
+                    ISqlGenerationHelper sqlHelper = db.GetService<ISqlGenerationHelper>();
+                    string delimitedTable = sqlHelper.DelimitIdentifier(tableName, schema);
+                    string delimitedPk = sqlHelper.DelimitIdentifier(pkColumn);
+
+                    DbConnection connection = db.Database.GetDbConnection();
+                    bool openedHere = connection.State != ConnectionState.Open;
+                    if (openedHere)
+                    {
+                        await db.Database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    try
+                    {
+                        // For user/principal tables, prefer the actual UserA/owner primary key if present so
+                        // seeded FK child rows are owned by Victim A / Owner instead of an arbitrary covering-index row.
+                        if (!string.IsNullOrWhiteSpace(preferredUserAId)
+                            && IsLikelyUserPrincipalEntity(entityType, tableName)
+                            && TryParsePrimaryKeyCandidate(preferredUserAId, pkProp.ClrType, out object? parsedUserPk)
+                            && parsedUserPk is not null)
+                        {
+                            await using DbCommand userCmd = connection.CreateCommand();
+                            userCmd.CommandText = $"SELECT {delimitedPk} FROM {delimitedTable} WHERE {delimitedPk} = @uid";
+                            userCmd.CommandTimeout = 10;
+                            DbParameter uidParam = userCmd.CreateParameter();
+                            uidParam.ParameterName = "@uid";
+                            uidParam.Value = parsedUserPk;
+                            userCmd.Parameters.Add(uidParam);
+
+                            await using DbDataReader userReader = await userCmd
+                                .ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (await userReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                            {
+                                object? rawUserVal = userReader.IsDBNull(0) ? null : userReader.GetValue(0);
+                                object? convertedUserPk = ConvertRawPrimaryKeyValue(rawUserVal, pkProp.ClrType);
+                                return (true, convertedUserPk);
+                            }
+                        }
+
+                        // Always ORDER BY primary key so SQLite/Postgres never pick an arbitrary secondary covering
+                        // index (e.g. alphabetical UserNameIndex returning a low-priv user before owner ID 1).
+                        await using DbCommand cmd = connection.CreateCommand();
+                        cmd.CommandText = $"SELECT {delimitedPk} FROM {delimitedTable} ORDER BY {delimitedPk}";
+                        cmd.CommandTimeout = 10;
+
+                        await using DbDataReader reader = await cmd
+                            .ExecuteReaderAsync(CommandBehavior.SingleRow, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                        {
+                            object? rawVal = reader.IsDBNull(0) ? null : reader.GetValue(0);
+                            object? convertedPk = ConvertRawPrimaryKeyValue(rawVal, pkProp.ClrType);
+                            return (true, convertedPk);
+                        }
+
+                        return (false, null);
+                    }
+                    finally
+                    {
+                        if (openedHere)
+                        {
+                            await db.Database.CloseConnectionAsync().ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Debug(
+                        "[AutoEntityDatabaseSeeder] Raw relational probe failed for table '{TableName}' ({EntityType}); falling back to EF IgnoreQueryFilters check: {Message}",
+                        tableName,
+                        entityType.ClrType.Name,
+                        ex.Message);
+                }
+            }
+        }
+
+        return TryReadExistingPrimaryKeyNoFilters(db, entityType);
+    }
+
+    private static bool IsLikelyUserPrincipalEntity(IEntityType entityType, string tableName)
+    {
+        string clrName = entityType.ClrType.Name;
+        return tableName.Contains("User", StringComparison.OrdinalIgnoreCase)
+            || clrName.Contains("User", StringComparison.OrdinalIgnoreCase)
+            || tableName.Equals("Accounts", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryParsePrimaryKeyCandidate(string rawId, Type pkClrType, out object? parsed)
+    {
+        parsed = null;
+        Type dest = Nullable.GetUnderlyingType(pkClrType) ?? pkClrType;
+        if (dest == typeof(int) && int.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i))
+        {
+            parsed = i;
+            return true;
+        }
+
+        if (dest == typeof(long) && long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+        {
+            parsed = l;
+            return true;
+        }
+
+        if (dest == typeof(Guid) && Guid.TryParse(rawId, out Guid g) && g != Guid.Empty)
+        {
+            parsed = g;
+            return true;
+        }
+
+        if (dest == typeof(string) && !string.IsNullOrWhiteSpace(rawId))
+        {
+            parsed = rawId.Trim();
+            return true;
+        }
+
+        return false;
+    }
+
+    private object? ConvertRawPrimaryKeyValue(object? rawVal, Type pkClrType)
+    {
+        if (rawVal is null or DBNull)
+        {
+            return null;
+        }
+
+        Type dest = Nullable.GetUnderlyingType(pkClrType) ?? pkClrType;
+        if (dest.IsInstanceOfType(rawVal))
+        {
+            return rawVal is Guid g && g == Guid.Empty ? null : rawVal;
+        }
+
+        if (dest == typeof(Guid) && rawVal is string s && Guid.TryParse(s, out Guid parsed))
+        {
+            return parsed == Guid.Empty ? null : parsed;
+        }
+
+        if (dest == typeof(string))
+        {
+            string? text = rawVal.ToString();
+            return string.IsNullOrWhiteSpace(text) ? null : text;
+        }
+
+        try
+        {
+            object converted = Convert.ChangeType(rawVal, dest, CultureInfo.InvariantCulture);
+            string? text = converted.ToString();
+            return string.IsNullOrWhiteSpace(text) || text == "0" ? null : converted;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[AutoEntityDatabaseSeeder] Could not convert raw PK value '{RawValue}' to '{DestType}': {Message}",
+                rawVal,
+                dest.Name,
+                ex.Message);
+            return rawVal;
+        }
+    }
+
+    private (bool HasAnyRow, object? ExistingPk) TryReadExistingPrimaryKeyNoFilters(DbContext db, IEntityType entityType)
     {
         try
         {
@@ -209,20 +612,48 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 .FirstOrDefault(static m => m.Name == nameof(DbContext.Set) && m.IsGenericMethodDefinition && m.GetParameters().Length == 0);
             if (setMethod is null)
             {
-                return null;
+                return (false, null);
             }
 
             object? dbSet = setMethod.MakeGenericMethod(entityType.ClrType).Invoke(db, null);
-            if (dbSet is not System.Collections.IEnumerable enumerable)
+            if (dbSet is null)
             {
-                return null;
+                return (false, null);
+            }
+
+            object queryable = dbSet;
+            MethodInfo? ignoreFiltersMethod = typeof(EntityFrameworkQueryableExtensions)
+                .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(static m =>
+                    m.Name == nameof(EntityFrameworkQueryableExtensions.IgnoreQueryFilters)
+                    && m.IsGenericMethodDefinition
+                    && m.GetParameters().Length == 1);
+            if (ignoreFiltersMethod is not null)
+            {
+                queryable = ignoreFiltersMethod.MakeGenericMethod(entityType.ClrType).Invoke(null, [queryable]) ?? queryable;
+            }
+
+            MethodInfo? asNoTrackingMethod = typeof(EntityFrameworkQueryableExtensions)
+                .GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .FirstOrDefault(static m =>
+                    m.Name == nameof(EntityFrameworkQueryableExtensions.AsNoTracking)
+                    && m.IsGenericMethodDefinition
+                    && m.GetParameters().Length == 1);
+            if (asNoTrackingMethod is not null)
+            {
+                queryable = asNoTrackingMethod.MakeGenericMethod(entityType.ClrType).Invoke(null, [queryable]) ?? queryable;
+            }
+
+            if (queryable is not System.Collections.IEnumerable enumerable)
+            {
+                return (false, null);
             }
 
             foreach (object? row in enumerable)
             {
                 if (row is not null)
                 {
-                    return ExtractPrimaryKeyValue(row, entityType);
+                    return (true, ExtractPrimaryKeyValue(row, entityType));
                 }
             }
         }
@@ -234,7 +665,7 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 ex.Message);
         }
 
-        return null;
+        return (false, null);
     }
 
     private object? TryConstructMinimalEntity(
@@ -242,18 +673,50 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         string tenantAId,
         string userAId,
         Guid userAGuid,
-        Dictionary<Type, object> seededPks)
+        Dictionary<Type, object> seededPks,
+        IReadOnlySet<string>? routeParameterHints = null)
     {
-        object? instance;
+        object? instance = null;
+        Type clr = entityType.ClrType;
+        IKey? pk = entityType.FindPrimaryKey();
+        IProperty? singlePkProp = pk is { Properties.Count: 1 } ? pk.Properties[0] : null;
+
         try
         {
-            instance = Activator.CreateInstance(entityType.ClrType, nonPublic: true);
+            ConstructorInfo? parameterlessCtor = clr.GetConstructor(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                Type.EmptyTypes);
+            if (parameterlessCtor is not null)
+            {
+                instance = parameterlessCtor.Invoke(null);
+            }
+            else if (singlePkProp is not null)
+            {
+                Type pkType = Nullable.GetUnderlyingType(singlePkProp.ClrType) ?? singlePkProp.ClrType;
+                ConstructorInfo? pkCtor = clr.GetConstructor(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    [pkType]);
+                if (pkCtor is not null)
+                {
+                    object? pkArg = BuildSafePropertyValue(singlePkProp, pkType, clr.Name);
+                    if (pkArg is not null)
+                    {
+                        instance = pkCtor.Invoke([pkArg]);
+                    }
+                }
+            }
+
+            if (instance is null)
+            {
+                instance = RuntimeHelpers.GetUninitializedObject(clr);
+                InitializeNullCollectionFields(instance, clr);
+            }
         }
         catch (Exception ex)
         {
             _logger?.Debug(
                 "[AutoEntityDatabaseSeeder] Failed to instantiate '{EntityType}': {Message}",
-                entityType.ClrType.Name,
+                clr.Name,
                 ex.Message);
             return null;
         }
@@ -278,7 +741,6 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
             }
         }
 
-        IKey? pk = entityType.FindPrimaryKey();
         HashSet<string> pkNames = pk is not null
             ? new HashSet<string>(pk.Properties.Select(static p => p.Name), StringComparer.OrdinalIgnoreCase)
             : [];
@@ -329,8 +791,19 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
                 continue;
             }
 
-            // Only populate required/non-nullable properties (or Guid EntityId/Id).
-            bool shouldPopulate = !prop.IsNullable || pkNames.Contains(propName) || propName.Equals("EntityId", StringComparison.OrdinalIgnoreCase);
+            // Populate required/non-nullable properties, PKs, EntityId, AND nullable natural-key/indexed short strings
+            // referenced by GET route parameters (e.g. {listKey}, {code}, {vesCd}) so lookup endpoints resolve cleanly.
+            bool isRouteMatchedOrIndexedLookupString = targetType == typeof(string)
+                && (prop.IsIndex()
+                    || prop.IsUniqueIndex()
+                    || (routeParameterHints is not null && routeParameterHints.Contains(propName))
+                    || propName.EndsWith("Code", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Key", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Cd", StringComparison.OrdinalIgnoreCase));
+            bool shouldPopulate = !prop.IsNullable
+                || pkNames.Contains(propName)
+                || propName.Equals("EntityId", StringComparison.OrdinalIgnoreCase)
+                || isRouteMatchedOrIndexedLookupString;
             if (!shouldPopulate)
             {
                 continue;
@@ -350,6 +823,39 @@ internal sealed class AutoEntityDatabaseSeeder(IMLog<AutoEntityDatabaseSeeder>? 
         }
 
         return instance;
+    }
+
+    private void InitializeNullCollectionFields(object instance, Type clr)
+    {
+        for (Type? current = clr; current is not null && current != typeof(object); current = current.BaseType)
+        {
+            foreach (FieldInfo field in current.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (field.GetValue(instance) is not null)
+                {
+                    continue;
+                }
+
+                Type ft = field.FieldType;
+                if (!ft.IsAbstract && !ft.IsInterface && ft != typeof(string) &&
+                    typeof(System.Collections.IEnumerable).IsAssignableFrom(ft) &&
+                    ft.GetConstructor(Type.EmptyTypes) is not null)
+                {
+                    try
+                    {
+                        field.SetValue(instance, Activator.CreateInstance(ft));
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.Debug(
+                            "[AutoEntityDatabaseSeeder] Could not initialize collection field '{FieldName}' on '{TypeName}': {Message}",
+                            field.Name,
+                            clr.Name,
+                            ex.Message);
+                    }
+                }
+            }
+        }
     }
 
     private static object? BuildSafePropertyValue(IProperty prop, Type targetType, string entityName)

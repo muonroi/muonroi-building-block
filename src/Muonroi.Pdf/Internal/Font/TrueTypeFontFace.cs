@@ -12,6 +12,8 @@ internal sealed class TrueTypeFontFace
     private readonly ushort[] _advanceWidths;
     private readonly CmapFormat4? _cmap4;
     private readonly CmapFormat12? _cmap12;
+    private readonly IReadOnlyDictionary<string, (int Offset, int Length)> _tables;
+    private readonly Lazy<OpenTypeShaper> _shaper;
 
     internal ReadOnlyMemory<byte> Bytes => _fontBytes;
     internal string FamilyName { get; }
@@ -23,6 +25,44 @@ internal sealed class TrueTypeFontFace
     internal short LineGap { get; }
     internal int LineHeight => Ascender - Descender + LineGap;
     internal TrueTypeKerningTable? Kerning { get; }
+
+    /// <summary>Glyph count from <c>maxp</c> (0 when the table is absent).</summary>
+    internal int NumGlyphs { get; }
+
+    /// <summary>True for CBDT/CBLC color-bitmap fonts (Noto Color Emoji): glyphs are
+    /// PNG bitmaps, there is no <c>glyf</c> outline table to subset/embed as a font.</summary>
+    internal bool IsColorBitmapFont =>
+        _tables.ContainsKey("CBDT") && _tables.ContainsKey("CBLC");
+
+    /// <summary>True when the font carries COLR/CPAL color glyph layers. COLR layers
+    /// are not rendered as color yet; such fonts fall back to their monochrome
+    /// outlines (or to the monochrome emoji package when registered).</summary>
+    internal bool HasColrLayers => _tables.ContainsKey("COLR");
+
+    /// <summary>Lazily parsed GSUB/GPOS/GDEF shaping engine for this face.</summary>
+    internal OpenTypeShaper Shaper => _shaper.Value;
+
+    internal bool TryGetTable(string tag, out int offset, out int length)
+    {
+        if (_tables.TryGetValue(tag, out (int Offset, int Length) table))
+        {
+            offset = table.Offset;
+            length = table.Length;
+            return true;
+        }
+        offset = -1;
+        length = 0;
+        return false;
+    }
+
+    /// <summary>Horizontal advance of a glyph id in font units. Glyphs beyond the
+    /// <c>hmtx</c> long-metric count share the last advance, per spec.</summary>
+    internal int AdvanceFUnits(ushort gid)
+    {
+        if (_advanceWidths.Length == 0)
+            return UnitsPerEm;
+        return gid < _advanceWidths.Length ? _advanceWidths[gid] : _advanceWidths[^1];
+    }
 
     private TrueTypeFontFace(
         ReadOnlyMemory<byte> fontBytes,
@@ -36,7 +76,9 @@ internal sealed class TrueTypeFontFace
         ushort[] advanceWidths,
         CmapFormat4? cmap4,
         CmapFormat12? cmap12,
-        TrueTypeKerningTable? kerning)
+        TrueTypeKerningTable? kerning,
+        IReadOnlyDictionary<string, (int Offset, int Length)> tables,
+        int numGlyphs)
     {
         _fontBytes = fontBytes;
         FamilyName = familyName;
@@ -50,6 +92,10 @@ internal sealed class TrueTypeFontFace
         _cmap4 = cmap4;
         _cmap12 = cmap12;
         Kerning = kerning;
+        _tables = tables;
+        NumGlyphs = numGlyphs;
+        _shaper = new Lazy<OpenTypeShaper>(() => new OpenTypeShaper(this),
+            LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     internal static TrueTypeFontFace? TryParse(ReadOnlyMemory<byte> fontBytes)
@@ -69,6 +115,7 @@ internal sealed class TrueTypeFontFace
         int cmapOff = -1, cmapLen = 0;
         int nameOff = -1, nameLen = 0;
         int kernOff = -1, kernLen = 0;
+        var tables = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
 
         for (int i = 0; i < numTables; i++)
         {
@@ -79,6 +126,7 @@ internal sealed class TrueTypeFontFace
                 continue;
 
             ReadOnlySpan<byte> tag = span.Slice(rec, 4);
+            tables[Encoding.ASCII.GetString(tag)] = ((int)offset, (int)length);
             if (tag.SequenceEqual("head"u8)) { headOff = (int)offset; headLen = (int)length; }
             else if (tag.SequenceEqual("hhea"u8)) { hheaOff = (int)offset; hheaLen = (int)length; }
             else if (tag.SequenceEqual("hmtx"u8)) { hmtxOff = (int)offset; hmtxLen = (int)length; }
@@ -141,10 +189,15 @@ internal sealed class TrueTypeFontFace
             ? TrueTypeKerningTable.TryParse(span, kernOff, kernLen)
             : null;
 
+        int numGlyphs = tables.TryGetValue("maxp", out (int Offset, int Length) maxp)
+            && maxp.Length >= 6
+            ? BinaryPrimitives.ReadUInt16BigEndian(span.Slice(maxp.Offset + 4, 2))
+            : 0;
+
         return new TrueTypeFontFace(
             fontBytes, familyName, isBold, isItalic,
             unitsPerEm, ascender, descender, lineGap,
-            advanceWidths, cmap4, cmap12, kerning);
+            advanceWidths, cmap4, cmap12, kerning, tables, numGlyphs);
     }
 
     internal float GetKerningPt(ushort leftGid, ushort rightGid, float fontSizePt) =>
@@ -161,19 +214,41 @@ internal sealed class TrueTypeFontFace
         return ((float)rawAdvance * fontSize) / UnitsPerEm;
     }
 
-    internal ushort MapCodepointToGid(int codepoint)
+    internal ushort MapCodepointToGid(int codepoint) =>
+        TryMapCodepointToGid(codepoint, out ushort gid) ? gid : (ushort)0;
+
+    /// <summary>
+    /// Maps a Unicode codepoint (BMP or astral) to a glyph id. A format 4 (BMP) miss falls
+    /// through to format 12: fonts that carry both subtables sometimes map a BMP codepoint
+    /// only in format 12 (e.g. newer Arabic/CJK coverage), and format 4 alone must not hide it.
+    /// Returns <see langword="false"/> (gid 0, <c>.notdef</c>) when no subtable maps the codepoint.
+    /// </summary>
+    internal bool TryMapCodepointToGid(int codepoint, out ushort gid)
     {
-        if (codepoint > 0xFFFF && _cmap12 is not null)
-            return _cmap12.Lookup((uint)codepoint);
+        gid = 0;
+        if (codepoint < 0 || codepoint > 0x10FFFF)
+            return false;
 
-        if (_cmap4 is not null && codepoint >= 0 && codepoint <= 0xFFFF)
-            return _cmap4.Lookup(_fontBytes.Span, (ushort)codepoint);
+        if (codepoint <= 0xFFFF && _cmap4 is not null)
+        {
+            gid = _cmap4.Lookup(_fontBytes.Span, (ushort)codepoint);
+            if (gid != 0)
+                return true;
+        }
 
-        if (_cmap12 is not null && codepoint >= 0)
-            return _cmap12.Lookup((uint)codepoint);
+        if (_cmap12 is not null)
+        {
+            gid = _cmap12.Lookup((uint)codepoint);
+            if (gid != 0)
+                return true;
+        }
 
-        return 0;
+        gid = 0;
+        return false;
     }
+
+    /// <summary>True when the font maps <paramref name="codepoint"/> to a real glyph (not <c>.notdef</c>).</summary>
+    internal bool HasGlyph(int codepoint) => TryMapCodepointToGid(codepoint, out _);
 
     private static ushort[] ParseHmtx(
         ReadOnlySpan<byte> span, int hmtxOff, int hmtxLen, ushort numberOfHMetrics, ushort unitsPerEm)
@@ -385,7 +460,11 @@ internal sealed class TrueTypeFontFace
                 var (start, end, startGlyph) = _groups[mid];
                 if (cp > end) lo = mid + 1;
                 else if (cp < start) hi = mid - 1;
-                else return (ushort)(startGlyph + (cp - start));
+                else
+                {
+                    uint gid = startGlyph + (cp - start);
+                    return gid <= 0xFFFF ? (ushort)gid : (ushort)0;
+                }
             }
             return 0;
         }

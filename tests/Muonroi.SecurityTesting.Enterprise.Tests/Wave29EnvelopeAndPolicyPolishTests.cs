@@ -222,9 +222,9 @@ public sealed class Wave29EnvelopeAndPolicyPolishTests
 
     private sealed class AlwaysAllowLicenseGate : ISecurityEnterpriseLicenseGate
     {
-        public bool IsLicensed(ILicenseGuard? overrideGuard = null) => true;
+        public bool IsLicensed(object? overrideGuard = null) => true;
 
-        public void EnsureLicensed(ILicenseGuard? hostLicenseGuard = null)
+        public void EnsureLicensed(object? hostLicenseGuard = null)
         {
         }
     }

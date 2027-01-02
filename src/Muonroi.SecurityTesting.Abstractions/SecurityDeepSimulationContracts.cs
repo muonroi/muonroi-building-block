@@ -219,6 +219,68 @@ public static class SimulationPropertyKeys
     /// (<c>IReadOnlyDictionary&lt;SecurityPersonaDescriptor, string&gt;</c>) used during operational preflight verification.
     /// </summary>
     public const string PersonaOperationalCheckEndpoints = "Muonroi.SecurityTesting.PersonaOperationalCheckEndpoints";
+
+    /// <summary>
+    /// Host context property key publishing runtime-observed SQL table names (both host and peer services) per endpoint
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlyCollection&lt;string&gt;&gt;</c>) for SQL-table flow graph edge inference.
+    /// </summary>
+    public const string ObservedSqlTablesByEndpoint = "Muonroi.SecurityTesting.ObservedSqlTablesByEndpoint";
+
+    /// <summary>
+    /// Host context property key publishing DB-harvested and seeded entity identifiers per resource family
+    /// (<c>IReadOnlyDictionary&lt;string, IReadOnlyList&lt;string&gt;&gt;</c>) shared between Enterprise BOLA and Flow Matrix engines.
+    /// </summary>
+    public const string DiscoveredDbResourceIds = "Muonroi.SecurityTesting.DiscoveredDbResourceIds";
+
+    /// <summary>
+    /// Host context property key publishing a synchronous tenant-scope bootstrapper callback
+    /// (<c>Func&lt;IServiceProvider, string?, IDisposable?&gt;</c>) that applies multi-tenant context
+    /// inside an <c>IServiceScope</c> so Tier-3 database-per-tenant <c>DbContext</c> instances resolve cleanly.
+    /// </summary>
+    public const string TenantScopeBootstrapper = "Muonroi.SecurityTesting.TenantScopeBootstrapper";
+
+    /// <summary>
+    /// Host context property key publishing the secondary (attacker) tenant identifier (<see cref="string"/>)
+    /// used to verify Tier-3 isolated database-per-tenant row ownership.
+    /// </summary>
+    public const string AttackerTenantId = "Muonroi.SecurityTesting.AttackerTenantId";
+
+    /// <summary>
+    /// Host context property key publishing the configured per-request HTTP timeout (<see cref="TimeSpan"/>)
+    /// shared across OSS and Enterprise security runners, scenario packs, and IAST probes.
+    /// </summary>
+    public const string PerRequestTimeout = "Muonroi.SecurityTesting.PerRequestTimeout";
+
+    /// <summary>
+    /// Host context property key storing the shared per-audit timed-out endpoint registry so an endpoint that exceeds
+    /// <see cref="PerRequestTimeout"/> is recorded once as <c>NotEvaluated</c> (<c>RequestTimedOut</c>) and skipped
+    /// across all subsequent rules, packs, and simulation modules.
+    /// </summary>
+    public const string TimedOutEndpointRegistry = "Muonroi.SecurityTesting.TimedOutEndpointRegistry";
+
+    /// <summary>
+    /// Host context property key publishing the maximum total per-request timeouts permitted on an endpoint before
+    /// it is permanently skipped across all remaining rules, packs, and simulation modules (<see cref="int"/>, default <c>2</c>).
+    /// </summary>
+    public const string MaxTimeoutsPerEndpoint = "Muonroi.SecurityTesting.MaxTimeoutsPerEndpoint";
+
+    /// <summary>
+    /// Host context property key indicating whether the lower <c>System.Net.Sockets</c>/<c>System.Net.Http</c>
+    /// outbound escape monitor was active during this audit (<see cref="bool"/>).
+    /// </summary>
+    public const string OutboundEscapeMonitorActive = "Muonroi.SecurityTesting.OutboundEscapeMonitorActive";
+
+    /// <summary>
+    /// Host context property key exposing the live append-only list of <see cref="SecurityOutboundEscapeRecord"/>
+    /// instances observed during this audit.
+    /// </summary>
+    public const string OutboundEscapedCalls = "Muonroi.SecurityTesting.OutboundEscapedCalls";
+
+    /// <summary>
+    /// Host context property key storing the active per-audit statement-driven persona protection guard
+    /// (persona/child row snapshot, immediate post-write restoration, and fallback canary / <c>PersonaLost</c>).
+    /// </summary>
+    public const string PersonaProtectionGuard = "Muonroi.SecurityTesting.PersonaProtectionGuard";
 }
 
 /// <summary>
@@ -241,6 +303,34 @@ public sealed record SecurityPersonaOperationalStatusRecord(
     bool OnlyReceived401AcrossRun = false,
     bool FailedMidRun = false,
     string? Warning = null);
+
+/// <summary>
+/// Scoped runtime capability verification record for a <c>(Persona, EndpointId)</c> pair,
+/// proving whether an attacker persona can execute a legitimate operation on the exact same endpoint
+/// targeting its own record (or pass the tenant layer with SQL tenant-filter proof for C7 policy checks)
+/// before any 401/403 denial is accepted as <c>Pass</c>.
+/// </summary>
+/// <param name="Persona">Security persona name (for example <c>CrossTenantAttacker</c>).</param>
+/// <param name="ResourceFamily">Normalized resource family name or <c>TenantScopedBusinessPolicy</c> for policy-scoped checks.</param>
+/// <param name="IsCapable">Whether the persona proved legitimate capability within this scope.</param>
+/// <param name="Scope">Capability scope classification (<c>SameEndpointOwnRecord</c>, <c>TenantScopedBusinessPolicy</c>, or <c>Unproven</c>).</param>
+/// <param name="ProbeEndpoint">Authenticated endpoint identifier probed to verify capability, if any.</param>
+/// <param name="ObservedStatusCode">HTTP status code observed on the capability probe, or <c>0</c> when unavailable.</param>
+/// <param name="TenantScopeProof">Observed proof (<c>SameEndpointOwnRecord</c>, <c>SqlTenantPredicate</c>, <c>SqlTenantInsert</c>, <c>BehavioralTenantCheck</c>, or <c>None</c>).</param>
+/// <param name="Reason">Machine-readable capability verification reason code.</param>
+/// <param name="EndpointId">Target endpoint identifier (<c>METHOD /route</c>) evaluated for this persona, when scoped to a specific endpoint.</param>
+/// <param name="SelfControlRejection">Sanitized rejection reason observed on the own-record self-control probe when it failed, if any.</param>
+public sealed record SecurityPersonaResourceCapabilityRecord(
+    string Persona,
+    string ResourceFamily,
+    bool IsCapable,
+    string Scope,
+    string? ProbeEndpoint,
+    int ObservedStatusCode,
+    string TenantScopeProof,
+    string Reason,
+    string EndpointId = "",
+    string? SelfControlRejection = null);
 
 /// <summary>
 /// Canonical provenance labels recording the highest-priority evidence source used to infer a security
@@ -330,6 +420,30 @@ public sealed class SecurityDeepSimulationModuleResult
 
     /// <summary>Gets or sets per-persona operational preflight and runtime health verification records.</summary>
     public IReadOnlyList<SecurityPersonaOperationalStatusRecord> PersonaOperationalStatuses { get; init; } = [];
+
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) capability verification records (retained under the historical property name for backward compatibility).</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaResourceCapabilities { get; init; }
+
+    /// <summary>Gets or sets scoped per-(Persona, EndpointId) own-record self-control capability verification records.</summary>
+    public IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? PersonaEndpointCapabilities { get; init; }
+
+    /// <summary>Gets or sets endpoints evaluated by ownership chains where zero attacker personas achieved a confirmed Fail or self-control-proven Pass.</summary>
+    public IReadOnlyList<string>? OwnershipUnverifiedEndpoints { get; init; }
+
+    /// <summary>Gets or sets a value indicating whether an explicit <c>TokenRevocationEndpointId</c> was declared for C5 live token revocation.</summary>
+    public bool TokenRevocationEndpointDeclared { get; init; }
+
+    /// <summary>Gets or sets a top-of-report coverage warning when C5 token revocation could not be evaluated because <c>TokenRevocationEndpointId</c> was not declared on a token-authenticated application.</summary>
+    public string? TokenRevocationCoverageWarning { get; init; }
+
+    /// <summary>Gets or sets the configured maximum HTTP simulation request budget for this module run.</summary>
+    public int MaxSimulationRequests { get; init; }
+
+    /// <summary>Gets or sets the total number of chains skipped or truncated due to request or time budget exhaustion.</summary>
+    public int BudgetExhaustedChainsCount { get; init; }
+
+    /// <summary>Gets or sets the breakdown of budget-exhausted chain counts grouped by chain type (only non-zero entries).</summary>
+    public IReadOnlyDictionary<string, int>? BudgetExhaustedChainsByType { get; init; }
 }
 
 /// <summary>

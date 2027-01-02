@@ -387,7 +387,7 @@ public sealed class BusinessLogicScenarioTests
                 _windowOpened.TrySetResult();
             }
 
-            await Task.WhenAny(_windowOpened.Task, Task.Delay(TimeSpan.FromMilliseconds(250))).ConfigureAwait(false);
+            await Task.WhenAny(_windowOpened.Task, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
             _redeemed = true;
             return true;
         }

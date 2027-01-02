@@ -65,7 +65,7 @@ public sealed class PdfTemplateRegistryTests
         var registry = new SequencedRegistry(cts, "v1", "v2"); // seed v1, then change to v2
         var observer = new RecordingObserver();
         var hot = new PdfTemplateHotReload(registry, observer,
-            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.Zero, TemplateIds = ["t1"] });
+            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.FromMilliseconds(1), TemplateIds = ["t1"] });
 
         await hot.StartAsync(cts.Token);
 
@@ -83,7 +83,7 @@ public sealed class PdfTemplateRegistryTests
         var registry = new SequencedRegistry(cts, "v1", "v1"); // unchanged across polls
         var observer = new RecordingObserver();
         var hot = new PdfTemplateHotReload(registry, observer,
-            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.Zero, TemplateIds = ["t1"] });
+            new PdfTemplateHotReloadOptions { PollInterval = TimeSpan.FromMilliseconds(1), TemplateIds = ["t1"] });
 
         await hot.StartAsync(cts.Token);
 

@@ -117,7 +117,7 @@ public sealed record SecurityComplianceExportResult(
 
 /// <summary>
 /// Exports tamper-evident SHA-256 hash-chained security audit evidence packs (<c>evidence-pack-security-{timestamp}.json</c>)
-/// compatible with <see cref="LicenseConfigs.Compliance"/> and <see cref="IMComplianceExportService"/>.
+/// compatible with <c>LicenseConfigs.Compliance</c> and <c>IMComplianceExportService</c>.
 /// </summary>
 public sealed class SecurityComplianceEvidenceExporter
 {
@@ -145,29 +145,33 @@ public sealed class SecurityComplianceEvidenceExporter
     };
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly LicenseConfigs? _licenseConfigs;
-    private readonly IMComplianceExportService? _complianceExportService;
+    private readonly object? _licenseConfigs;
+    private readonly object? _complianceExportService;
+    private readonly IServiceProvider? _serviceProvider;
     private readonly IHostEnvironment? _hostEnvironment;
-    private readonly IMLog<SecurityComplianceEvidenceExporter>? _logger;
+    private readonly ILogger<SecurityComplianceEvidenceExporter>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="SecurityComplianceEvidenceExporter"/> class.
     /// </summary>
     /// <param name="options">Enterprise security audit options.</param>
-    /// <param name="licenseConfigs">Optional governance license and compliance configuration.</param>
-    /// <param name="complianceExportService">Optional governance compliance export service to synchronize audit trails.</param>
+    /// <param name="licenseConfigs">Optional license and compliance configuration (<c>SecurityLicenseConfigs</c> or host <c>LicenseConfigs</c>).</param>
+    /// <param name="complianceExportService">Optional host compliance export service (<c>IMComplianceExportService</c>) invoked dynamically.</param>
     /// <param name="hostEnvironment">Optional host environment used to resolve relative compliance paths.</param>
-    /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="logger">Optional structured logger.</param>
+    /// <param name="serviceProvider">Optional service provider used to resolve an optional host compliance export service dynamically when <paramref name="complianceExportService"/> is null.</param>
     public SecurityComplianceEvidenceExporter(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        LicenseConfigs? licenseConfigs = null,
-        IMComplianceExportService? complianceExportService = null,
+        object? licenseConfigs = null,
+        object? complianceExportService = null,
         IHostEnvironment? hostEnvironment = null,
-        IMLog<SecurityComplianceEvidenceExporter>? logger = null)
+        ILogger<SecurityComplianceEvidenceExporter>? logger = null,
+        IServiceProvider? serviceProvider = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _licenseConfigs = licenseConfigs;
         _complianceExportService = complianceExportService;
+        _serviceProvider = serviceProvider;
         _hostEnvironment = hostEnvironment;
         _logger = logger;
     }
@@ -226,21 +230,14 @@ public sealed class SecurityComplianceEvidenceExporter
         string? outputDirectoryOverride = null,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(graph);
-        MGuard.NotNull(findings);
+        SecurityGuard.NotNull(graph);
+        SecurityGuard.NotNull(findings);
 
-        if (string.IsNullOrWhiteSpace(targetFilePath) && _complianceExportService is { IsEnabled: true })
+        if (string.IsNullOrWhiteSpace(targetFilePath))
         {
-            try
-            {
-                _ = await _complianceExportService.ExportAsync(cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                _logger?.Warn(
-                    "[SecurityComplianceEvidenceExporter] Auxiliary governance compliance export failed: {Message}",
-                    ex.Message);
-            }
+            await Muonroi.SecurityTesting.Enterprise.Iast.EnterpriseDynamicSpyBridge
+                .TryRunAuxiliaryGovernanceExportAsync(_complianceExportService, _serviceProvider, _logger, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -258,6 +255,7 @@ public sealed class SecurityComplianceEvidenceExporter
             cancellationToken.ThrowIfCancellationRequested();
             sequence++;
 
+            // DR-6: Redact local user/machine identifiers BEFORE hashing so privacy holds and SHA-256 chain verifies.
             SecurityComplianceFindingRecord record = new()
             {
                 Sequence = sequence,
@@ -267,11 +265,17 @@ public sealed class SecurityComplianceEvidenceExporter
                 OwaspApiCategory = finding.OwaspApiCategory,
                 OwaspTop10Category = finding.OwaspTop10Category,
                 CweId = finding.CweId,
-                EndpointId = finding.EndpointId,
-                LocationType = finding.LocationType,
-                LocationMember = finding.LocationMember,
-                Message = finding.Message,
-                Evidence = finding.Evidence,
+                EndpointId = Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.EndpointId),
+                LocationType = finding.LocationType is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.LocationType)
+                    : null,
+                LocationMember = finding.LocationMember is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.LocationMember)
+                    : null,
+                Message = Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.Message),
+                Evidence = finding.Evidence is not null
+                    ? Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(finding.Evidence)
+                    : null,
                 IsRuntimeFinding = finding.IsRuntimeFinding,
                 PreviousHash = previousHash
             };
@@ -282,11 +286,15 @@ public sealed class SecurityComplianceEvidenceExporter
             chainedRecords.Add(record);
         }
 
+        string safeAppName = string.IsNullOrWhiteSpace(graph.ApplicationName)
+            ? "MuonroiApplication"
+            : Muonroi.SecurityTesting.Reporting.ArtifactPrivacyRedactor.Redact(graph.ApplicationName);
+
         SecurityComplianceEvidencePack pack = new()
         {
             SchemaVersion = CurrentSchemaVersion,
             PackId = packId,
-            ApplicationName = string.IsNullOrWhiteSpace(graph.ApplicationName) ? "MuonroiApplication" : graph.ApplicationName,
+            ApplicationName = safeAppName,
             GeneratedAtUtc = now,
             GenesisHash = GenesisHash,
             TotalEndpoints = graph.Endpoints.Count,
@@ -335,7 +343,7 @@ public sealed class SecurityComplianceEvidenceExporter
     /// <returns><see langword="true"/> when every link from <c>GENESIS</c> through <c>PackSha256</c> is intact; otherwise <see langword="false"/>.</returns>
     public static bool VerifyEvidencePack(string evidencePackFilePath, out string? errorMessage)
     {
-        MGuard.NotEmpty(evidencePackFilePath);
+        SecurityGuard.NotEmpty(evidencePackFilePath);
         if (!File.Exists(evidencePackFilePath))
         {
             errorMessage = $"Evidence pack file does not exist: {evidencePackFilePath}";
@@ -483,12 +491,13 @@ public sealed class SecurityComplianceEvidenceExporter
                 : Path.GetFullPath(Path.Combine(ResolveBasePath(), auditOptions.EvidenceOutputDirectory));
         }
 
-        MComplianceConfigs? compliance = _licenseConfigs?.Compliance;
-        string evidenceFolder = string.IsNullOrWhiteSpace(compliance?.EvidencePackFolderName)
+        object? complianceObj = _licenseConfigs?.GetType().GetProperty("Compliance", BindingFlags.Public | BindingFlags.Instance)?.GetValue(_licenseConfigs);
+        string? configuredFolderName = complianceObj?.GetType().GetProperty("EvidencePackFolderName", BindingFlags.Public | BindingFlags.Instance)?.GetValue(complianceObj)?.ToString();
+        string evidenceFolder = string.IsNullOrWhiteSpace(configuredFolderName)
             ? "evidence-packs"
-            : compliance.EvidencePackFolderName.Trim();
+            : configuredFolderName.Trim();
 
-        string? configuredExportRoot = compliance?.ExportRootPath;
+        string? configuredExportRoot = complianceObj?.GetType().GetProperty("ExportRootPath", BindingFlags.Public | BindingFlags.Instance)?.GetValue(complianceObj)?.ToString();
         if (!string.IsNullOrWhiteSpace(configuredExportRoot) && Path.IsPathRooted(configuredExportRoot))
         {
             return Path.Combine(configuredExportRoot, evidenceFolder);

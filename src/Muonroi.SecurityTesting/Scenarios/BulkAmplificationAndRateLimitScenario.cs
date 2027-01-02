@@ -1,5 +1,6 @@
 using System.Collections;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Scenarios;
 
@@ -76,6 +77,11 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!IsBatchEndpointCandidate(endpoint))
             {
                 continue;
@@ -112,9 +118,25 @@ public sealed class BulkAmplificationAndRateLimitScenario : ISecurityAttackScena
 
             try
             {
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC205,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 IReadOnlyList<MeshHttpCallRecord> peerCalls = meshHost?.GetCallsByCorrelationId(correlationId) ?? [];
                 int peerCallCount = peerCalls.Count;

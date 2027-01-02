@@ -108,6 +108,56 @@ public sealed class PdfAnchoredFormFieldTests
     }
 
     [Fact]
+    public async Task AnchoredField_PageBreakBeforeOnFirstContent_NoBlankPage()
+    {
+        // The tall inline-block placeholder sorts before the text leaf carrying
+        // the propagated break; when that line is the page's first content the
+        // break must be suppressed, not strand the placeholder on a blank page.
+        string html = """
+            <html><body>
+            <p style="page-break-before:always;">Địa chỉ giao hàng:
+            <span data-mr-field="address" style="display:inline-block;width:260pt;height:20pt"></span></p>
+            </body></html>
+            """;
+        (byte[] pdf, PdfRenderResult meta) = await MPdf.RenderToBytesAsync(html,
+            new PdfRenderOptions
+            {
+                FormFields = new[]
+                {
+                    PdfFormField.Text("address", 0, 0, 0, 260, 20, required: true)
+                        .AnchoredTo("address"),
+                },
+            });
+
+        meta.PageCount.Should().Be(1);
+        FieldPageIndex(Encoding.Latin1.GetString(pdf), "address").Should().Be(0);
+    }
+
+    [Fact]
+    public async Task AnchoredField_PageBreakAfter_KeepsPlaceholderOnFirstPage()
+    {
+        string html = """
+            <html><body>
+            <p style="page-break-after:always;">Địa chỉ giao hàng:
+            <span data-mr-field="address" style="display:inline-block;width:260pt;height:20pt"></span></p>
+            <h1>Trang hai</h1>
+            </body></html>
+            """;
+        (byte[] pdf, PdfRenderResult meta) = await MPdf.RenderToBytesAsync(html,
+            new PdfRenderOptions
+            {
+                FormFields = new[]
+                {
+                    PdfFormField.Text("address", 0, 0, 0, 260, 20, required: true)
+                        .AnchoredTo("address"),
+                },
+            });
+
+        meta.PageCount.Should().Be(2);
+        FieldPageIndex(Encoding.Latin1.GetString(pdf), "address").Should().Be(0);
+    }
+
+    [Fact]
     public async Task AnchoredField_MatchPlaceholderSize_UsesElementRect()
     {
         // Field factory size deliberately differs from the placeholder size.

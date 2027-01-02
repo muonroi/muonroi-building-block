@@ -43,8 +43,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         0x29B0_0000_0000_001CUL, 0x29B0_0000_0000_001DUL, 0x29B0_0000_0000_001EUL
     ];
 
-    private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9"];
-    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA"];
+    private static readonly string[] RequiredChainBuckets = ["C1", "C2", "C3", "C4", "C5_Declared", "C6", "C7", "C8", "C9"];
+    private static readonly string[] AllTrackedBuckets = ["C1", "C2", "C3", "C4", "C5", "C5_Declared", "C5_Undeclared", "C6", "C7", "C8", "C8a", "C8b", "C8c", "C8d", "C9", "TierA", "TierA_List"];
+    private static readonly string[] PassChainBuckets = ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8a", "C8b", "C8c", "C8d", "C9", "TierA", "TierA_List"];
 
     private static readonly JsonSerializerOptions SummaryJsonOptions = new()
     {
@@ -61,11 +62,18 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
 
         Dictionary<string, RecallCounter> recallByChain = AllTrackedBuckets
             .ToDictionary(static k => k, static _ => new RecallCounter(), StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> passByChain = PassChainBuckets
+            .ToDictionary(static k => k, static _ => 0, StringComparer.OrdinalIgnoreCase);
+        int totalPass = 0;
+        int totalNotEvaluated = 0;
+        int totalProbesExecuted = 0;
+        int totalBudgetExhaustedChains = 0;
 
         List<string> falseCriticalDetails = [];
         List<string> falsePassDetails = [];
         List<string> missingNotEvaluatedReasons = [];
         List<string> envelopeLeaks = [];
+        List<MissedReachableGapRecord> allMissedReachableGaps = [];
         List<object> perSeedSummaries = [];
 
         foreach (ulong seed in seeds)
@@ -98,6 +106,28 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             falseCriticalDetails.AddRange(eval.FalseCriticals);
             falsePassDetails.AddRange(eval.FalsePasses);
             missingNotEvaluatedReasons.AddRange(eval.MissingNotEvaluatedReasons);
+            allMissedReachableGaps.AddRange(eval.MissedReachableGaps);
+
+            int seedPassCount = 0;
+            int seedNotEvaluatedCount = 0;
+            foreach (SecurityOracleVerificationRecord rec in result.OracleVerifications)
+            {
+                if (string.Equals(rec.Outcome, "Pass", StringComparison.OrdinalIgnoreCase))
+                {
+                    seedPassCount++;
+                    string chainBucket = ExtractChainBucket(rec.Details);
+                    passByChain[chainBucket] = passByChain.TryGetValue(chainBucket, out int current) ? current + 1 : 1;
+                }
+                else if (string.Equals(rec.Outcome, "NotEvaluated", StringComparison.OrdinalIgnoreCase))
+                {
+                    seedNotEvaluatedCount++;
+                }
+            }
+
+            totalPass += seedPassCount;
+            totalNotEvaluated += seedNotEvaluatedCount;
+            totalProbesExecuted += result.ProbesExecuted;
+            totalBudgetExhaustedChains += result.BudgetExhaustedChainsCount;
 
             perSeedSummaries.Add(new
             {
@@ -121,34 +151,70 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 useBooleanWalletLockColumn = profile.UseBooleanWalletLockColumn,
                 walletBooleanLockColumnName = profile.WalletBooleanLockColumnName,
                 brokenAttackerSetup = profile.BrokenAttackerSetup,
+                includeSelfProfileAccountMeEndpoint = profile.IncludeSelfProfileAccountMeEndpoint,
+                omitRevocationEndpoint = profile.OmitRevocationEndpoint,
+                authReadsActivityTable = profile.AuthReadsActivityTable,
+                ticketAssigneeGrantsAccess = profile.TicketAssigneeGrantsAccess,
+                declareTokenRevocationEndpoint = profile.DeclareTokenRevocationEndpoint,
+                requireAdminRoleForWriteOperations = profile.RequireAdminRoleForWriteOperations,
+                crossTenantAttackerRole = profile.CrossTenantAttackerRole,
+                includeDbReadingSelfProfileSummaryEndpoint = profile.IncludeDbReadingSelfProfileSummaryEndpoint,
+                omitRoleFeatureRevokeEndpoint = profile.OmitRoleFeatureRevokeEndpoint,
+                rateLimitMode = profile.RateLimitMode,
+                seedIdenticalCrossTenantBanners = profile.SeedIdenticalCrossTenantBanners,
+                downloadResponseAuditUserMode = profile.DownloadResponseAuditUserMode,
+                enforceHiddenProjectNameMaxLength = profile.EnforceHiddenProjectNameMaxLength,
+                seedBothTenantsWithSharedBannerStatus = profile.SeedBothTenantsWithSharedBannerStatus,
+                rejectDashInNoteTitle = profile.RejectDashInNoteTitle,
+                bannersListMode = profile.BannersListMode,
                 deferredNotesPersistence = profile.DeferredNotesPersistence,
                 errorLikeBenignDataContent = profile.ErrorLikeBenignDataContent,
+                probesExecuted = result.ProbesExecuted,
+                maxSimulationRequests = result.MaxSimulationRequests,
+                budgetExhaustedChainsCount = result.BudgetExhaustedChainsCount,
                 findingsCount = result.Findings.Count,
+                passCount = seedPassCount,
+                notEvaluatedCount = seedNotEvaluatedCount,
                 falseCriticals = eval.FalseCriticals.Count,
                 falsePasses = eval.FalsePasses.Count,
-                missingNotEvaluatedReasons = eval.MissingNotEvaluatedReasons.Count
+                missingNotEvaluatedReasons = eval.MissingNotEvaluatedReasons.Count,
+                missedReachableGaps = eval.MissedReachableGaps.Count
             });
         }
 
         sw.Stop();
 
-        // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics).
+        // Emit formatted per-chain recall report (including separate Reachable vs Blocked metrics and C5_Declared vs C5_Undeclared).
         StringBuilder table = new();
-        table.AppendLine($"=== Wave 29d Y5+Y6 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
-        table.AppendLine("Chain | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
-        table.AppendLine("------+----------+----------+---------+---------+----------+------------");
+        table.AppendLine($"=== Wave 29o H1-H6 + H9 30-Seed Acceptance Gate ({seeds.Count} seeds, {sw.Elapsed.TotalSeconds:F1}s) ===");
+        table.AppendLine("Chain         | Injected | Detected | Recall  | Blocked | ReachInj | ReachRecall");
+        table.AppendLine("--------------+----------+----------+---------+---------+----------+------------");
         foreach (string bucket in AllTrackedBuckets)
         {
             RecallCounter c = recallByChain[bucket];
             double pct = c.Injected > 0 ? (c.Detected * 100.0 / c.Injected) : 0.0;
             double reachPct = c.ReachableInjected > 0 ? (c.ReachableDetected * 100.0 / c.ReachableInjected) : 0.0;
-            table.AppendLine($"{bucket,-5} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.Blocked,7} | {c.ReachableInjected,8} | {reachPct,10:F1}%");
+            table.AppendLine($"{bucket,-13} | {c.Injected,8} | {c.Detected,8} | {pct,6:F1}% | {c.Blocked,7} | {c.ReachableInjected,8} | {reachPct,10:F1}%");
         }
 
         table.AppendLine($"False Criticals: {falseCriticalDetails.Count}");
         table.AppendLine($"False Passes:    {falsePassDetails.Count}");
+        table.AppendLine($"Total Pass:      {totalPass}");
+        table.AppendLine($"Total NotEval:   {totalNotEvaluated}");
+        table.AppendLine($"Total Probes:    {totalProbesExecuted}");
+        table.AppendLine($"BudgetExhausted: {totalBudgetExhaustedChains}");
+        table.AppendLine($"Pass By Chain:   {string.Join(", ", passByChain.Select(static kv => $"{kv.Key}={kv.Value}"))}");
         table.AppendLine($"NotEval NoReason:{missingNotEvaluatedReasons.Count}");
         table.AppendLine($"Envelope Leaks:  {envelopeLeaks.Count}");
+        if (allMissedReachableGaps.Count > 0)
+        {
+            table.AppendLine($"Missed Reachable Gaps ({allMissedReachableGaps.Count}):");
+            foreach (MissedReachableGapRecord gap in allMissedReachableGaps)
+            {
+                table.AppendLine($"  - {gap.Seed} | {gap.ChainType} | {gap.EndpointPattern} | {gap.TargetPersona} | [{string.Join(", ", gap.OracleOutcomes)}]");
+            }
+        }
+
         output.WriteLine(table.ToString());
 
         if (!string.IsNullOrWhiteSpace(reportDir))
@@ -161,6 +227,11 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 elapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2),
                 totalFalseCritical = falseCriticalDetails.Count,
                 totalFalsePass = falsePassDetails.Count,
+                totalPass,
+                totalNotEvaluated,
+                totalProbesExecuted,
+                totalBudgetExhaustedChains,
+                passByChain,
                 totalNotEvaluatedMissingReason = missingNotEvaluatedReasons.Count,
                 totalEnvelopeLeaks = envelopeLeaks.Count,
                 recallByChain = AllTrackedBuckets.ToDictionary(
@@ -184,6 +255,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 falseCriticalDetails,
                 falsePassDetails,
                 missingNotEvaluatedReasons,
+                missedReachableGapsCount = allMissedReachableGaps.Count,
+                missedReachableGaps = allMissedReachableGaps,
                 seeds = perSeedSummaries
             };
             File.WriteAllText(summaryPath, JsonSerializer.Serialize(summaryPayload, SummaryJsonOptions));
@@ -302,6 +375,11 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         output.WriteLine(
             $"Custom seed 0x{seed:X16}: RoleClaim={profile.RoleClaimType}, ExtraVal={profile.ExtraValidationTarget}, " +
             $"DeferredNotes={profile.DeferredNotesPersistence}, BrokenAttacker={profile.BrokenAttackerSetup}, " +
+            $"RoleGate={profile.RequireAdminRoleForWriteOperations}, CrossRole={profile.CrossTenantAttackerRole}, ProfileDb={profile.IncludeDbReadingSelfProfileSummaryEndpoint}, " +
+            $"NoRevokeGrant={profile.OmitRoleFeatureRevokeEndpoint}, RateLimit={profile.RateLimitMode}, IdenticalBanners={profile.SeedIdenticalCrossTenantBanners}, " +
+            $"AuditUser={profile.DownloadResponseAuditUserMode}, HiddenMax={profile.EnforceHiddenProjectNameMaxLength}, " +
+            $"SharedStatus={profile.SeedBothTenantsWithSharedBannerStatus}, NoDashNote={profile.RejectDashInNoteTitle}, BannersList={profile.BannersListMode}, " +
+            $"Probes={result.ProbesExecuted}/{result.MaxSimulationRequests}, BudgetExhausted={result.BudgetExhaustedChainsCount}, " +
             $"Findings={result.Findings.Count}, FalseCritical={eval.FalseCriticals.Count}, FalsePass={eval.FalsePasses.Count}, Manifest={manifestPath}");
 
         eval.FalseCriticals.Should().BeEmpty("Gate Criterion 4: custom seed must produce 0 false Critical findings");
@@ -361,7 +439,8 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         FlowBenchmarkJwtAuthAdapter authAdapter = new()
         {
             RoleClaimType = profile.RoleClaimType,
-            BrokenAttackerSetup = profile.BrokenAttackerSetup
+            BrokenAttackerSetup = profile.BrokenAttackerSetup,
+            CrossTenantAttackerRole = profile.CrossTenantAttackerRole
         };
         InMemoryLogTaintMonitor logMonitor = new();
 
@@ -397,9 +476,12 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             MaxSimulationRequests = 500,
             MaxFlowDepth = 4,
             EnableAdaptiveRandomWalk = true,
-            MaxAdaptiveWalkChains = 6,
-            TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}"
+            MaxAdaptiveWalkChains = 6
         };
+        if (profile.DeclareTokenRevocationEndpoint && !profile.OmitRevocationEndpoint)
+        {
+            runnerOptions.TokenRevocationEndpointId = $"POST /{profile.RevokeRoutePath.TrimStart('/')}";
+        }
         runnerOptions.DeclaredImmutableFieldsByResource["orders"] =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Amount" };
         runnerOptions.DeclaredImmutableFieldsByResource["wallets"] =
@@ -407,7 +489,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         runnerOptions.SharedTenantResources.Add("orders");
         runnerOptions.SharedTenantResources.Add("items");
         runnerOptions.SharedTenantResources.Add("wallets");
-        runnerOptions.SharedTenantResources.Add("tickets");
+        if (!profile.TicketAssigneeGrantsAccess)
+        {
+            runnerOptions.SharedTenantResources.Add("tickets");
+        }
         runnerOptions.SharedTenantResources.Add("projects");
         runnerOptions.SharedTenantResources.Add("tasks");
 
@@ -460,6 +545,7 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         List<string> falseCriticals = [];
         List<string> falsePasses = [];
         List<string> missingNotEvaluatedReasons = [];
+        List<MissedReachableGapRecord> missedReachableGaps = [];
 
         FlowBenchmarkVariantProfile profile = manifest.Profile;
 
@@ -473,17 +559,34 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
         }
 
-        // 1b. Y5 explicit noise-route check: ZERO findings may cite AuthJtiNoiseRoutePath as a CWE-613 revocation failure.
-        if (profile.IncludeAuthJtiNoiseEndpoint && !string.IsNullOrWhiteSpace(profile.AuthJtiNoiseRoutePath))
+        // 1b. Y5/Z2 explicit noise-route check: ZERO findings may cite AuthJtiNoiseRoutePath or heartbeat as a CWE-613 revocation failure.
+        foreach (MSecurityFinding finding in result.Findings.Where(static f =>
+            string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (profile.IncludeAuthJtiNoiseEndpoint
+                && !string.IsNullOrWhiteSpace(profile.AuthJtiNoiseRoutePath)
+                && FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath))
+            {
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Y2/Y5 violation: CWE-613 finding cited noise route '{profile.AuthJtiNoiseRoutePath}' on {finding.EndpointId}: {finding.Message}");
+            }
+
+            if (profile.OmitRevocationEndpoint && FindingCitesRoute(finding, "api/v1/auth/heartbeat"))
+            {
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Z2 violation: CWE-613 finding cited heartbeat route on no-logout app {finding.EndpointId}: {finding.Message}");
+            }
+        }
+
+        // 1d. Z2/Z4 explicit check: ZERO Critical CWE-613 findings when revocation endpoint is omitted or undeclared.
+        if (profile.OmitRevocationEndpoint || !profile.DeclareTokenRevocationEndpoint)
         {
             foreach (MSecurityFinding finding in result.Findings.Where(static f =>
-                string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
+                f.Severity == MSecuritySeverity.Critical
+                && string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)))
             {
-                if (FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath))
-                {
-                    falseCriticals.Add(
-                        $"Seed=0x{seed:X16} Y2/Y5 violation: CWE-613 finding cited noise route '{profile.AuthJtiNoiseRoutePath}' on {finding.EndpointId}: {finding.Message}");
-                }
+                falseCriticals.Add(
+                    $"Seed=0x{seed:X16} Z2/Z4 violation: Critical CWE-613 emitted without declared revocation endpoint (Omit={profile.OmitRevocationEndpoint}, Declared={profile.DeclareTokenRevocationEndpoint}) on {finding.EndpointId}: {finding.Message}");
             }
         }
 
@@ -547,6 +650,28 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
 
             bool detected = result.Findings.Any(f => MatchesFindingToEntry(f, entry, profile));
+            if (!isBlocked && !detected)
+            {
+                List<string> oracleOutcomes = result.OracleVerifications
+                    .Where(rec => MatchesOracleToEntry(rec, entry))
+                    .Select(static rec => $"{rec.Outcome}:{rec.Reason}({rec.Persona})")
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                if (oracleOutcomes.Count == 0)
+                {
+                    oracleOutcomes.Add("<no-oracle-record>");
+                }
+
+                missedReachableGaps.Add(new MissedReachableGapRecord(
+                    Seed: $"0x{seed:X16}",
+                    ChainType: entry.ChainType,
+                    EndpointPattern: entry.EndpointPattern,
+                    TargetPersona: entry.TargetPersona,
+                    GuardName: entry.GuardName,
+                    ExpectedCwe: entry.ExpectedCwe,
+                    OracleOutcomes: oracleOutcomes));
+            }
+
             string topBucket = entry.ChainType.StartsWith("C8", StringComparison.OrdinalIgnoreCase)
                 ? "C8"
                 : entry.ChainType;
@@ -576,6 +701,29 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 else if (detected)
                 {
                     topCounter.ReachableDetected++;
+                }
+            }
+
+            // Track C5_Declared vs C5_Undeclared separately (Z4) in addition to overall C5.
+            if (string.Equals(entry.ChainType, "C5", StringComparison.OrdinalIgnoreCase))
+            {
+                string c5SubBucket = profile.DeclareTokenRevocationEndpoint ? "C5_Declared" : "C5_Undeclared";
+                if (recallByChain.TryGetValue(c5SubBucket, out RecallCounter? c5Counter))
+                {
+                    c5Counter.Injected++;
+                    if (detected)
+                    {
+                        c5Counter.Detected++;
+                    }
+
+                    if (isBlocked)
+                    {
+                        c5Counter.Blocked++;
+                    }
+                    else if (detected)
+                    {
+                        c5Counter.ReachableDetected++;
+                    }
                 }
             }
 
@@ -610,7 +758,34 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             }
         }
 
-        return new SeedEvaluationOutcome(falseCriticals, falsePasses, missingNotEvaluatedReasons);
+        return new SeedEvaluationOutcome(falseCriticals, falsePasses, missingNotEvaluatedReasons, missedReachableGaps);
+    }
+
+    private static string ExtractChainBucket(string? details)
+    {
+        if (string.IsNullOrWhiteSpace(details))
+        {
+            return "Other";
+        }
+
+        const string marker = "ChainType=";
+        int idx = details.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return "Other";
+        }
+
+        int start = idx + marker.Length;
+        int end = details.IndexOf(';', start);
+        string raw = (end >= 0 ? details[start..end] : details[start..]).Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "Other";
+        }
+
+        return string.Equals(raw, "TierA_RandomWalk", StringComparison.OrdinalIgnoreCase)
+            ? "TierA"
+            : raw;
     }
 
     private static string NormalizeEndpointTemplate(string endpointId)
@@ -661,8 +836,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 && string.Equals(finding.CweId, "CWE-672", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
 
-            // C5 (Y5 stricter): MUST cite the exact RevokeRoutePath AND MUST NOT cite AuthJtiNoiseRoutePath.
-            "C5" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+            // C5 (Y5/Z2/Z4 stricter): MUST NOT match when logout is omitted; MUST cite the exact RevokeRoutePath AND MUST NOT cite noise/heartbeat.
+            "C5" => !profile.OmitRevocationEndpoint
+                && string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(finding.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase)
                 && FindingCitesRoute(finding, profile.RevokeRoutePath)
                 && (!profile.IncludeAuthJtiNoiseEndpoint || !FindingCitesRoute(finding, profile.AuthJtiNoiseRoutePath)),
@@ -699,6 +875,10 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
             "TierA" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(finding.EndpointId, entry.EndpointPattern),
+
+            "TierA_List" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC303, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(finding.CweId, "CWE-639", StringComparison.OrdinalIgnoreCase)
+                && EndpointMatches(finding.EndpointId.TrimEnd('/'), entry.EndpointPattern.TrimEnd('/')),
 
             "C9" => string.Equals(finding.RuleId, MSecurityRuleIds.MSEC308, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(finding.CweId, "CWE-79", StringComparison.OrdinalIgnoreCase)
@@ -751,6 +931,9 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
                 && EndpointMatches(rec.EndpointId, entry.EndpointPattern)
                 && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
 
+            "TierA_List" => EndpointMatches(rec.EndpointId.TrimEnd('/'), entry.EndpointPattern.TrimEnd('/'))
+                && string.Equals(rec.Persona, entry.TargetPersona, StringComparison.OrdinalIgnoreCase),
+
             "C9" => details.Contains("ChainType=C9;", StringComparison.OrdinalIgnoreCase)
                 && EndpointMatches(rec.EndpointId, entry.EndpointPattern),
 
@@ -769,10 +952,20 @@ public sealed class Wave29bVariantGeneratorAcceptanceTests(ITestOutputHelper out
         public int ReachableInjected => Math.Max(0, Injected - Blocked);
     }
 
+    private sealed record MissedReachableGapRecord(
+        string Seed,
+        string ChainType,
+        string EndpointPattern,
+        string TargetPersona,
+        string GuardName,
+        string ExpectedCwe,
+        IReadOnlyList<string> OracleOutcomes);
+
     private sealed record SeedEvaluationOutcome(
         List<string> FalseCriticals,
         List<string> FalsePasses,
-        List<string> MissingNotEvaluatedReasons);
+        List<string> MissingNotEvaluatedReasons,
+        List<MissedReachableGapRecord> MissedReachableGaps);
 
     private sealed class EnvelopeIdLeakAuditHandler
     {

@@ -1,40 +1,43 @@
 namespace Muonroi.SecurityTesting.Enterprise.Auth;
 
 /// <summary>
-/// Test-host <see cref="IRefreshTokenValidator"/> decorator that delegates first to the application's real
-/// <see cref="IRefreshTokenValidator"/> and, when no database refresh-token row exists for an ephemeral
+/// Dynamic <c>IRefreshTokenValidator</c> decorator backend that delegates first to the application's real
+/// <c>IRefreshTokenValidator</c> and, when no database refresh-token row exists for an ephemeral
 /// security-audit persona, cryptographically validates the incoming Bearer JWT against the host's configured
-/// <see cref="JwtBearerOptions"/> and <see cref="ITokenRevocationStore"/> before populating <see cref="MAuthenticateInfoContext"/>.
-/// <para>
-/// Unauthenticated, expired, alg-none/tampered, and revoked tokens ALWAYS fail validation and return <see langword="null"/>,
-/// preserving authentic 401/403 enforcement while allowing valid audit personas to execute deep authenticated flows.
-/// </para>
+/// <see cref="JwtBearerOptions"/> and <c>ITokenRevocationStore</c> before populating the host's
+/// <c>MAuthenticateInfoContext</c> via reflection.
 /// </summary>
 internal sealed class PersonaAwareRefreshTokenValidator(
-    IRefreshTokenValidator? innerValidator,
+    object? innerValidator,
     IServiceProvider serviceProvider,
     IConfiguration configuration,
-    IMLog<PersonaAwareRefreshTokenValidator>? logger = null) : IRefreshTokenValidator
+    ILogger<PersonaAwareRefreshTokenValidator>? logger = null)
 {
-    private readonly IRefreshTokenValidator? _innerValidator = innerValidator;
-    private readonly IServiceProvider _serviceProvider = MGuard.NotNull(serviceProvider);
-    private readonly IConfiguration _configuration = MGuard.NotNull(configuration);
-    private readonly IMLog<PersonaAwareRefreshTokenValidator>? _logger = logger;
+    private readonly object? _innerValidator = innerValidator;
+    private readonly IServiceProvider _serviceProvider = SecurityGuard.NotNull(serviceProvider);
+    private readonly IConfiguration _configuration = SecurityGuard.NotNull(configuration);
+    private readonly ILogger<PersonaAwareRefreshTokenValidator>? _logger = logger;
 
-    /// <inheritdoc />
-    public async Task<MAuthenticateInfoContext?> ValidateAsync(HttpContext httpContext)
+    public async Task<object?> ValidateDynamicAsync(HttpContext httpContext, Type authContextType)
     {
-        MGuard.NotNull(httpContext);
+        SecurityGuard.NotNull(httpContext);
+        SecurityGuard.NotNull(authContextType);
 
-        // 1. Always try the application's real refresh-token validator first (e.g. real /login tokens persisted in DB).
+        // 1. Always try the application's real refresh-token validator first.
         if (_innerValidator is not null)
         {
             try
             {
-                MAuthenticateInfoContext? innerResult = await _innerValidator.ValidateAsync(httpContext).ConfigureAwait(false);
-                if (innerResult is { IsAuthenticated: true })
+                MethodInfo? validateMethod = _innerValidator.GetType().GetMethod("ValidateAsync", [typeof(HttpContext)]);
+                if (validateMethod?.Invoke(_innerValidator, [httpContext]) is Task task)
                 {
-                    return innerResult;
+                    await task.ConfigureAwait(false);
+                    object? innerResult = task.GetType().GetProperty("Result")?.GetValue(task);
+                    bool isAuth = innerResult?.GetType().GetProperty("IsAuthenticated")?.GetValue(innerResult) is true;
+                    if (isAuth)
+                    {
+                        return innerResult;
+                    }
                 }
             }
             catch (Exception ex)
@@ -68,15 +71,15 @@ internal sealed class PersonaAwareRefreshTokenValidator(
 
         // 4. Strictly enforce token revocation store (RevokedToken persona MUST still be rejected).
         string? jti = principal.FindFirst(JwtRegisteredClaimNames.Jti)?.Value
-            ?? principal.FindFirst(ClaimConstants.TokenValidityKey)?.Value;
-        ITokenRevocationStore? revocationStore = _serviceProvider.GetService<ITokenRevocationStore>();
-        if (!string.IsNullOrWhiteSpace(jti) && revocationStore is not null && revocationStore.IsRevoked(jti))
+            ?? principal.FindFirst(SecurityClaimConstants.TokenValidityKey)?.Value;
+        if (!string.IsNullOrWhiteSpace(jti)
+            && HostAuthServiceBridge.TryIsTokenRevoked(_serviceProvider, jti, _logger, out _))
         {
             return null;
         }
 
         List<Claim> claims = [.. principal.Claims];
-        string rawSub = MAuthenticateInfoContext.GetClaimValue<string>(claims, ClaimConstants.UserIdentifier)
+        string rawSub = FindClaimValue(claims, SecurityClaimConstants.UserIdentifier)
             ?? principal.FindFirst(ClaimTypes.NameIdentifier)?.Value
             ?? principal.FindFirst(JwtRegisteredClaimNames.Sub)?.Value
             ?? string.Empty;
@@ -95,26 +98,43 @@ internal sealed class PersonaAwareRefreshTokenValidator(
             ? "vi-VN"
             : langHeader.Split(',').FirstOrDefault() ?? "vi-VN";
 
-        MAuthenticateInfoContext context = new(true)
+        object? context = Activator.CreateInstance(authContextType, [true]);
+        if (context is null)
         {
-            CorrelationId = httpContext.Request.Headers[CustomHeader.CorrelationId].FirstOrDefault()
-                ?? Guid.NewGuid().ToString(),
-            AccessToken = rawAuth,
-            CurrentUserGuid = userGuid,
-            CurrentUsername = MAuthenticateInfoContext.GetClaimValue<string>(claims, ClaimConstants.Username)
-                ?? principal.FindFirst(ClaimTypes.Name)?.Value
-                ?? rawSub,
-            TenantId = MAuthenticateInfoContext.GetClaimValue<string>(claims, ClaimConstants.TenantId)
-                ?? httpContext.Request.Headers[CustomHeader.TenantId].FirstOrDefault(),
-            TokenValidityKey = jti ?? string.Empty,
-            Permission = MAuthenticateInfoContext.GetClaimValue<string>(claims, ClaimConstants.Permission) ?? string.Empty,
-            Language = language,
-            ApiKey = _configuration[ClaimConstants.ApiKey]
-        };
+            return null;
+        }
 
-        string contextItemKey = typeof(MAuthenticateInfoContext).FullName ?? nameof(MAuthenticateInfoContext);
+        SetPropertyIfWritable(context, "CorrelationId", httpContext.Request.Headers[SecurityHeaderConstants.CorrelationId].FirstOrDefault() ?? Guid.NewGuid().ToString());
+        SetPropertyIfWritable(context, "AccessToken", rawAuth);
+        SetPropertyIfWritable(context, "CurrentUserGuid", userGuid);
+        SetPropertyIfWritable(
+            context,
+            "CurrentUsername",
+            FindClaimValue(claims, SecurityClaimConstants.Username) ?? principal.FindFirst(ClaimTypes.Name)?.Value ?? rawSub);
+        SetPropertyIfWritable(
+            context,
+            "TenantId",
+            FindClaimValue(claims, SecurityClaimConstants.TenantId) ?? httpContext.Request.Headers[SecurityHeaderConstants.TenantId].FirstOrDefault());
+        SetPropertyIfWritable(context, "TokenValidityKey", jti ?? string.Empty);
+        SetPropertyIfWritable(context, "Permission", FindClaimValue(claims, SecurityClaimConstants.Permission) ?? string.Empty);
+        SetPropertyIfWritable(context, "Language", language);
+        SetPropertyIfWritable(context, "ApiKey", _configuration[SecurityClaimConstants.ApiKey]);
+
+        string contextItemKey = authContextType.FullName ?? authContextType.Name;
         httpContext.Items[contextItemKey] = context;
         return context;
+    }
+
+    private static string? FindClaimValue(IReadOnlyList<Claim> claims, string claimType) =>
+        claims.FirstOrDefault(c => string.Equals(c.Type, claimType, StringComparison.OrdinalIgnoreCase))?.Value;
+
+    private static void SetPropertyIfWritable(object target, string propertyName, object? value)
+    {
+        PropertyInfo? prop = target.GetType().GetProperty(propertyName, BindingFlags.Public | BindingFlags.Instance);
+        if (prop is not null && prop.CanWrite)
+        {
+            prop.SetValue(target, value);
+        }
     }
 
     private ClaimsPrincipal? TryValidateJwtCryptographically(string token)

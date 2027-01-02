@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="Muonroi Building Block — Open-Core .NET Ecosystem">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070D1D"/>
+      <stop offset="55%" stop-color="#0C1732"/>
+      <stop offset="100%" stop-color="#091B2C"/>
+    </linearGradient>
+    <radialGradient id="glowTeal" cx="84%" cy="18%" r="48%">
+      <stop offset="0%" stop-color="#16C2A5" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#16C2A5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBlue" cx="12%" cy="88%" r="46%">
+      <stop offset="0%" stop-color="#0B4F9E" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#0B4F9E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brandStroke" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="48%" stop-color="#16C2A5"/>
+      <stop offset="100%" stop-color="#00D563"/>
+    </linearGradient>
+    <linearGradient id="logoGrad" x1="64" y1="256" x2="448" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B4F9E"/>
+      <stop offset="45%" stop-color="#0E7C86"/>
+      <stop offset="100%" stop-color="#00D563"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="360" rx="22" fill="url(#bgGrad)"/>
+  <rect width="1200" height="360" rx="22" fill="url(#grid)"/>
+  <rect width="1200" height="360" rx="22" fill="url(#glowTeal)"/>
+  <rect width="1200" height="360" rx="22" fill="url(#glowBlue)"/>
+  <rect x="1" y="1" width="1198" height="358" rx="21" fill="none" stroke="#26365E" stroke-width="1.5"/>
+
+  <!-- Top accent bar -->
+  <rect x="44" y="34" width="1112" height="3" rx="1.5" fill="url(#brandStroke)" opacity="0.9"/>
+
+  <!-- Official Muonroi Brand Mark -->
+  <g transform="translate(48, 66)">
+    <rect width="92" height="92" rx="22" fill="#171744" stroke="#2D4273" stroke-width="1.5"/>
+    <g transform="scale(0.1797)" fill="none" stroke="url(#logoGrad)" stroke-width="26">
+      <path d="M150 326 L86 262 C44 205 62 112 140 86 C194 68 242 98 256 136 C270 98 318 68 372 86 C450 112 468 205 426 262 L362 326"/>
+      <path d="M180 162 V330 C180 365 205 390 256 436 L306 386" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M332 162 V374" stroke-linecap="round"/>
+      <path d="M180 256 H332"/>
+    </g>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <text x="166" y="88" fill="#35E0B0" font-size="13" font-weight="700" letter-spacing="2.2">OPEN-CORE .NET PLATFORM · APACHE-2.0 CORE + ENTERPRISE</text>
+    <text x="166" y="136" fill="#F1F5FF" font-size="44" font-weight="800" letter-spacing="-1.2">Muonroi Building Block</text>
+    <text x="166" y="168" fill="#A9BBD9" font-size="18" font-weight="500">Rules, pure-managed Vietnamese PDFs, automated API security testing, and multi-tenant .NET primitives.</text>
+  </g>
+
+  <!-- Live badge top right -->
+  <g transform="translate(946, 68)">
+    <rect width="206" height="38" rx="19" fill="#10253A" stroke="#16C2A5" stroke-opacity="0.65" stroke-width="1.2"/>
+    <circle cx="22" cy="19" r="5" fill="#00D563"/>
+    <text x="36" y="24" fill="#B8F7E8" font-family="Inter, -apple-system, sans-serif" font-size="13.5" font-weight="700">Live at demo.muonroi.com</text>
+  </g>
+
+  <!-- 4 Pillar Cards -->
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <!-- Card 1 -->
+    <g transform="translate(48, 212)">
+      <rect width="262" height="114" rx="15" fill="#0E1A35" fill-opacity="0.92" stroke="#283C68" stroke-width="1.2"/>
+      <text x="18" y="30" fill="#62A8FF" font-size="11.5" font-weight="700" letter-spacing="1.2">RULE ENGINE &amp; STUDIO</text>
+      <text x="18" y="57" fill="#EEF3FF" font-size="18" font-weight="800">Source-Gen + FEEL</text>
+      <text x="18" y="80" fill="#9EB1D1" font-size="13">Decision tables, CEP, traces,</text>
+      <text x="18" y="98" fill="#9EB1D1" font-size="13">hot-reload &amp; canary rollouts</text>
+    </g>
+
+    <!-- Card 2 -->
+    <g transform="translate(328, 212)">
+      <rect width="262" height="114" rx="15" fill="#0E1A35" fill-opacity="0.92" stroke="#283C68" stroke-width="1.2"/>
+      <text x="18" y="30" fill="#16C2A5" font-size="11.5" font-weight="700" letter-spacing="1.2">MUONROI.PDF ENGINE</text>
+      <text x="18" y="57" fill="#EEF3FF" font-size="18" font-weight="800">5.4 ms · Zero Browser</text>
+      <text x="18" y="80" fill="#9EB1D1" font-size="13">HTML/CSS to PDF, PAdES sign,</text>
+      <text x="18" y="98" fill="#9EB1D1" font-size="13">PDF/A-4, UA-2 &amp; VN OCR</text>
+    </g>
+
+    <!-- Card 3 -->
+    <g transform="translate(608, 212)">
+      <rect width="262" height="114" rx="15" fill="#0E1A35" fill-opacity="0.92" stroke="#16C2A5" stroke-opacity="0.55" stroke-width="1.2"/>
+      <text x="18" y="30" fill="#00D563" font-size="11.5" font-weight="700" letter-spacing="1.2">SECURITY TESTING</text>
+      <text x="18" y="57" fill="#EEF3FF" font-size="18" font-weight="800">37 MSEC Rules · CI</text>
+      <text x="18" y="80" fill="#9EB1D1" font-size="13">7-Persona BOLA/BFLA, IAST,</text>
+      <text x="18" y="98" fill="#9EB1D1" font-size="13">TOCTOU, OpenAPI &amp; SARIF</text>
+    </g>
+
+    <!-- Card 4 -->
+    <g transform="translate(888, 212)">
+      <rect width="264" height="114" rx="15" fill="#0E1A35" fill-opacity="0.92" stroke="#283C68" stroke-width="1.2"/>
+      <text x="18" y="30" fill="#93C5FD" font-size="11.5" font-weight="700" letter-spacing="1.2">ENTERPRISE CORE</text>
+      <text x="18" y="57" fill="#EEF3FF" font-size="18" font-weight="800">Production Primitives</text>
+      <text x="18" y="80" fill="#9EB1D1" font-size="13">CQRS, Multi-Tenancy, Outbox,</text>
+      <text x="18" y="98" fill="#9EB1D1" font-size="13">Polly, ECS Logs &amp; SignalR</text>
+    </g>
+  </g>
+</svg>

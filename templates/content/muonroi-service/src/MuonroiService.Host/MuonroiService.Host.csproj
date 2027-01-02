@@ -7,16 +7,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile" Version="1.0.1\" />
 <!--#if (isAggregate) -->
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Web" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Web" Version="1.0.1\" />
 <!--#endif -->
 <!--#if (isService || isTos) -->
     <PackageReference Include="Grpc.AspNetCore" Version="2.62.0" />
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" Version="1.0.1\" />
 <!--#endif -->
 <!--#if (isEf) -->
-    <PackageReference Include="Muonroi.Data.EntityFrameworkCore" Version="1.0.0-alpha.9" />
+    <PackageReference Include="Muonroi.Data.EntityFrameworkCore" Version="1.0.1\" />
 <!--#endif -->
 <!--#if (isDapper) -->
     <PackageReference Include="Autofac.Extensions.DependencyInjection" Version="9.0.0" />

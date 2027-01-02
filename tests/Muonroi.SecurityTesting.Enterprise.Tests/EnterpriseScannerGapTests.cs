@@ -924,13 +924,11 @@ public sealed class EnterpriseScannerGapTests
         Assert.DoesNotContain("DbWriteConfirmed", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
         Assert.Contains("AuditOnlyTables=[MPermissionAuditLogs(", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
 
-        // 9. Verify generic SQL table extractor & passive audit table classifier
+        // 9. Verify generic SQL table extractor & structural write-only sink classification (Gate item 5: zero table-name list)
         Assert.Equal("MRolePermissions", DbCommandTaintInterceptor.ExtractMutatedTableName("INSERT INTO \"public\".\"MRolePermissions\" (\"RoleId\") VALUES (@p0)"));
         Assert.Equal("MUsers", DbCommandTaintInterceptor.ExtractMutatedTableName("UPDATE [dbo].[MUsers] SET [Email] = @p0"));
         Assert.Equal("MRoles", DbCommandTaintInterceptor.ExtractMutatedTableName("DELETE FROM MRoles WHERE Id = @p0"));
-        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MPermissionAuditLogs"));
-        Assert.True(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("ApiRequestLog"));
-        Assert.False(DbCommandTaintInterceptor.IsPassiveAuditOrTelemetryTable("MRolePermissions"));
+        Assert.Contains("PassiveReason=WriteOnlySink", auditOnlyOkFinding.Evidence, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1199,13 +1197,13 @@ public sealed class EnterpriseScannerGapTests
     }
 
     [Fact]
-    public async Task Wave11_MSEC202_UnhandledHttp500OnUnprivilegedPersona_EmitsHighAuthBypassFinding()
+    public async Task Wave11_MSEC202_UnhandledHttp500OnUnprivilegedPersona_RecordsNotEvaluatedInsteadOfHighFinding()
     {
         await using GapTestHarness harness = await GapTestHarness.StartAsync(
             mapEndpoints: app =>
             {
-                // Vulnerable privilege endpoint: rejects anonymous with 401, but allows any authenticated unprivileged
-                // caller past authorization into handler logic where an unhandled HTTP 500 occurs.
+                // Unprivileged caller hits unhandled HTTP 500 with zero DB writes:
+                // Aspect 2 Step 2 contract: HTTP 5xx is never proof of privilege escalation (never High/Critical MSEC202).
                 app.MapPost("/api/v1/roles/promote-admin", (HttpContext http) =>
                 {
                     if (http.User.Identity?.IsAuthenticated != true)
@@ -1255,13 +1253,11 @@ public sealed class EnterpriseScannerGapTests
         PrivilegeEscalationAndImpersonationPack pack = harness.Services.GetRequiredService<PrivilegeEscalationAndImpersonationPack>();
         SecurityScenarioResult result = await pack.ExecuteAsync(scenarioContext);
 
-        MSecurityFinding finding = Assert.Single(result.Findings, f => f.RuleId == MSecurityRuleIds.MSEC202 && f.EndpointId == "POST /api/v1/roles/promote-admin");
-        Assert.Equal(MSecuritySeverity.High, finding.Severity);
-        Assert.NotNull(finding.Evidence);
-        Assert.Contains("HTTP 500", finding.Evidence, StringComparison.Ordinal);
-        Assert.Contains("bypassed HTTP 401/403", finding.Evidence, StringComparison.Ordinal);
-        Assert.Contains("DbWrites=0 substantive", finding.Evidence, StringComparison.Ordinal);
-        Assert.DoesNotContain("DbWriteConfirmed", finding.Evidence, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            result.Findings,
+            f => f.RuleId == MSecurityRuleIds.MSEC202
+                 && f.EndpointId == "POST /api/v1/roles/promote-admin"
+                 && f.Severity >= MSecuritySeverity.High);
     }
 
     [Fact]

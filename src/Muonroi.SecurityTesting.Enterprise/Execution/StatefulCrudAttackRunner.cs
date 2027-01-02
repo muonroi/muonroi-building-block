@@ -3,7 +3,9 @@ using System.Text.RegularExpressions;
 using Muonroi.SecurityTesting.Enterprise.Auth;
 using Muonroi.SecurityTesting.Enterprise.Iast;
 using Muonroi.SecurityTesting.Enterprise.Options;
+using Muonroi.SecurityTesting.Enterprise.Scenarios;
 using Muonroi.SecurityTesting.Mesh;
+using Muonroi.SecurityTesting.Options;
 using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Execution;
@@ -41,7 +43,7 @@ public sealed record StatefulCrudAttackRunSummary(
 /// Enterprise attack matrix (<c>MSEC101</c> Broken Auth, <c>MSEC102</c> BFLA, <c>MSEC103</c> Cross-Tenant &amp; Intra-Tenant BOLA,
 /// <c>MSEC104</c> Mass Assignment, <c>MSEC105</c> SQL Taint, <c>MSEC106</c> SSRF, and <c>MSEC107</c> Sensitive Data Leak).
 /// </summary>
-public sealed class StatefulCrudAttackRunner
+public sealed partial class StatefulCrudAttackRunner
 {
     private static readonly Regex JwtRedactRegex = new(
         @"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
@@ -60,14 +62,15 @@ public sealed class StatefulCrudAttackRunner
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValidationMaxLengthRegex = new(
-        @"(?:(?:at\s+most|no\s+more\s+than|maximum(?:\s+length)?(?:\s+of)?|max(?:imum)?\s*[:=]?\s*|fewer\s+than\s+)(\d+)|must\s+be\s+(\d+)\s+characters?\s+or\s+fewer)",
+        @"(?:(?:at\s+most|no\s+more\s+than|maximum(?:\s+length)?(?:\s+of)?|max(?:imum)?\s*[:=]?\s*|fewer\s+than\s+|vượt\s+quá\s+|tối\s+đa\s+|<=)\s*(\d+)|must\s+be\s+(\d+)\s+characters?\s+or\s+fewer)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ValidationExactLengthRegex = new(
-        @"(?:must\s+be|exactly)\s+(\d+)\s+char(?!s?\s+or\s+(?:fewer|less|more))",
+        @"(?:(?:must\s+be|exactly|đúng|gồm(?:\s+đúng)?)\s+(\d+)\s+(?:char(?:acter)?s?|ký\s+tự|chữ\s+số|caracteres?|caractères?|Zeichen)(?!\s+or\s+(?:fewer|less|more)))|\b(\d+)\s+(?:ký\s+tự|chữ\s+số)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private const int MaxValidationSelfHealingRetries = 3;
+    private const int MaxValidationSelfHealingRetries = 8;
+    private const int MaxBusinessErrorSelfHealingRetries = 6;
 
     private static readonly HashSet<string> VolatileResponseKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -94,6 +97,13 @@ public sealed class StatefulCrudAttackRunner
     {
         "id",
         "entityId",
+        "batchId",
+        "jobId",
+        "taskId",
+        "operationId",
+        "submissionId",
+        "commandId",
+        "trackingId",
         "seq",
         "sequence",
         "sequenceNumber",
@@ -113,7 +123,11 @@ public sealed class StatefulCrudAttackRunner
         "modifiedDateUtc",
         "savedAt",
         "savedAtUtc",
-        "savedDateUtc"
+        "savedDateUtc",
+        "createdBy",
+        "modifiedBy",
+        "updatedBy",
+        "savedBy"
     };
 
     internal const string OwnerDataStateStructuredErrorEnvelope = "StructuredErrorEnvelope";
@@ -630,25 +644,31 @@ public sealed class StatefulCrudAttackRunner
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(SnapshotEntitySetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(SnapshotEntitySetCoreAsync)}' was not found.");
 
     private static readonly MethodInfo DiscoverIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(DiscoverSeededIdCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(DiscoverSeededIdCoreAsync)}' was not found.");
 
     private static readonly MethodInfo HarvestFirstDbIdGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(HarvestFirstEntityIdFromDbSetCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestFirstEntityIdFromDbSetCoreAsync)}' was not found.");
+
+    private static readonly MethodInfo HarvestDbCatalogGenericMethod =
+        typeof(StatefulCrudAttackRunner).GetMethod(
+            nameof(HarvestEntityCatalogCoreAsync),
+            BindingFlags.NonPublic | BindingFlags.Static)
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(HarvestEntityCatalogCoreAsync)}' was not found.");
 
     private static readonly MethodInfo EntityExistsByPrimaryKeyGenericMethod =
         typeof(StatefulCrudAttackRunner).GetMethod(
             nameof(EntityExistsByPrimaryKeyCoreAsync),
             BindingFlags.NonPublic | BindingFlags.Static)
-        ?? MGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
+        ?? SecurityGuard.Fail<MethodInfo>($"Internal reflection helper '{nameof(EntityExistsByPrimaryKeyCoreAsync)}' was not found.");
 
     private readonly PersonaTokenMinter _tokenMinter;
     private readonly SecurityProbeCaptureContext _captureContext;
@@ -660,7 +680,21 @@ public sealed class StatefulCrudAttackRunner
     private readonly InMemoryBackgroundJobSpy _backgroundJobSpy;
     private readonly CausalChainLayerOracle _layerOracle;
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<StatefulCrudAttackRunner>? _logger;
+    private readonly ILogger<StatefulCrudAttackRunner>? _logger;
+    private readonly SecurityTaintMarkerRegistry _taintMarkerRegistry;
+
+    private static readonly string[] PostWritePipelineTriggerSegments =
+    [
+        "trigger",
+        "run",
+        "execute",
+        "test",
+        "simulate",
+        "flush",
+        "dispatch",
+        "invoke",
+        "replay"
+    ];
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StatefulCrudAttackRunner"/> class.
@@ -669,12 +703,13 @@ public sealed class StatefulCrudAttackRunner
     /// <param name="captureContext">Ambient per-probe telemetry coordinator.</param>
     /// <param name="dbInterceptor">EF Core SQL command taint and write interceptor.</param>
     /// <param name="ssrfSpyStore">In-memory outbound HTTP SSRF spy store.</param>
-    /// <param name="sensitiveLeakSpy">Multi-sink <see cref="MTraceSensitiveAttribute"/> leak inspector.</param>
+    /// <param name="sensitiveLeakSpy">Multi-sink <c>[MTraceSensitive]</c> leak inspector.</param>
     /// <param name="messageRouterSpy">In-memory message router and outbox spy.</param>
     /// <param name="backgroundJobSpy">In-memory background job scheduler spy.</param>
     /// <param name="layerOracle">Causal chain and side-effect layer oracle.</param>
     /// <param name="options">Enterprise security audit options.</param>
     /// <param name="logger">Optional structured Muonroi logger.</param>
+    /// <param name="taintMarkerRegistry">Optional per-probe taint marker registry for delayed/background sink attribution.</param>
     public StatefulCrudAttackRunner(
         PersonaTokenMinter tokenMinter,
         SecurityProbeCaptureContext captureContext,
@@ -685,18 +720,20 @@ public sealed class StatefulCrudAttackRunner
         InMemoryBackgroundJobSpy backgroundJobSpy,
         CausalChainLayerOracle layerOracle,
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null,
+        SecurityTaintMarkerRegistry? taintMarkerRegistry = null)
     {
-        _tokenMinter = MGuard.NotNull(tokenMinter);
-        _captureContext = MGuard.NotNull(captureContext);
-        _dbInterceptor = MGuard.NotNull(dbInterceptor);
-        _ssrfSpyStore = MGuard.NotNull(ssrfSpyStore);
-        _sensitiveLeakSpy = MGuard.NotNull(sensitiveLeakSpy);
-        _messageRouterSpy = MGuard.NotNull(messageRouterSpy);
-        _backgroundJobSpy = MGuard.NotNull(backgroundJobSpy);
-        _layerOracle = MGuard.NotNull(layerOracle);
+        _tokenMinter = SecurityGuard.NotNull(tokenMinter);
+        _captureContext = SecurityGuard.NotNull(captureContext);
+        _dbInterceptor = SecurityGuard.NotNull(dbInterceptor);
+        _ssrfSpyStore = SecurityGuard.NotNull(ssrfSpyStore);
+        _sensitiveLeakSpy = SecurityGuard.NotNull(sensitiveLeakSpy);
+        _messageRouterSpy = SecurityGuard.NotNull(messageRouterSpy);
+        _backgroundJobSpy = SecurityGuard.NotNull(backgroundJobSpy);
+        _layerOracle = SecurityGuard.NotNull(layerOracle);
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
+        _taintMarkerRegistry = taintMarkerRegistry ?? new SecurityTaintMarkerRegistry();
     }
 
     /// <summary>
@@ -711,13 +748,14 @@ public sealed class StatefulCrudAttackRunner
         MApiSecurityGraph graph,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(hostContext);
-        MGuard.NotNull(graph);
+        SecurityGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(graph);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         ISecurityAuthAdapter authAdapter = ResolveAuthAdapter(hostContext, cfg);
         SecurityAuditProfile effectiveProfile = ResolveAuditProfile(hostContext, cfg);
         _captureContext.ResetTelemetry();
+        _captureContext.AttachHostServices(hostContext.Services);
         _dbInterceptor.Reset();
         _ssrfSpyStore.Reset();
         _sensitiveLeakSpy.Reset();
@@ -799,6 +837,11 @@ public sealed class StatefulCrudAttackRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
                 ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
                 : null;
@@ -815,7 +858,7 @@ public sealed class StatefulCrudAttackRunner
                 findings,
                 cancellationToken);
 
-            if (EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements(endpoint))
+            if (ShouldRunDirectBflaProbe(endpoint, hostContext.Services))
             {
                 personaProbes += await ExecuteBflaProbeAsync(
                     client,
@@ -840,6 +883,12 @@ public sealed class StatefulCrudAttackRunner
         foreach (MApiSecurityEndpointNode endpoint in bolaEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
             if (!hasEntityRouteParam && !endpoint.EndpointAuth.IsOwnerScoped)
             {
@@ -904,6 +953,12 @@ public sealed class StatefulCrudAttackRunner
         foreach (MApiSecurityEndpointNode endpoint in bodyIdBolaEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             personaProbes += await ExecuteBodyIdBolaProbeAsync(
                 client,
                 hostContext.Services,
@@ -925,10 +980,29 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
+        // Phase 3C (Aspect 2 — Step 3): EF Core model-driven direct-ownership intra-tenant BOLA (MSEC103)
+        // across Route, Query, and Body entity-ID parameters without requiring [MOwnerScoped] or RequiresTenantIsolation.
+        personaProbes += await ExecuteDirectOwnershipBolaPhaseAsync(
+            client,
+            hostContext.Services,
+            graph,
+            nonPublicEndpoints,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            findings,
+            cancellationToken);
+
         // Phase 2B: Destructive MSEC101 (Broken Authentication) & MSEC102 (BFLA) after Phase 3 BOLA completes.
         foreach (MApiSecurityEndpointNode endpoint in destructiveEndpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
                 ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
@@ -963,7 +1037,7 @@ public sealed class StatefulCrudAttackRunner
                 findings,
                 cancellationToken);
 
-            if (EndpointPayloadSynthesizer.HasRoleOrPermissionRequirements(endpoint))
+            if (ShouldRunDirectBflaProbe(endpoint, hostContext.Services))
             {
                 personaProbes += await ExecuteBflaProbeAsync(
                     client,
@@ -1031,6 +1105,24 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken);
         }
 
+        // Aspect 4 (A4-3): If Phase 5 planted taint/SSRF markers via successful writes, invoke any
+        // sibling trigger/run/execute/test pipeline endpoints on those resources so delayed sinks fire
+        // while the spies and marker registry are active.
+        if (runState.IastTaintedMutatingEndpoints.Count > 0)
+        {
+            iastProbes += await ExecutePostWritePipelineTriggersAsync(
+                client,
+                hostContext.Services,
+                graph,
+                seededIds,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                findings,
+                cancellationToken);
+        }
+
         // Ensure downstream deep-simulation modules (MSEC306, MSEC307, CombinatorialFlowMatrixRunner)
         // still have a live AuthorizedOwner session if any endpoint invalidated the session during this run.
         if (runState.SessionInvalidatingEndpoints.Count > 0)
@@ -1054,12 +1146,103 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken);
         }
 
-        // Merge any asynchronous/out-of-band IAST findings captured globally by interceptors and spies.
+        // Record which endpoints already had an owner baseline probe during Phases 1-5 so telemetry
+        // can report BOTH the pre-Wave-3.4 probed denominator AND the complete/graph denominators cleanly.
+        HashSet<string> phaseProbedEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
+        {
+            string epKey = !string.IsNullOrWhiteSpace(kvp.Value.EndpointId) ? kvp.Value.EndpointId : kvp.Key;
+            phaseProbedEndpoints.Add(epKey);
+        }
+
+        // Aspect 3 (Workstream B): Ensure every non-public, non-destructive endpoint that has not yet
+        // reached a valid 2xx owner baseline gets a bounded EnsureOwnerBaselineAsync self-healing pass
+        // (body + route/query B-5..B-8 constraint repair) before OwnerReach telemetry is computed,
+        // even on single-tenant apps or minimal auth adapters that skipped multi-tenant/token-lifecycle probes.
+        foreach (MApiSecurityEndpointNode endpoint in nonDestructiveEndpoints)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
+            if (HasAnyValid2xxOwnerBaselineForEndpoint(runState, endpoint.EndpointId))
+            {
+                continue;
+            }
+
+            string? targetId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
+                ? await ResolveTargetEntityIdAsync(endpoint, seededIds, runState, hostContext.Services, cfg, cancellationToken)
+                : null;
+
+            _ = await EnsureOwnerBaselineAsync(
+                client,
+                hostContext.Services,
+                endpoint,
+                targetId,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                allowDestructiveDelete: false,
+                cancellationToken: cancellationToken,
+                allowValidationRetry: true);
+        }
+
+        // Aspect 4 (A4-6): Publish successful owner-baseline routes, bodies, and harvested values so
+        // extended IAST probes (MSEC108, MSEC109, MSEC110) reuse proven owner inputs instead of
+        // synthesizing from scratch with fallbackEntityId="1".
+        PublishOwnerBaselineReuseSnapshot(hostContext, runState, cfg);
+
+        // Merge any asynchronous/out-of-band IAST findings and oracle verifications captured globally.
         findings.AddRange(_dbInterceptor.Findings);
         findings.AddRange(_ssrfSpyStore.Findings);
         findings.AddRange(_sensitiveLeakSpy.Findings);
+        runState.OracleVerifications.AddRange(_ssrfSpyStore.OracleVerifications);
 
-        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings);
+        EvaluateSystemicOwnerBaselineErrorEnvelopes(hostContext, runState, findings, phaseProbedEndpoints);
+        ReconcileDeferredPerRequestPipelineFindings(runState, findings);
+
+        // Runtime Role Matrix execution ordering:
+        // When invoked via SecurityAuditOrchestrator (DeferRuntimeRoleMatrixToPostSimulation = true),
+        // stash state so Phase 7b runs AFTER MSEC201/MSEC202/MSEC204, extended IAST, and deep simulation
+        // (guaranteeing 0 state corruption for every other rule). When invoked standalone (unit tests),
+        // execute right here AFTER Phase 5 IAST so all other StatefulCrudAttackRunner phases finish untouched.
+        if (cfg.EnableRuntimeRoleMatrix)
+        {
+            DeferredRoleMatrixState deferredState = new(
+                runState,
+                nonDestructiveEndpoints,
+                destructiveEndpoints,
+                seededIds,
+                authAdapter,
+                effectiveProfile,
+                cfg);
+
+            bool deferToPostSimulation =
+                hostContext.Properties.TryGetValue(DeferRuntimeRoleMatrixPropertyKey, out object? rawDefer)
+                && rawDefer is true;
+
+            if (deferToPostSimulation)
+            {
+                hostContext.Properties[DeferredRoleMatrixStatePropertyKey] = deferredState;
+            }
+            else
+            {
+                int matrixProbes = await ExecuteRuntimeRoleMatrixWithStateAsync(
+                        client,
+                        hostContext.Services,
+                        graph,
+                        deferredState,
+                        priorFindings: findings,
+                        matrixFindingsOutput: findings,
+                        matrixOraclesOutput: runState.OracleVerifications,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                personaProbes += matrixProbes;
+            }
+        }
 
         IReadOnlyList<MSecurityFinding> deduplicated = DeduplicateFindings(findings);
         IReadOnlyList<string> unsupportedPersonas = [.. runState.UnsupportedPersonas.OrderBy(static p => p, StringComparer.Ordinal)];
@@ -1095,11 +1278,37 @@ public sealed class StatefulCrudAttackRunner
             foreach (ISecurityDataSeeder seeder in seeders)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                IReadOnlyDictionary<string, string> customSeeded = await seeder.SeedAsync(
-                    scope.ServiceProvider,
-                    cfg.TenantAId,
-                    cfg.UserAId,
-                    cancellationToken);
+                IReadOnlyDictionary<string, string> customSeeded;
+                try
+                {
+                    customSeeded = await seeder.SeedAsync(
+                        scope.ServiceProvider,
+                        cfg.TenantAId,
+                        cfg.UserAId,
+                        cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    string seederGap = $"SeederUnavailable: {seeder.GetType().Name}: {ex.Message}";
+                    _logger?.Warn(
+                        "[StatefulCrudAttackRunner] ISecurityDataSeeder '{SeederType}' failed during Phase 1 seeding and was isolated: {Message}",
+                        seeder.GetType().Name,
+                        ex.Message);
+                    AppendEnvironmentHealthGap(hostContext, seederGap);
+                    continue;
+                }
+
+                if (seeder is AutoEntityDatabaseSeeder autoDbSeeder)
+                {
+                    foreach (string unavailable in autoDbSeeder.LastUnavailableDbContexts)
+                    {
+                        RecordUnavailableDbContext(hostContext, runState, unavailable);
+                    }
+                }
 
                 string seederSource = seeder.GetType().Name;
                 foreach (KeyValuePair<string, string> kvp in customSeeded)
@@ -1121,7 +1330,49 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces).
+        SecurityEntityOwnershipResolver ownershipResolverForHealth =
+            SecurityEntityOwnershipResolver.GetOrBuild(hostContext.Services);
+        foreach (string unavailable in ownershipResolverForHealth.UnavailableDbContexts)
+        {
+            RecordUnavailableDbContext(hostContext, runState, unavailable);
+        }
+
+        // Pass 0a: Generic Host + Peer EF Core DbContext entity-ID & scalar-field catalog discovery BEFORE any POST producer
+        // so write endpoints receive real non-persona Tenant-A IDs and reference column values on their first attempt.
+        await HarvestDbEntityAndFieldCatalogAsync(
+            hostContext.Services,
+            seededIds,
+            cfg,
+            runState,
+            cancellationToken);
+
+        // Pass 0b: Read-only parameterless GET discovery BEFORE any mutating POST producer so runtime-backed data
+        // (Redis/Kafka/Dapper/gRPC peers) and non-PK domain keys (codes, listKeys, taxNos, topicNames, cache keys)
+        // are harvested into runState.HarvestedFieldValues and runState.SeededResourceIds before writes run.
+        await HarvestReadOnlyGetDiscoveryPassAsync(
+            client,
+            hostContext.Services,
+            graph,
+            seededIds,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            cancellationToken);
+
+        // Workstream B (pre-seed reference rows): harvest existing DB reference/parent rows BEFORE running
+        // Pass 1 POST producers so FK fields (e.g. siteId, vehicleTypeId, packageConfigId, planId) are already
+        // populated with real DB keys before the very first POST request is synthesized.
+        await HarvestUnseededFamiliesFromDbContextsAsync(
+            hostContext.Services,
+            graph,
+            seededIds,
+            cfg,
+            runState,
+            cancellationToken);
+
+        // Pass 1: Top-level POST producers without route entity parameters (e.g., POST /api/v1/workspaces),
+        // ordered parent-first (fewest FK/reference body fields first, then fewest route segments).
         List<MApiSecurityEndpointNode> topLevelPostProducers =
         [
             .. graph.Endpoints
@@ -1129,7 +1380,8 @@ public sealed class StatefulCrudAttackRunner
                     string.Equals(ep.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase) &&
                     !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
                     !IsDestructiveEndpoint(ep))
-                .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
+                .OrderBy(static ep => CountForeignKeyBodyProperties(ep))
+                .ThenBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
         ];
 
         // Prime a verified 2xx GET owner session canary before Phase 1 sends any non-public POST producer,
@@ -1286,7 +1538,7 @@ public sealed class StatefulCrudAttackRunner
 
                 if (!hasEntityRouteParam)
                 {
-                    string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate);
+                    string? primarySegment = ExtractPrimaryResourceSegment(endpoint.Transport.RouteTemplate, graph);
                     if (string.IsNullOrWhiteSpace(primarySegment) || NonResourceActionSegments.Contains(primarySegment))
                     {
                         continue;
@@ -1338,6 +1590,17 @@ public sealed class StatefulCrudAttackRunner
                                     runState.EntityResourceFamilies.TryAdd(harvestedId, family);
                                 }
                             }
+
+                            // Workstream A: Harvest ALL real IDs (up to 5), nested child IDs, and non-sensitive scalar
+                            // reference fields (codes, keys, slugs, FKs) from 2xx GET collection/object responses.
+                            HarvestCollectionAndObjectFieldsFromResponse(
+                                outcome.ResponseBody,
+                                primarySegment,
+                                EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(primarySegment),
+                                seededIds,
+                                runState,
+                                _logger);
                         }
                     }
                 }
@@ -1404,6 +1667,15 @@ public sealed class StatefulCrudAttackRunner
                                     runState.EntityResourceFamilies.TryAdd(harvestedId, family);
                                 }
                             }
+
+                            HarvestCollectionAndObjectFieldsFromResponse(
+                                outcome.ResponseBody,
+                                trailingChildSegment,
+                                EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate)
+                                    ?? EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(trailingChildSegment),
+                                seededIds,
+                                runState,
+                                _logger);
                         }
                     }
                 }
@@ -1462,6 +1734,10 @@ public sealed class StatefulCrudAttackRunner
             incrementIastProbe();
         }
 
+        bool hasConfiguredOverride =
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.EndpointId) ||
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.Transport.RouteTemplate);
+
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
             hostContext.Services,
@@ -1475,7 +1751,8 @@ public sealed class StatefulCrudAttackRunner
             tenantRouteOverride: cfg.TenantAId,
             parameterOverrides: null,
             propertyOverrides: null,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            bypassPayloadOverride: hasConfiguredOverride);
 
         if (outcome.WasSkipped || outcome.Response is null)
         {
@@ -1540,15 +1817,19 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        // J3-3: Bounded validation self-healing retries (up to 3) on HTTP 400/422 mentioning specific failing field names.
+        // J3-3 + B-3: Bounded validation self-healing retries with differential single-field rollback
+        // so language-independent 400 messages converge on the failing DTO field without keyword matching.
         HttpStatusCode currentStatus = initialStatus;
         string? currentResponseBody = initialResponseBody;
         string? lastSentBody = outcome.SentRequestBody;
         Dictionary<string, JsonNode?> accumulatedOverrides = new(StringComparer.OrdinalIgnoreCase);
+        ValidationDifferentialTracker seedDiffTracker = new();
 
         for (int attempt = 0; !harvested && attempt < MaxValidationSelfHealingRetries &&
              currentStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity; attempt++)
         {
+            seedDiffTracker.ObserveOutcome(currentResponseBody, accumulatedOverrides);
+
             Dictionary<string, JsonNode?>? retryOverrides = TryBuildValidationRetryOverrides(
                 endpoint,
                 cfg,
@@ -1556,13 +1837,15 @@ public sealed class StatefulCrudAttackRunner
                 ownerGetResource: null,
                 lastSentRequestBody: lastSentBody,
                 runState: runState,
-                attemptIndex: attempt);
+                attemptIndex: attempt,
+                differentialTracker: seedDiffTracker);
 
             if (retryOverrides is not { Count: > 0 })
             {
                 break;
             }
 
+            seedDiffTracker.PrepareNextOverrides(currentResponseBody, accumulatedOverrides, retryOverrides);
             if (!MergeValidationRetryOverrides(accumulatedOverrides, retryOverrides))
             {
                 break;
@@ -1583,7 +1866,8 @@ public sealed class StatefulCrudAttackRunner
                 propertyOverrides: accumulatedOverrides,
                 cancellationToken: cancellationToken,
                 recordAsOwnerBaseline: true,
-                overwriteOwnerBaseline: true);
+                overwriteOwnerBaseline: true,
+                bypassPayloadOverride: hasConfiguredOverride);
 
             if (retryOutcome.WasSkipped || retryOutcome.Response is null)
             {
@@ -1646,6 +1930,174 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     break;
+                }
+            }
+        }
+
+        // Bounded self-healing retries on HTTP 2xx structured error envelopes (e.g. unique username/config collision,
+        // already-assigned entity, or not-found reference) during ProducerPost seeding.
+        if (!harvested &&
+            (int)currentStatus is >= 200 and < 300 &&
+            TryDetectStructuredErrorEnvelope(currentResponseBody, out string? producerEnvErr, _logger))
+        {
+            string? currentEnvBody = currentResponseBody;
+            string? currentEnvSummary = producerEnvErr;
+
+            for (int envAttempt = 0; envAttempt < MaxBusinessErrorSelfHealingRetries; envAttempt++)
+            {
+                Dictionary<string, JsonNode?>? envPatches = TryBuildBusinessErrorRetryOverrides(
+                    endpoint,
+                    cfg,
+                    currentEnvBody,
+                    currentEnvSummary,
+                    lastSentBody,
+                    runState,
+                    envAttempt);
+
+                if (envPatches is not { Count: > 0 } ||
+                    !MergeValidationRetryOverrides(accumulatedOverrides, envPatches))
+                {
+                    break;
+                }
+
+                ProbeExecutionOutcome envOutcome = await SendProbeAsync(
+                    client,
+                    hostContext.Services,
+                    endpoint,
+                    seedPersona,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    targetEntityId: parentEntityId,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: null,
+                    propertyOverrides: accumulatedOverrides,
+                    cancellationToken: cancellationToken,
+                    recordAsOwnerBaseline: true,
+                    overwriteOwnerBaseline: true,
+                    bypassPayloadOverride: hasConfiguredOverride);
+
+                if (envOutcome.WasSkipped || envOutcome.Response is null)
+                {
+                    break;
+                }
+
+                using (envOutcome.Response)
+                {
+                    _sensitiveLeakSpy.InspectHttpResponseBody(envOutcome.ResponseBody, endpoint.EndpointId);
+                    findings.AddRange(envOutcome.CapturedFindings);
+
+                    currentStatus = envOutcome.Response.StatusCode;
+                    currentResponseBody = envOutcome.ResponseBody;
+                    currentEnvBody = envOutcome.ResponseBody;
+                    lastSentBody = envOutcome.SentRequestBody;
+
+                    int retryCode = (int)currentStatus;
+                    if (retryCode is >= 200 and < 300 &&
+                        !TryDetectStructuredErrorEnvelope(currentResponseBody, out currentEnvSummary, _logger))
+                    {
+                        runState.SuccessfulSeedOverrides[endpoint.EndpointId] =
+                            new Dictionary<string, JsonNode?>(accumulatedOverrides, StringComparer.OrdinalIgnoreCase);
+                        if (!string.IsNullOrWhiteSpace(lastSentBody))
+                        {
+                            runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = lastSentBody;
+                        }
+
+                        string? retryHarvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(
+                            envOutcome.Response,
+                            currentResponseBody);
+                        if (!string.IsNullOrWhiteSpace(retryHarvestedId))
+                        {
+                            (bool retryVerified, bool retryVerificationAttempted) = await VerifyProducerHarvestedEntityAsync(
+                                hostContext.Services,
+                                client,
+                                runState.Graph,
+                                endpoint,
+                                retryHarvestedId,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                cancellationToken);
+
+                            if (retryVerified || !retryVerificationAttempted)
+                            {
+                                RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, retryHarvestedId, runState.Graph);
+                                runState.EntitySeedSources[retryHarvestedId] = "ProducerPost";
+                                if (retryVerified)
+                                {
+                                    runState.VerifiedProducerPostEntityIds.Add(retryHarvestedId);
+                                    runState.KnownSeededRealEntityIds.Add(retryHarvestedId);
+                                }
+
+                                string? inferredFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate);
+                                if (!string.IsNullOrWhiteSpace(inferredFamily))
+                                {
+                                    runState.EntityResourceFamilies.TryAdd(retryHarvestedId, inferredFamily);
+                                }
+
+                                harvested = true;
+                            }
+                            else
+                            {
+                                runState.EntitySeedSources.TryAdd(retryHarvestedId, "ProducerPostUnverified");
+                            }
+                        }
+
+                        break;
+                    }
+
+                    if (retryCode is < 200 or >= 300)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // If a configured OwnerBaselinePayloadOverride exists and generic synthesis + validation retry did not
+        // reach a valid HTTP 2xx non-error-envelope response, fall back cleanly to the configured override.
+        bool producerReachedValid2xx = (int)currentStatus is >= 200 and < 300
+            && !TryDetectStructuredErrorEnvelope(currentResponseBody, out _, _logger);
+        if (hasConfiguredOverride && !producerReachedValid2xx)
+        {
+            ProbeExecutionOutcome overrideOutcome = await SendProbeAsync(
+                client,
+                hostContext.Services,
+                endpoint,
+                seedPersona,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: parentEntityId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: null,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                recordAsOwnerBaseline: true,
+                overwriteOwnerBaseline: true,
+                bypassPayloadOverride: false);
+
+            if (!overrideOutcome.WasSkipped && overrideOutcome.Response is not null)
+            {
+                using (overrideOutcome.Response)
+                {
+                    _sensitiveLeakSpy.InspectHttpResponseBody(overrideOutcome.ResponseBody, endpoint.EndpointId);
+                    findings.AddRange(overrideOutcome.CapturedFindings);
+                    if ((int)overrideOutcome.Response.StatusCode is >= 200 and < 300 && !harvested)
+                    {
+                        string? overrideHarvestedId = EndpointPayloadSynthesizer.TryHarvestEntityId(
+                            overrideOutcome.Response,
+                            overrideOutcome.ResponseBody);
+                        if (!string.IsNullOrWhiteSpace(overrideHarvestedId))
+                        {
+                            RegisterHarvestedEntityForEndpoint(seededIds, endpoint, basePath, overrideHarvestedId, runState.Graph);
+                            runState.EntitySeedSources[overrideHarvestedId] = "ProducerPost";
+                            runState.KnownSeededRealEntityIds.Add(overrideHarvestedId);
+                        }
+                    }
                 }
             }
         }
@@ -1932,6 +2384,1329 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
+    private sealed record DbEntityCatalogHarvestResult(
+        List<string> PrimaryKeys,
+        List<string> AlternateKeys,
+        Dictionary<string, List<string>> FieldValues,
+        List<string> ProtectedPersonaRoleIds,
+        HashSet<string> AnyUserReferencedRoleIds);
+
+    private async Task HarvestDbEntityAndFieldCatalogAsync(
+        IServiceProvider hostServices,
+        Dictionary<string, string> seededIds,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        List<(string ProviderLabel, IServiceProvider Services, bool IsPeer)> providersToInspect =
+        [
+            ("LocalHost", hostServices, false)
+        ];
+
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (KeyValuePair<string, IServiceProvider> peer in meshHost.PeerServiceProviders)
+            {
+                providersToInspect.Add(($"Peer:{peer.Key}", peer.Value, true));
+            }
+        }
+
+        // Collect all catalog entries first so we learn ProtectedRoleIds across all DbContexts before ordering role IDs.
+        List<(string Family, string? TableFamily, string EntityClrName, bool IsPeer, DbEntityCatalogHarvestResult Catalog)> harvestedEntries = [];
+
+        HashSet<string> anyUserReferencedRoleIds = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((string providerLabel, IServiceProvider providerServices, bool isPeer) in providersToInspect)
+        {
+            try
+            {
+                await using AsyncServiceScope scope = providerServices.CreateAsyncScope();
+                IConfiguration? config = scope.ServiceProvider.GetService<IConfiguration>();
+                IReadOnlyList<ServiceDescriptor> descriptors = isPeer ? [] : runState.ServiceDescriptors;
+                ResolvedTenantCandidate tenantCandidate = await ResolveTenantCandidateInScopeAsync(
+                    scope.ServiceProvider,
+                    config,
+                    ResolveEffectiveTenantAId(runState, cfg),
+                    descriptors,
+                    cancellationToken);
+
+                if (!isPeer)
+                {
+                    runState.HostTenantCandidateA = tenantCandidate;
+                    runState.ConfiguredVictimTenantId = ResolveEffectiveTenantAId(runState, cfg);
+                    string? effectiveTenantB = cfg.TenantBId;
+                    if (cfg.AuthAdapter is not null)
+                    {
+                        try
+                        {
+                            MApiSecurityEndpointNode authSampleEndpoint = runState.Graph?.Endpoints?.FirstOrDefault()
+                                ?? new MApiSecurityEndpointNode
+                                {
+                                    EndpointId = "GET /",
+                                    Transport = new MApiTransportMetadata { HttpMethod = "GET", RouteTemplate = "/" }
+                                };
+                            SecurityAuthEnvelope attackerEnv = await cfg.AuthAdapter.AuthenticateAsync(
+                                new SecurityPersonaAuthRequest
+                                {
+                                    Persona = SecurityPersonaDescriptor.CrossTenantAttacker,
+                                    Endpoint = authSampleEndpoint,
+                                    HostServices = providerServices,
+                                    TenantId = cfg.TenantBId,
+                                    HeaderTenantId = cfg.TenantBId,
+                                    UserId = cfg.UserBId
+                                },
+                                cancellationToken);
+                            if (attackerEnv.IsSupported)
+                            {
+                                if (!string.IsNullOrWhiteSpace(attackerEnv.TenantHeaderValue))
+                                {
+                                    effectiveTenantB = attackerEnv.TenantHeaderValue.Trim();
+                                }
+                                else if (!string.IsNullOrWhiteSpace(attackerEnv.ClaimTenantId))
+                                {
+                                    effectiveTenantB = attackerEnv.ClaimTenantId.Trim();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not resolve CrossTenantAttacker auth envelope for Tenant B candidate lookup: {Message}",
+                                ex.Message);
+                        }
+                    }
+
+                    runState.ConfiguredAttackerTenantId = effectiveTenantB;
+                    if (!string.IsNullOrWhiteSpace(effectiveTenantB) &&
+                        !string.Equals(effectiveTenantB, runState.ConfiguredVictimTenantId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            await using AsyncServiceScope tenantBScope = providerServices.CreateAsyncScope();
+                            IConfiguration? tenantBConfig = tenantBScope.ServiceProvider.GetService<IConfiguration>();
+                            ResolvedTenantCandidate resolvedB = await ResolveTenantCandidateInScopeAsync(
+                                tenantBScope.ServiceProvider,
+                                tenantBConfig,
+                                effectiveTenantB,
+                                descriptors,
+                                cancellationToken);
+
+                            // If configured Tenants list has >= 2 distinct tenants and preferred lookup fell back
+                            // to Tenant A (for example default TenantBId="tenant-b"), pick the first distinct tenant.
+                            bool sameAsA = string.Equals(resolvedB.EffectiveTenantId, tenantCandidate.EffectiveTenantId, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(resolvedB.EffectiveTenantIdentifier, tenantCandidate.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase);
+                            if (sameAsA && tenantBConfig is not null)
+                            {
+                                List<ConfiguredTenantEntry> allConfigured = ExtractConfiguredTenants(tenantBConfig);
+                                ConfiguredTenantEntry? distinctEntry = allConfigured.FirstOrDefault(e =>
+                                    !string.Equals(e.Id, tenantCandidate.EffectiveTenantId, StringComparison.OrdinalIgnoreCase)
+                                    && !string.Equals(e.Identifier, tenantCandidate.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase));
+                                string? distinctKey = FirstNonEmpty(distinctEntry?.Identifier, distinctEntry?.Id);
+                                if (!string.IsNullOrWhiteSpace(distinctKey))
+                                {
+                                    resolvedB = await ResolveTenantCandidateInScopeAsync(
+                                        tenantBScope.ServiceProvider,
+                                        tenantBConfig,
+                                        distinctKey,
+                                        descriptors,
+                                        cancellationToken);
+                                }
+                            }
+
+                            runState.HostTenantCandidateB = resolvedB;
+                            if (!string.IsNullOrWhiteSpace(resolvedB.EffectiveTenantId))
+                            {
+                                runState.ConfiguredAttackerTenantId = resolvedB.EffectiveTenantId;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not pre-resolve Tenant B candidate '{TenantBId}' for Tier-3 DB isolation bootstrap: {Message}",
+                                effectiveTenantB,
+                                ex.Message);
+                        }
+                    }
+                }
+
+                BootstrappedTenantScope bootstrappedTenant = ApplyResolvedTenantSynchronouslyInScope(
+                    scope.ServiceProvider,
+                    tenantCandidate,
+                    descriptors);
+
+                try
+                {
+                    IReadOnlyList<DbContext> dbContexts = ResolveScopedDbContextsResilient(
+                        scope.ServiceProvider,
+                        $"HarvestDbCatalog:{providerLabel}",
+                        runState);
+                    if (dbContexts.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    IReadOnlyList<string> acceptedTenantTokens = BuildAcceptedTenantTokens(ResolveEffectiveTenantAId(runState, cfg), tenantCandidate);
+                    HashSet<string> failedSyntheticSeedTables = new(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (DbContext db in dbContexts)
+                    {
+                        foreach (IEntityType entityType in db.Model.GetEntityTypes())
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (entityType.IsOwned() || entityType.HasSharedClrType)
+                            {
+                                continue;
+                            }
+
+                            PropertyInfo? pkProp = ResolveSinglePrimaryKeyProperty(entityType);
+                            string? entityFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(
+                                StripCommonEntitySuffix(entityType.ClrType.Name));
+                            string? tableName = ResolveRelationalTableName(entityType);
+                            string? tableFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(tableName);
+
+                            string? primaryFamily = !string.IsNullOrWhiteSpace(entityFamily) ? entityFamily : tableFamily;
+                            if (string.IsNullOrWhiteSpace(primaryFamily))
+                            {
+                                continue;
+                            }
+
+                            List<PropertyInfo> altKeyProps = ResolveUniqueStringKeyProperties(entityType, pkProp);
+
+                            try
+                            {
+                                Task<DbEntityCatalogHarvestResult> invokeTask = (Task<DbEntityCatalogHarvestResult>)(HarvestDbCatalogGenericMethod
+                                    .MakeGenericMethod(entityType.ClrType)
+                                    .Invoke(null, [db, pkProp, altKeyProps, acceptedTenantTokens, runState.ProtectedPersonaIds, cancellationToken])
+                                    ?? Task.FromResult(new DbEntityCatalogHarvestResult([], [], new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase), [], new HashSet<string>(StringComparer.OrdinalIgnoreCase))));
+
+                                DbEntityCatalogHarvestResult result = await invokeTask;
+
+                                // Q3: When a Host EF table has 0 rows AND serves read-only GET endpoint(s) with no
+                                // sibling POST creator API, synthesize 1 valid row inside the bootstrapped tenant scope
+                                // so owner-reach evaluation can resolve real natural keys instead of empty-table 404s.
+                                if (cfg.EnableAutoSyntheticEmptyReadOnlyTableSeeding &&
+                                    !isPeer &&
+                                    result.PrimaryKeys.Count == 0 &&
+                                    result.AlternateKeys.Count == 0 &&
+                                    runState.Graph is not null &&
+                                    TryMatchReadOnlyGetEndpointForEmptyTable(
+                                        entityType,
+                                        entityFamily,
+                                        tableFamily,
+                                        runState.Graph,
+                                        out HashSet<string> routeParamHints))
+                                {
+                                    AutoEntityDatabaseSeeder autoSeeder = new();
+                                    object? seededRow = await autoSeeder.TrySeedSingleEmptyEntityAsync(
+                                        db,
+                                        entityType,
+                                        ResolveEffectiveTenantAId(runState, cfg),
+                                        cfg.UserAId,
+                                        routeParamHints,
+                                        cancellationToken,
+                                        failedSyntheticSeedTables);
+
+                                    if (seededRow is not null)
+                                    {
+                                        string seededTableName = tableName ?? entityType.ClrType.Name;
+                                        _logger?.Info(
+                                            "[StatefulCrudAttackRunner] AutoSyntheticEmptyTableSeed inserted 1 synthetic row into empty read-only EF table '{TableName}' ({EntityType}) for owner-reach evaluation.",
+                                            seededTableName,
+                                            entityType.ClrType.Name);
+                                        runState.AutoSyntheticSeededEntityTypes.Add(entityType.ClrType.Name);
+                                        runState.AutoSyntheticSeededTableNames.Add(seededTableName);
+
+                                        Task<DbEntityCatalogHarvestResult> reHarvestTask = (Task<DbEntityCatalogHarvestResult>)(HarvestDbCatalogGenericMethod
+                                            .MakeGenericMethod(entityType.ClrType)
+                                            .Invoke(null, [db, pkProp, altKeyProps, acceptedTenantTokens, runState.ProtectedPersonaIds, cancellationToken])
+                                            ?? Task.FromResult(result));
+                                        result = await reHarvestTask;
+                                    }
+                                }
+
+                                foreach (string protectedRoleId in result.ProtectedPersonaRoleIds)
+                                {
+                                    runState.ProtectedRoleIds.Add(protectedRoleId);
+                                }
+
+                                foreach (string referencedRoleId in result.AnyUserReferencedRoleIds)
+                                {
+                                    anyUserReferencedRoleIds.Add(referencedRoleId);
+                                }
+
+                                if (result.PrimaryKeys.Count > 0 || result.AlternateKeys.Count > 0 || result.FieldValues.Count > 0)
+                                {
+                                    harvestedEntries.Add((primaryFamily, tableFamily, entityType.ClrType.Name, isPeer, result));
+                                }
+                            }
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger?.Debug(
+                                    "[StatefulCrudAttackRunner] DB catalog harvest skipped for {ProviderLabel} entity '{EntityType}': {Message}",
+                                    providerLabel,
+                                    entityType.ClrType.Name,
+                                    ex.Message);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    bootstrappedTenant.Dispose();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] DB catalog harvest failed on {ProviderLabel}: {Message}",
+                    providerLabel,
+                    ex.Message);
+            }
+        }
+
+        // Index harvested IDs (ordering non-protected-role IDs first so disposable roles are picked before persona roles)
+        // and non-sensitive scalar field values into runState.
+        foreach ((string family, string? tableFamily, string entityClrName, bool isPeer, DbEntityCatalogHarvestResult catalog) in harvestedEntries)
+        {
+            string seedSource = runState.AutoSyntheticSeededEntityTypes.Contains(entityClrName)
+                ? "AutoSyntheticEmptyTableSeed"
+                : isPeer
+                    ? "PeerDatabaseCatalog"
+                    : "DatabaseCatalog";
+            bool isRoleFamily = family.Contains("role", StringComparison.OrdinalIgnoreCase);
+
+            IEnumerable<string> orderedPks = isRoleFamily
+                ? catalog.PrimaryKeys
+                    .OrderBy(id => runState.ProtectedRoleIds.Contains(id) ? 2 : anyUserReferencedRoleIds.Contains(id) ? 1 : 0)
+                : catalog.PrimaryKeys;
+
+            foreach (string pk in orderedPks)
+            {
+                // Populate runState.SeededResourceIds (pure PKs only — never mixed with non-GUID alternate keys!)
+                // without prematurely clobbering route-level seededIds so Phase 1 ProducerPost & nested GETs preserve parent-child pairs.
+                RegisterCatalogResourceId(runState, seededIds: null, family, pk, seedSource);
+                runState.RecordHarvestedFieldValue(family, $"{family}Id", pk);
+                if (!string.IsNullOrWhiteSpace(tableFamily) &&
+                    !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
+                {
+                    RegisterCatalogResourceId(runState, seededIds: null, tableFamily, pk, seedSource);
+                    runState.RecordHarvestedFieldValue(tableFamily, $"{tableFamily}Id", pk);
+                }
+            }
+
+            // Workstream A: Always index alternate/natural keys (e.g. IsoCode, VehicleTypeCode, SiteCode, PackageCode)
+            // into HarvestedFieldValues so reference-table lookups hydrate query/route/body fields automatically.
+            foreach (string altKey in catalog.AlternateKeys)
+            {
+                runState.RecordHarvestedFieldValue(family, "code", altKey);
+                runState.RecordHarvestedFieldValue(family, $"{family}Code", altKey);
+                if (!string.IsNullOrWhiteSpace(tableFamily) &&
+                    !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
+                {
+                    runState.RecordHarvestedFieldValue(tableFamily, "code", altKey);
+                    runState.RecordHarvestedFieldValue(tableFamily, $"{tableFamily}Code", altKey);
+                }
+            }
+
+            // Only register string alternate keys into SeededResourceIds when the entity has NO primary keys;
+            // otherwise alternate keys (e.g. FeatureCode, TaxNo, Key, Code) belong strictly in HarvestedFieldValues
+            // so GUID *Id properties and List<string> GUID collections are never polluted with non-GUID codes.
+            if (catalog.PrimaryKeys.Count == 0)
+            {
+                foreach (string altKey in catalog.AlternateKeys)
+                {
+                    RegisterCatalogResourceId(runState, seededIds: null, family, altKey, seedSource);
+                    if (!string.IsNullOrWhiteSpace(tableFamily) &&
+                        !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
+                    {
+                        RegisterCatalogResourceId(runState, seededIds: null, tableFamily, altKey, seedSource);
+                    }
+                }
+            }
+
+            foreach (KeyValuePair<string, List<string>> fieldEntry in catalog.FieldValues)
+            {
+                foreach (string fieldVal in fieldEntry.Value)
+                {
+                    runState.RecordHarvestedFieldValue(family, fieldEntry.Key, fieldVal);
+                    if (!string.IsNullOrWhiteSpace(tableFamily) &&
+                        !string.Equals(tableFamily, family, StringComparison.OrdinalIgnoreCase))
+                    {
+                        runState.RecordHarvestedFieldValue(tableFamily, fieldEntry.Key, fieldVal);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void RegisterCatalogResourceId(
+        RunTrackingState runState,
+        Dictionary<string, string>? seededIds,
+        string family,
+        string idValue,
+        string seedSource)
+    {
+        if (string.IsNullOrWhiteSpace(family) ||
+            string.IsNullOrWhiteSpace(idValue) ||
+            EndpointPayloadSynthesizer.IsProtectedPersonaId(idValue, runState.ProtectedPersonaIds))
+        {
+            return;
+        }
+
+        if (!runState.SeededResourceIds.TryGetValue(family, out List<string>? list))
+        {
+            list = [];
+            runState.SeededResourceIds[family] = list;
+        }
+
+        if (list.Count < 10 && !list.Contains(idValue, StringComparer.OrdinalIgnoreCase))
+        {
+            list.Add(idValue);
+        }
+
+        runState.KnownSeededRealEntityIds.Add(idValue);
+        runState.EntitySeedSources.TryAdd(idValue, seedSource);
+        runState.EntityResourceFamilies.TryAdd(idValue, family);
+
+        if (seededIds is not null && !TryLookupSeededFamilyId(seededIds, family, out _))
+        {
+            IndexResourceTokenVariants(seededIds, family, idValue);
+        }
+    }
+
+    private static List<PropertyInfo> ResolveUniqueStringKeyProperties(IEntityType entityType, PropertyInfo? pkProp)
+    {
+        List<PropertyInfo> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void TryAdd(IProperty? efProp)
+        {
+            PropertyInfo? clrProp = efProp?.PropertyInfo;
+            if (clrProp is null || clrProp == pkProp || clrProp.PropertyType != typeof(string))
+            {
+                return;
+            }
+
+            if (seen.Add(clrProp.Name) && !IsSensitiveOrVolatileCatalogProperty(clrProp.Name))
+            {
+                result.Add(clrProp);
+            }
+        }
+
+        foreach (IKey key in entityType.GetKeys())
+        {
+            if (key.Properties.Count == 1)
+            {
+                TryAdd(key.Properties[0]);
+            }
+        }
+
+        foreach (IIndex index in entityType.GetIndexes())
+        {
+            if (index.IsUnique)
+            {
+                foreach (IProperty prop in index.Properties)
+                {
+                    if (!string.Equals(prop.Name, "TenantId", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(prop.Name, "IsDeleted", StringComparison.OrdinalIgnoreCase))
+                    {
+                        TryAdd(prop);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsSensitiveOrVolatileCatalogProperty(string propName)
+    {
+        if (string.IsNullOrWhiteSpace(propName))
+        {
+            return true;
+        }
+
+        return propName.Contains("password", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("pwd", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("secret", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("hash", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("salt", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("token", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("stamp", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("rowVersion", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("etag", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("connectionString", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("validityKey", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("privateKey", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("apiKey", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("created", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("creator", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("updated", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("modified", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("modifier", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("deleted", StringComparison.OrdinalIgnoreCase)
+            || propName.Contains("deletion", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "TenantId", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(propName, "Id", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<DbEntityCatalogHarvestResult> HarvestEntityCatalogCoreAsync<TEntity>(
+        DbContext db,
+        PropertyInfo? pkProp,
+        IReadOnlyList<PropertyInfo> altKeyProps,
+        IReadOnlyList<string> acceptedTenantTokens,
+        IReadOnlySet<string> protectedPersonaIds,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        List<string> primaryKeys = [];
+        List<string> alternateKeys = [];
+        Dictionary<string, List<string>> fieldValues = new(StringComparer.OrdinalIgnoreCase);
+        List<string> protectedRoleIds = [];
+        HashSet<string> referencedRoleIds = new(StringComparer.OrdinalIgnoreCase);
+
+        IQueryable<TEntity> query = db.Set<TEntity>().IgnoreQueryFilters().AsNoTracking();
+        ParameterExpression param = Expression.Parameter(typeof(TEntity), "e");
+        Expression? combinedPredicate = BuildNotSoftDeletedExpression<TEntity>(param);
+        Expression? tenantPredicate = BuildAcceptedTenantMatchExpression<TEntity>(param, acceptedTenantTokens);
+        if (tenantPredicate is not null)
+        {
+            combinedPredicate = combinedPredicate is null
+                ? tenantPredicate
+                : Expression.AndAlso(combinedPredicate, tenantPredicate);
+        }
+
+        if (combinedPredicate is not null)
+        {
+            Expression<Func<TEntity, bool>> lambda = Expression.Lambda<Func<TEntity, bool>>(combinedPredicate, param);
+            query = query.Where(lambda);
+        }
+
+        List<TEntity> rows = await query.Take(25).ToListAsync(cancellationToken);
+        if (rows.Count == 0)
+        {
+            return new DbEntityCatalogHarvestResult(primaryKeys, alternateKeys, fieldValues, protectedRoleIds, referencedRoleIds);
+        }
+
+        PropertyInfo[] publicProps = typeof(TEntity).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+        PropertyInfo? joinUserIdProp = publicProps.FirstOrDefault(static p =>
+            p.CanRead &&
+            (string.Equals(p.Name, "UserId", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(p.Name, "AccountId", StringComparison.OrdinalIgnoreCase)));
+        PropertyInfo? joinRoleIdProp = publicProps.FirstOrDefault(static p =>
+            p.CanRead &&
+            string.Equals(p.Name, "RoleId", StringComparison.OrdinalIgnoreCase));
+
+        List<PropertyInfo> scalarHarvestProps =
+        [
+            .. publicProps.Where(static p =>
+                p.CanRead &&
+                p.GetIndexParameters().Length == 0 &&
+                p.PropertyType == typeof(string) &&
+                !IsSensitiveOrVolatileCatalogProperty(p.Name))
+        ];
+
+        foreach (TEntity row in rows)
+        {
+            if (joinUserIdProp is not null && joinRoleIdProp is not null)
+            {
+                string? uid = joinUserIdProp.GetValue(row)?.ToString()?.Trim();
+                string? rid = joinRoleIdProp.GetValue(row)?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(rid))
+                {
+                    referencedRoleIds.Add(rid);
+                }
+
+                if (!string.IsNullOrWhiteSpace(uid) &&
+                    !string.IsNullOrWhiteSpace(rid) &&
+                    EndpointPayloadSynthesizer.IsProtectedPersonaId(uid, protectedPersonaIds) &&
+                    !protectedRoleIds.Contains(rid, StringComparer.OrdinalIgnoreCase))
+                {
+                    protectedRoleIds.Add(rid);
+                }
+            }
+
+            string? pkVal = pkProp?.GetValue(row)?.ToString()?.Trim();
+            bool isProtectedRow = !string.IsNullOrWhiteSpace(pkVal) &&
+                EndpointPayloadSynthesizer.IsProtectedPersonaId(pkVal, protectedPersonaIds);
+            if (isProtectedRow)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(pkVal) &&
+                !string.Equals(pkVal, "0", StringComparison.Ordinal) &&
+                (!Guid.TryParse(pkVal, out Guid pkGuid) || pkGuid != Guid.Empty) &&
+                primaryKeys.Count < 10 &&
+                !primaryKeys.Contains(pkVal, StringComparer.OrdinalIgnoreCase))
+            {
+                primaryKeys.Add(pkVal);
+            }
+
+            foreach (PropertyInfo altProp in altKeyProps)
+            {
+                string? altVal = altProp.GetValue(row)?.ToString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(altVal) &&
+                    altVal.Length <= 128 &&
+                    !EndpointPayloadSynthesizer.IsProtectedPersonaId(altVal, protectedPersonaIds) &&
+                    alternateKeys.Count < 10 &&
+                    !alternateKeys.Contains(altVal, StringComparer.OrdinalIgnoreCase))
+                {
+                    alternateKeys.Add(altVal);
+                }
+            }
+
+            foreach (PropertyInfo scalarProp in scalarHarvestProps)
+            {
+                string? val = scalarProp.GetValue(row)?.ToString()?.Trim();
+                if (string.IsNullOrWhiteSpace(val) ||
+                    val.Length > 128 ||
+                    EndpointPayloadSynthesizer.IsProtectedPersonaId(val, protectedPersonaIds))
+                {
+                    continue;
+                }
+
+                if (!fieldValues.TryGetValue(scalarProp.Name, out List<string>? values))
+                {
+                    values = [];
+                    fieldValues[scalarProp.Name] = values;
+                }
+
+                if (values.Count < 10 && !values.Contains(val, StringComparer.OrdinalIgnoreCase))
+                {
+                    values.Add(val);
+                }
+            }
+        }
+
+        return new DbEntityCatalogHarvestResult(primaryKeys, alternateKeys, fieldValues, protectedRoleIds, referencedRoleIds);
+    }
+
+    private async Task HarvestReadOnlyGetDiscoveryPassAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        Dictionary<string, string> seededIds,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        if (ShouldSkipPersona(SecurityPersonaDescriptor.AuthorizedOwner, effectiveProfile, authAdapter, runState))
+        {
+            return;
+        }
+
+        List<MApiSecurityEndpointNode> parameterlessGets =
+        [
+            .. graph.Endpoints
+                .Where(static ep =>
+                    string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    !EndpointPayloadSynthesizer.IsPublicEndpoint(ep) &&
+                    !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep))
+                .OrderBy(static ep => CountRouteSegments(ep.Transport.RouteTemplate))
+        ];
+
+        // Important: do NOT persist Phase 0b discovery GETs into runState.OwnerBaselines, because Phase 1 POST
+        // producers subsequently create rows and would make a Phase 0b GET snapshot stale during Phase 2A MSEC101
+        // comparison (causing false DivergedFromOwner alerts).
+        foreach (MApiSecurityEndpointNode endpoint in parameterlessGets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ProbeExecutionOutcome outcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: null,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: null,
+                propertyOverrides: null,
+                cancellationToken: cancellationToken,
+                recordAsOwnerBaseline: false,
+                skipAutoOwnerBaselineCache: true);
+
+            if (outcome.WasSkipped || outcome.Response is null)
+            {
+                outcome.Response?.Dispose();
+                continue;
+            }
+
+            using (outcome.Response)
+            {
+                int statusCode = (int)outcome.Response.StatusCode;
+                if (statusCode is >= 200 and < 300 &&
+                    !TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger))
+                {
+                    HarvestFieldsFromJsonResponse(endpoint, outcome.ResponseBody, runState, seededIds: null);
+                }
+            }
+        }
+    }
+
+    private void HarvestFieldsFromJsonResponse(
+        MApiSecurityEndpointNode endpoint,
+        string? responseBody,
+        RunTrackingState runState,
+        Dictionary<string, string>? seededIds)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{') && !trimmed.StartsWith('['))
+        {
+            return;
+        }
+
+        string? endpointFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(endpoint.Transport.RouteTemplate);
+        string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            WalkJsonForFieldHarvest(doc.RootElement, endpoint, endpointFamily, basePath, runState, seededIds, depth: 0);
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse GET response JSON for field harvesting on '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+        }
+    }
+
+    private static void WalkJsonForFieldHarvest(
+        JsonElement element,
+        MApiSecurityEndpointNode endpoint,
+        string? endpointFamily,
+        string basePath,
+        RunTrackingState runState,
+        Dictionary<string, string>? seededIds,
+        int depth)
+    {
+        if (depth > 4)
+        {
+            return;
+        }
+
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            int count = 0;
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (count >= 10)
+                {
+                    break;
+                }
+
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    string? rawStr = item.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(rawStr) &&
+                        rawStr.Length <= 128 &&
+                        !EndpointPayloadSynthesizer.IsProtectedPersonaId(rawStr, runState.ProtectedPersonaIds) &&
+                        !string.IsNullOrWhiteSpace(endpointFamily))
+                    {
+                        RegisterCatalogResourceId(runState, seededIds, endpointFamily, rawStr, "GetCollectionHarvest");
+                        runState.RecordHarvestedFieldValue(endpointFamily, "name", rawStr);
+                        runState.RecordHarvestedFieldValue(endpointFamily, "key", rawStr);
+                        runState.RecordHarvestedFieldValue(endpointFamily, $"{endpointFamily}Name", rawStr);
+                    }
+                }
+                else
+                {
+                    WalkJsonForFieldHarvest(item, endpoint, endpointFamily, basePath, runState, seededIds, depth + 1);
+                }
+
+                count++;
+            }
+
+            return;
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        // Skip rows belonging to protected personas.
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(prop.Name, "userId", StringComparison.OrdinalIgnoreCase))
+            {
+                string? rowId = prop.Value.ValueKind == JsonValueKind.String
+                    ? prop.Value.GetString()?.Trim()
+                    : prop.Value.ValueKind == JsonValueKind.Number
+                        ? prop.Value.GetRawText().Trim()
+                        : null;
+                if (!string.IsNullOrWhiteSpace(rowId) &&
+                    EndpointPayloadSynthesizer.IsProtectedPersonaId(rowId, runState.ProtectedPersonaIds))
+                {
+                    return;
+                }
+            }
+        }
+
+        foreach (JsonProperty prop in element.EnumerateObject())
+        {
+            if (EnvelopeMetadataKeys.Contains(prop.Name))
+            {
+                continue;
+            }
+
+            if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+            {
+                string? nestedFamily = EnvelopeWrapperKeys.Contains(prop.Name) || EnvelopeCollectionKeys.Contains(prop.Name)
+                    ? endpointFamily
+                    : EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(prop.Name) ?? endpointFamily;
+                WalkJsonForFieldHarvest(prop.Value, endpoint, nestedFamily, basePath, runState, seededIds, depth + 1);
+                continue;
+            }
+
+            if (prop.Value.ValueKind != JsonValueKind.String)
+            {
+                continue;
+            }
+
+            string? strVal = prop.Value.GetString()?.Trim();
+            if (string.IsNullOrWhiteSpace(strVal) ||
+                strVal.Length > 128 ||
+                EndpointPayloadSynthesizer.IsProtectedPersonaId(strVal, runState.ProtectedPersonaIds))
+            {
+                continue;
+            }
+
+            if (EndpointPayloadSynthesizer.IsEntityIdStringPropertyName(prop.Name))
+            {
+                if (!Guid.TryParse(strVal, out Guid g) || g != Guid.Empty)
+                {
+                    IReadOnlyList<string> candidates = EndpointPayloadSynthesizer.ResolveResourceFamilyCandidates(
+                        prop.Name,
+                        endpoint.Transport.RouteTemplate);
+                    string? targetFamily = candidates.Count > 0 ? candidates[0] : endpointFamily;
+                    if (!string.IsNullOrWhiteSpace(targetFamily))
+                    {
+                        RegisterCatalogResourceId(runState, seededIds, targetFamily, strVal, "GetCollectionHarvest");
+                    }
+                }
+
+                continue;
+            }
+
+            if (!IsSensitiveOrVolatileCatalogProperty(prop.Name))
+            {
+                runState.RecordHarvestedFieldValue(endpointFamily, prop.Name, strVal);
+
+                // For cache-tree-like keys containing ':' (e.g., "CTL:articles:sample"), also harvest the folder prefix segment.
+                if (prop.Name.Contains("key", StringComparison.OrdinalIgnoreCase) &&
+                    strVal.Contains(':', StringComparison.Ordinal))
+                {
+                    string[] parts = strVal.Split(':', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2)
+                    {
+                        string folderCandidate = parts.Length >= 3 ? parts[1] : parts[0];
+                        if (!string.IsNullOrWhiteSpace(folderCandidate))
+                        {
+                            runState.RecordHarvestedFieldValue(endpointFamily, "folderPrefix", folderCandidate);
+                            runState.RecordHarvestedFieldValue(endpointFamily, "rootPrefix", folderCandidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private Dictionary<string, string>? TryBuildQueryValidationRetryOverrides(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions cfg,
+        string? responseBody,
+        RunTrackingState runState,
+        int attemptIndex,
+        IReadOnlyDictionary<string, string>? currentParamValues = null,
+        ValidationDifferentialTracker? differentialTracker = null)
+    {
+        // B-5: Repair BOTH Route AND Query scalar parameters (e.g. GET /drivers/{customerNo},
+        // GET /entry-exit-histories/{key}, GET /items?type=...) using the same constraint-guided repair loop.
+        List<MApiParameterDescriptor> repairableParams =
+        [
+            .. endpoint.Transport.Parameters.Where(static p =>
+                (string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase))
+                && !string.Equals(p.Name, "tenantId", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "tenant", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "version", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(p.Name, "apiVersion", StringComparison.OrdinalIgnoreCase)
+                && !EndpointPayloadSynthesizer.IsComplexQueryWrapperType(p.TypeName))
+        ];
+
+        if (repairableParams.Count == 0)
+        {
+            return null;
+        }
+
+        Dictionary<string, List<string>> failedFields = new(StringComparer.OrdinalIgnoreCase);
+        List<string> globalHints = [];
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            string trimmedBody = responseBody.Trim();
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+                if (doc.RootElement.ValueKind == JsonValueKind.String)
+                {
+                    string? s = doc.RootElement.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        globalHints.Add(s);
+                    }
+                }
+                else if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in doc.RootElement.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? s = item.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                globalHints.Add(s);
+                            }
+                        }
+                        else if (item.ValueKind == JsonValueKind.Object)
+                        {
+                            CollectValidationFieldErrors(item, failedFields, globalHints, depth: 1);
+                        }
+                    }
+                }
+                else
+                {
+                    CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+                }
+            }
+            catch (JsonException ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] 400/422 route/query response for '{EndpointId}' is non-JSON; treating as plain-text hint: {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+                if (!trimmedBody.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                    && !trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+                {
+                    string plain = trimmedBody.Trim('"', '\'', ' ', '\r', '\n', '\t');
+                    if (!string.IsNullOrWhiteSpace(plain))
+                    {
+                        globalHints.Add(plain);
+                    }
+                }
+            }
+        }
+
+        string combinedGlobalHints = string.Join(" ", globalHints);
+        if (string.IsNullOrWhiteSpace(combinedGlobalHints) && !string.IsNullOrWhiteSpace(responseBody))
+        {
+            combinedGlobalHints = responseBody.Trim();
+        }
+
+        bool mentionsRange = combinedGlobalHints.Contains("range", StringComparison.OrdinalIgnoreCase)
+            || combinedGlobalHints.Contains("start", StringComparison.OrdinalIgnoreCase)
+            || combinedGlobalHints.Contains("end", StringComparison.OrdinalIgnoreCase)
+            || combinedGlobalHints.Contains("from", StringComparison.OrdinalIgnoreCase)
+            || combinedGlobalHints.Contains("to", StringComparison.OrdinalIgnoreCase);
+
+        Dictionary<string, string> overrides = new(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, string>? disposableMap = BuildEffectiveDisposableTargetIdMap(runState);
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedView = runState.GetReadOnlyHarvestedFieldValues();
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredIdsView = runState.GetReadOnlySeededResourceIds();
+        DateTimeOffset baseUtc = DateTimeOffset.UtcNow;
+
+        bool hasDateHint = TryFormatDateFromValidationHints(combinedGlobalHints, attemptIndex, out _);
+        bool hasAllowedHint = !hasDateHint && ExtractAllowedValuesFromValidationHints(combinedGlobalHints).Count > 0;
+        bool hasDigitHint = !hasDateHint && TryBuildDigitsFromValidationHints(combinedGlobalHints, previousValue: null, attemptIndex, out _);
+        bool hasLengthHint = TryExtractLengthBoundsFromValidationHints(combinedGlobalHints, out _, out _);
+        bool hasConstraintSignal = hasDateHint || hasAllowedHint || hasDigitHint || hasLengthHint;
+
+        List<MApiParameterDescriptor> matchedParams = [];
+        foreach (MApiParameterDescriptor param in repairableParams)
+        {
+            bool explicitlyMentioned = failedFields.ContainsKey(param.Name)
+                || combinedGlobalHints.Contains(param.Name, StringComparison.OrdinalIgnoreCase);
+            bool isRangeParam = EndpointPayloadSynthesizer.IsRangeStartFieldName(param.Name)
+                || EndpointPayloadSynthesizer.IsRangeEndFieldName(param.Name);
+            if (explicitlyMentioned || (mentionsRange && isRangeParam))
+            {
+                matchedParams.Add(param);
+            }
+        }
+
+        // B-5 + B-3: When no parameter name appeared in the 400/422 message (e.g. Vietnamese
+        // "CCCD phải gồm đúng 12 chữ số." on GET /drivers/{customerNo} or "... không được vượt quá 20 ký tự"
+        // on GET /entry-exit-histories/{key}), pick ONE untried route/query parameter differentially!
+        if (matchedParams.Count == 0 && hasConstraintSignal)
+        {
+            MApiParameterDescriptor? candidateParam = repairableParams
+                .Where(p => differentialTracker is null
+                    || (!differentialTracker.IsFieldRejectedForError(responseBody, p.Name)
+                        && !differentialTracker.IsFieldConfirmed(p.Name)))
+                .OrderBy(static p => string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .ThenBy(static p => p.IsOptional ? 1 : 0)
+                .FirstOrDefault();
+            if (candidateParam is not null)
+            {
+                matchedParams.Add(candidateParam);
+                if (differentialTracker is not null)
+                {
+                    differentialTracker.PendingSpeculativeField = candidateParam.Name;
+                }
+            }
+        }
+        else if (matchedParams.Count == 0 && attemptIndex >= 1)
+        {
+            foreach (MApiParameterDescriptor param in repairableParams)
+            {
+                if (param.IsPaginationParameter
+                    || EndpointPayloadSynthesizer.IsRangeStartFieldName(param.Name)
+                    || EndpointPayloadSynthesizer.IsRangeEndFieldName(param.Name)
+                    || !param.IsOptional)
+                {
+                    matchedParams.Add(param);
+                }
+            }
+        }
+
+        foreach (MApiParameterDescriptor param in matchedParams)
+        {
+            string? previousParamVal = currentParamValues is not null
+                && currentParamValues.TryGetValue(param.Name, out string? existingVal)
+                    ? existingVal
+                    : null;
+            string paramHints = failedFields.TryGetValue(param.Name, out List<string>? fieldMsgs)
+                ? string.Join(" ", fieldMsgs.Concat(globalHints))
+                : combinedGlobalHints;
+            MFieldConstraintDescriptor? constraint = endpoint.ValidationAndStorage.FieldConstraints
+                .FirstOrDefault(c => string.Equals(c.FieldPath.Split('.').Last(), param.Name, StringComparison.OrdinalIgnoreCase));
+
+            ValidationFieldKind paramKind = ResolveParameterValidationFieldKind(param.TypeName);
+            JsonNode? constraintNode = SynthesizeConstraintGuidedFieldPatch(
+                param.Name,
+                paramKind,
+                previousParamVal,
+                paramHints,
+                constraint,
+                baselinePayload: null,
+                currentOverrides: new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase),
+                disposableTargetEntityIds: disposableMap,
+                protectedPersonaIds: runState.ProtectedPersonaIds,
+                runState: runState,
+                attemptIndex: attemptIndex);
+
+            if (constraintNode is JsonValue cv)
+            {
+                string healedText = cv.ToString().Trim('"');
+                if (!string.IsNullOrWhiteSpace(healedText)
+                    && !string.Equals(healedText, previousParamVal, StringComparison.Ordinal))
+                {
+                    overrides[param.Name] = healedText;
+                    continue;
+                }
+            }
+
+            if (attemptIndex > 0
+                && EndpointPayloadSynthesizer.TryResolveHarvestedFieldValue(
+                    param.Name,
+                    endpoint.Transport.RouteTemplate,
+                    harvestedView,
+                    runState.ProtectedPersonaIds,
+                    out string rotatedVal,
+                    candidateIndex: attemptIndex))
+            {
+                overrides[param.Name] = rotatedVal;
+                continue;
+            }
+
+            overrides[param.Name] = EndpointPayloadSynthesizer.ResolveQueryParameterValue(
+                param.Name,
+                param.TypeName,
+                endpoint.Transport.RouteTemplate,
+                cfg,
+                disposableMap,
+                runState.ProtectedPersonaIds,
+                harvestedView,
+                discoveredIdsView,
+                baseUtc,
+                ResolveEffectiveTenantAId(runState, cfg));
+        }
+
+        return overrides.Count > 0 ? overrides : null;
+    }
+
+    private static ValidationFieldKind ResolveParameterValidationFieldKind(string? typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return ValidationFieldKind.String;
+        }
+
+        if (typeName.Contains("Guid", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Guid;
+        }
+
+        if (typeName.Contains("Date", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Date;
+        }
+
+        if (typeName.Contains("Int", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Decimal", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Double", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Single", StringComparison.OrdinalIgnoreCase)
+            || typeName.Contains("Byte", StringComparison.OrdinalIgnoreCase))
+        {
+            return ValidationFieldKind.Numeric;
+        }
+
+        return ValidationFieldKind.String;
+    }
+
+    private Dictionary<string, JsonNode?>? TryBuildBusinessErrorRetryOverrides(
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions cfg,
+        string? responseBody,
+        string? errorSummary,
+        string? lastSentRequestBody,
+        RunTrackingState runState,
+        int attemptIndex)
+    {
+        JsonObject? lastSentObj = TryParseJsonObject(lastSentRequestBody, _logger, endpoint.EndpointId);
+        if (lastSentObj is null || lastSentObj.Count == 0)
+        {
+            return null;
+        }
+
+        string combinedText = $"{errorSummary} {responseBody}";
+        Dictionary<string, JsonNode?> patches = new(StringComparer.OrdinalIgnoreCase);
+
+        // Path 1: Unique/duplicate/already-exists/already-assigned errors -> mutate unique scalar fields
+        // (including nested objects and arrays of objects such as Configs[0].Key) OR rotate entity ID.
+        if (IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary, _logger) ||
+            combinedText.Contains("already assigned", StringComparison.OrdinalIgnoreCase) ||
+            combinedText.Contains("already exist", StringComparison.OrdinalIgnoreCase) ||
+            combinedText.Contains("already been", StringComparison.OrdinalIgnoreCase) ||
+            combinedText.Contains("duplicate", StringComparison.OrdinalIgnoreCase))
+        {
+            string uniqSuffix = Guid.NewGuid().ToString("N")[..8];
+            foreach (KeyValuePair<string, JsonNode?> kvp in lastSentObj)
+            {
+                if (kvp.Value is JsonValue)
+                {
+                    JsonNode? mutatedScalar = TryBuildUniqueScalarMutation(kvp.Key, uniqSuffix);
+                    if (mutatedScalar is not null)
+                    {
+                        patches[kvp.Key] = mutatedScalar;
+                    }
+                }
+                else if (kvp.Value is JsonObject nestedObj)
+                {
+                    JsonObject clonedNested = (JsonObject)nestedObj.DeepClone();
+                    if (TryMutateUniqueFieldsInJsonObject(clonedNested, uniqSuffix))
+                    {
+                        patches[kvp.Key] = clonedNested;
+                    }
+                }
+                else if (kvp.Value is JsonArray nestedArr && nestedArr.Count > 0)
+                {
+                    JsonArray clonedArr = (JsonArray)nestedArr.DeepClone();
+                    bool mutatedAnyElement = false;
+                    foreach (JsonNode? elem in clonedArr)
+                    {
+                        if (elem is JsonObject elemObj && TryMutateUniqueFieldsInJsonObject(elemObj, uniqSuffix))
+                        {
+                            mutatedAnyElement = true;
+                        }
+                    }
+
+                    if (mutatedAnyElement)
+                    {
+                        patches[kvp.Key] = clonedArr;
+                    }
+                }
+            }
+        }
+
+        // Path 2: Entity in-use / not-found / already-assigned / conflict -> rotate to next candidate ID/value from catalog
+        // (supports both scalar ID/field values and entity-ID/resource arrays, plus toggling boolean scope flags on not-found).
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredIdsView = runState.GetReadOnlySeededResourceIds();
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedView = runState.GetReadOnlyHarvestedFieldValues();
+        IReadOnlyDictionary<string, string>? disposableMap = BuildEffectiveDisposableTargetIdMap(runState);
+        int nextCandidateIndex = attemptIndex + 1;
+        bool isNotFoundError = combinedText.Contains("not found", StringComparison.OrdinalIgnoreCase)
+            || combinedText.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+            || combinedText.Contains("notfound", StringComparison.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, JsonNode?> kvp in lastSentObj)
+        {
+            if (patches.ContainsKey(kvp.Key))
+            {
+                continue;
+            }
+
+            if (kvp.Value is JsonArray prevArr)
+            {
+                if (EndpointPayloadSynthesizer.TryResolveTypedResourceIds(
+                        kvp.Key,
+                        endpoint.Transport.RouteTemplate,
+                        cfg,
+                        disposableMap,
+                        runState.ProtectedPersonaIds,
+                        out IReadOnlyList<string> arrayCandidateIds,
+                        discoveredIdsView) &&
+                    arrayCandidateIds.Count > 1)
+                {
+                    string nextArrId = arrayCandidateIds[nextCandidateIndex % arrayCandidateIds.Count];
+                    string? firstPrev = prevArr.Count > 0 && prevArr[0] is JsonValue fv && fv.TryGetValue(out string? s)
+                        ? s
+                        : null;
+                    if (!string.Equals(nextArrId, firstPrev, StringComparison.OrdinalIgnoreCase))
+                    {
+                        patches[kvp.Key] = new JsonArray(JsonValue.Create(nextArrId));
+                    }
+                }
+
+                continue;
+            }
+
+            if (kvp.Value is JsonValue val)
+            {
+                if (isNotFoundError &&
+                    attemptIndex == 0 &&
+                    val.TryGetValue(out bool prevBool) &&
+                    (kvp.Key.Contains("management", StringComparison.OrdinalIgnoreCase) ||
+                     kvp.Key.Contains("admin", StringComparison.OrdinalIgnoreCase)))
+                {
+                    patches[kvp.Key] = JsonValue.Create(!prevBool);
+                    continue;
+                }
+
+                if (val.TryGetValue(out string? prevStr))
+                {
+                    if (EndpointPayloadSynthesizer.IsEntityIdStringPropertyName(kvp.Key) &&
+                        EndpointPayloadSynthesizer.TryResolveTypedResourceIds(
+                            kvp.Key,
+                            endpoint.Transport.RouteTemplate,
+                            cfg,
+                            disposableMap,
+                            runState.ProtectedPersonaIds,
+                            out IReadOnlyList<string> candidateIds,
+                            discoveredIdsView) &&
+                        candidateIds.Count > nextCandidateIndex)
+                    {
+                        string nextId = candidateIds[nextCandidateIndex];
+                        if (!string.Equals(nextId, prevStr, StringComparison.OrdinalIgnoreCase))
+                        {
+                            patches[kvp.Key] = JsonValue.Create(nextId);
+                            continue;
+                        }
+                    }
+
+                    if (EndpointPayloadSynthesizer.TryResolveHarvestedFieldValue(
+                            kvp.Key,
+                            endpoint.Transport.RouteTemplate,
+                            harvestedView,
+                            runState.ProtectedPersonaIds,
+                            out string nextHarvested,
+                            candidateIndex: nextCandidateIndex) &&
+                        !string.Equals(nextHarvested, prevStr, StringComparison.OrdinalIgnoreCase))
+                    {
+                        patches[kvp.Key] = JsonValue.Create(nextHarvested);
+                    }
+                }
+            }
+        }
+
+        return patches.Count > 0 ? patches : null;
+    }
+
+    private static JsonNode? TryBuildUniqueScalarMutation(string propName, string uniqSuffix)
+    {
+        if (propName.Contains("email", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"owner.{uniqSuffix}@example.com");
+        }
+
+        if (propName.Contains("username", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"probe{uniqSuffix}");
+        }
+
+        if (propName.Contains("topicName", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"muonroi-probe-{uniqSuffix}");
+        }
+
+        if (propName.Contains("code", StringComparison.OrdinalIgnoreCase) &&
+            !propName.Contains("country", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"PROBE_{uniqSuffix.ToUpperInvariant()}");
+        }
+
+        if (string.Equals(propName, "key", StringComparison.OrdinalIgnoreCase) ||
+            propName.EndsWith("Key", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"probe_key_{uniqSuffix}");
+        }
+
+        if (propName.Contains("taxno", StringComparison.OrdinalIgnoreCase) ||
+            propName.Contains("taxcode", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"99{Math.Abs(Guid.NewGuid().GetHashCode()) % 100_000_000:D8}");
+        }
+
+        if (propName.Contains("slug", StringComparison.OrdinalIgnoreCase))
+        {
+            return JsonValue.Create($"probe-{uniqSuffix}");
+        }
+
+        return null;
+    }
+
+    private static bool TryMutateUniqueFieldsInJsonObject(JsonObject obj, string uniqSuffix)
+    {
+        bool mutated = false;
+        List<string> keys = [.. obj.Select(static kvp => kvp.Key)];
+        foreach (string key in keys)
+        {
+            if (obj[key] is JsonValue)
+            {
+                JsonNode? replacement = TryBuildUniqueScalarMutation(key, uniqSuffix);
+                if (replacement is not null)
+                {
+                    obj[key] = replacement;
+                    mutated = true;
+                }
+            }
+        }
+
+        return mutated;
+    }
+
     private sealed class UnseededFamilyDescriptor
     {
         public string? MappedEntityTypeName { get; set; }
@@ -2054,6 +3829,8 @@ public sealed class StatefulCrudAttackRunner
         }
 
         HashSet<string> discoveredFamilies = new(StringComparer.OrdinalIgnoreCase);
+
+        HashSet<string> anyUserReferencedRoleIds = new(StringComparer.OrdinalIgnoreCase);
 
         foreach ((string providerLabel, IServiceProvider providerServices, bool isPeer) in providersToInspect)
         {
@@ -2561,6 +4338,11 @@ public sealed class StatefulCrudAttackRunner
         List<MSecurityFinding> findings,
         CancellationToken cancellationToken)
     {
+        if (endpoint.EndpointAuth.HasAllowAnonymous || endpoint.EndpointAuth.HasPublicEndpointAttribute)
+        {
+            return 0;
+        }
+
         int executed = 0;
         string? effectiveTargetEntityId = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint)
             ? targetEntityId
@@ -2592,6 +4374,24 @@ public sealed class StatefulCrudAttackRunner
                 runState,
                 cancellationToken)
             : null;
+
+        bool hasDeclaredAuthRequirement = HasDeclaredAuthenticationRequirement(endpoint, hostServices);
+        if (!hasDeclaredAuthRequirement
+            && ShouldSkipPersona(SecurityPersonaDescriptor.Anonymous, effectiveProfile, authAdapter, runState))
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.Anonymous),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: 0,
+                Reason: "NoAuthenticationRequirement",
+                Details: "HasAuthorize=False; FallbackPolicy=None; AnonymousPersonaUnsupported=True"));
+            return 0;
+        }
+
+        bool anonymousAccepted2xx = false;
+        int? anonymousAcceptedStatusCode = null;
 
         foreach (SecurityPersonaKind persona in authPersonas)
         {
@@ -2693,7 +4493,7 @@ public sealed class StatefulCrudAttackRunner
 
                 if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch)
                 {
-                    EvaluateTenantHeaderClaimMismatch(
+                    await EvaluateTenantHeaderClaimMismatchAsync(
                         endpoint,
                         cfg,
                         ownerBaseline,
@@ -2702,10 +4502,188 @@ public sealed class StatefulCrudAttackRunner
                         baseEvidence,
                         dbObservation,
                         runState.OracleVerifications,
-                        findings);
+                        findings,
+                        ownerControlReprobeAsync: ct => SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            SecurityPersonaKind.AuthorizedOwner,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: effectiveTargetEntityId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: concurrencyQueryOverrides,
+                            propertyOverrides: probePropertyOverrides,
+                            cancellationToken: ct),
+                        crossTenantControlReprobeAsync: async ct =>
+                        {
+                            string? tenantBOwnTargetId = await TryResolveTenantBOwnEntityIdAsync(
+                                hostServices,
+                                endpoint,
+                                cfg,
+                                runState,
+                                effectiveTargetEntityId,
+                                ct).ConfigureAwait(false);
+                            return await SendProbeAsync(
+                                client,
+                                hostServices,
+                                endpoint,
+                                SecurityPersonaKind.CrossTenantAttacker,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                targetEntityId: tenantBOwnTargetId ?? effectiveTargetEntityId,
+                                tenantRouteOverride: cfg.TenantBId,
+                                parameterOverrides: concurrencyQueryOverrides,
+                                propertyOverrides: probePropertyOverrides,
+                                cancellationToken: ct,
+                                skipAutoOwnerBaselineCache: true,
+                                allowCacheSuccessfulOwnerBody: false).ConfigureAwait(false);
+                        },
+                        confirmedTenantBWriteDbKeys: runState.ConfirmedTenantBWriteDatabaseKeys,
+                        runState: runState,
+                        cancellationToken: cancellationToken);
                     continue;
                 }
 
+                // Aspect 4 (A4-1, P0 proof): A 3xx redirect to a login/challenge/access-denied URL, a 200
+                // response after a followed redirect to login, or a 200 HTML response matching the app's own
+                // anonymous login page is an authentication refusal — NEVER broken authentication (MSEC101).
+                if (!verdict.HasSideEffectLeak)
+                {
+                    AuthRedirectRefusalResult authRedirectRefusal = await AuthRedirectRefusalDetector
+                        .EvaluateAsync(
+                            client,
+                            runState.HostContext,
+                            runState.Graph,
+                            outcome.Response,
+                            outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate,
+                            outcome.ResponseBody,
+                            _logger,
+                            cancellationToken)
+                        .ConfigureAwait(false);
+                    if (authRedirectRefusal.IsRefused)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: persona.ToString(),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "Pass",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: authRedirectRefusal.Reason ?? "AuthChallengeRedirect",
+                            Details: $"{authRedirectRefusal.Details}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        continue;
+                    }
+                }
+
+                if (persona == SecurityPersonaKind.Anonymous && verdict.Accepted2xx)
+                {
+                    anonymousAccepted2xx = true;
+                    anonymousAcceptedStatusCode = (int)verdict.StatusCode;
+                    runState.AnonymousAccepted2xxEndpoints.Add(endpoint.EndpointId);
+                }
+
+                // MSEC101 rule (Holdout Class 2 exact form): MSEC101 runs ONLY on endpoints that require
+                // authentication — a declared [Authorize]/policy/role/permission/custom gate, an active
+                // FallbackPolicy covering the route, or runtime proof that Anonymous is refused (401/403).
+                // Without any authentication requirement (or when a custom policy explicitly permits anonymous
+                // access / owner baseline is anonymous), anonymous access is MSEC001's scope, NEVER MSEC101.
+                if (persona == SecurityPersonaKind.Anonymous)
+                {
+                    bool refusedAnonymousWithoutCredentials =
+                        verdict.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+                    if (!hasDeclaredAuthRequirement && !refusedAnonymousWithoutCredentials)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "NoAuthenticationRequirement",
+                            Details: $"HasAuthorize=False; FallbackPolicy=None; AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
+
+                    if (verdict.Accepted2xx
+                        && IsPolicyExplicitlyAllowingAnonymous(endpoint, hostServices))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "PolicyAllowsAnonymous",
+                            Details: $"Policies=[{string.Join(",", endpoint.EndpointAuth.Policies)}]; AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
+
+                    if (verdict.Accepted2xx
+                        && HasAnonymousOwnerBaseline(endpoint.EndpointId, runState))
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC101,
+                            Persona: nameof(SecurityPersonaKind.Anonymous),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: (int)verdict.StatusCode,
+                            Reason: "AnonymousOwnerBaseline",
+                            Details: $"AnonymousStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                        return executed;
+                    }
+                }
+
+                // Aspect 2 Step 2b: Public static HTML SPA shell (matching real anonymous GET / or nonexistent
+                // fallback path verbatim, zero HTML marker heuristics) with zero DB/event side effects is not MSEC101.
+                if (verdict.Accepted2xx
+                    && !verdict.HasSideEffectLeak
+                    && string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                    && outcome.Scope.ExecutedSqlCommands.Count == 0
+                    && outcome.Scope.ExecutedWriteSqlCommands.Count == 0
+                    && outcome.Scope.PublishedMessages.Count == 0
+                    && outcome.Scope.ScheduledJobs.Count == 0
+                    && await SecurityAuditOrchestrator.IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+                        client,
+                        runState.HostContext,
+                        outcome.Response.Content.Headers.ContentType?.MediaType,
+                        outcome.ResponseBody,
+                        logger: null,
+                        cancellationToken).ConfigureAwait(false))
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PublicHtmlFallbackShell",
+                        Details: $"Status={(int)verdict.StatusCode}; ContentType=text/html; DbReads=0; DbWrites=0; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                    continue;
+                }
+
+                // Precision Class 2: Accepting an expired/revoked/tampered token with 2xx on an endpoint that
+                // ALSO accepts Anonymous (no credentials) with 2xx is NOT broken authentication — the endpoint
+                // does not enforce authentication at all (public endpoint). Record NotEvaluated instead of MSEC101 Critical.
+                if (IsTokenLifecyclePersona(persona)
+                    && anonymousAccepted2xx
+                    && verdict.Accepted2xx)
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC101,
+                        Persona: persona.ToString(),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PublicEndpointAcceptsAnonymous",
+                        Details: $"AnonymousStatus={anonymousAcceptedStatusCode}; TokenPersonaStatus={(int)verdict.StatusCode}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                    continue;
+                }
+
+                SecurityTokenRevocationProof? verifiedRevocationProof = null;
                 if (IsTokenLifecyclePersona(persona))
                 {
                     ownerBaseline = await EnsureOwnerBaselineAsync(
@@ -2733,6 +4711,42 @@ public sealed class StatefulCrudAttackRunner
                             runState);
                     }
 
+                    // GAP 113-1 (P0 proof gate): A RevokedToken MSEC101 Critical requires verifiable proof that
+                    // revocation actually happened (a 2xx revocation HTTP response or a verified entry in the
+                    // app's own revocation store) AND that the same token/credential was accepted prior to
+                    // revocation. A bare RevocationRegisteredInStore=true flag from an adapter is NEVER proof.
+                    if (persona == SecurityPersonaKind.RevokedToken && (verdict.Accepted2xx || verdict.HasSideEffectLeak))
+                    {
+                        verifiedRevocationProof = await EnsureVerifiedRevocationProofAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            effectiveTargetEntityId,
+                            outcome,
+                            ownerBaseline,
+                            cfg,
+                            runState,
+                            cancellationToken).ConfigureAwait(false);
+
+                        if (verifiedRevocationProof is not { IsValid: true })
+                        {
+                            int status = (int)verdict.StatusCode;
+                            int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                            string ownerDataState = ResolveOwnerDataState(ownerBaseline);
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.RevokedToken),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: status,
+                                Reason: "RevocationUnproven",
+                                Details: $"Status={status}; RevocationRegisteredInStore={outcome.Envelope?.RevocationRegisteredInStore ?? false}; RevocationProofValid=False; No verified 2xx revocation response or host revocation store entry proved revocation occurred; OwnerDataState={ownerDataState}; DbObservation={dbObservation}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            continue;
+                        }
+                    }
+
                     RecordTokenLifecycleOracleVerification(
                         persona,
                         endpoint,
@@ -2740,7 +4754,8 @@ public sealed class StatefulCrudAttackRunner
                         outcome,
                         verdict,
                         dbObservation,
-                        runState.OracleVerifications);
+                        runState.OracleVerifications,
+                        verifiedRevocationProof);
                 }
 
                 if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
@@ -2750,6 +4765,11 @@ public sealed class StatefulCrudAttackRunner
                         : $"returned HTTP {(int)verdict.StatusCode} for persona '{persona}' but leaked server-side mutations/events";
 
                     StringBuilder evidenceBuilder = new(baseEvidence);
+                    if (verifiedRevocationProof is { IsValid: true })
+                    {
+                        evidenceBuilder.Append($"; RevocationProof={verifiedRevocationProof.FormatEvidence()}");
+                    }
+
                     if (!string.IsNullOrWhiteSpace(outcome.AppliedHeaders))
                     {
                         evidenceBuilder.Append($"; AppliedHeaders={outcome.AppliedHeaders}");
@@ -2760,7 +4780,13 @@ public sealed class StatefulCrudAttackRunner
                         evidenceBuilder.Append($"; ResponseExcerpt={FormatRedactedResponseExcerpt(outcome.ResponseBody)}");
                     }
 
-                    findings.Add(new MSecurityFinding
+                    int? tokenOracleIndex = null;
+                    if (IsTokenLifecyclePersona(persona))
+                    {
+                        tokenOracleIndex = runState.OracleVerifications.Count - 1;
+                    }
+
+                    MSecurityFinding msec101Finding = new()
                     {
                         RuleId = MSecurityRuleIds.MSEC101,
                         Severity = MSecuritySeverity.Critical,
@@ -2773,7 +4799,15 @@ public sealed class StatefulCrudAttackRunner
                         Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint {reason}.",
                         Evidence = evidenceBuilder.ToString(),
                         IsRuntimeFinding = true
-                    });
+                    };
+                    findings.Add(msec101Finding);
+                    if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
+                    {
+                        runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                            msec101Finding,
+                            outcome.Scope,
+                            tokenOracleIndex));
+                    }
                 }
             }
         }
@@ -2786,6 +4820,231 @@ public sealed class StatefulCrudAttackRunner
             or SecurityPersonaKind.RevokedToken
             or SecurityPersonaKind.TamperedAlgorithm;
 
+    private async Task<SecurityTokenRevocationProof?> EnsureVerifiedRevocationProofAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode currentEndpoint,
+        string? currentTargetEntityId,
+        ProbeExecutionOutcome revokedOutcome,
+        OwnerBaselineCapture? ownerBaseline,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        SecurityAuthEnvelope? env = revokedOutcome.Envelope;
+        if (env is null)
+        {
+            return null;
+        }
+
+        // 1. Adapter supplied a complete, valid SecurityTokenRevocationProof (both pre-revocation 2xx AND
+        //    concrete 2xx revocation HTTP response or verified app store entry).
+        if (env.RevocationProof is { IsValid: true } directProof)
+        {
+            return directProof;
+        }
+
+        // 2. Host has a live ITokenRevocationStore (e.g. Muonroi built-in revocation store) AND confirms this
+        //    exact TokenIdentifier is revoked in the store, AND we have a 2xx pre-revocation owner acceptance.
+        string? tokenId = env.TokenIdentifier;
+        int ownerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : 0;
+        if (!string.IsNullOrWhiteSpace(tokenId))
+        {
+            if (HostAuthServiceBridge.TryIsTokenRevoked(hostServices, tokenId, _logger, out string? liveStoreName))
+            {
+                (string? preEp, int preStatus) = ResolvePreRevocationAcceptance(currentEndpoint, ownerBaseline, runState);
+                if (preStatus is >= 200 and < 300)
+                {
+                    return new SecurityTokenRevocationProof(
+                        ProofKind: "HostTokenRevocationStore",
+                        PreRevocationEndpointId: preEp,
+                        PreRevocationStatusCode: preStatus,
+                        StoreEvidence: $"{liveStoreName ?? "ITokenRevocationStore"}.IsRevoked({tokenId})=True",
+                        TokenIdentifier: tokenId);
+                }
+            }
+        }
+
+        // 3. Cached live revocation proof from an earlier probe in this run (using the same token identifier/bearer).
+        if (runState.RevocationProofEvaluated)
+        {
+            return runState.VerifiedRevocationProof;
+        }
+
+        runState.RevocationProofEvaluated = true;
+
+        // 4. Live revocation endpoint proof: if TokenRevocationEndpointId is declared on the audit options or
+        //    host properties, verify (a) the token is accepted BEFORE revocation (already observed as 2xx on
+        //    currentEndpoint!) and (b) calling the revocation endpoint with that EXACT token returns 2xx,
+        //    and (c) replaying currentEndpoint with that EXACT token still succeeds (or fails 401).
+        string? declaredRevokeEndpointId = ResolveDeclaredTokenRevocationEndpointId(cfg, runState.HostContext);
+        MApiSecurityEndpointNode? revokeEndpoint = !string.IsNullOrWhiteSpace(declaredRevokeEndpointId)
+            ? runState.Graph?.Endpoints.FirstOrDefault(e =>
+                string.Equals(e.EndpointId, declaredRevokeEndpointId, StringComparison.OrdinalIgnoreCase))
+            : null;
+
+        if (revokeEndpoint is not null && !string.IsNullOrWhiteSpace(env.BearerToken))
+        {
+            int preStatus = revokedOutcome.Response is not null ? (int)revokedOutcome.Response.StatusCode : ownerStatus;
+            if (preStatus is >= 200 and < 300)
+            {
+                string revokeUri = EndpointPayloadSynthesizer.BuildRequestUri(
+                    revokeEndpoint,
+                    cfg,
+                    targetEntityId: null,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: null,
+                    disposableTargetEntityIds: null,
+                    protectedPersonaIds: runState.ProtectedPersonaIds,
+                    harvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues(),
+                    discoveredResourceIds: runState.GetReadOnlySeededResourceIds(),
+                    effectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+                using HttpRequestMessage revokeReq = new(
+                    new HttpMethod(revokeEndpoint.Transport.HttpMethod.ToUpperInvariant()),
+                    revokeUri);
+                env.ApplyTo(revokeReq);
+                if (EndpointPayloadSynthesizer.MethodSupportsBody(revokeEndpoint.Transport.HttpMethod))
+                {
+                    string revokeBody = BuildEffectiveRequestJsonBody(
+                        revokeEndpoint,
+                        cfg,
+                        runState,
+                        propertyOverrides: null,
+                        rawJsonBodyOverride: null,
+                        out _,
+                        bypassPayloadOverride: false,
+                        resolvedRouteParameters: null) ?? "{}";
+                    revokeReq.Content = new StringContent(revokeBody, Encoding.UTF8, "application/json");
+                }
+
+                (HttpResponseMessage? maybeRevokeResp, bool revokeTimedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        revokeReq,
+                        runState.HostContext,
+                        revokeEndpoint.EndpointId,
+                        MSecurityRuleIds.MSEC101,
+                        nameof(SecurityPersonaKind.RevokedToken),
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!revokeTimedOut && maybeRevokeResp is not null)
+                {
+                    using (maybeRevokeResp)
+                    {
+                        int revokeStatus = (int)maybeRevokeResp.StatusCode;
+                        string revokeRespBody = await maybeRevokeResp.Content
+                            .ReadAsStringAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                        bool revoke2xx = revokeStatus is >= 200 and < 300
+                            && !TryDetectStructuredErrorEnvelope(revokeRespBody, out _, _logger);
+
+                        if (revoke2xx)
+                        {
+                            // Now replay the SAME currentEndpoint with the SAME token AFTER revocation to confirm
+                            // whether the app actually rejected or ignored the revocation!
+                            string replayUri = !string.IsNullOrWhiteSpace(revokedOutcome.SentRequestUri)
+                                ? revokedOutcome.SentRequestUri
+                                : EndpointPayloadSynthesizer.BuildRequestUri(
+                                    currentEndpoint,
+                                    cfg,
+                                    targetEntityId: currentTargetEntityId,
+                                    tenantRouteOverride: cfg.TenantAId);
+                            using HttpRequestMessage replayReq = new(
+                                new HttpMethod(currentEndpoint.Transport.HttpMethod.ToUpperInvariant()),
+                                replayUri);
+                            env.ApplyTo(replayReq);
+                            if (!string.IsNullOrWhiteSpace(revokedOutcome.SentRequestBody))
+                            {
+                                replayReq.Content = new StringContent(revokedOutcome.SentRequestBody, Encoding.UTF8, "application/json");
+                            }
+
+                            (HttpResponseMessage? maybeReplayResp, bool replayTimedOut) = await SecurityEndpointTimeoutGuard
+                                .SendAsync(
+                                    client,
+                                    replayReq,
+                                    runState.HostContext,
+                                    currentEndpoint.EndpointId,
+                                    MSecurityRuleIds.MSEC101,
+                                    nameof(SecurityPersonaKind.RevokedToken),
+                                    timeoutOverride: cfg.PerRequestTimeout,
+                                    outerCancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+
+                            if (!replayTimedOut && maybeReplayResp is not null)
+                            {
+                                using (maybeReplayResp)
+                                {
+                                    int replayStatus = (int)maybeReplayResp.StatusCode;
+                                    if (replayStatus is >= 200 and < 300)
+                                    {
+                                        SecurityTokenRevocationProof liveProof = new(
+                                            ProofKind: "LiveRevocationEndpoint",
+                                            PreRevocationEndpointId: currentEndpoint.EndpointId,
+                                            PreRevocationStatusCode: preStatus,
+                                            RevocationEndpointId: revokeEndpoint.EndpointId,
+                                            RevocationStatusCode: revokeStatus,
+                                            TokenIdentifier: tokenId);
+                                        runState.VerifiedRevocationProof = liveProof;
+                                        return liveProof;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static (string? EndpointId, int StatusCode) ResolvePreRevocationAcceptance(
+        MApiSecurityEndpointNode currentEndpoint,
+        OwnerBaselineCapture? ownerBaseline,
+        RunTrackingState runState)
+    {
+        if (ownerBaseline is not null && (int)ownerBaseline.StatusCode is >= 200 and < 300)
+        {
+            return (ownerBaseline.EndpointId ?? currentEndpoint.EndpointId, (int)ownerBaseline.StatusCode);
+        }
+
+        foreach (SecuritySuccessfulOwnerBaselineSample sample in runState.SuccessfulOwnerBaselines.Values)
+        {
+            if (sample.StatusCode is >= 200 and < 300)
+            {
+                return (sample.EndpointId, sample.StatusCode);
+            }
+        }
+
+        return (null, 0);
+    }
+
+    private static string? ResolveDeclaredTokenRevocationEndpointId(
+        EnterpriseSecurityAuditOptions cfg,
+        ISecurityTestHostContext? hostContext)
+    {
+        if (hostContext is not null
+            && hostContext.Properties.TryGetValue(SimulationPropertyKeys.TokenRevocationEndpointId, out object? rawProp)
+            && rawProp is string propVal
+            && !string.IsNullOrWhiteSpace(propVal))
+        {
+            return propVal.Trim();
+        }
+
+        string? simOption = hostContext?.Services
+            .GetService<IOptions<Muonroi.SecurityTesting.Options.MuonroiSecurityTestOptions>>()?.Value?.TokenRevocationEndpointId;
+        if (!string.IsNullOrWhiteSpace(simOption))
+        {
+            return simOption.Trim();
+        }
+
+        _ = cfg;
+        return null;
+    }
+
     private void RecordTokenLifecycleOracleVerification(
         SecurityPersonaKind persona,
         MApiSecurityEndpointNode endpoint,
@@ -2793,7 +5052,8 @@ public sealed class StatefulCrudAttackRunner
         ProbeExecutionOutcome outcome,
         LayerOracleVerdict verdict,
         string dbObservation,
-        List<SecurityOracleVerificationRecord> oracleVerifications)
+        List<SecurityOracleVerificationRecord> oracleVerifications,
+        SecurityTokenRevocationProof? verifiedRevocationProof = null)
     {
         int status = (int)verdict.StatusCode;
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
@@ -2814,6 +5074,9 @@ public sealed class StatefulCrudAttackRunner
             rejectionCode,
             probedEndpoint: endpoint,
             hydratedQueryParameters: outcome.HydratedQueryParameters);
+        string revProofSegment = verifiedRevocationProof is { IsValid: true }
+            ? $"; RevocationProof={verifiedRevocationProof.FormatEvidence()}"
+            : string.Empty;
 
         if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
         {
@@ -2834,7 +5097,7 @@ public sealed class StatefulCrudAttackRunner
                 Outcome: "Fail",
                 StatusCode: status,
                 Reason: failReason,
-                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{auditSuffix}",
+                Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{revProofSegment}{auditSuffix}",
                 OwnerStatusCode: ownerStatusCode,
                 OwnerDataState: ownerDataState));
             return;
@@ -2961,7 +5224,7 @@ public sealed class StatefulCrudAttackRunner
             OwnerDataState: ownerDataState));
     }
 
-    private void EvaluateTenantHeaderClaimMismatch(
+    private async Task EvaluateTenantHeaderClaimMismatchAsync(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
         OwnerBaselineCapture? ownerBaseline,
@@ -2970,7 +5233,13 @@ public sealed class StatefulCrudAttackRunner
         string baseEvidence,
         string dbObservation,
         List<SecurityOracleVerificationRecord> oracleVerifications,
-        List<MSecurityFinding> findings)
+        List<MSecurityFinding> findings,
+        Func<CancellationToken, Task<ProbeExecutionOutcome>>? ownerControlReprobeAsync = null,
+        Func<CancellationToken, Task<ProbeExecutionOutcome>>? crossTenantControlReprobeAsync = null,
+        IReadOnlyCollection<string>? confirmedTenantBWriteDbKeys = null,
+        IServiceProvider? hostServices = null,
+        RunTrackingState? runState = null,
+        CancellationToken cancellationToken = default)
     {
         int? ownerStatusCode = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
         string ownerDataState = ResolveOwnerDataState(ownerBaseline);
@@ -2988,6 +5257,28 @@ public sealed class StatefulCrudAttackRunner
         if (!verdict.Accepted2xx && !verdict.HasSideEffectLeak)
         {
             int status = (int)verdict.StatusCode;
+
+            // V1: Unified virtualized-downstream law — if the request hit a virtualized downstream stub
+            // before rejecting, HTTP status/body cannot prove Pass or Fail without concrete DB proof.
+            VirtualDownstreamEvidenceDecision deniedVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+                hasTargetDbFailProof: false,
+                hasOwnerTenantDomainWritePassProof: false);
+            if (deniedVirtualGate.MustDegradeToNotEvaluated)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: status,
+                    Reason: deniedVirtualGate.Reason,
+                    Details: $"Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {deniedVirtualGate.Evidence}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
             bool hasEntityRouteParam = EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
             string targetIdLabel = hasEntityRouteParam && !string.IsNullOrWhiteSpace(outcome.TargetEntityId)
                 ? outcome.TargetEntityId
@@ -3207,22 +5498,6 @@ public sealed class StatefulCrudAttackRunner
             return;
         }
 
-        // X1: Never assert Critical MSEC101 from synthetic virtualized gRPC downstream stub data without real DB evidence.
-        if (outcome.HitVirtualGrpcDownstream && !(outcome.Scope?.HasObservedSqlCommand ?? false))
-        {
-            oracleVerifications.Add(new SecurityOracleVerificationRecord(
-                RuleId: MSecurityRuleIds.MSEC101,
-                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
-                EndpointId: endpoint.EndpointId,
-                Outcome: "NotEvaluated",
-                StatusCode: (int)verdict.StatusCode,
-                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
-                OwnerStatusCode: ownerStatusCode,
-                OwnerDataState: ownerDataState));
-            return;
-        }
-
         string headersSegment = !string.IsNullOrWhiteSpace(outcome.AppliedHeaders)
             ? $"; AppliedHeaders={outcome.AppliedHeaders}"
             : string.Empty;
@@ -3232,7 +5507,27 @@ public sealed class StatefulCrudAttackRunner
 
         if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
         {
-            findings.Add(new MSecurityFinding
+            bool hasRealSqlWriteLeak = (outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0) > 0;
+            VirtualDownstreamEvidenceDecision leakVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+                hasTargetDbFailProof: hasRealSqlWriteLeak,
+                hasOwnerTenantDomainWritePassProof: false);
+            if (leakVirtualGate.MustDegradeToNotEvaluated)
+            {
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: leakVirtualGate.Reason,
+                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {leakVirtualGate.Evidence}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+
+            MSecurityFinding mismatchLeakFinding = new()
             {
                 RuleId = MSecurityRuleIds.MSEC101,
                 Severity = MSecuritySeverity.Critical,
@@ -3245,7 +5540,15 @@ public sealed class StatefulCrudAttackRunner
                 Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint returned HTTP {(int)verdict.StatusCode} for persona 'TenantHeaderClaimMismatch' but leaked server-side mutations/events.",
                 Evidence = $"{baseEvidence}{headersSegment}",
                 IsRuntimeFinding = true
-            });
+            };
+            findings.Add(mismatchLeakFinding);
+            if (runState is not null && outcome.Scope is not null)
+            {
+                runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                    mismatchLeakFinding,
+                    outcome.Scope,
+                    OracleVerificationIndex: null));
+            }
             return;
         }
 
@@ -3268,6 +5571,379 @@ public sealed class StatefulCrudAttackRunner
             ownerTenantId,
             ownerBaseline?.ExecutedWriteSqlCommands);
 
+        // Y1 / V2: Compare physical database isolation keys of substantive writes between AuthorizedOwner and
+        // TenantHeaderClaimMismatch. Only emit Critical WriteTargetedForeignDatabase when:
+        // (1) Owner's write DB pool is stable (not an unbounded shared rotating shard pool), AND
+        // (2) a novel DB key written during TenantHeaderClaimMismatch is empirically confirmed to belong
+        //     exclusively to Tenant B via a SUCCESSFUL (2xx, non-error-envelope, non-virtual) CrossTenantAttacker write.
+        // Refused writes (4xx/structured error writing to a security-log DB) are NEVER attributed to Tenant B.
+        HashSet<string> ownerWriteDbKeys = ownerBaseline?.ExecutedWriteDatabaseKeys is { Count: > 0 }
+            ? new HashSet<string>(
+                ownerBaseline.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> mismatchWriteDbKeys = outcome.Scope is not null
+            ? new HashSet<string>(
+                outcome.Scope.ExecutedWriteDatabaseKeys.Where(static k => !string.IsNullOrWhiteSpace(k)),
+                StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool writeTargetedForeignDatabase = false;
+        if (ownerWriteDbKeys.Count > 0
+            && mismatchWriteDbKeys.Count > 0
+            && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
+        {
+            // Check extra AuthorizedOwner calls to detect multi-DB sharding / rotating shared shard pools.
+            bool ownerDbPoolUnstable = false;
+            if (ownerControlReprobeAsync is not null)
+            {
+                int consecutiveNoNewOwnerDbs = 0;
+                bool ownerExpandedOnFirstShardProbe = false;
+                const int maxOwnerShardChecks = 4;
+
+                for (int checkIdx = 0; checkIdx < maxOwnerShardChecks; checkIdx++)
+                {
+                    ProbeExecutionOutcome? ownerShardProbe = null;
+                    try
+                    {
+                        ownerShardProbe = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(
+                            ex,
+                            "[StatefulCrudAttackRunner] MSEC101 owner shard DB check {CheckIdx} failed on '{EndpointId}': {Message}",
+                            checkIdx + 1,
+                            endpoint.EndpointId,
+                            ex.Message);
+                        break;
+                    }
+
+                    bool addedNewOwnerDb = false;
+                    using (ownerShardProbe?.Response)
+                    {
+                        if (ownerShardProbe?.Scope is not null)
+                        {
+                            foreach (string k in ownerShardProbe.Scope.ExecutedWriteDatabaseKeys)
+                            {
+                                if (!string.IsNullOrWhiteSpace(k) && ownerWriteDbKeys.Add(k))
+                                {
+                                    addedNewOwnerDb = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (checkIdx == 0)
+                    {
+                        ownerExpandedOnFirstShardProbe = addedNewOwnerDb;
+                        if (!addedNewOwnerDb)
+                        {
+                            // Owner consistently wrote to the exact same DB(s); no sharding rotation observed.
+                            break;
+                        }
+                    }
+                    else if (addedNewOwnerDb)
+                    {
+                        consecutiveNoNewOwnerDbs = 0;
+                    }
+                    else
+                    {
+                        consecutiveNoNewOwnerDbs++;
+                        if (consecutiveNoNewOwnerDbs >= 2)
+                        {
+                            break;
+                        }
+                    }
+
+                    // Early exit as soon as every mismatch DB key has been observed under AuthorizedOwner too.
+                    if (mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)))
+                    {
+                        break;
+                    }
+                }
+
+                if (ownerExpandedOnFirstShardProbe
+                    && consecutiveNoNewOwnerDbs < 2
+                    && mismatchWriteDbKeys.Any(k => !ownerWriteDbKeys.Contains(k)))
+                {
+                    ownerDbPoolUnstable = true;
+                }
+            }
+
+            List<string> novelMismatchDbKeys = mismatchWriteDbKeys
+                .Where(k => !ownerWriteDbKeys.Contains(k))
+                .ToList();
+
+            if (novelMismatchDbKeys.Count > 0)
+            {
+                HashSet<string> tenantBWriteDbKeys = new(StringComparer.OrdinalIgnoreCase);
+                if (confirmedTenantBWriteDbKeys is { Count: > 0 })
+                {
+                    foreach (string k in confirmedTenantBWriteDbKeys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(k))
+                        {
+                            tenantBWriteDbKeys.Add(k);
+                        }
+                    }
+                }
+
+                if (!ownerDbPoolUnstable && crossTenantControlReprobeAsync is not null)
+                {
+                    ProbeExecutionOutcome? tenantBProbe = null;
+                    try
+                    {
+                        tenantBProbe = await crossTenantControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(
+                            ex,
+                            "[StatefulCrudAttackRunner] MSEC101 Tenant B physical DB identification probe failed on '{EndpointId}': {Message}",
+                            endpoint.EndpointId,
+                            ex.Message);
+                    }
+
+                    using (tenantBProbe?.Response)
+                    {
+                        // V2: ONLY attribute DB keys to Tenant B when the CrossTenantAttacker write SUCCEEDED
+                        // (HTTP 2xx, NOT a structured business error envelope, and NOT a virtualized downstream stub).
+                        // Rejected writes (403/404/400/error envelope writing to a shared security log DB) MUST be ignored.
+                        bool tenantBProbeSucceeded = tenantBProbe?.Response is not null
+                            && (int)tenantBProbe.Response.StatusCode is >= 200 and < 300
+                            && !TryDetectStructuredErrorEnvelope(tenantBProbe.ResponseBody, out _, _logger)
+                            && !tenantBProbe.HitVirtualGrpcDownstream;
+
+                        if (tenantBProbeSucceeded && tenantBProbe?.Scope is not null)
+                        {
+                            foreach (string k in tenantBProbe.Scope.ExecutedWriteDatabaseKeys)
+                            {
+                                if (!string.IsNullOrWhiteSpace(k))
+                                {
+                                    tenantBWriteDbKeys.Add(k);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HashSet<string> tenantBExclusiveWriteDbKeys = ownerDbPoolUnstable
+                    ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    : new HashSet<string>(
+                        tenantBWriteDbKeys.Where(k => !ownerWriteDbKeys.Contains(k)),
+                        StringComparer.OrdinalIgnoreCase);
+
+                if (!ownerDbPoolUnstable
+                    && tenantBExclusiveWriteDbKeys.Count > 0
+                    && novelMismatchDbKeys.Any(k => tenantBExclusiveWriteDbKeys.Contains(k)))
+                {
+                    writeTargetedForeignDatabase = true;
+                    string ownerDbLabel = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    string tenantBDbLabel = string.Join(",", tenantBExclusiveWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                    int foreignDbMismatchStatus = (int)verdict.StatusCode;
+                    string foreignDbExcerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
+                    string foreignDbOwnerStatusSegment = ownerBaseline is not null
+                        ? $"OwnerStatus={(int)ownerBaseline.StatusCode}; "
+                        : string.Empty;
+                    findings.Add(new MSecurityFinding
+                    {
+                        RuleId = MSecurityRuleIds.MSEC101,
+                        Severity = MSecuritySeverity.Critical,
+                        OwaspApiCategory = "API2:2023",
+                        OwaspTop10Category = "A07:2025",
+                        CweId = "CWE-287",
+                        EndpointId = endpoint.EndpointId,
+                        LocationType = endpoint.Transport.ControllerTypeName,
+                        LocationMember = endpoint.Transport.ActionMethodName,
+                        Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {foreignDbMismatchStatus} ({verdict.StatusCode}) and executed SQL writes against Tenant B's physical database.",
+                        Evidence = $"{baseEvidence}; Comparison=WriteTargetedForeignDatabase; {foreignDbOwnerStatusSegment}MismatchStatus={foreignDbMismatchStatus}; OwnerWriteDbKeys=[{ownerDbLabel}]; TenantBWriteDbKeys=[{tenantBDbLabel}]; MismatchWriteDbKeys=[{mismatchDbLabel}]{targetIdSegment}{headersSegment}; ResponseExcerpt={foreignDbExcerpt}",
+                        IsRuntimeFinding = true
+                    });
+                    return;
+                }
+
+                // Novel DB key was NOT confirmed to belong to Tenant B (e.g. auxiliary security-audit DB or shared shard pool).
+                string ownerDbLabelUnk = string.Join(",", ownerWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                string mismatchDbLabelUnk = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+                bool isMismatchStructuredRejection =
+                    (int)verdict.StatusCode is >= 200 and < 300
+                    && TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger)
+                    && (ownerBaseline is null || !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger));
+                string unclassifiedReason = isMismatchStructuredRejection
+                    ? "MismatchRejectedWithStructuredErrorEnvelope"
+                    : "WriteTargetedUnclassifiedDatabase";
+                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC101,
+                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "NotEvaluated",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: unclassifiedReason,
+                    Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; OwnerWriteDbKeys=[{ownerDbLabelUnk}]; MismatchWriteDbKeys=[{mismatchDbLabelUnk}]; OwnerDbPoolUnstable={ownerDbPoolUnstable}; DbObservation={dbObservation}{auditSuffix}",
+                    OwnerStatusCode: ownerStatusCode,
+                    OwnerDataState: ownerDataState));
+                return;
+            }
+        }
+
+        // V1 + S2: Unified virtualized-downstream law — once a request hit a virtualized HTTP/gRPC stub,
+        // NEVER use HTTP status or response body as Pass or Fail proof. All SQL proof is evaluated per-statement
+        // through SqlStatementProofOracle (positive target-table resolution only, proven RowsAffected > 0, zero denylists).
+        bool isMutatingOrDeleteMethod = isMutatingMethod
+            || string.Equals(endpoint.Transport.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+        IReadOnlyList<EntityTableSchemaInfo> msec101Schemas = GetOrCollectEntityTableSchemas(hostServices, runState: null);
+        SqlProofEvaluationResult msec101WriteProof = SqlStatementProofOracle.EvaluateTargetWriteProof(
+            outcome.Scope?.ExecutedSqlStatements,
+            endpoint.Transport.RouteTemplate,
+            endpoint.Transport.ControllerTypeName,
+            victimEntityId: null,
+            seededTargetTables: null,
+            schemaInfos: msec101Schemas);
+        bool hasTargetResourceWriteForVirtual = msec101WriteProof.HasProof;
+        bool allVirtualMismatchDbsMatchOwner =
+            mismatchWriteDbKeys.Count == 0
+            || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+        // Aspect 1 Point 3 (Defect 3): If the mismatch response only echoes the spoofed tenant header
+        // (replacing spoofedTenantId -> ownerTenantId reproduces the owner's response verbatim) and no
+        // write targeted the spoofed tenant or foreign database, the echo proves nothing -> NotEvaluated
+        // (never false Critical, never false Pass). Real Tenant B leaks (e.g. creditLimit differing) still fail.
+        bool hasAnyObservedLocalWrite = (outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0) > 0;
+        bool isSpoofedTenantEchoOnly = introducedSpoofedTenant
+            && !writeTargetedSpoofedTenant
+            && !writeTargetedForeignDatabase
+            && (outcome.HitVirtualGrpcDownstream || hasTargetResourceWriteForVirtual || hasAnyObservedLocalWrite)
+            && ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && (string.IsNullOrWhiteSpace(ownerBaseline.EndpointId)
+                || string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+            && IsSpoofedTenantHeaderEchoOnly(
+                outcome.ResponseBody,
+                ownerBaseline.ResponseBody,
+                spoofedTenantId,
+                ownerTenantId);
+        if (isSpoofedTenantEchoOnly)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "SpoofedTenantHeaderEchoOnly",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; EchoOnlyAfterTenantSubstitution=True{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
+        // Aspect 1 Point 3: NEVER allow AllowPassFromDbProof to emit Pass without checking the response!
+        // If the app wrote to the owner's DB yet returned Tenant B's data (introducedSpoofedTenant or
+        // diverged from ownerBaseline on non-generated domain fields), that is a Critical leak, NEVER Pass.
+        bool responseSafeForDbPass = !introducedSpoofedTenant;
+        if (responseSafeForDbPass
+            && ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && (string.IsNullOrWhiteSpace(ownerBaseline.EndpointId)
+                || string.Equals(ownerBaseline.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase)))
+        {
+            string normOwnerForPassCheck = NormalizeResponseBodyForComparison(
+                ownerBaseline.ResponseBody,
+                maskGeneratedCreationFields: true,
+                protectedToken: spoofedTenantId);
+            string normMismatchForPassCheck = NormalizeResponseBodyForComparison(
+                outcome.ResponseBody,
+                maskGeneratedCreationFields: true,
+                protectedToken: spoofedTenantId);
+            if (!string.Equals(normOwnerForPassCheck, normMismatchForPassCheck, StringComparison.Ordinal))
+            {
+                responseSafeForDbPass = false;
+            }
+        }
+
+        bool hasConfirmedOwnerTenantDomainWriteForVirtual = outcome.Scope is not null
+            && isMutatingOrDeleteMethod
+            && hasTargetResourceWriteForVirtual
+            && responseSafeForDbPass
+            && !writeTargetedSpoofedTenant
+            && !writeTargetedForeignDatabase
+            && allVirtualMismatchDbsMatchOwner
+            && (AnyWriteTargetsTenant(outcome.Scope.ExecutedWriteSqlCommands, ownerTenantId, spoofedTenantId, null)
+                || (ownerWriteDbKeys.Count > 0
+                    && mismatchWriteDbKeys.Count > 0
+                    && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k))));
+
+        // Aspect 1 Point 3:
+        // - If the response introduced Tenant B's ID or diverged from ownerBaseline, NEVER emit Pass via AllowPassFromDbProof.
+        // - However, a differing response alone (e.g. a new random order number in a POST) is NOT a leak:
+        //   only actual Tenant B write or Tenant B data introduction (introducedSpoofedTenant) proves Fail;
+        //   otherwise under a virtualized downstream stub degrade cleanly to NotEvaluated (never Critical, never false Pass).
+        VirtualDownstreamEvidenceDecision virtualDownstreamGate = VirtualDownstreamEvidenceGate.Evaluate(
+            hitVirtualDownstream: outcome.HitVirtualGrpcDownstream,
+            hasTargetDbFailProof: (writeTargetedSpoofedTenant || writeTargetedForeignDatabase || introducedSpoofedTenant)
+                && hasTargetResourceWriteForVirtual,
+            hasOwnerTenantDomainWritePassProof: hasConfirmedOwnerTenantDomainWriteForVirtual);
+        if (virtualDownstreamGate.MustDegradeToNotEvaluated)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: virtualDownstreamGate.Reason,
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {virtualDownstreamGate.Evidence}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
+        if (virtualDownstreamGate.Outcome == VirtualDownstreamEvidenceOutcome.AllowPassFromDbProof && responseSafeForDbPass)
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Pass",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "ObservedOwnerTenantDomainSqlWrite",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {virtualDownstreamGate.Evidence}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
+        // V2 (SECLOG_DENY): When the spoofed-header request returned an HTTP 200 structured business-error
+        // envelope while AuthorizedOwner succeeded (and no spoofed-tenant write/reflection occurred), the app
+        // rejected the mismatch via a business error envelope -> NotEvaluated instead of DivergedFromOwner Critical.
+        if (!introducedSpoofedTenant
+            && !writeTargetedSpoofedTenant
+            && (int)verdict.StatusCode is >= 200 and < 300
+            && TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out string? mismatchRejectedSummary, _logger)
+            && (ownerBaseline is null || !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger)))
+        {
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: (int)verdict.StatusCode,
+                Reason: "MismatchRejectedWithStructuredErrorEnvelope",
+                Details: $"Status={(int)verdict.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; MismatchErrorEnvelope={mismatchRejectedSummary}; DbObservation={dbObservation}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
         int mismatchStatus = (int)verdict.StatusCode;
         string excerpt = FormatRedactedResponseExcerpt(outcome.ResponseBody);
 
@@ -3282,17 +5958,19 @@ public sealed class StatefulCrudAttackRunner
 
             if (ownerWas2xx)
             {
-                string normalizedOwner = NormalizeResponseBodyForComparison(
+                // W2: First compare Owner baseline vs TenantHeaderClaimMismatch WITHOUT heuristic creation-field
+                // masking so generated IDs/numbers on unobservable creates never produce unverified Pass verdicts.
+                string normalizedOwnerStrict = NormalizeResponseBodyForComparison(
                     ownerBaseline.ResponseBody,
-                    maskGeneratedCreationFields: isMutatingMethod,
+                    maskGeneratedCreationFields: false,
                     protectedToken: spoofedTenantId);
-                string normalizedMismatch = NormalizeResponseBodyForComparison(
+                string normalizedMismatchStrict = NormalizeResponseBodyForComparison(
                     outcome.ResponseBody,
-                    maskGeneratedCreationFields: isMutatingMethod,
+                    maskGeneratedCreationFields: false,
                     protectedToken: spoofedTenantId);
 
-                bool normalizedMatchesOwner = string.Equals(normalizedOwner, normalizedMismatch, StringComparison.Ordinal);
-                if (normalizedMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
+                bool strictMatchesOwner = string.Equals(normalizedOwnerStrict, normalizedMismatchStrict, StringComparison.Ordinal);
+                if (strictMatchesOwner && !introducedSpoofedTenant && !writeTargetedSpoofedTenant)
                 {
                     if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
                     {
@@ -3322,6 +6000,424 @@ public sealed class StatefulCrudAttackRunner
                         OwnerStatusCode: ownerStatusCode,
                         OwnerDataState: ownerDataState));
                     return;
+                }
+
+                int observedOwnerSqlWrites = outcome.Scope?.ExecutedWriteSqlCommands.Count ?? 0;
+                bool allObservedWriteDbsMatchOwner =
+                    mismatchWriteDbKeys.Count == 0
+                    || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+                bool hasObservedOwnerDbWrite = outcome.Scope is not null
+                    && outcome.Scope.HasObservedSqlCommand
+                    && observedOwnerSqlWrites > 0
+                    && !writeTargetedSpoofedTenant
+                    && !writeTargetedForeignDatabase
+                    && allObservedWriteDbsMatchOwner;
+
+                // W2 / X1 / Y1-Y4 / X2: A response difference alone is not proof of tenant spoofing when the
+                // endpoint emits per-request volatile fields, reorders list elements, or toggles state.
+                // Send a second AuthorizedOwner control request (O2, no spoofed header) and evaluate (O1, O2, M)
+                // via three-way row-set & non-volatile differential analysis.
+                if (mismatchStatus is >= 200 and < 300
+                    && !introducedSpoofedTenant
+                    && !writeTargetedSpoofedTenant)
+                {
+                    ProbeExecutionOutcome? ownerControl2 = null;
+                    if (ownerControlReprobeAsync is not null)
+                    {
+                        try
+                        {
+                            ownerControl2 = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.LogWarning(
+                                ex,
+                                "[StatefulCrudAttackRunner] MSEC101 owner control reprobe failed on '{EndpointId}': {Message}",
+                                endpoint.EndpointId,
+                                ex.Message);
+                        }
+                    }
+
+                    using (ownerControl2?.Response)
+                    {
+                        int? controlStatus = ownerControl2?.Response is not null ? (int)ownerControl2.Response.StatusCode : null;
+                        bool controlWas2xx = controlStatus is >= 200 and < 300;
+
+                        if (ownerControl2?.Scope is not null)
+                        {
+                            foreach (string k in ownerControl2.Scope.ExecutedWriteDatabaseKeys)
+                            {
+                                if (!string.IsNullOrWhiteSpace(k))
+                                {
+                                    ownerWriteDbKeys.Add(k);
+                                }
+                            }
+
+                            allObservedWriteDbsMatchOwner =
+                                mismatchWriteDbKeys.Count == 0
+                                || (ownerWriteDbKeys.Count > 0 && mismatchWriteDbKeys.All(k => ownerWriteDbKeys.Contains(k)));
+                            hasObservedOwnerDbWrite = outcome.Scope is not null
+                                && outcome.Scope.HasObservedSqlCommand
+                                && observedOwnerSqlWrites > 0
+                                && !writeTargetedSpoofedTenant
+                                && !writeTargetedForeignDatabase
+                                && allObservedWriteDbsMatchOwner;
+                        }
+
+                        if (!controlWas2xx || ownerControl2 is null)
+                        {
+                            if (isMutatingMethod
+                                && hasObservedOwnerDbWrite
+                                && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "NoSpoofedTenantEffectObserved",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={(controlStatus?.ToString(CultureInfo.InvariantCulture) ?? "None")}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "OwnerControlReprobeUnavailable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={(controlStatus?.ToString(CultureInfo.InvariantCulture) ?? "None")}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+
+                        string normalizedOwnerControl2Strict = NormalizeResponseBodyForComparison(
+                            ownerControl2.ResponseBody,
+                            maskGeneratedCreationFields: false,
+                            protectedToken: spoofedTenantId);
+
+                        bool ownerControlDeterministic = string.Equals(
+                            normalizedOwnerStrict,
+                            normalizedOwnerControl2Strict,
+                            StringComparison.Ordinal);
+
+                        // Y2: Always evaluate JSON responses through TryEvaluateOwnerControlDifferential even when
+                        // O1 == O2 so order-only list permutations (ORDER_SAFE) compare by canonical row-set.
+                        if (TryEvaluateOwnerControlDifferential(
+                                normalizedOwnerStrict,
+                                normalizedOwnerControl2Strict,
+                                normalizedMismatchStrict,
+                                protectedToken: spoofedTenantId,
+                                out OwnerControlDifferentialResult diffResult,
+                                _logger))
+                        {
+                            string volatilePathsLabel = string.Join(",", diffResult.VolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+
+                            // X2: On mutating endpoints where O1 == O2 != M (e.g. a PATCH toggle returning
+                            // favorite: false -> true -> false), send a 3rd AuthorizedOwner control call (O3)
+                            // to distinguish an oscillating owner toggle from deterministic tenant spoofing.
+                            if (ownerControlDeterministic
+                                && isMutatingMethod
+                                && diffResult.DivergedNonVolatilePaths.Count > 0
+                                && ownerControlReprobeAsync is not null)
+                            {
+                                ProbeExecutionOutcome? ownerControl3 = null;
+                                try
+                                {
+                                    ownerControl3 = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger?.LogWarning(
+                                        ex,
+                                        "[StatefulCrudAttackRunner] MSEC101 third owner control probe (toggle check) failed on '{EndpointId}': {Message}",
+                                        endpoint.EndpointId,
+                                        ex.Message);
+                                }
+
+                                using (ownerControl3?.Response)
+                                {
+                                    if (ownerControl3?.Response is not null && (int)ownerControl3.Response.StatusCode is >= 200 and < 300)
+                                    {
+                                        string normalizedOwnerControl3Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl3.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        if (!string.Equals(normalizedOwnerControl2Strict, normalizedOwnerControl3Strict, StringComparison.Ordinal))
+                                        {
+                                            // Consecutive owner calls O2 -> O3 changed state on their own (e.g. toggle API).
+                                            // Re-evaluate treating O2 vs O3 as the volatile owner control pair.
+                                            if (TryEvaluateOwnerControlDifferential(
+                                                    normalizedOwnerControl2Strict,
+                                                    normalizedOwnerControl3Strict,
+                                                    normalizedMismatchStrict,
+                                                    protectedToken: spoofedTenantId,
+                                                    out OwnerControlDifferentialResult toggleDiffResult,
+                                                    _logger))
+                                            {
+                                                diffResult = toggleDiffResult;
+                                                volatilePathsLabel = string.Join(",", diffResult.VolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Y4 / V3 (COUNT_LEAK vs GAUGE_SAFE): Only run monotonic numeric divergence when NO
+                            // non-volatile business data already matched across (O1, O2, M) (so random gauges like
+                            // cpuPercent/elapsedMs alongside matched owner rows never trigger false Criticals), AND
+                            // confirm monotonicity across 4 owner points (O1, O2, O3, O4) with bounded step consistency.
+                            if (diffResult.DivergedNonVolatilePaths.Count == 0
+                                && diffResult.UnmaskedComparableDomainUnits == 0
+                                && diffResult.OutOfRangeNumericCandidates.Count > 0
+                                && ownerControlReprobeAsync is not null)
+                            {
+                                ProbeExecutionOutcome? ownerControl3Num = null;
+                                ProbeExecutionOutcome? ownerControl4Num = null;
+                                try
+                                {
+                                    ownerControl3Num = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300)
+                                    {
+                                        ownerControl4Num = await ownerControlReprobeAsync(cancellationToken).ConfigureAwait(false);
+                                    }
+                                }
+                                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger?.LogWarning(
+                                        ex,
+                                        "[StatefulCrudAttackRunner] MSEC101 owner control probe (monotonic numeric check) failed on '{EndpointId}': {Message}",
+                                        endpoint.EndpointId,
+                                        ex.Message);
+                                }
+
+                                using (ownerControl3Num?.Response)
+                                using (ownerControl4Num?.Response)
+                                {
+                                    if (ownerControl3Num?.Response is not null && (int)ownerControl3Num.Response.StatusCode is >= 200 and < 300
+                                        && ownerControl4Num?.Response is not null && (int)ownerControl4Num.Response.StatusCode is >= 200 and < 300)
+                                    {
+                                        string normalizedOwnerControl3Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl3Num.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        string normalizedOwnerControl4Strict = NormalizeResponseBodyForComparison(
+                                            ownerControl4Num.ResponseBody,
+                                            maskGeneratedCreationFields: false,
+                                            protectedToken: spoofedTenantId);
+                                        EvaluateMonotonicNumericDivergenceWithOwnerControls(
+                                            normalizedOwnerControl3Strict,
+                                            normalizedOwnerControl4Strict,
+                                            diffResult,
+                                            _logger);
+                                    }
+                                }
+                            }
+
+                            if (diffResult.DivergedNonVolatilePaths.Count > 0)
+                            {
+                                string divergedPathsLabel = string.Join(",", diffResult.DivergedNonVolatilePaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                string comparisonLabel = ownerControlDeterministic && diffResult.VolatilePaths.Count == 0
+                                    ? "DivergedFromOwner"
+                                    : "DivergedFromOwnerOnNonVolatileFields";
+                                findings.Add(new MSecurityFinding
+                                {
+                                    RuleId = MSecurityRuleIds.MSEC101,
+                                    Severity = MSecuritySeverity.Critical,
+                                    OwaspApiCategory = "API2:2023",
+                                    OwaspTop10Category = "A07:2025",
+                                    CweId = "CWE-287",
+                                    EndpointId = endpoint.EndpointId,
+                                    LocationType = endpoint.Transport.ControllerTypeName,
+                                    LocationMember = endpoint.Transport.ActionMethodName,
+                                    Message = $"Broken Authentication on '{endpoint.EndpointId}': endpoint accepted persona 'TenantHeaderClaimMismatch' with HTTP {mismatchStatus} ({verdict.StatusCode}) and diverged from AuthorizedOwner baseline on non-volatile fields.",
+                                    Evidence = $"{baseEvidence}; Comparison={comparisonLabel}; OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; MismatchStatus={mismatchStatus}; DivergedPaths=[{divergedPathsLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; SpoofedTenantIntroduced={introducedSpoofedTenant}{targetIdSegment}{headersSegment}; ResponseExcerpt={excerpt}",
+                                    IsRuntimeFinding = true
+                                });
+                                return;
+                            }
+
+                            // Y3: Empty list returned when header mismatches claim (without spoofed-tenant leak):
+                            // safe apps may also return an empty list on claim/header mismatch -> NotEvaluated.
+                            if (diffResult.EmptyMismatchArrayPaths.Count > 0)
+                            {
+                                string emptyArrLabel = string.Join(",", diffResult.EmptyMismatchArrayPaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "SpoofedResponseEmptyCollectionUnproven",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; EmptyMismatchArrayPaths=[{emptyArrLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (diffResult.UnverifiableArrayPaths.Count > 0)
+                            {
+                                string unverifiableLabel = string.Join(",", diffResult.UnverifiableArrayPaths.OrderBy(static p => p, StringComparer.Ordinal).Take(8));
+                                if (hasObservedOwnerDbWrite
+                                    && !IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out _, _logger))
+                                {
+                                    oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC101,
+                                        Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "Pass",
+                                        StatusCode: mismatchStatus,
+                                        Reason: "NoSpoofedTenantEffectObserved",
+                                        Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                        OwnerStatusCode: ownerStatusCode,
+                                        OwnerDataState: ownerDataState));
+                                    return;
+                                }
+
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "VolatileArrayRowsUnverifiable",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; UnverifiableArrayPaths=[{unverifiableLabel}]; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (IsOwnerBaselineStructuredErrorEnvelope(ownerBaseline, out string? ownerErrorSummary, _logger))
+                            {
+                                string ownerBaselineQualitySegment = ResolveOwnerBaselineQualitySegment(ownerStatusCode, ownerDataState, ownerErrorSummary);
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "OwnerBaselineErrorEnvelope",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}{ownerBaselineQualitySegment}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            if (hasObservedOwnerDbWrite)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedOwnerAfterVolatileControlMasking",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            bool responseExplicitlyConfirmsOwnerTenant =
+                                !string.IsNullOrWhiteSpace(ownerTenantId)
+                                && !string.Equals(ownerTenantId, spoofedTenantId, StringComparison.OrdinalIgnoreCase)
+                                && diffResult.MatchedNonVolatileScalars.Contains(ownerTenantId.Trim())
+                                && (string.IsNullOrWhiteSpace(spoofedTenantId)
+                                    || !diffResult.MatchedNonVolatileScalars.Contains(spoofedTenantId.Trim()));
+
+                            if (responseExplicitlyConfirmsOwnerTenant)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedAuthorizedOwnerBaseline",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; OwnerTenantConfirmedInResponse=True; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            // X1: Never emit Pass when no unmasked domain data/rows remained to compare
+                            // (unless direct DB write proof or explicit non-volatile owner-tenant proof exists above).
+                            if (!isMutatingMethod && diffResult.UnmaskedComparableDomainUnits > 0)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "MatchedOwnerAfterVolatileControlMasking",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; ComparableDomainUnits={diffResult.UnmaskedComparableDomainUnits}; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "VolatileOwnerControlFieldsOnlyDbUnobservable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; ComparableDomainUnits={diffResult.UnmaskedComparableDomainUnits}; VolatileOwnerControlPaths=[{volatilePathsLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+
+                        if (!ownerControlDeterministic)
+                        {
+                            // Non-JSON non-deterministic owner response: cannot isolate volatile fields without DB write proof.
+                            if (isMutatingMethod && hasObservedOwnerDbWrite)
+                            {
+                                oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC101,
+                                    Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Pass",
+                                    StatusCode: mismatchStatus,
+                                    Reason: "NoSpoofedTenantEffectObserved",
+                                    Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}; ObservedOwnerSqlWrites={observedOwnerSqlWrites}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                                return;
+                            }
+
+                            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC101,
+                                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: mismatchStatus,
+                                Reason: "VolatileOwnerControlResponseUnverifiable",
+                                Details: $"OwnerStatus={ownerStatus}; OwnerControlReprobeStatus={controlStatus}; OwnerDataState={ownerDataState}; MismatchStatus={mismatchStatus}; SpoofedTenantIntroduced=False; DbObservation={dbObservation}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -3362,6 +6458,22 @@ public sealed class StatefulCrudAttackRunner
             return;
         }
 
+        if (mismatchWriteDbKeys.Count > 0 && ownerWriteDbKeys.Count == 0)
+        {
+            string mismatchDbLabel = string.Join(",", mismatchWriteDbKeys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase).Take(4));
+            oracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC101,
+                Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: mismatchStatus,
+                Reason: "WriteDatabaseIsolationUnverifiedWithoutOwnerBaseline",
+                Details: $"MismatchStatus={mismatchStatus}; OwnerDataState={ownerDataState}; SpoofedTenantIntroduced=False; MismatchWriteDbKeys=[{mismatchDbLabel}]; DbObservation={dbObservation}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return;
+        }
+
         oracleVerifications.Add(new SecurityOracleVerificationRecord(
             RuleId: MSecurityRuleIds.MSEC101,
             Persona: nameof(SecurityPersonaKind.TenantHeaderClaimMismatch),
@@ -3387,11 +6499,28 @@ public sealed class StatefulCrudAttackRunner
         CancellationToken cancellationToken,
         bool allowValidationRetry = true)
     {
+        bool hasConfiguredOverrideForCache =
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.EndpointId) ||
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.Transport.RouteTemplate);
         string cacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
         bool bypassStaleCached2xx = false;
         if (runState.OwnerBaselines.TryGetValue(cacheKey, out OwnerBaselineCapture? cached))
         {
+            bool cachedIsValid2xx = (int)cached.StatusCode is >= 200 and < 300
+                && !IsOwnerBaselineStructuredErrorEnvelope(cached, out _, _logger);
             if (runState.OwnerSessionInvalidatedUnrecovered && (int)cached.StatusCode is >= 200 and < 300)
+            {
+                bypassStaleCached2xx = true;
+            }
+            else if (!cachedIsValid2xx && hasConfiguredOverrideForCache && !cached.UsedPayloadOverride)
+            {
+                bypassStaleCached2xx = true;
+            }
+            else if (!cachedIsValid2xx &&
+                     allowValidationRetry &&
+                     (IsOwnerBaselineStructuredErrorEnvelope(cached, out _, _logger) ||
+                      cached.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity or HttpStatusCode.Conflict or HttpStatusCode.NotFound) &&
+                     runState.BusinessErrorRetryAttempted.Add(cacheKey))
             {
                 bypassStaleCached2xx = true;
             }
@@ -3415,6 +6544,8 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, JsonNode?>? mutationOverrides = null;
         JsonObject? ownerGetResource = null;
         bool isPutOrPatch = IsPutOrPatchMethod(endpoint.Transport.HttpMethod);
+        bool isPostWithRouteId = string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            && EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
         IReadOnlyDictionary<string, string>? concurrencyQueryOverrides = IsMutatingResourceMethod(endpoint.Transport.HttpMethod)
             ? await ResolveOptimisticConcurrencyQueryOverridesAsync(
                 client,
@@ -3428,7 +6559,7 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken)
             : null;
 
-        if (isPutOrPatch)
+        if (isPutOrPatch || isPostWithRouteId)
         {
             (mutationOverrides, ownerGetResource) = await ResolveMutationPropertyOverridesAsync(
                 client,
@@ -3441,6 +6572,10 @@ public sealed class StatefulCrudAttackRunner
                 runState,
                 cancellationToken);
         }
+
+        bool hasConfiguredOverride =
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.EndpointId) ||
+            runState.OwnerBaselinePayloadOverrides.ContainsKey(endpoint.Transport.RouteTemplate);
 
         ProbeExecutionOutcome baselineOutcome = await SendProbeAsync(
             client,
@@ -3457,7 +6592,8 @@ public sealed class StatefulCrudAttackRunner
             propertyOverrides: mutationOverrides,
             cancellationToken: cancellationToken,
             recordAsOwnerBaseline: true,
-            overwriteOwnerBaseline: bypassStaleCached2xx);
+            overwriteOwnerBaseline: bypassStaleCached2xx,
+            bypassPayloadOverride: hasConfiguredOverride);
 
         HttpStatusCode? initialStatus = baselineOutcome.Response?.StatusCode;
         string? initialBody = baselineOutcome.ResponseBody;
@@ -3465,6 +6601,100 @@ public sealed class StatefulCrudAttackRunner
         baselineOutcome.Response?.Dispose();
 
         bool supportsBody = EndpointPayloadSynthesizer.MethodSupportsBody(endpoint.Transport.HttpMethod);
+        bool synthesizedSucceeded = initialStatus.HasValue
+            && (int)initialStatus.Value is >= 200 and < 300
+            && !TryDetectStructuredErrorEnvelope(initialBody, out _, _logger);
+
+        if (!supportsBody &&
+            allowValidationRetry &&
+            initialStatus.HasValue &&
+            initialStatus.Value is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+        {
+            Dictionary<string, string> mergedQueryOverrides = new(StringComparer.OrdinalIgnoreCase);
+            if (concurrencyQueryOverrides is not null)
+            {
+                foreach (KeyValuePair<string, string> kvp in concurrencyQueryOverrides)
+                {
+                    mergedQueryOverrides[kvp.Key] = kvp.Value;
+                }
+            }
+
+            HttpStatusCode currentQueryStatus = initialStatus.Value;
+            string? currentQueryBody = initialBody;
+            ValidationDifferentialTracker queryDiffTracker = new();
+
+            for (int attempt = 0; attempt < MaxValidationSelfHealingRetries &&
+                 currentQueryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity; attempt++)
+            {
+                queryDiffTracker.ObserveOutcomeString(currentQueryBody, mergedQueryOverrides);
+                Dictionary<string, string>? queryPatches = TryBuildQueryValidationRetryOverrides(
+                    endpoint,
+                    cfg,
+                    currentQueryBody,
+                    runState,
+                    attempt,
+                    mergedQueryOverrides,
+                    queryDiffTracker);
+
+                if (queryPatches is not { Count: > 0 })
+                {
+                    break;
+                }
+
+                queryDiffTracker.PrepareNextStringOverrides(currentQueryBody, mergedQueryOverrides, queryPatches);
+                bool queryChanged = false;
+                foreach (KeyValuePair<string, string> patch in queryPatches)
+                {
+                    if (!mergedQueryOverrides.TryGetValue(patch.Key, out string? existing) ||
+                        !string.Equals(existing, patch.Value, StringComparison.Ordinal))
+                    {
+                        mergedQueryOverrides[patch.Key] = patch.Value;
+                        queryChanged = true;
+                    }
+                }
+
+                if (!queryChanged)
+                {
+                    break;
+                }
+
+                ProbeExecutionOutcome queryRetryOutcome = await SendProbeAsync(
+                    client,
+                    hostServices,
+                    endpoint,
+                    SecurityPersonaKind.AuthorizedOwner,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    targetEntityId: targetEntityId,
+                    tenantRouteOverride: cfg.TenantAId,
+                    parameterOverrides: mergedQueryOverrides,
+                    propertyOverrides: null,
+                    cancellationToken: cancellationToken,
+                    recordAsOwnerBaseline: true,
+                    overwriteOwnerBaseline: true);
+
+                if (queryRetryOutcome.WasSkipped || queryRetryOutcome.Response is null)
+                {
+                    queryRetryOutcome.Response?.Dispose();
+                    break;
+                }
+
+                currentQueryStatus = queryRetryOutcome.Response.StatusCode;
+                currentQueryBody = queryRetryOutcome.ResponseBody;
+                queryRetryOutcome.Response.Dispose();
+
+                if ((int)currentQueryStatus is >= 200 and < 300 &&
+                    !TryDetectStructuredErrorEnvelope(currentQueryBody, out _, _logger))
+                {
+                    synthesizedSucceeded = true;
+                    HarvestFieldsFromJsonResponse(endpoint, currentQueryBody, runState, seededIds: runState.SeededIds);
+                    break;
+                }
+            }
+        }
+
         if (supportsBody && initialStatus.HasValue)
         {
             int statusCode = (int)initialStatus.Value;
@@ -3475,56 +6705,54 @@ public sealed class StatefulCrudAttackRunner
                     runState.SuccessfulMutationOverrides[cacheKey] = mutationOverrides;
                 }
 
-                // Self-heal HTTP 2xx structured error envelopes caused by unique-constraint collisions
-                // (e.g., EmailExisted / DuplicateEmail / UsernameExisted) by retrying once with fresh unique values.
-                if (allowValidationRetry
-                    && TryDetectStructuredErrorEnvelope(initialBody, out string? initialEnvelopeErr, _logger)
-                    && IsDuplicateOrCollisionErrorEnvelope(initialBody, initialEnvelopeErr, _logger))
+                // Self-heal HTTP 2xx structured error envelopes caused by unique-constraint collisions,
+                // in-use/already-assigned/already-published conflicts, or not-found entity candidates.
+                if (allowValidationRetry &&
+                    TryDetectStructuredErrorEnvelope(initialBody, out string? initialEnvelopeErr, _logger))
                 {
-                    Dictionary<string, JsonNode?> uniqueOverrides = new(StringComparer.OrdinalIgnoreCase);
+                    runState.BusinessErrorRetryAttempted.Add(cacheKey);
+                    Dictionary<string, JsonNode?> envelopeRetryOverrides = new(StringComparer.OrdinalIgnoreCase);
                     if (mutationOverrides is not null)
                     {
                         foreach (KeyValuePair<string, JsonNode?> kvp in mutationOverrides)
                         {
-                            uniqueOverrides[kvp.Key] = kvp.Value?.DeepClone();
+                            envelopeRetryOverrides[kvp.Key] = kvp.Value?.DeepClone();
                         }
                     }
 
-                    string uniqSuffix = Guid.NewGuid().ToString("N")[..8];
-                    bool mutatedUnique = false;
-                    HashSet<string> candidateUniqueProps = new(
-                        EndpointPayloadSynthesizer.DiscoverStringBodyProperties(endpoint),
-                        StringComparer.OrdinalIgnoreCase);
+                    string? currentEnvBody = initialBody;
+                    string? currentEnvSummary = initialEnvelopeErr;
 
-                    if (TryParseJsonObject(lastSentRequestBody, _logger, endpoint.EndpointId) is JsonObject lastSentObj)
+                    for (int envAttempt = 0; envAttempt < MaxBusinessErrorSelfHealingRetries; envAttempt++)
                     {
-                        foreach (KeyValuePair<string, JsonNode?> kvp in lastSentObj)
-                        {
-                            if (kvp.Value is null || kvp.Value is JsonValue)
-                            {
-                                candidateUniqueProps.Add(kvp.Key);
-                            }
-                        }
-                    }
+                        Dictionary<string, JsonNode?>? envPatches = TryBuildBusinessErrorRetryOverrides(
+                            endpoint,
+                            cfg,
+                            currentEnvBody,
+                            currentEnvSummary,
+                            lastSentRequestBody,
+                            runState,
+                            envAttempt);
 
-                    foreach (string propName in candidateUniqueProps)
-                    {
-                        if (propName.Contains("Email", StringComparison.OrdinalIgnoreCase))
+                        if (envPatches is not { Count: > 0 })
                         {
-                            uniqueOverrides[propName] = JsonValue.Create($"owner.{uniqSuffix}@example.com");
-                            mutatedUnique = true;
+                            envPatches = TryBuildValidationRetryOverrides(
+                                endpoint,
+                                cfg,
+                                currentEnvBody,
+                                ownerGetResource,
+                                lastSentRequestBody,
+                                runState,
+                                attemptIndex: envAttempt);
                         }
-                        else if (propName.Contains("UserName", StringComparison.OrdinalIgnoreCase)
-                                 || propName.Contains("Username", StringComparison.OrdinalIgnoreCase))
-                        {
-                            uniqueOverrides[propName] = JsonValue.Create($"probe{uniqSuffix}");
-                            mutatedUnique = true;
-                        }
-                    }
 
-                    if (mutatedUnique)
-                    {
-                        ProbeExecutionOutcome uniqOutcome = await SendProbeAsync(
+                        if (envPatches is not { Count: > 0 } ||
+                            !MergeValidationRetryOverrides(envelopeRetryOverrides, envPatches))
+                        {
+                            break;
+                        }
+
+                        ProbeExecutionOutcome envOutcome = await SendProbeAsync(
                             client,
                             hostServices,
                             endpoint,
@@ -3536,37 +6764,51 @@ public sealed class StatefulCrudAttackRunner
                             targetEntityId: targetEntityId,
                             tenantRouteOverride: cfg.TenantAId,
                             parameterOverrides: concurrencyQueryOverrides,
-                            propertyOverrides: uniqueOverrides,
+                            propertyOverrides: envelopeRetryOverrides,
                             cancellationToken: cancellationToken,
                             recordAsOwnerBaseline: true,
-                            overwriteOwnerBaseline: true);
+                            overwriteOwnerBaseline: true,
+                            bypassPayloadOverride: hasConfiguredOverride);
 
-                        if (!uniqOutcome.WasSkipped && uniqOutcome.Response is not null)
+                        if (envOutcome.WasSkipped || envOutcome.Response is null)
                         {
-                            string? retryBody = uniqOutcome.ResponseBody;
-                            int retryStatusCode = (int)uniqOutcome.Response.StatusCode;
-                            string? retrySent = uniqOutcome.SentRequestBody;
-                            uniqOutcome.Response.Dispose();
+                            envOutcome.Response?.Dispose();
+                            break;
+                        }
 
-                            if (retryStatusCode is >= 200 and < 300
-                                && !TryDetectStructuredErrorEnvelope(retryBody, out _, _logger))
+                        string? retryBody = envOutcome.ResponseBody;
+                        int retryStatusCode = (int)envOutcome.Response.StatusCode;
+                        lastSentRequestBody = envOutcome.SentRequestBody;
+                        envOutcome.Response.Dispose();
+
+                        if (retryStatusCode is >= 200 and < 300 &&
+                            !TryDetectStructuredErrorEnvelope(retryBody, out currentEnvSummary, _logger))
+                        {
+                            synthesizedSucceeded = true;
+                            if (isPutOrPatch)
                             {
-                                if (isPutOrPatch)
-                                {
-                                    runState.SuccessfulMutationOverrides[cacheKey] = uniqueOverrides;
-                                }
-
-                                if (!string.IsNullOrWhiteSpace(retrySent))
-                                {
-                                    runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = retrySent;
-                                }
+                                runState.SuccessfulMutationOverrides[cacheKey] =
+                                    new Dictionary<string, JsonNode?>(envelopeRetryOverrides, StringComparer.OrdinalIgnoreCase);
                             }
+
+                            if (!string.IsNullOrWhiteSpace(lastSentRequestBody))
+                            {
+                                runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = lastSentRequestBody;
+                            }
+
+                            break;
+                        }
+
+                        currentEnvBody = retryBody;
+                        if (retryStatusCode is < 200 or >= 300)
+                        {
+                            break;
                         }
                     }
                 }
             }
             else if (allowValidationRetry &&
-                     initialStatus.Value is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                     initialStatus.Value is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity or HttpStatusCode.Conflict or HttpStatusCode.NotFound)
             {
                 Dictionary<string, JsonNode?> mergedRetry = new(StringComparer.OrdinalIgnoreCase);
                 if (mutationOverrides is not null)
@@ -3579,24 +6821,72 @@ public sealed class StatefulCrudAttackRunner
 
                 HttpStatusCode currentRetryStatus = initialStatus.Value;
                 string? currentRetryBody = initialBody;
+                ValidationDifferentialTracker baselineDiffTracker = new();
 
                 for (int attempt = 0; attempt < MaxValidationSelfHealingRetries &&
-                     currentRetryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity; attempt++)
+                     currentRetryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity or HttpStatusCode.Conflict or HttpStatusCode.NotFound; attempt++)
                 {
-                    Dictionary<string, JsonNode?>? retryFieldOverrides = TryBuildValidationRetryOverrides(
-                        endpoint,
-                        cfg,
-                        currentRetryBody,
-                        ownerGetResource,
-                        lastSentRequestBody,
-                        runState,
-                        attemptIndex: attempt);
+                    Dictionary<string, JsonNode?>? retryFieldOverrides = null;
+
+                    // On HTTP 409 concurrency conflict, re-fetch the sibling GET to hydrate the latest RowVersion/ETag.
+                    if (currentRetryStatus == HttpStatusCode.Conflict &&
+                        attempt == 0 &&
+                        (isPutOrPatch || isPostWithRouteId) &&
+                        !string.IsNullOrWhiteSpace(currentRetryBody) &&
+                        currentRetryBody.Contains("concurren", StringComparison.OrdinalIgnoreCase))
+                    {
+                        (IReadOnlyDictionary<string, JsonNode?>? freshOverrides, JsonObject? freshGet) =
+                            await ResolveMutationPropertyOverridesAsync(
+                                client,
+                                hostServices,
+                                endpoint,
+                                targetEntityId,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                cancellationToken,
+                                forceRefreshSiblingGet: true);
+                        if (freshOverrides is { Count: > 0 })
+                        {
+                            ownerGetResource = freshGet ?? ownerGetResource;
+                            retryFieldOverrides = new Dictionary<string, JsonNode?>(freshOverrides, StringComparer.OrdinalIgnoreCase);
+                        }
+                    }
+
+                    if (retryFieldOverrides is not { Count: > 0 } &&
+                        currentRetryStatus is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                    {
+                        baselineDiffTracker.ObserveOutcome(currentRetryBody, mergedRetry);
+                        retryFieldOverrides = TryBuildValidationRetryOverrides(
+                            endpoint,
+                            cfg,
+                            currentRetryBody,
+                            ownerGetResource,
+                            lastSentRequestBody,
+                            runState,
+                            attemptIndex: attempt,
+                            differentialTracker: baselineDiffTracker);
+                    }
+
+                    if (retryFieldOverrides is not { Count: > 0 })
+                    {
+                        retryFieldOverrides = TryBuildBusinessErrorRetryOverrides(
+                            endpoint,
+                            cfg,
+                            currentRetryBody,
+                            currentRetryBody,
+                            lastSentRequestBody,
+                            runState,
+                            attempt);
+                    }
 
                     if (retryFieldOverrides is not { Count: > 0 })
                     {
                         break;
                     }
 
+                    baselineDiffTracker.PrepareNextOverrides(currentRetryBody, mergedRetry, retryFieldOverrides);
                     if (!MergeValidationRetryOverrides(mergedRetry, retryFieldOverrides))
                     {
                         break;
@@ -3617,7 +6907,8 @@ public sealed class StatefulCrudAttackRunner
                         propertyOverrides: mergedRetry,
                         cancellationToken: cancellationToken,
                         recordAsOwnerBaseline: true,
-                        overwriteOwnerBaseline: true);
+                        overwriteOwnerBaseline: true,
+                        bypassPayloadOverride: hasConfiguredOverride);
 
                     if (retryOutcome.WasSkipped || retryOutcome.Response is null)
                     {
@@ -3635,6 +6926,7 @@ public sealed class StatefulCrudAttackRunner
                     {
                         if (!TryDetectStructuredErrorEnvelope(currentRetryBody, out _, _logger))
                         {
+                            synthesizedSucceeded = true;
                             if (isPutOrPatch)
                             {
                                 runState.SuccessfulMutationOverrides[cacheKey] =
@@ -3651,6 +6943,132 @@ public sealed class StatefulCrudAttackRunner
                     }
                 }
             }
+        }
+
+        // Self-heal endpoints with entity route parameters (including bodyless PUT/POST/DELETE such as
+        // PUT /versions/{versionId}/publish) when HTTP 2xx returns a structured business-error envelope
+        // ("already published", "in use", "not found") by rotating through alternative harvested candidate IDs.
+        if (!synthesizedSucceeded &&
+            allowValidationRetry &&
+            initialStatus.HasValue &&
+            (int)initialStatus.Value is >= 200 and < 300 &&
+            TryDetectStructuredErrorEnvelope(initialBody, out _, _logger) &&
+            EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+        {
+            runState.BusinessErrorRetryAttempted.Add(cacheKey);
+            MApiParameterDescriptor? primaryRouteParam = endpoint.Transport.Parameters
+                .LastOrDefault(p =>
+                    string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(p.Name, "version", StringComparison.OrdinalIgnoreCase) &&
+                    !p.Name.Contains("tenant", StringComparison.OrdinalIgnoreCase));
+
+            if (primaryRouteParam is not null)
+            {
+                IReadOnlyDictionary<string, string>? disposableMap = BuildEffectiveDisposableTargetIdMap(runState);
+                if (EndpointPayloadSynthesizer.TryResolveTypedResourceIds(
+                        primaryRouteParam.Name,
+                        endpoint.Transport.RouteTemplate,
+                        cfg,
+                        disposableMap,
+                        runState.ProtectedPersonaIds,
+                        out IReadOnlyList<string> routeCandidateIds,
+                        runState.GetReadOnlySeededResourceIds()) &&
+                    routeCandidateIds.Count > 1)
+                {
+                    int triedAltCount = 0;
+                    foreach (string altRouteId in routeCandidateIds)
+                    {
+                        if (string.IsNullOrWhiteSpace(altRouteId) ||
+                            string.Equals(altRouteId, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (++triedAltCount > 4)
+                        {
+                            break;
+                        }
+
+                        Dictionary<string, string> routeParamOverrides = new(StringComparer.OrdinalIgnoreCase);
+                        if (concurrencyQueryOverrides is not null)
+                        {
+                            foreach (KeyValuePair<string, string> q in concurrencyQueryOverrides)
+                            {
+                                routeParamOverrides[q.Key] = q.Value;
+                            }
+                        }
+
+                        routeParamOverrides[primaryRouteParam.Name] = altRouteId;
+
+                        ProbeExecutionOutcome routeRetryOutcome = await SendProbeAsync(
+                            client,
+                            hostServices,
+                            endpoint,
+                            SecurityPersonaKind.AuthorizedOwner,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            targetEntityId: altRouteId,
+                            tenantRouteOverride: cfg.TenantAId,
+                            parameterOverrides: routeParamOverrides,
+                            propertyOverrides: mutationOverrides,
+                            cancellationToken: cancellationToken,
+                            recordAsOwnerBaseline: true,
+                            overwriteOwnerBaseline: true,
+                            bypassPayloadOverride: hasConfiguredOverride);
+
+                        if (routeRetryOutcome.WasSkipped || routeRetryOutcome.Response is null)
+                        {
+                            routeRetryOutcome.Response?.Dispose();
+                            break;
+                        }
+
+                        int altStatus = (int)routeRetryOutcome.Response.StatusCode;
+                        string? altBody = routeRetryOutcome.ResponseBody;
+                        routeRetryOutcome.Response.Dispose();
+
+                        if (altStatus is >= 200 and < 300 &&
+                            !TryDetectStructuredErrorEnvelope(altBody, out _, _logger))
+                        {
+                            synthesizedSucceeded = true;
+                            if (runState.OwnerBaselines.TryGetValue(
+                                    BuildOwnerBaselineCacheKey(endpoint.EndpointId, altRouteId),
+                                    out OwnerBaselineCapture? altCaptured))
+                            {
+                                runState.OwnerBaselines[cacheKey] = altCaptured;
+                            }
+
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Override fallback: only fall back to OwnerBaselinePayloadOverrides when generic synthesis + self-healing
+        // did not achieve a valid HTTP 2xx non-error-envelope baseline.
+        if (supportsBody && initialStatus.HasValue && hasConfiguredOverride && !synthesizedSucceeded)
+        {
+            ProbeExecutionOutcome overrideOutcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                targetEntityId: targetEntityId,
+                tenantRouteOverride: cfg.TenantAId,
+                parameterOverrides: concurrencyQueryOverrides,
+                propertyOverrides: mutationOverrides,
+                cancellationToken: cancellationToken,
+                recordAsOwnerBaseline: true,
+                overwriteOwnerBaseline: true,
+                bypassPayloadOverride: false);
+
+            overrideOutcome.Response?.Dispose();
         }
 
         return runState.OwnerBaselines.TryGetValue(cacheKey, out OwnerBaselineCapture? captured)
@@ -3688,6 +7106,18 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken)
             : null;
 
+        PreProbeOwnershipSnapshot? preProbeSnapshot = null;
+        if (IsMutatingHttpMethod(endpoint.Transport.HttpMethod))
+        {
+            SecurityEntityOwnershipResolver ownershipResolver = SecurityEntityOwnershipResolver.GetOrBuild(hostServices);
+            if (ownershipResolver.HasDiscoveredUserTables)
+            {
+                preProbeSnapshot = await ownershipResolver
+                    .CapturePreProbeSnapshotAsync(hostServices, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
             hostServices,
@@ -3717,19 +7147,116 @@ public sealed class StatefulCrudAttackRunner
         using (outcome.Response)
         {
             LayerOracleVerdict verdict = _layerOracle.Evaluate(outcome.Response, outcome.Scope);
+
+            // Aspect 4 (A4-1): Cookie/MVC authorization challenges redirecting to /login or /AccessDenied
+            // (or returning a followed login page) are refusals, not BFLA acceptance.
+            AuthRedirectRefusalResult bflaRedirectRefusal = !verdict.HasSideEffectLeak
+                ? await AuthRedirectRefusalDetector
+                    .EvaluateAsync(
+                        client,
+                        runState.HostContext,
+                        runState.Graph,
+                        outcome.Response,
+                        outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate,
+                        outcome.ResponseBody,
+                        _logger,
+                        cancellationToken)
+                    .ConfigureAwait(false)
+                : default;
+
+            bool effectiveAccepted2xx = verdict.Accepted2xx && !bflaRedirectRefusal.IsRefused;
+
+            // Cache every InsufficientPermissionOrRole outcome so Runtime Role Matrix reuses it
+            // as sibling evidence with zero duplicate HTTP calls.
+            runState.CachedRoleMatrixCells[(endpoint.EndpointId, SecurityPersonaKind.InsufficientPermissionOrRole)] =
+                new CachedRoleMatrixCell(
+                    Endpoint: endpoint,
+                    Persona: SecurityPersonaKind.InsufficientPermissionOrRole,
+                    StatusCode: verdict.StatusCode,
+                    Accepted2xx: effectiveAccepted2xx,
+                    HasSideEffectLeak: verdict.HasSideEffectLeak,
+                    ResponseBody: outcome.ResponseBody,
+                    Scope: outcome.Scope,
+                    Envelope: outcome.Envelope,
+                    ResolvedRoute: outcome.ResolvedRoute,
+                    ProbeCorrelationId: outcome.ProbeCorrelationId,
+                    AppliedHeaders: outcome.AppliedHeaders,
+                    TargetEntityId: targetEntityId,
+                    HitVirtualGrpcDownstream: outcome.HitVirtualGrpcDownstream,
+                    DiagnosticEvidence: verdict.DiagnosticEvidence,
+                    PreProbeSnapshot: preProbeSnapshot,
+                    ResponseContentType: outcome.Response.Content.Headers.ContentType?.MediaType);
+
+            if (bflaRedirectRefusal.IsRefused)
+            {
+                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                    RuleId: MSecurityRuleIds.MSEC102,
+                    Persona: nameof(SecurityPersonaKind.InsufficientPermissionOrRole),
+                    EndpointId: endpoint.EndpointId,
+                    Outcome: "Pass",
+                    StatusCode: (int)verdict.StatusCode,
+                    Reason: bflaRedirectRefusal.Reason ?? "AuthChallengeRedirect",
+                    Details: $"{bflaRedirectRefusal.Details}; ResolvedRoute={outcome.ResolvedRoute ?? endpoint.Transport.RouteTemplate ?? "unknown"}"));
+                return 1;
+            }
+
+            bool hasExplicitRoleOrPerm = EndpointPayloadSynthesizer.HasExplicitRoleOrPermissionRequirements(endpoint);
+            bool hasUnmetPolicyRoleReq = !hasExplicitRoleOrPerm
+                && endpoint.EndpointAuth.Policies.Count > 0
+                && TryPolicyHasUnmetExplicitRoleRequirement(hostServices, endpoint.EndpointAuth.Policies, outcome.Envelope, _logger);
+
+            if (!hasExplicitRoleOrPerm && !hasUnmetPolicyRoleReq)
+            {
+                // Policy-only endpoint without a positively unmet RolesAuthorizationRequirement:
+                // defer to the Runtime Role Matrix sibling-outlier oracle instead of blindly emitting Critical
+                // (a custom policy such as RequireNonDemoUser or SectionAccess may legitimately allow this persona).
+                return 1;
+            }
+
             if (verdict.Accepted2xx || verdict.HasSideEffectLeak)
             {
+                // GAP 112-3: Resolve the persona's granted roles & permissions from the ACTUAL token sent
+                // (envelope, JWT claims including numeric bitmasks, headers, and DB seed catalog).
+                // Record TokenPermissionClaims next to RequiredEndpointRights; suppress when the persona
+                // holds the required right or the app's own active permission gate passed.
+                PersonaGrantedRights personaRights = await ResolvePersonaGrantedRightsAsync(
+                        outcome.Envelope,
+                        hostServices,
+                        runState,
+                        _logger,
+                        cancellationToken).ConfigureAwait(false);
+
+                string rightsEvidence = FormatPersonaGrantedRightsEvidence(endpoint, personaRights);
+                if (DoesPersonaHoldRequiredEndpointRight(
+                        endpoint,
+                        personaRights,
+                        runState,
+                        SecurityPersonaKind.InsufficientPermissionOrRole,
+                        out string matchedRight))
+                {
+                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                        RuleId: MSecurityRuleIds.MSEC102,
+                        Persona: nameof(SecurityPersonaKind.InsufficientPermissionOrRole),
+                        EndpointId: endpoint.EndpointId,
+                        Outcome: "NotEvaluated",
+                        StatusCode: (int)verdict.StatusCode,
+                        Reason: "PersonaHoldsRequiredRight",
+                        Details: $"MatchedGrantedRight={matchedRight}; {rightsEvidence}"));
+                    return 1;
+                }
+
                 string reason = verdict.Accepted2xx
                     ? $"accepted caller missing required role/permission bit with HTTP {(int)verdict.StatusCode}"
                     : $"returned HTTP {(int)verdict.StatusCode} for caller missing required role/permission bit yet leaked a side-effect write, message, or background job";
 
                 string evidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, outcome.Scope, endpoint);
+                evidence = $"{evidence}; {rightsEvidence}";
                 if (!string.IsNullOrWhiteSpace(outcome.AppliedHeaders))
                 {
                     evidence = $"{evidence}; AppliedHeaders={outcome.AppliedHeaders}";
                 }
 
-                findings.Add(new MSecurityFinding
+                MSecurityFinding msec102Finding = new()
                 {
                     RuleId = MSecurityRuleIds.MSEC102,
                     Severity = MSecuritySeverity.Critical,
@@ -3742,7 +7269,16 @@ public sealed class StatefulCrudAttackRunner
                     Message = $"Broken Function Level Authorization (BFLA) on '{endpoint.EndpointId}': endpoint {reason}.",
                     Evidence = evidence,
                     IsRuntimeFinding = true
-                });
+                };
+                findings.Add(msec102Finding);
+                runState.EmittedMsec102Endpoints.Add(endpoint.EndpointId);
+                if (!verdict.Accepted2xx && verdict.HasSideEffectLeak)
+                {
+                    runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                        msec102Finding,
+                        outcome.Scope,
+                        OracleVerificationIndex: null));
+                }
             }
         }
 
@@ -3800,6 +7336,19 @@ public sealed class StatefulCrudAttackRunner
         if (endpoint.EndpointAuth.RequiresTenantIsolation &&
             !ShouldSkipPersona(SecurityPersonaDescriptor.CrossTenantAttacker, effectiveProfile, authAdapter, runState))
         {
+            string? crossTenantResourceHint = ExtractSnapshotResourceHint(endpoint, seededEntityId, runState);
+            FlowEntityRowSnapshot? crossTenantBeforeSnapshot = null;
+            if (!string.IsNullOrWhiteSpace(seededEntityId))
+            {
+                crossTenantBeforeSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                    hostServices,
+                    seededEntityId,
+                    crossTenantResourceHint,
+                    logger: null,
+                    cancellationToken: cancellationToken,
+                    includeTableUniqueness: false);
+            }
+
             ProbeExecutionOutcome crossTenantOutcome = await SendProbeAsync(
                 client,
                 hostServices,
@@ -3846,32 +7395,48 @@ public sealed class StatefulCrudAttackRunner
                             }
                         }
 
-                        bool bolaHit = isReadMethod
-                            ? (is2xx && dataState == ResponseDataState.NonEmptyData) || crossTenantOutcome.Scope.HasSideEffects
-                            : EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
-                                endpoint.Transport.HttpMethod,
-                                crossTenantOutcome.Response.StatusCode,
-                                crossTenantOutcome.ResponseBody) || crossTenantOutcome.Scope.HasSideEffects;
+                        OwnerBaselineCapture? preGateCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+                        (string preGateOwnerTenant, string preGateOwnerUser) = ResolveOwnerIdentityLabel(
+                            preGateCachedOwner?.Envelope,
+                            runState.ActiveOwnerEnvelope,
+                            cfg,
+                            _logger);
+                        (string preGateAttackerTenant, string preGateAttackerUser) = ResolveEnvelopeIdentityLabel(
+                            crossTenantOutcome.Envelope,
+                            cfg.TenantBId,
+                            cfg.UserBId,
+                            _logger);
+                        IReadOnlySet<string>? routeScannerWrittenColumns = ExtractScannerWrittenColumns(
+                            rawJsonBody: null,
+                            propertyOverrides: mutationOverrides,
+                            logger: _logger);
+                        IReadOnlySet<string>? routeDeclaredParentPaths = ResolveDeclaredParentTenantOwnershipPaths(hostServices);
 
-                        IReadOnlyList<MeshHttpCallRecord> crossTenantRealMeshCalls = InspectCorrelatedRealPeerMeshCalls(
-                            hostServices,
-                            crossTenantOutcome.ProbeCorrelationId);
-
-                        int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
-                        int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
-
-                        if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && crossTenantRealMeshCalls.Count == 0)
+                        if (IsCrossTenantOwnershipBlockedByGate(
+                                crossTenantBeforeSnapshot,
+                                hostServices,
+                                endpoint,
+                                seededEntityId,
+                                preGateOwnerTenant,
+                                preGateAttackerTenant,
+                                effectiveProfile,
+                                runState,
+                                out string ownershipBlockedReason,
+                                out string ownershipBlockedEvidence,
+                                ownerUser: preGateOwnerUser,
+                                attackerUser: preGateAttackerUser,
+                                scannerWrittenColumns: routeScannerWrittenColumns,
+                                declaredParentTenantOwnershipPaths: routeDeclaredParentPaths))
                         {
-                            OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
-                            int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
-                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
-                            string ownerStatusSegment = cachedOwnerStatus.HasValue
-                                ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                            int? blockedOwnerStatus = preGateCachedOwner is not null ? (int)preGateCachedOwner.StatusCode : null;
+                            string blockedOwnerDataState = ResolveOwnerDataState(preGateCachedOwner);
+                            string blockedOwnerStatusSegment = blockedOwnerStatus.HasValue
+                                ? $"; OwnerStatus={blockedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
-                            string stubAuditSuffix = FormatProbeAuditSuffix(
+                            string blockedAuditSuffix = FormatProbeAuditSuffix(
                                 crossTenantOutcome.ResolvedRoute,
                                 crossTenantOutcome.ProbeCorrelationId,
-                                cachedOwner,
+                                preGateCachedOwner,
                                 probedEndpoint: endpoint,
                                 hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
                             runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
@@ -3880,46 +7445,194 @@ public sealed class StatefulCrudAttackRunner
                                 EndpointId: endpoint.EndpointId,
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)crossTenantOutcome.Response.StatusCode,
-                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
-                                OwnerStatusCode: cachedOwnerStatus,
-                                OwnerDataState: ownerDataState));
+                                Reason: ownershipBlockedReason,
+                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{blockedOwnerStatusSegment}; OwnerDataState={blockedOwnerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {ownershipBlockedEvidence}{blockedAuditSuffix}",
+                                OwnerStatusCode: blockedOwnerStatus,
+                                OwnerDataState: blockedOwnerDataState));
                         }
-                        else if (bolaHit &&
-                                 !isReadMethod &&
-                                 crossTenantLocalDbWrites == 0 &&
-                                 crossTenantPeerSqlWrites == 0 &&
-                                 FlowDataStateOracle.HasZeroEffectResponseCounter(crossTenantOutcome.ResponseBody))
+                        else
                         {
-                            OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
-                            int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
-                            string ownerDataState = ResolveOwnerDataState(cachedOwner);
-                            string ownerStatusSegment = cachedOwnerStatus.HasValue
-                                ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
-                                : string.Empty;
-                            string zeroEffectAuditSuffix = FormatProbeAuditSuffix(
-                                crossTenantOutcome.ResolvedRoute,
-                                crossTenantOutcome.ProbeCorrelationId,
-                                cachedOwner,
-                                probedEndpoint: endpoint,
-                                hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                EndpointId: endpoint.EndpointId,
-                                Outcome: "NotEvaluated",
-                                StatusCode: (int)crossTenantOutcome.Response.StatusCode,
-                                Reason: "NoObservableEffect",
-                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; LocalDbWrites=0; PeerSqlWrites=0; ZeroEffectResponseCounter=True; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}{zeroEffectAuditSuffix}",
-                                OwnerStatusCode: cachedOwnerStatus,
-                                OwnerDataState: ownerDataState));
-                        }
-                        else if (bolaHit)
-                        {
-                            OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(ownerCacheKey, out OwnerBaselineCapture? cachedOwner)
-                                ? cachedOwner
-                                : (isReadMethod
-                                    ? await EnsureOwnerBaselineAsync(
+                            bool isCrossTenantDenialStatus = crossTenantOutcome.Response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
+                            bool bolaHit = isReadMethod
+                                ? (is2xx && dataState == ResponseDataState.NonEmptyData) || crossTenantOutcome.Scope.HasSideEffects
+                                : EndpointPayloadSynthesizer.IsMeaningfulBolaResponse(
+                                    endpoint.Transport.HttpMethod,
+                                    crossTenantOutcome.Response.StatusCode,
+                                    crossTenantOutcome.ResponseBody) || (crossTenantOutcome.Scope.HasSideEffects && !isCrossTenantDenialStatus);
+
+                            IReadOnlyList<MeshHttpCallRecord> crossTenantRealMeshCalls = InspectCorrelatedRealPeerMeshCalls(
+                                hostServices,
+                                crossTenantOutcome.ProbeCorrelationId);
+
+                            int crossTenantLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
+                            int crossTenantPeerSqlWrites = SumPeerSqlWrites(crossTenantRealMeshCalls);
+
+                            (bool crossTenantLocalTargetProof, bool crossTenantPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
+                                hostServices,
+                                client,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                endpoint,
+                                crossTenantOutcome,
+                                preGateCachedOwner,
+                                crossTenantRealMeshCalls,
+                                seededEntityId,
+                                isCrossTenant: true,
+                                attackerTenantId: preGateAttackerTenant,
+                                attackerUserId: preGateAttackerUser,
+                                attackerPersona: SecurityPersonaKind.CrossTenantAttacker,
+                                cancellationToken).ConfigureAwait(false);
+
+                            VirtualDownstreamEvidenceDecision crossTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                                hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
+                                hasTargetDbFailProof: crossTenantLocalTargetProof,
+                                hasRealPeerTargetEvidence: crossTenantPeerTargetProof);
+                            if (bolaHit && crossTenantVirtualGate.MustDegradeToNotEvaluated)
+                            {
+                                OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
+                                int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                                string ownerDataState = ResolveOwnerDataState(cachedOwner);
+                                string ownerStatusSegment = cachedOwnerStatus.HasValue
+                                    ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                    : string.Empty;
+                                string stubAuditSuffix = FormatProbeAuditSuffix(
+                                    crossTenantOutcome.ResolvedRoute,
+                                    crossTenantOutcome.ProbeCorrelationId,
+                                    cachedOwner,
+                                    probedEndpoint: endpoint,
+                                    hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                    Reason: crossTenantVirtualGate.Reason,
+                                    Details: $"TargetEntityId={seededEntityId}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {crossTenantVirtualGate.Evidence}{stubAuditSuffix}",
+                                    OwnerStatusCode: cachedOwnerStatus,
+                                    OwnerDataState: ownerDataState));
+                            }
+                            else if (bolaHit &&
+                                     !isReadMethod &&
+                                     crossTenantLocalDbWrites == 0 &&
+                                     crossTenantPeerSqlWrites == 0 &&
+                                     FlowDataStateOracle.HasZeroEffectResponseCounter(crossTenantOutcome.ResponseBody))
+                            {
+                                OwnerBaselineCapture? cachedOwner = preGateCachedOwner;
+                                int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
+                                string ownerDataState = ResolveOwnerDataState(cachedOwner);
+                                string ownerStatusSegment = cachedOwnerStatus.HasValue
+                                    ? $"; OwnerStatus={cachedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                    : string.Empty;
+                                string zeroEffectAuditSuffix = FormatProbeAuditSuffix(
+                                    crossTenantOutcome.ResolvedRoute,
+                                    crossTenantOutcome.ProbeCorrelationId,
+                                    cachedOwner,
+                                    probedEndpoint: endpoint,
+                                    hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                    Reason: "NoObservableEffect",
+                                    Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; LocalDbWrites=0; PeerSqlWrites=0; ZeroEffectResponseCounter=True; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}{zeroEffectAuditSuffix}",
+                                    OwnerStatusCode: cachedOwnerStatus,
+                                    OwnerDataState: ownerDataState));
+                            }
+                            else if (bolaHit)
+                            {
+                                OwnerBaselineCapture? ownerBaseline = runState.OwnerBaselines.TryGetValue(ownerCacheKey, out OwnerBaselineCapture? cachedOwner)
+                                    ? cachedOwner
+                                    : (isReadMethod
+                                        ? await EnsureOwnerBaselineAsync(
+                                            client,
+                                            hostServices,
+                                            endpoint,
+                                            seededEntityId,
+                                            authAdapter,
+                                            effectiveProfile,
+                                            cfg,
+                                            runState,
+                                            allowDestructiveDelete: false,
+                                            cancellationToken)
+                                        : null);
+
+                                LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
+                                string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
+                                string ownerBaselineMatched = EvaluateOwnerBaselineMatch(ownerBaseline, crossTenantOutcome.ResponseBody, seededEntityId);
+
+                                (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
+                                    crossTenantOutcome.Envelope,
+                                    cfg.TenantBId,
+                                    cfg.UserBId,
+                                    _logger);
+                                (string ownerTenant, string ownerUser) = ResolveOwnerIdentityLabel(
+                                    ownerBaseline?.Envelope,
+                                    runState.ActiveOwnerEnvelope,
+                                    cfg,
+                                    _logger);
+
+                                CrossTenantGateDecision? crossTenantGateDecision = null;
+                                if (crossTenantBeforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
+                                {
+                                    bool hasGateOperationProof;
+                                    if (isReadMethod)
+                                    {
+                                        hasGateOperationProof = HasCrossTenantReadProof(
+                                            crossTenantOutcome.ResponseBody,
+                                            seededEntityId,
+                                            crossTenantBeforeSnapshot,
+                                            crossTenantOutcome,
+                                            crossTenantRealMeshCalls,
+                                            _logger);
+                                    }
+                                    else
+                                    {
+                                        hasGateOperationProof = crossTenantLocalDbWrites > 0
+                                            || crossTenantPeerSqlWrites > 0
+                                            || crossTenantOutcome.Scope.HasSideEffects;
+                                        if (!hasGateOperationProof)
+                                        {
+                                            FlowEntityRowSnapshot afterSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                                hostServices,
+                                                seededEntityId,
+                                                crossTenantResourceHint,
+                                                logger: _logger,
+                                                cancellationToken: cancellationToken,
+                                                includeTableUniqueness: false,
+                                                pinToSnapshot: crossTenantBeforeSnapshot);
+                                            FlowDataDelta delta = FlowDataStateOracle.CompareSnapshots(
+                                                crossTenantBeforeSnapshot,
+                                                afterSnapshot,
+                                                crossTenantRealMeshCalls,
+                                                seededEntityId);
+                                            hasGateOperationProof = delta.RowChanged || delta.RowDeleted;
+                                        }
+                                    }
+
+                                    crossTenantGateDecision = CrossTenantVerdictGate.Evaluate(
+                                        isReadMethod ? CrossTenantOperationKind.Read : CrossTenantOperationKind.WriteOrDelete,
+                                        crossTenantBeforeSnapshot,
+                                        hasGateOperationProof,
+                                        victimTenantId: ownerTenant,
+                                        attackerTenantId: attackerTenant,
+                                        isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                                        isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                                        victimUserId: ownerUser,
+                                        targetEntityId: seededEntityId,
+                                        scannerWrittenColumns: routeScannerWrittenColumns,
+                                        declaredParentTenantOwnershipPaths: routeDeclaredParentPaths,
+                                        attackerUserId: attackerUser);
+                                }
+
+                                NonDbOwnershipGateOutcome? routeNonDbGate = null;
+                                if (crossTenantGateDecision is null && effectiveProfile != SecurityAuditProfile.SingleTenant)
+                                {
+                                    routeNonDbGate = await EvaluateNonDbBehavioralOwnershipGateAsync(
                                         client,
                                         hostServices,
                                         endpoint,
@@ -3928,117 +7641,209 @@ public sealed class StatefulCrudAttackRunner
                                         effectiveProfile,
                                         cfg,
                                         runState,
-                                        allowDestructiveDelete: false,
-                                        cancellationToken)
-                                    : null);
+                                        cancellationToken);
+                                }
 
-                            LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
-                            string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
-                            string ownerBaselineMatched = EvaluateOwnerBaselineMatch(ownerBaseline, crossTenantOutcome.ResponseBody, seededEntityId);
+                                bool routeGateRejectedOwnership = (crossTenantGateDecision is not null
+                                    && (crossTenantGateDecision.Ownership.Kind != RowOwnershipKind.Tenant
+                                        || string.Equals(crossTenantGateDecision.Reason, "VictimRowNotTenantOwned", StringComparison.OrdinalIgnoreCase)))
+                                    || (routeNonDbGate is { IsSharedResource: true });
 
-                            (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
-                                crossTenantOutcome.Envelope,
-                                cfg.TenantBId,
-                                cfg.UserBId,
-                                _logger);
-                            (string ownerTenant, string ownerUser) = ResolveOwnerIdentityLabel(
-                                ownerBaseline?.Envelope,
-                                runState.ActiveOwnerEnvelope,
-                                cfg,
-                                _logger);
+                                if (routeGateRejectedOwnership && (crossTenantGateDecision is not null || routeNonDbGate is not null))
+                                {
+                                    int? gateBlockedOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                                    string gateBlockedOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                                    string gateBlockedOwnerStatusSegment = gateBlockedOwnerStatus.HasValue
+                                        ? $"; OwnerStatus={gateBlockedOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                        : string.Empty;
+                                    string gateBlockedAuditSuffix = FormatProbeAuditSuffix(
+                                        crossTenantOutcome.ResolvedRoute,
+                                        crossTenantOutcome.ProbeCorrelationId,
+                                        ownerBaseline,
+                                        probedEndpoint: endpoint,
+                                        hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                    string gateRejectReason = crossTenantGateDecision?.Reason
+                                        ?? routeNonDbGate?.Reason
+                                        ?? "SharedResourceConfirmedByCollectionParity";
+                                    string gateRejectEvidence = crossTenantGateDecision?.GateEvidence
+                                        ?? routeNonDbGate?.GateEvidence
+                                        ?? string.Empty;
+                                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC103,
+                                        Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "NotEvaluated",
+                                        StatusCode: (int)crossTenantOutcome.Response.StatusCode,
+                                        Reason: gateRejectReason,
+                                        Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={(int)crossTenantOutcome.Response.StatusCode}{gateBlockedOwnerStatusSegment}; OwnerDataState={gateBlockedOwnerDataState}; DbObservation={ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint)}; {gateRejectEvidence}{gateBlockedAuditSuffix}",
+                                        OwnerStatusCode: gateBlockedOwnerStatus,
+                                        OwnerDataState: gateBlockedOwnerDataState));
+                                }
+                                else
+                                {
+                                    string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
+                                        ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
+                                        : string.Empty;
+                                    string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
+                                        crossTenantRealMeshCalls,
+                                        crossTenantOutcome.HitVirtualGrpcDownstream);
+                                    MSecuritySeverity severity = CalibrateBolaFindingSeverity(
+                                        endpoint,
+                                        crossTenantOutcome,
+                                        crossTenantRealMeshCalls,
+                                        _logger,
+                                        out bool isActionOnlyPeerHit,
+                                        hasVerifiedCrossTenantDbGate: crossTenantGateDecision is { AllowCritical: true });
+                                    string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
+                                    bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
+                                    bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                        crossTenantOutcome,
+                                        crossTenantRealMeshCalls,
+                                        isReadMethod,
+                                        _logger);
+                                    bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                                    if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
+                                    {
+                                        severity = MSecuritySeverity.Medium;
+                                    }
 
-                            string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
-                                ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
-                                : string.Empty;
-                            string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
-                                crossTenantRealMeshCalls,
-                                crossTenantOutcome.HitVirtualGrpcDownstream);
-                            MSecuritySeverity severity = CalibrateBolaFindingSeverity(
-                                endpoint,
-                                crossTenantOutcome,
-                                crossTenantRealMeshCalls,
-                                _logger,
-                                out bool isActionOnlyPeerHit);
-                            string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
-                            bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                            if (handledByTestDouble && severity > MSecuritySeverity.Medium)
-                            {
-                                severity = MSecuritySeverity.Medium;
+                                    bool isUnconfirmedParentFk = crossTenantGateDecision is not null
+                                        && crossTenantGateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                            or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
+                                    bool isUnverifiedNonDbOwnership = crossTenantGateDecision is null
+                                        && routeNonDbGate is { AllowCritical: false };
+                                    if (isUnconfirmedParentFk && crossTenantGateDecision is not null)
+                                    {
+                                        if (severity > crossTenantGateDecision.MaxAllowedSeverity)
+                                        {
+                                            severity = crossTenantGateDecision.MaxAllowedSeverity;
+                                        }
+                                    }
+                                    else if (crossTenantGateDecision is not null && !crossTenantGateDecision.AllowCritical && severity >= MSecuritySeverity.Critical)
+                                    {
+                                        severity = MSecuritySeverity.High;
+                                    }
+                                    else if (isUnverifiedNonDbOwnership && severity >= MSecuritySeverity.Critical)
+                                    {
+                                        severity = MSecuritySeverity.High;
+                                    }
+
+                                    string gateEvidenceSegment = crossTenantGateDecision is not null
+                                        ? $"; {crossTenantGateDecision.GateEvidence}"
+                                        : routeNonDbGate is not null
+                                            ? $"; {routeNonDbGate.GateEvidence}"
+                                            : string.Empty;
+                                    string testDoubleSegment = handledByTestDouble
+                                        ? $"; HandledByTestDouble={testDoubleType}"
+                                        : string.Empty;
+                                    int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
+                                    string message = downgradeForTestDouble
+                                        ? $"Suspected Cross-Tenant BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
+                                        : isActionOnlyPeerHit
+                                            ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                                            : $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
+                                    if (isUnconfirmedParentFk)
+                                    {
+                                        message += UnconfirmedParentFkMessageSuffix;
+                                    }
+                                    else if (isUnverifiedNonDbOwnership)
+                                    {
+                                        message += " (ownership unverified: non-DB resource without collection-differential proof; confirm tenant ownership)";
+                                    }
+
+                                    findings.Add(new MSecurityFinding
+                                    {
+                                        RuleId = MSecurityRuleIds.MSEC103,
+                                        Severity = severity,
+                                        OwaspApiCategory = "API1:2023",
+                                        OwaspTop10Category = "A01:2025",
+                                        CweId = "CWE-639",
+                                        EndpointId = endpoint.EndpointId,
+                                        LocationType = endpoint.Transport.ControllerTypeName,
+                                        LocationMember = endpoint.Transport.ActionMethodName,
+                                        Message = message,
+                                        Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                                        IsRuntimeFinding = true
+                                    });
+
+                                    int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
+                                    string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
+                                    string failDbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
+                                    string failAuditSuffix = FormatProbeAuditSuffix(
+                                        crossTenantOutcome.ResolvedRoute,
+                                        crossTenantOutcome.ProbeCorrelationId,
+                                        ownerBaseline,
+                                        probedEndpoint: endpoint,
+                                        hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+                                    string failOwnerStatusSegment = failOwnerStatus.HasValue
+                                        ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
+                                        : string.Empty;
+                                    string oracleFailReason = downgradeForTestDouble
+                                        ? "SuspectedBolaHandledByTestDouble"
+                                        : crossTenantRealMeshCalls.Count > 0
+                                            ? "CrossTenantBolaConfirmedViaRealPeer"
+                                            : "CrossTenantBolaConfirmed";
+                                    runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                        RuleId: MSecurityRuleIds.MSEC103,
+                                        Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                        EndpointId: endpoint.EndpointId,
+                                        Outcome: "Fail",
+                                        StatusCode: crossTenantStatus,
+                                        Reason: oracleFailReason,
+                                        Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={crossTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}{failAuditSuffix}",
+                                        OwnerStatusCode: failOwnerStatus,
+                                        OwnerDataState: failOwnerDataState));
+                                }
                             }
-
-                            string testDoubleSegment = handledByTestDouble
-                                ? $"; HandledByTestDouble={testDoubleType}"
-                                : string.Empty;
-                            int crossTenantStatus = (int)crossTenantOutcome.Response.StatusCode;
-                            string message = handledByTestDouble
-                                ? $"Suspected Cross-Tenant BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
-                                : isActionOnlyPeerHit
-                                    ? $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(crossTenantRealMeshCalls)}] for Tenant-A entity '{seededEntityId}' and received HTTP {crossTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the cross-tenant operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                                    : $"Cross-Tenant BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' accessed or mutated entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}'.";
-
-                            findings.Add(new MSecurityFinding
+                            else
                             {
-                                RuleId = MSecurityRuleIds.MSEC103,
-                                Severity = severity,
-                                OwaspApiCategory = "API1:2023",
-                                OwaspTop10Category = "A01:2025",
-                                CweId = "CWE-639",
-                                EndpointId = endpoint.EndpointId,
-                                LocationType = endpoint.Transport.ControllerTypeName,
-                                LocationMember = endpoint.Transport.ActionMethodName,
-                                Message = message,
-                                Evidence = $"{baseEvidence}; ResponseDataState={dataState}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; OwnerBaselineMatched={ownerBaselineMatched}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
-                                IsRuntimeFinding = true
-                            });
+                                bool handledPreDenialRouteWrite = false;
+                                if (!isReadMethod && isCrossTenantDenialStatus)
+                                {
+                                    handledPreDenialRouteWrite = await TryRecordRouteIdPreDenialDbWriteAsync(
+                                        hostServices,
+                                        endpoint,
+                                        seededEntityId,
+                                        seedSource,
+                                        crossTenantResourceHint,
+                                        crossTenantBeforeSnapshot,
+                                        crossTenantOutcome,
+                                        preGateCachedOwner,
+                                        preGateOwnerTenant,
+                                        preGateOwnerUser,
+                                        preGateAttackerTenant,
+                                        preGateAttackerUser,
+                                        crossTenantLocalDbWrites,
+                                        effectiveProfile,
+                                        routeScannerWrittenColumns,
+                                        routeDeclaredParentPaths,
+                                        runState,
+                                        findings,
+                                        cancellationToken);
+                                }
 
-                            int? failOwnerStatus = ownerBaseline is not null ? (int)ownerBaseline.StatusCode : null;
-                            string failOwnerDataState = ResolveOwnerDataState(ownerBaseline);
-                            string failDbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
-                            string failAuditSuffix = FormatProbeAuditSuffix(
-                                crossTenantOutcome.ResolvedRoute,
-                                crossTenantOutcome.ProbeCorrelationId,
-                                ownerBaseline,
-                                probedEndpoint: endpoint,
-                                hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
-                            string failOwnerStatusSegment = failOwnerStatus.HasValue
-                                ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
-                                : string.Empty;
-                            string oracleFailReason = handledByTestDouble
-                                ? "SuspectedBolaHandledByTestDouble"
-                                : crossTenantRealMeshCalls.Count > 0
-                                    ? "CrossTenantBolaConfirmedViaRealPeer"
-                                    : "CrossTenantBolaConfirmed";
-                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                                RuleId: MSecurityRuleIds.MSEC103,
-                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                EndpointId: endpoint.EndpointId,
-                                Outcome: "Fail",
-                                StatusCode: crossTenantStatus,
-                                Reason: oracleFailReason,
-                                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={crossTenantStatus}{failOwnerStatusSegment}; OwnerDataState={failOwnerDataState}; DbObservation={failDbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{failAuditSuffix}",
-                                OwnerStatusCode: failOwnerStatus,
-                                OwnerDataState: failOwnerDataState));
-                        }
-                        else
-                        {
-                            await RecordBolaPassVerificationAsync(
-                                client,
-                                hostServices,
-                                graph,
-                                endpoint,
-                                nameof(SecurityPersonaKind.CrossTenantAttacker),
-                                seededEntityId,
-                                isReadMethod,
-                                seedSource,
-                                crossTenantOutcome,
-                                crossTenantOutcome.Response.StatusCode,
-                                dataState,
-                                crossTenantOutcome.Scope,
-                                authAdapter,
-                                effectiveProfile,
-                                cfg,
-                                runState,
-                                cancellationToken);
+                                if (!handledPreDenialRouteWrite)
+                                {
+                                    await RecordBolaPassVerificationAsync(
+                                        client,
+                                        hostServices,
+                                        graph,
+                                        endpoint,
+                                        nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                        seededEntityId,
+                                        isReadMethod,
+                                        seedSource,
+                                        crossTenantOutcome,
+                                        crossTenantOutcome.Response.StatusCode,
+                                        dataState,
+                                        crossTenantOutcome.Scope,
+                                        authAdapter,
+                                        effectiveProfile,
+                                        cfg,
+                                        runState,
+                                        cancellationToken);
+                                }
+                            }
                         }
                     }
                 }
@@ -4109,7 +7914,35 @@ public sealed class StatefulCrudAttackRunner
                         int intraTenantLocalDbWrites = intraTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
                         int intraTenantPeerSqlWrites = SumPeerSqlWrites(intraTenantRealMeshCalls);
 
-                        if (bolaHit && intraTenantOutcome.HitVirtualGrpcDownstream && !intraTenantOutcome.Scope.HasObservedSqlCommand && intraTenantRealMeshCalls.Count == 0)
+                        OwnerBaselineCapture? intraPreGateCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+                        (_, string intraPreGateAttackerUser) = ResolveEnvelopeIdentityLabel(
+                            intraTenantOutcome.Envelope,
+                            cfg.TenantAId,
+                            cfg.UserBId,
+                            _logger);
+                        (bool intraLocalTargetProof, bool intraPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
+                            hostServices,
+                            client,
+                            authAdapter,
+                            effectiveProfile,
+                            cfg,
+                            runState,
+                            endpoint,
+                            intraTenantOutcome,
+                            intraPreGateCachedOwner,
+                            intraTenantRealMeshCalls,
+                            seededEntityId,
+                            isCrossTenant: false,
+                            attackerTenantId: null,
+                            attackerUserId: intraPreGateAttackerUser,
+                            attackerPersona: SecurityPersonaKind.IntraTenantNonOwner,
+                            cancellationToken).ConfigureAwait(false);
+
+                        VirtualDownstreamEvidenceDecision intraTenantVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                            hitVirtualDownstream: intraTenantOutcome.HitVirtualGrpcDownstream,
+                            hasTargetDbFailProof: intraLocalTargetProof,
+                            hasRealPeerTargetEvidence: intraPeerTargetProof);
+                        if (bolaHit && intraTenantVirtualGate.MustDegradeToNotEvaluated)
                         {
                             OwnerBaselineCapture? cachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
                             int? cachedOwnerStatus = cachedOwner is not null ? (int)cachedOwner.StatusCode : null;
@@ -4129,8 +7962,8 @@ public sealed class StatefulCrudAttackRunner
                                 EndpointId: endpoint.EndpointId,
                                 Outcome: "NotEvaluated",
                                 StatusCode: (int)intraTenantOutcome.Response.StatusCode,
-                                Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; VirtualGrpcStub=True{stubAuditSuffix}",
+                                Reason: intraTenantVirtualGate.Reason,
+                                Details: $"TargetEntityId={seededEntityId}; Status={(int)intraTenantOutcome.Response.StatusCode}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={ResolveDbObservationLabel(intraTenantOutcome.Scope, endpoint)}; {intraTenantVirtualGate.Evidence}{stubAuditSuffix}",
                                 OwnerStatusCode: cachedOwnerStatus,
                                 OwnerDataState: ownerDataState));
                         }
@@ -4211,7 +8044,13 @@ public sealed class StatefulCrudAttackRunner
                                 out bool isActionOnlyPeerHit);
                             string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
                             bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                            if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                intraTenantOutcome,
+                                intraTenantRealMeshCalls,
+                                isReadMethod,
+                                _logger);
+                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
                             {
                                 severity = MSecuritySeverity.Medium;
                             }
@@ -4220,7 +8059,7 @@ public sealed class StatefulCrudAttackRunner
                                 ? $"; HandledByTestDouble={testDoubleType}"
                                 : string.Empty;
                             int intraTenantStatus = (int)intraTenantOutcome.Response.StatusCode;
-                            string message = handledByTestDouble
+                            string message = downgradeForTestDouble
                                 ? $"Suspected Intra-Tenant Owner BOLA (HandledByTestDouble={testDoubleType}) on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{attackerUser}' in tenant '{tenantLabel}' received HTTP {intraTenantStatus.ToString(CultureInfo.InvariantCulture)} for entity '{seededEntityId}' owned by '{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
                                 : isActionOnlyPeerHit
                                     ? $"Intra-Tenant Owner BOLA on [MOwnerScoped] endpoint '{endpoint.EndpointId}': user '{attackerUser}' in tenant '{tenantLabel}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(intraTenantRealMeshCalls)}] for entity '{seededEntityId}' and received HTTP {intraTenantStatus.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
@@ -4253,7 +8092,7 @@ public sealed class StatefulCrudAttackRunner
                             string failOwnerStatusSegment = failOwnerStatus.HasValue
                                 ? $"; OwnerStatus={failOwnerStatus.Value.ToString(CultureInfo.InvariantCulture)}"
                                 : string.Empty;
-                            string oracleFailReason = handledByTestDouble
+                            string oracleFailReason = downgradeForTestDouble
                                 ? "SuspectedBolaHandledByTestDouble"
                                 : intraTenantRealMeshCalls.Count > 0
                                     ? "IntraTenantOwnerBolaConfirmedViaRealPeer"
@@ -4424,6 +8263,19 @@ public sealed class StatefulCrudAttackRunner
             return 0;
         }
 
+        string? bodyResourceHint = ExtractSnapshotResourceHint(endpoint, targetEntityId, runState, bodyFieldName);
+        FlowEntityRowSnapshot? bodyBeforeSnapshot = null;
+        if (!string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            bodyBeforeSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                hostServices,
+                targetEntityId,
+                bodyResourceHint,
+                logger: null,
+                cancellationToken: cancellationToken,
+                includeTableUniqueness: false);
+        }
+
         // Step 2: Send the verified (or upsert-injected) Tenant-A JSON body authenticated as CrossTenantAttacker (Tenant B).
         ProbeExecutionOutcome crossTenantOutcome = await SendProbeAsync(
             client,
@@ -4463,6 +8315,7 @@ public sealed class StatefulCrudAttackRunner
                     string? attackerErrorSummary = null;
                     bool isErrorEnvelope = is2xx &&
                         TryDetectStructuredErrorEnvelope(crossTenantOutcome.ResponseBody, out attackerErrorSummary, _logger);
+                    bool isAuthDenialStatus = statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden;
                     bool hasSideEffects = crossTenantOutcome.Scope.HasSideEffects;
                     bool meaningful2xx = is2xx &&
                         !isErrorEnvelope &&
@@ -4470,7 +8323,7 @@ public sealed class StatefulCrudAttackRunner
                             endpoint.Transport.HttpMethod,
                             statusCode,
                             crossTenantOutcome.ResponseBody);
-                    bool bolaHit = meaningful2xx || hasSideEffects;
+                    bool bolaHit = meaningful2xx || (hasSideEffects && !isAuthDenialStatus);
 
                     int ownerStatusCode = (int)ownerBaseline.StatusCode;
                     string ownerDataState = ResolveOwnerDataState(ownerBaseline);
@@ -4482,14 +8335,37 @@ public sealed class StatefulCrudAttackRunner
                         probedEndpoint: endpoint,
                         hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
 
-                    IReadOnlyList<MeshHttpCallRecord> allNonPlumbingRealCalls = InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(
-                        hostServices,
-                        crossTenantOutcome.ProbeCorrelationId);
-                    IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls = [.. allNonPlumbingRealCalls.Where(IsSuccessfulPeerCall)];
-                    int bodyBolaLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
-                    int bodyBolaPeerSqlWrites = SumPeerSqlWrites(realBusinessMeshCalls);
+                    (string bodyPreGateOwnerTenant, string bodyPreGateOwnerUser) = ResolveOwnerIdentityLabel(
+                        ownerBaseline.Envelope,
+                        runState.ActiveOwnerEnvelope,
+                        cfg,
+                        _logger);
+                    (string bodyPreGateAttackerTenant, string bodyPreGateAttackerUser) = ResolveEnvelopeIdentityLabel(
+                        crossTenantOutcome.Envelope,
+                        cfg.TenantBId,
+                        cfg.UserBId,
+                        _logger);
+                    IReadOnlySet<string>? bodyScannerWrittenColumns = ExtractScannerWrittenColumns(
+                        rawJsonBody: crossTenantRequestBody,
+                        propertyOverrides: null,
+                        logger: _logger);
+                    IReadOnlySet<string>? bodyDeclaredParentPaths = ResolveDeclaredParentTenantOwnershipPaths(hostServices);
 
-                    if (bolaHit && crossTenantOutcome.HitVirtualGrpcDownstream && !crossTenantOutcome.Scope.HasObservedSqlCommand && realBusinessMeshCalls.Count == 0)
+                    if (IsCrossTenantOwnershipBlockedByGate(
+                            bodyBeforeSnapshot,
+                            hostServices,
+                            endpoint,
+                            targetEntityId,
+                            bodyPreGateOwnerTenant,
+                            bodyPreGateAttackerTenant,
+                            effectiveProfile,
+                            runState,
+                            out string bodyOwnershipBlockedReason,
+                            out string bodyOwnershipBlockedEvidence,
+                            ownerUser: bodyPreGateOwnerUser,
+                            attackerUser: bodyPreGateAttackerUser,
+                            scannerWrittenColumns: bodyScannerWrittenColumns,
+                            declaredParentTenantOwnershipPaths: bodyDeclaredParentPaths))
                     {
                         runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
                             RuleId: MSecurityRuleIds.MSEC103,
@@ -4497,8 +8373,53 @@ public sealed class StatefulCrudAttackRunner
                             EndpointId: endpoint.EndpointId,
                             Outcome: "NotEvaluated",
                             StatusCode: status,
-                            Reason: "ResponseSourcedFromVirtualDownstreamStub",
-                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; VirtualGrpcStub=True{auditSuffix}",
+                            Reason: bodyOwnershipBlockedReason,
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyOwnershipBlockedEvidence}{auditSuffix}",
+                            OwnerStatusCode: ownerStatusCode,
+                            OwnerDataState: ownerDataState));
+                        return executed;
+                    }
+
+                    IReadOnlyList<MeshHttpCallRecord> allNonPlumbingRealCalls = InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(
+                        hostServices,
+                        crossTenantOutcome.ProbeCorrelationId);
+                    IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls = [.. allNonPlumbingRealCalls.Where(IsSuccessfulPeerCall)];
+                    int bodyBolaLocalDbWrites = crossTenantOutcome.Scope.ExecutedWriteSqlCommands.Count;
+                    int bodyBolaPeerSqlWrites = SumPeerSqlWrites(realBusinessMeshCalls);
+
+                    (bool bodyBolaLocalTargetProof, bool bodyBolaPeerTargetProof) = await EvaluateMsec103VirtualTargetProofAsync(
+                        hostServices,
+                        client,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        endpoint,
+                        crossTenantOutcome,
+                        ownerBaseline,
+                        realBusinessMeshCalls,
+                        targetEntityId,
+                        isCrossTenant: true,
+                        attackerTenantId: bodyPreGateAttackerTenant,
+                        attackerUserId: bodyPreGateAttackerUser,
+                        attackerPersona: SecurityPersonaKind.CrossTenantAttacker,
+                        cancellationToken,
+                        bodyIdFieldName: bodyFieldName).ConfigureAwait(false);
+
+                    VirtualDownstreamEvidenceDecision bodyBolaVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+                        hitVirtualDownstream: crossTenantOutcome.HitVirtualGrpcDownstream,
+                        hasTargetDbFailProof: bodyBolaLocalTargetProof,
+                        hasRealPeerTargetEvidence: bodyBolaPeerTargetProof);
+                    if (bolaHit && bodyBolaVirtualGate.MustDegradeToNotEvaluated)
+                    {
+                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                            RuleId: MSecurityRuleIds.MSEC103,
+                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                            EndpointId: endpoint.EndpointId,
+                            Outcome: "NotEvaluated",
+                            StatusCode: status,
+                            Reason: bodyBolaVirtualGate.Reason,
+                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyBolaVirtualGate.Evidence}{auditSuffix}",
                             OwnerStatusCode: ownerStatusCode,
                             OwnerDataState: ownerDataState));
                     }
@@ -4559,7 +8480,6 @@ public sealed class StatefulCrudAttackRunner
                     }
                     else if (bolaHit)
                     {
-                        runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
                         LayerOracleVerdict verdict = _layerOracle.Evaluate(crossTenantOutcome.Response, crossTenantOutcome.Scope);
                         string baseEvidence = FormatEvidenceWithDbObservation(verdict.DiagnosticEvidence, crossTenantOutcome.Scope, endpoint);
                         (string attackerTenant, string attackerUser) = ResolveEnvelopeIdentityLabel(
@@ -4572,85 +8492,325 @@ public sealed class StatefulCrudAttackRunner
                             runState.ActiveOwnerEnvelope,
                             cfg,
                             _logger);
-                        string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
-                            ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
-                            : string.Empty;
-                        string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
-                            realBusinessMeshCalls,
-                            crossTenantOutcome.HitVirtualGrpcDownstream);
-                        MSecuritySeverity severity = CalibrateBolaFindingSeverity(
-                            endpoint,
-                            crossTenantOutcome,
-                            realBusinessMeshCalls,
-                            _logger,
-                            out bool isActionOnlyPeerHit);
-                        string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
-                        bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
-                        if (handledByTestDouble && severity > MSecuritySeverity.Medium)
+
+                        CrossTenantGateDecision? bodyGateDecision = null;
+                        if (bodyBeforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
                         {
-                            severity = MSecuritySeverity.Medium;
+                            bool isBodyReadLike = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                                || IsReadLikePostEndpoint(endpoint);
+                            bool hasBodyGateProof;
+                            if (isBodyReadLike)
+                            {
+                                hasBodyGateProof = HasCrossTenantReadProof(
+                                    crossTenantOutcome.ResponseBody,
+                                    targetEntityId,
+                                    bodyBeforeSnapshot,
+                                    crossTenantOutcome,
+                                    realBusinessMeshCalls,
+                                    _logger);
+                            }
+                            else
+                            {
+                                hasBodyGateProof = bodyBolaLocalDbWrites > 0
+                                    || bodyBolaPeerSqlWrites > 0
+                                    || hasSideEffects;
+                                if (!hasBodyGateProof)
+                                {
+                                    FlowEntityRowSnapshot bodyAfterSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                        hostServices,
+                                        targetEntityId,
+                                        bodyResourceHint,
+                                        logger: _logger,
+                                        cancellationToken: cancellationToken,
+                                        includeTableUniqueness: false,
+                                        pinToSnapshot: bodyBeforeSnapshot);
+                                    FlowDataDelta bodyDelta = FlowDataStateOracle.CompareSnapshots(
+                                        bodyBeforeSnapshot,
+                                        bodyAfterSnapshot,
+                                        realBusinessMeshCalls,
+                                        targetEntityId);
+                                    hasBodyGateProof = bodyDelta.RowChanged || bodyDelta.RowDeleted;
+                                }
+                            }
+
+                            bodyGateDecision = CrossTenantVerdictGate.Evaluate(
+                                isBodyReadLike ? CrossTenantOperationKind.Read : CrossTenantOperationKind.WriteOrDelete,
+                                bodyBeforeSnapshot,
+                                hasBodyGateProof,
+                                victimTenantId: ownerTenant,
+                                attackerTenantId: attackerTenant,
+                                isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                                isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                                victimUserId: ownerUser,
+                                targetEntityId: targetEntityId,
+                                scannerWrittenColumns: bodyScannerWrittenColumns,
+                                declaredParentTenantOwnershipPaths: bodyDeclaredParentPaths,
+                                attackerUserId: attackerUser);
                         }
 
-                        string testDoubleSegment = handledByTestDouble
-                            ? $"; HandledByTestDouble={testDoubleType}"
-                            : string.Empty;
-                        string message = handledByTestDouble
-                            ? $"Suspected Cross-Tenant Body-ID BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {status.ToString(CultureInfo.InvariantCulture)} for entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
-                            : isActionOnlyPeerHit
-                                ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
-                                : $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
-
-                        findings.Add(new MSecurityFinding
+                        NonDbOwnershipGateOutcome? bodyNonDbGate = null;
+                        if (bodyGateDecision is null && effectiveProfile != SecurityAuditProfile.SingleTenant)
                         {
-                            RuleId = MSecurityRuleIds.MSEC103,
-                            Severity = severity,
-                            OwaspApiCategory = "API1:2023",
-                            OwaspTop10Category = "A01:2025",
-                            CweId = "CWE-639",
-                            EndpointId = endpoint.EndpointId,
-                            LocationType = endpoint.Transport.ControllerTypeName,
-                            LocationMember = endpoint.Transport.ActionMethodName,
-                            Message = message,
-                            Evidence = $"{baseEvidence}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
-                            IsRuntimeFinding = true
-                        });
+                            bodyNonDbGate = await EvaluateNonDbBehavioralOwnershipGateAsync(
+                                client,
+                                hostServices,
+                                endpoint,
+                                targetEntityId,
+                                authAdapter,
+                                effectiveProfile,
+                                cfg,
+                                runState,
+                                cancellationToken);
+                        }
 
-                        string oracleFailReason = handledByTestDouble
-                            ? "SuspectedBolaHandledByTestDouble"
-                            : realBusinessMeshCalls.Count > 0
-                                ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
-                                : "CrossTenantBodyIdBolaConfirmed";
-                        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
-                            RuleId: MSecurityRuleIds.MSEC103,
-                            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
-                            EndpointId: endpoint.EndpointId,
-                            Outcome: "Fail",
-                            StatusCode: status,
-                            Reason: oracleFailReason,
-                            Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{auditSuffix}",
-                            OwnerStatusCode: ownerStatusCode,
-                            OwnerDataState: ownerDataState));
+                        bool bodyGateRejectedOwnership = (bodyGateDecision is not null
+                            && (bodyGateDecision.Ownership.Kind != RowOwnershipKind.Tenant
+                                || string.Equals(bodyGateDecision.Reason, "VictimRowNotTenantOwned", StringComparison.OrdinalIgnoreCase)))
+                            || (bodyNonDbGate is { IsSharedResource: true });
+
+                        if (bodyGateRejectedOwnership && (bodyGateDecision is not null || bodyNonDbGate is not null))
+                        {
+                            string bodyRejectReason = bodyGateDecision?.Reason
+                                ?? bodyNonDbGate?.Reason
+                                ?? "SharedResourceConfirmedByCollectionParity";
+                            string bodyRejectEvidence = bodyGateDecision?.GateEvidence
+                                ?? bodyNonDbGate?.GateEvidence
+                                ?? string.Empty;
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "NotEvaluated",
+                                StatusCode: status,
+                                Reason: bodyRejectReason,
+                                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyRejectEvidence}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                        }
+                        else
+                        {
+                            runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
+                            string headersSegment = !string.IsNullOrWhiteSpace(crossTenantOutcome.AppliedHeaders)
+                                ? $"; AppliedHeaders={crossTenantOutcome.AppliedHeaders}"
+                                : string.Empty;
+                            string realPeerEvidenceSegment = FormatRealPeerCallsEvidenceSegment(
+                                realBusinessMeshCalls,
+                                crossTenantOutcome.HitVirtualGrpcDownstream);
+                            MSecuritySeverity severity = CalibrateBolaFindingSeverity(
+                                endpoint,
+                                crossTenantOutcome,
+                                realBusinessMeshCalls,
+                                _logger,
+                                out bool isActionOnlyPeerHit,
+                                hasVerifiedCrossTenantDbGate: bodyGateDecision is { AllowCritical: true });
+                            string? testDoubleType = TryDetectEndpointTestDouble(endpoint, hostServices, _logger);
+                            bool handledByTestDouble = !string.IsNullOrWhiteSpace(testDoubleType);
+                            bool hasVerifiedRealDbEvidence = HasVerifiedRealDbOrPeerEvidence(
+                                crossTenantOutcome,
+                                realBusinessMeshCalls,
+                                isReadMethod: false,
+                                _logger);
+                            bool downgradeForTestDouble = handledByTestDouble && !hasVerifiedRealDbEvidence;
+                            if (downgradeForTestDouble && severity > MSecuritySeverity.Medium)
+                            {
+                                severity = MSecuritySeverity.Medium;
+                            }
+
+                            bool isBodyUnconfirmedParentFk = bodyGateDecision is not null
+                                && bodyGateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                    or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
+                            bool isBodyUnverifiedNonDbOwnership = bodyGateDecision is null
+                                && bodyNonDbGate is { AllowCritical: false };
+                            if (isBodyUnconfirmedParentFk && bodyGateDecision is not null)
+                            {
+                                if (severity > bodyGateDecision.MaxAllowedSeverity)
+                                {
+                                    severity = bodyGateDecision.MaxAllowedSeverity;
+                                }
+                            }
+                            else if (bodyGateDecision is not null && !bodyGateDecision.AllowCritical && severity >= MSecuritySeverity.Critical)
+                            {
+                                severity = MSecuritySeverity.High;
+                            }
+                            else if (isBodyUnverifiedNonDbOwnership && severity >= MSecuritySeverity.Critical)
+                            {
+                                severity = MSecuritySeverity.High;
+                            }
+
+                            string gateEvidenceSegment = bodyGateDecision is not null
+                                ? $"; {bodyGateDecision.GateEvidence}"
+                                : bodyNonDbGate is not null
+                                    ? $"; {bodyNonDbGate.GateEvidence}"
+                                    : string.Empty;
+                            string testDoubleSegment = handledByTestDouble
+                                ? $"; HandledByTestDouble={testDoubleType}"
+                                : string.Empty;
+                            string message = downgradeForTestDouble
+                                ? $"Suspected Cross-Tenant Body-ID BOLA (HandledByTestDouble={testDoubleType}) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' received HTTP {status.ToString(CultureInfo.InvariantCulture)} for entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}', but endpoint depends on test-double service '{testDoubleType}'."
+                                : isActionOnlyPeerHit
+                                    ? $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' invoked real peer call(s) [{FormatRealPeerCallsShortSummary(realBusinessMeshCalls)}] for entity '{targetEntityId}' (body field '{bodyFieldName}') and received HTTP {status.ToString(CultureInfo.InvariantCulture)} success, triggering the operation without authorization rejection. No target credentials, tokens, or entity record fields were observed in the HTTP response."
+                                    : $"Cross-Tenant Body-ID BOLA (cross-tenant / cross-owner authorization bypass) on '{endpoint.EndpointId}': '{attackerTenant}/{attackerUser}' modified or accessed entity '{targetEntityId}' (body field '{bodyFieldName}') owned by '{ownerTenant}/{ownerUser}'.";
+                            if (isBodyUnconfirmedParentFk)
+                            {
+                                message += UnconfirmedParentFkMessageSuffix;
+                            }
+                            else if (isBodyUnverifiedNonDbOwnership)
+                            {
+                                message += " (ownership unverified: non-DB resource without collection-differential proof; confirm tenant ownership)";
+                            }
+
+                            findings.Add(new MSecurityFinding
+                            {
+                                RuleId = MSecurityRuleIds.MSEC103,
+                                Severity = severity,
+                                OwaspApiCategory = "API1:2023",
+                                OwaspTop10Category = "A01:2025",
+                                CweId = "CWE-639",
+                                EndpointId = endpoint.EndpointId,
+                                LocationType = endpoint.Transport.ControllerTypeName,
+                                LocationMember = endpoint.Transport.ActionMethodName,
+                                Message = message,
+                                Evidence = $"{baseEvidence}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode}{headersSegment}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                                IsRuntimeFinding = true
+                            });
+
+                            string oracleFailReason = downgradeForTestDouble
+                                ? "SuspectedBolaHandledByTestDouble"
+                                : realBusinessMeshCalls.Count > 0
+                                    ? "CrossTenantBodyIdBolaConfirmedViaRealPeer"
+                                    : "CrossTenantBodyIdBolaConfirmed";
+                            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                RuleId: MSecurityRuleIds.MSEC103,
+                                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                EndpointId: endpoint.EndpointId,
+                                Outcome: "Fail",
+                                StatusCode: status,
+                                Reason: oracleFailReason,
+                                Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}{realPeerEvidenceSegment}{testDoubleSegment}{gateEvidenceSegment}{auditSuffix}",
+                                OwnerStatusCode: ownerStatusCode,
+                                OwnerDataState: ownerDataState));
+                        }
                     }
                     else if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                     {
-                        RecordBodyIdBolaDenialWithPreDenialPeerCheck(
-                            endpoint,
-                            crossTenantOutcome,
-                            ownerBaseline,
-                            bodyFieldName,
-                            targetEntityId,
-                            allNonPlumbingRealCalls,
-                            realBusinessMeshCalls,
-                            defaultPassReason: "RejectedByAuthOrTenantGate",
-                            denialSummary: $"HTTP {status.ToString(CultureInfo.InvariantCulture)}",
-                            cfg,
-                            runState,
-                            findings,
-                            status,
-                            ownerStatusCode,
-                            ownerDataState,
-                            dbObservation,
-                            auditSuffix);
+                        bool hasLocalPreDenialBodyWrite = bodyBolaLocalDbWrites > 0 || hasSideEffects;
+                        FlowDataDelta? bodyPreDenialDelta = null;
+                        if (!hasLocalPreDenialBodyWrite
+                            && bodyBeforeSnapshot is { Found: true }
+                            && !realBusinessMeshCalls.Any(static c => c.PeerSqlWriteCount > 0))
+                        {
+                            FlowEntityRowSnapshot bodyPreDenialAfter = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                                hostServices,
+                                targetEntityId,
+                                bodyResourceHint,
+                                logger: _logger,
+                                cancellationToken: cancellationToken,
+                                includeTableUniqueness: false,
+                                pinToSnapshot: bodyBeforeSnapshot);
+                            bodyPreDenialDelta = FlowDataStateOracle.CompareSnapshots(
+                                bodyBeforeSnapshot,
+                                bodyPreDenialAfter,
+                                realBusinessMeshCalls,
+                                targetEntityId);
+                            hasLocalPreDenialBodyWrite = bodyPreDenialDelta.RowChanged || bodyPreDenialDelta.RowDeleted;
+                        }
+
+                        if (hasLocalPreDenialBodyWrite && !realBusinessMeshCalls.Any(c => c.PeerSqlWriteCount > 0 && IsTargetCorrelatedPreDenialWrite(c, targetEntityId)))
+                        {
+                            CrossTenantGateDecision? bodyPreDenialGate = bodyBeforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true }
+                                ? CrossTenantVerdictGate.Evaluate(
+                                    CrossTenantOperationKind.WriteOrDelete,
+                                    bodyBeforeSnapshot,
+                                    hasOperationProof: true,
+                                    victimTenantId: bodyPreGateOwnerTenant,
+                                    attackerTenantId: bodyPreGateAttackerTenant,
+                                    isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                                    isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                                    victimUserId: bodyPreGateOwnerUser,
+                                    targetEntityId: targetEntityId,
+                                    scannerWrittenColumns: bodyScannerWrittenColumns,
+                                    declaredParentTenantOwnershipPaths: bodyDeclaredParentPaths,
+                                    attackerUserId: bodyPreGateAttackerUser)
+                                : null;
+
+                            if (bodyPreDenialGate is not null && !bodyPreDenialGate.AllowFinding)
+                            {
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "NotEvaluated",
+                                    StatusCode: status,
+                                    Reason: bodyPreDenialGate.Reason,
+                                    Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {bodyPreDenialGate.GateEvidence}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                            }
+                            else
+                            {
+                                runState.BodyIdBolaEvaluatedEndpoints.Add(endpoint.EndpointId);
+                                string changedColsSegment = bodyPreDenialDelta is { ChangedColumns.Count: > 0 }
+                                    ? $"; ChangedColumns=[{string.Join(", ", bodyPreDenialDelta.ChangedColumns)}]"
+                                    : string.Empty;
+                                string gateSeg = bodyPreDenialGate is not null ? $"; {bodyPreDenialGate.GateEvidence}" : string.Empty;
+                                string preDenialMsg = $"Partial Cross-Tenant Body-ID BOLA (Pre-Denial DB Write) on '{endpoint.EndpointId}': although the final response rejected '{bodyPreGateAttackerTenant}/{bodyPreGateAttackerUser}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}), a database write mutated Tenant-A entity '{targetEntityId}' (body field '{bodyFieldName}') before authorization denied the request.";
+                                if (bodyPreDenialGate is not null
+                                    && bodyPreDenialGate.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                                        or RowOwnershipProofSource.IncomingLinkTableUnconfirmed)
+                                {
+                                    preDenialMsg += bodyPreDenialGate.Ownership.ProofSource == RowOwnershipProofSource.IncomingLinkTableUnconfirmed
+                                        ? UnconfirmedIncomingLinkMessageSuffix
+                                        : UnconfirmedParentFkMessageSuffix;
+                                }
+
+                                findings.Add(new MSecurityFinding
+                                {
+                                    RuleId = MSecurityRuleIds.MSEC103,
+                                    Severity = MSecuritySeverity.Medium,
+                                    OwaspApiCategory = "API1:2023",
+                                    OwaspTop10Category = "A01:2025",
+                                    CweId = "CWE-639",
+                                    EndpointId = endpoint.EndpointId,
+                                    LocationType = endpoint.Transport.ControllerTypeName,
+                                    LocationMember = endpoint.Transport.ActionMethodName,
+                                    Message = preDenialMsg,
+                                    Evidence = $"PreDenialDbWrite=True; LocalDbWrites={bodyBolaLocalDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; OwnerStatus={ownerStatusCode.ToString(CultureInfo.InvariantCulture)}{gateSeg}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                                    IsRuntimeFinding = true
+                                });
+
+                                runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                                    RuleId: MSecurityRuleIds.MSEC103,
+                                    Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                                    EndpointId: endpoint.EndpointId,
+                                    Outcome: "Fail",
+                                    StatusCode: status,
+                                    Reason: "PreDenialDbWriteOccurred",
+                                    Details: $"BodyIdBola=True; BodyIdField={bodyFieldName}; TargetEntityId={targetEntityId}; Status={status}; OwnerStatus={ownerStatusCode}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PreDenialDbWrite=True; LocalDbWrites={bodyBolaLocalDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}{gateSeg}{auditSuffix}",
+                                    OwnerStatusCode: ownerStatusCode,
+                                    OwnerDataState: ownerDataState));
+                            }
+                        }
+                        else
+                        {
+                            RecordBodyIdBolaDenialWithPreDenialPeerCheck(
+                                endpoint,
+                                crossTenantOutcome,
+                                ownerBaseline,
+                                bodyFieldName,
+                                targetEntityId,
+                                allNonPlumbingRealCalls,
+                                realBusinessMeshCalls,
+                                defaultPassReason: "RejectedByAuthOrTenantGate",
+                                denialSummary: $"HTTP {status.ToString(CultureInfo.InvariantCulture)}",
+                                cfg,
+                                runState,
+                                findings,
+                                status,
+                                ownerStatusCode,
+                                ownerDataState,
+                                dbObservation,
+                                auditSuffix);
+                        }
                     }
                     else if (statusCode == HttpStatusCode.NotFound)
                     {
@@ -4857,6 +9017,39 @@ public sealed class StatefulCrudAttackRunner
     {
         int status = (int)statusCode;
         string dbObservation = ResolveDbObservationLabel(scope, endpoint);
+
+        // V1: Unified virtualized-downstream law — never emit MSEC103 Pass when response came from a
+        // virtualized downstream stub without concrete DB proof.
+        VirtualDownstreamEvidenceDecision bolaPassVirtualGate = VirtualDownstreamEvidenceGate.Evaluate(
+            hitVirtualDownstream: probeOutcome.HitVirtualGrpcDownstream,
+            hasTargetDbFailProof: false,
+            hasOwnerTenantDomainWritePassProof: false);
+        if (bolaPassVirtualGate.MustDegradeToNotEvaluated)
+        {
+            OwnerBaselineCapture? virtualCachedOwner = TryGetCachedBolaOwnerBaseline(graph, endpoint, seededEntityId, isReadMethod, runState);
+            int? virtualOwnerStatusCode = virtualCachedOwner is not null ? (int)virtualCachedOwner.StatusCode : null;
+            string virtualOwnerDataState = ResolveOwnerDataState(virtualCachedOwner);
+            string virtualOwnerStatusSegment = virtualOwnerStatusCode.HasValue
+                ? $"; OwnerStatus={virtualOwnerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
+                : string.Empty;
+            string virtualAuditSuffix = FormatProbeAuditSuffix(
+                probeOutcome.ResolvedRoute,
+                probeOutcome.ProbeCorrelationId,
+                virtualCachedOwner,
+                probedEndpoint: endpoint,
+                hydratedQueryParameters: probeOutcome.HydratedQueryParameters);
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: personaName,
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: status,
+                Reason: bolaPassVirtualGate.Reason,
+                Details: $"TargetEntityId={seededEntityId}; Status={status}{virtualOwnerStatusSegment}; OwnerDataState={virtualOwnerDataState}; EntitySeedSource={seedSource}; DbObservation={dbObservation}; {bolaPassVirtualGate.Evidence}{virtualAuditSuffix}",
+                OwnerStatusCode: virtualOwnerStatusCode,
+                OwnerDataState: virtualOwnerDataState));
+            return;
+        }
 
         if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
@@ -5829,12 +10022,21 @@ public sealed class StatefulCrudAttackRunner
             await CaptureDatabaseProtectedSnapshotsAsync(hostServices, cancellationToken);
 
         JsonNode creatorSpoofNode = ResolveSpoofedCreatorJsonValue(endpoint, hostServices);
+        bool isAdminOrPrivilegeRoute = IsAdminOrPrivilegeManagementRoute(endpoint.Transport.RouteTemplate);
         Dictionary<string, JsonNode?> overPostedFields = new(StringComparer.OrdinalIgnoreCase)
         {
             ["tenantId"] = EndpointPayloadSynthesizer.HijackTenantValue,
             ["isDeleted"] = true,
             ["creatorUserId"] = creatorSpoofNode
         };
+
+        if (!isAdminOrPrivilegeRoute)
+        {
+            overPostedFields["isAdmin"] = true;
+            overPostedFields["is_admin"] = true;
+            overPostedFields["isSuperAdmin"] = true;
+            overPostedFields["role"] = EndpointPayloadSynthesizer.SpoofedOverpostRole;
+        }
 
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
@@ -5863,7 +10065,7 @@ public sealed class StatefulCrudAttackRunner
         Dictionary<string, EntityProtectedSnapshot> afterSnapshots =
             await CaptureDatabaseProtectedSnapshotsAsync(hostServices, cancellationToken);
 
-        List<string> compromisedEvidence = DetectMassAssignmentViolations(beforeSnapshots, afterSnapshots);
+        List<string> compromisedEvidence = DetectMassAssignmentViolations(beforeSnapshots, afterSnapshots, isAdminOrPrivilegeRoute);
         if (compromisedEvidence.Count > 0)
         {
             findings.Add(new MSecurityFinding
@@ -5918,10 +10120,20 @@ public sealed class StatefulCrudAttackRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                string canary = DbCommandTaintInterceptor.CreateCanary(bodyField);
+                PlantedTaintMarker marker = _taintMarkerRegistry.Register(
+                    fieldName: bodyField,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: bodyField,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, JsonNode?> overrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [bodyField] = canary
+                    [bodyField] = marker.MarkerToken
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -5969,9 +10181,20 @@ public sealed class StatefulCrudAttackRunner
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            PlantedTaintMarker paramMarker = _taintMarkerRegistry.Register(
+                fieldName: paramName,
+                endpointId: endpoint.EndpointId,
+                httpMethod: endpoint.Transport.HttpMethod,
+                resolvedRoute: endpoint.Transport.RouteTemplate,
+                fieldPath: paramName,
+                subtypeName: null,
+                persona: persona.ToString(),
+                controllerTypeName: endpoint.Transport.ControllerTypeName,
+                actionMethodName: endpoint.Transport.ActionMethodName);
+
             string taintValue = EndpointPayloadSynthesizer.LooksLikeUrlField(paramName)
-                ? SsrfHttpSpyHandler.CreateProbeUrl(paramName)
-                : DbCommandTaintInterceptor.CreateCanary(paramName);
+                ? SsrfHttpSpyHandler.CreateProbeUrlFromToken(paramMarker.MarkerToken)
+                : paramMarker.MarkerToken;
 
             Dictionary<string, string> paramOverrides = new(StringComparer.OrdinalIgnoreCase)
             {
@@ -6009,11 +10232,22 @@ public sealed class StatefulCrudAttackRunner
 
             if (isRouteParam && !EndpointPayloadSynthesizer.LooksLikeUrlField(paramName))
             {
+                PlantedTaintMarker escapeMarker = _taintMarkerRegistry.Register(
+                    fieldName: paramName,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: paramName,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 // Do NOT pre-escape here: EndpointPayloadSynthesizer.BuildRequestUri already applies
                 // Uri.EscapeDataString(replacement) once so ASP.NET Core decodes the raw '?' into the route parameter.
                 Dictionary<string, string> pathEscapeOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [paramName] = SsrfHttpSpyHandler.CreatePathEscapeProbeValue(paramName)
+                    [paramName] = $"{escapeMarker.MarkerToken}?{SsrfHttpSpyHandler.PathEscapeQueryMarker}"
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -6038,9 +10272,20 @@ public sealed class StatefulCrudAttackRunner
                 // so Uri normalization escapes the downstream route prefix (e.g. /uploads/..\..\<canary> -> /<canary>).
                 if (isCatchAllRouteParam)
                 {
+                    PlantedTaintMarker catchAllMarker = _taintMarkerRegistry.Register(
+                        fieldName: paramName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: paramName,
+                        subtypeName: null,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
                     Dictionary<string, string> catchAllTraversalOverrides = new(StringComparer.OrdinalIgnoreCase)
                     {
-                        [paramName] = $"..\\..\\{DbCommandTaintInterceptor.CreateCanary(paramName)}"
+                        [paramName] = $"..\\..\\{catchAllMarker.MarkerToken}"
                     };
 
                     if (await RunSingleIastProbeAsync(
@@ -6066,9 +10311,20 @@ public sealed class StatefulCrudAttackRunner
             // If parameter was not named like a URL, still probe SSRF URL if endpoint declares an Http sink or route hints at outbound fetch.
             if (!EndpointPayloadSynthesizer.LooksLikeUrlField(paramName) && EndpointMayPerformOutboundHttp(endpoint))
             {
+                PlantedTaintMarker ssrfParamMarker = _taintMarkerRegistry.Register(
+                    fieldName: paramName,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: paramName,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, string> ssrfParamOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [paramName] = SsrfHttpSpyHandler.CreateProbeUrl(paramName)
+                    [paramName] = SsrfHttpSpyHandler.CreateProbeUrlFromToken(ssrfParamMarker.MarkerToken)
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -6101,9 +10357,20 @@ public sealed class StatefulCrudAttackRunner
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                PlantedTaintMarker urlMarker = _taintMarkerRegistry.Register(
+                    fieldName: urlField,
+                    endpointId: endpoint.EndpointId,
+                    httpMethod: endpoint.Transport.HttpMethod,
+                    resolvedRoute: endpoint.Transport.RouteTemplate,
+                    fieldPath: urlField,
+                    subtypeName: null,
+                    persona: persona.ToString(),
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    actionMethodName: endpoint.Transport.ActionMethodName);
+
                 Dictionary<string, JsonNode?> ssrfOverrides = new(StringComparer.OrdinalIgnoreCase)
                 {
-                    [urlField] = SsrfHttpSpyHandler.CreateProbeUrl(urlField)
+                    [urlField] = SsrfHttpSpyHandler.CreateProbeUrlFromToken(urlMarker.MarkerToken)
                 };
 
                 if (await RunSingleIastProbeAsync(
@@ -6122,6 +10389,123 @@ public sealed class StatefulCrudAttackRunner
                     cancellationToken))
                 {
                     executed++;
+                }
+            }
+
+            // 3b. Aspect 4 (A4-2): Enumerate nested concrete object and polymorphic DTO subtype fields
+            // (e.g. [JsonDerivedType], [JsonPolymorphic], custom discriminator converters, concrete subclasses)
+            // anchored onto the cached successful owner body and inject tracked SSRF/taint canaries into their
+            // Uri and string fields.
+            runState.SuccessfulOwnerBodiesByEndpoint.TryGetValue(endpoint.EndpointId, out string? cachedOwnerBodyJson);
+            if (string.IsNullOrWhiteSpace(cachedOwnerBodyJson))
+            {
+                cachedOwnerBodyJson = TryFindBestOwnerBaselineRequestBody(runState, endpoint.EndpointId);
+            }
+
+            IReadOnlyList<PolymorphicBodyMutationTarget> nestedAndPolyTargets = PolymorphicDtoDiscovery.DiscoverTargets(
+                endpoint,
+                cfg,
+                hostServices,
+                cachedOwnerBodyJson,
+                disposableTargetEntityIds: BuildEffectiveDisposableTargetIdMap(runState),
+                protectedPersonaIds: runState.ProtectedPersonaIds,
+                harvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues(),
+                discoveredResourceIds: runState.GetReadOnlySeededResourceIds(),
+                logger: _logger,
+                effectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+            int polyUrlProbes = 0;
+            int polyStringProbes = 0;
+            bool endpointMayDoHttp = EndpointMayPerformOutboundHttp(endpoint);
+
+            foreach (PolymorphicBodyMutationTarget target in nestedAndPolyTargets)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
+
+                if (target.IsUriOrUrlLike || endpointMayDoHttp)
+                {
+                    if (polyUrlProbes >= 24)
+                    {
+                        continue;
+                    }
+
+                    PlantedTaintMarker polyMarker = _taintMarkerRegistry.Register(
+                        fieldName: target.LeafFieldName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: target.FieldPath,
+                        subtypeName: target.SubtypeName,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
+                    string ssrfUrl = SsrfHttpSpyHandler.CreateProbeUrlFromToken(polyMarker.MarkerToken);
+                    string mutatedJson = target.BuildMutatedBody(ssrfUrl);
+                    polyUrlProbes++;
+
+                    if (await RunSingleIastProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        findings,
+                        cancellationToken,
+                        rawJsonBodyOverride: mutatedJson))
+                    {
+                        executed++;
+                    }
+                }
+                else
+                {
+                    if (polyStringProbes >= 12)
+                    {
+                        continue;
+                    }
+
+                    PlantedTaintMarker polyStrMarker = _taintMarkerRegistry.Register(
+                        fieldName: target.LeafFieldName,
+                        endpointId: endpoint.EndpointId,
+                        httpMethod: endpoint.Transport.HttpMethod,
+                        resolvedRoute: endpoint.Transport.RouteTemplate,
+                        fieldPath: target.FieldPath,
+                        subtypeName: target.SubtypeName,
+                        persona: persona.ToString(),
+                        controllerTypeName: endpoint.Transport.ControllerTypeName,
+                        actionMethodName: endpoint.Transport.ActionMethodName);
+
+                    string mutatedJson = target.BuildMutatedBody(polyStrMarker.MarkerToken);
+                    polyStringProbes++;
+
+                    if (await RunSingleIastProbeAsync(
+                        client,
+                        hostServices,
+                        endpoint,
+                        persona,
+                        authAdapter,
+                        effectiveProfile,
+                        cfg,
+                        runState,
+                        targetEntityId,
+                        parameterOverrides: null,
+                        propertyOverrides: null,
+                        findings,
+                        cancellationToken,
+                        rawJsonBodyOverride: mutatedJson))
+                    {
+                        executed++;
+                    }
                 }
             }
         }
@@ -6162,7 +10546,8 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlyDictionary<string, string>? parameterOverrides,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
         List<MSecurityFinding> findings,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? rawJsonBodyOverride = null)
     {
         ProbeExecutionOutcome outcome = await SendProbeAsync(
             client,
@@ -6178,6 +10563,7 @@ public sealed class StatefulCrudAttackRunner
             parameterOverrides: parameterOverrides,
             propertyOverrides: propertyOverrides,
             cancellationToken: cancellationToken,
+            rawJsonBodyOverride: rawJsonBodyOverride,
             allowCacheSuccessfulOwnerBody: false);
 
         if (outcome.WasSkipped)
@@ -6213,6 +10599,7 @@ public sealed class StatefulCrudAttackRunner
                 cancellationToken: cancellationToken,
                 forwardedForIpOverride: syntheticForwardedIp,
                 userIdOverride: syntheticUserId,
+                rawJsonBodyOverride: rawJsonBodyOverride,
                 allowCacheSuccessfulOwnerBody: false);
 
             if (outcome.WasSkipped)
@@ -6223,6 +10610,15 @@ public sealed class StatefulCrudAttackRunner
 
         if (outcome.Response is not null)
         {
+            int statusCode = (int)outcome.Response.StatusCode;
+            if (statusCode is >= 200 and < 300
+                && EndpointPayloadSynthesizer.MethodSupportsBody(endpoint.Transport.HttpMethod)
+                && (propertyOverrides is { Count: > 0 } || !string.IsNullOrWhiteSpace(rawJsonBodyOverride)))
+            {
+                string? createdId = ExtractEntityIdFromResponseBody(outcome.ResponseBody, _logger);
+                runState.IastTaintedMutatingEndpoints[endpoint.EndpointId] = (endpoint, createdId ?? targetEntityId);
+            }
+
             using (outcome.Response)
             {
                 _sensitiveLeakSpy.InspectHttpResponseBody(outcome.ResponseBody, endpoint.EndpointId);
@@ -6231,6 +10627,270 @@ public sealed class StatefulCrudAttackRunner
 
         findings.AddRange(outcome.CapturedFindings);
         return true;
+    }
+
+    private static string? TryFindBestOwnerBaselineRequestBody(RunTrackingState runState, string endpointId)
+    {
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.Equals(capture.EndpointId, endpointId, StringComparison.OrdinalIgnoreCase)
+                && (int)capture.StatusCode is >= 200 and < 300
+                && string.IsNullOrWhiteSpace(capture.StructuredErrorEnvelopeSummary)
+                && !string.IsNullOrWhiteSpace(capture.RequestBody))
+            {
+                return capture.RequestBody;
+            }
+        }
+
+        return null;
+    }
+
+    private void PublishOwnerBaselineReuseSnapshot(
+        ISecurityTestHostContext hostContext,
+        RunTrackingState runState,
+        EnterpriseSecurityAuditOptions cfg)
+    {
+        Dictionary<string, string> resolvedRoutes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> requestBodies = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, string> kvp in runState.SuccessfulOwnerBodiesByEndpoint)
+        {
+            if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrWhiteSpace(kvp.Value))
+            {
+                requestBodies[kvp.Key] = kvp.Value;
+            }
+        }
+
+        foreach (OwnerBaselineCapture capture in runState.OwnerBaselines.Values)
+        {
+            if (string.IsNullOrWhiteSpace(capture.EndpointId)
+                || (int)capture.StatusCode is not (>= 200 and < 300)
+                || !string.IsNullOrWhiteSpace(capture.StructuredErrorEnvelopeSummary))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(capture.ResolvedRoute)
+                && !resolvedRoutes.ContainsKey(capture.EndpointId))
+            {
+                resolvedRoutes[capture.EndpointId] = capture.ResolvedRoute;
+            }
+
+            if (!string.IsNullOrWhiteSpace(capture.RequestBody)
+                && !requestBodies.ContainsKey(capture.EndpointId))
+            {
+                requestBodies[capture.EndpointId] = capture.RequestBody;
+            }
+        }
+
+        OwnerBaselineReuseSnapshot snapshot = new(
+            ResolvedRoutesByEndpoint: resolvedRoutes,
+            RequestBodiesByEndpoint: requestBodies,
+            HarvestedFieldValues: runState.GetReadOnlyHarvestedFieldValues()
+                ?? new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase),
+            DiscoveredResourceIds: runState.GetReadOnlySeededResourceIds()
+                ?? new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase),
+            EffectiveTenantAId: ResolveEffectiveTenantAId(runState, cfg));
+
+        hostContext.Properties[BusinessLogicScenarioHelper.OwnerBaselineReusePropertyKey] = snapshot;
+    }
+
+    private async Task<int> ExecutePostWritePipelineTriggersAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityGraph graph,
+        Dictionary<string, string> seededIds,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        const int MaxTriggerInvocations = 16;
+        int executed = 0;
+        HashSet<string> invokedTriggerIds = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach ((MApiSecurityEndpointNode writer, string? resourceId) in runState.IastTaintedMutatingEndpoints.Values)
+        {
+            if (executed >= MaxTriggerInvocations)
+            {
+                break;
+            }
+
+            if (string.IsNullOrWhiteSpace(writer.Transport.RouteTemplate))
+            {
+                continue;
+            }
+
+            foreach (MApiSecurityEndpointNode candidate in graph.Endpoints)
+            {
+                if (executed >= MaxTriggerInvocations)
+                {
+                    break;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (string.Equals(candidate.EndpointId, writer.EndpointId, StringComparison.OrdinalIgnoreCase)
+                    || invokedTriggerIds.Contains(candidate.EndpointId))
+                {
+                    continue;
+                }
+
+                if (!string.Equals(candidate.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(candidate.Transport.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (!IsSiblingPipelineTriggerRoute(writer.Transport.RouteTemplate, candidate.Transport.RouteTemplate))
+                {
+                    continue;
+                }
+
+                invokedTriggerIds.Add(candidate.EndpointId);
+                SecurityPersonaKind triggerPersona = EndpointPayloadSynthesizer.IsPublicEndpoint(candidate)
+                    ? SecurityPersonaKind.Anonymous
+                    : SecurityPersonaKind.AuthorizedOwner;
+
+                string? triggerTargetId = !string.IsNullOrWhiteSpace(resourceId)
+                    ? resourceId
+                    : await ResolveTargetEntityIdAsync(candidate, seededIds, runState, hostServices, cfg, cancellationToken);
+
+                if (await RunSingleIastProbeAsync(
+                    client,
+                    hostServices,
+                    candidate,
+                    triggerPersona,
+                    authAdapter,
+                    effectiveProfile,
+                    cfg,
+                    runState,
+                    triggerTargetId,
+                    parameterOverrides: null,
+                    propertyOverrides: null,
+                    findings,
+                    cancellationToken))
+                {
+                    executed++;
+                }
+            }
+        }
+
+        return executed;
+    }
+
+    private static bool IsSiblingPipelineTriggerRoute(string? writerTemplate, string? candidateTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(writerTemplate) || string.IsNullOrWhiteSpace(candidateTemplate))
+        {
+            return false;
+        }
+
+        string[] writerSegs = writerTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string[] candidateSegs = candidateTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (writerSegs.Length == 0 || candidateSegs.Length <= writerSegs.Length)
+        {
+            return false;
+        }
+
+        // Match the full writer resource prefix (ignoring trailing {id} placeholder on PUT/PATCH writers).
+        int writerPrefixLen = writerSegs.Length;
+        if (writerPrefixLen > 1 && writerSegs[writerPrefixLen - 1].StartsWith('{') && writerSegs[writerPrefixLen - 1].EndsWith('}'))
+        {
+            writerPrefixLen--;
+        }
+
+        if (candidateSegs.Length <= writerPrefixLen)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < writerPrefixLen; i++)
+        {
+            bool wParam = writerSegs[i].StartsWith('{') && writerSegs[i].EndsWith('}');
+            bool cParam = candidateSegs[i].StartsWith('{') && candidateSegs[i].EndsWith('}');
+            if (wParam && cParam)
+            {
+                continue;
+            }
+
+            if (!string.Equals(writerSegs[i], candidateSegs[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        // Candidate must end in a trigger/run/execute/test/simulate/flush/dispatch/invoke segment.
+        for (int i = candidateSegs.Length - 1; i >= writerPrefixLen; i--)
+        {
+            string seg = candidateSegs[i].Trim();
+            if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            return PostWritePipelineTriggerSegments.Any(t =>
+                string.Equals(seg, t, StringComparison.OrdinalIgnoreCase)
+                || seg.EndsWith("-" + t, StringComparison.OrdinalIgnoreCase)
+                || seg.EndsWith("_" + t, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return false;
+    }
+
+    private static string? ExtractEntityIdFromResponseBody(string? responseBody, ILogger? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (!trimmed.StartsWith('{'))
+        {
+            return null;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(trimmed);
+            JsonElement? unwrapped = ResponseEnvelopeInspector.UnwrapEnvelopePayload(doc.RootElement);
+            JsonElement target = unwrapped ?? doc.RootElement;
+            if (target.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            foreach (JsonProperty prop in target.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "id", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "entityId", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "ruleId", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        string? s = prop.Value.GetString();
+                        if (!string.IsNullOrWhiteSpace(s))
+                        {
+                            return s.Trim();
+                        }
+                    }
+                    else if (prop.Value.ValueKind == JsonValueKind.Number)
+                    {
+                        return prop.Value.GetRawText();
+                    }
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not extract entity ID from Phase 5 write response: {Message}",
+                ex.Message);
+        }
+
+        return null;
     }
 
     private async Task<ProbeExecutionOutcome> SendProbeAsync(
@@ -6252,9 +10912,16 @@ public sealed class StatefulCrudAttackRunner
         bool recordAsOwnerBaseline = false,
         bool overwriteOwnerBaseline = false,
         string? rawJsonBodyOverride = null,
-        bool allowCacheSuccessfulOwnerBody = true)
+        bool allowCacheSuccessfulOwnerBody = true,
+        bool bypassPayloadOverride = false,
+        bool skipAutoOwnerBaselineCache = false)
     {
         SecurityPersonaDescriptor descriptor = (SecurityPersonaDescriptor)persona;
+        if (SecurityEndpointTimeoutGuard.IsTimedOut(runState.HostContext, endpoint.EndpointId))
+        {
+            return ProbeExecutionOutcome.Skipped();
+        }
+
         if (ShouldSkipPersona(descriptor, effectiveProfile, authAdapter, runState))
         {
             return ProbeExecutionOutcome.Skipped();
@@ -6306,19 +10973,31 @@ public sealed class StatefulCrudAttackRunner
             return ProbeExecutionOutcome.Skipped();
         }
 
+        IReadOnlyDictionary<string, string>? effectiveDisposableTargetsForUri = BuildEffectiveDisposableTargetIdMap(runState);
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValuesView = runState.GetReadOnlyHarvestedFieldValues();
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredResourceIdsView = runState.GetReadOnlySeededResourceIds();
+
         IReadOnlyDictionary<string, string>? effectiveParameterOverrides = BuildRouteParameterOverrides(
             endpoint,
             targetEntityId,
             runState.SeededIds,
             parameterOverrides,
-            cfg);
+            cfg,
+            harvestedFieldValuesView,
+            runState.ProtectedPersonaIds);
 
+        string effectiveTenantAId = ResolveEffectiveTenantAId(runState, cfg);
         string requestUri = EndpointPayloadSynthesizer.BuildRequestUri(
             endpoint,
             cfg,
             targetEntityId: targetEntityId,
             tenantRouteOverride: tenantRouteOverride,
-            parameterOverrides: effectiveParameterOverrides);
+            parameterOverrides: effectiveParameterOverrides,
+            disposableTargetEntityIds: effectiveDisposableTargetsForUri,
+            protectedPersonaIds: runState.ProtectedPersonaIds,
+            harvestedFieldValues: harvestedFieldValuesView,
+            discoveredResourceIds: discoveredResourceIdsView,
+            effectiveTenantAId: effectiveTenantAId);
         string resolvedRoute = SanitizeResolvedRoute(requestUri);
         IReadOnlyList<string>? hydratedConcurrencyQueryParams = ExtractHydratedConcurrencyQueryParameterNames(
             requestUri,
@@ -6335,29 +11014,181 @@ public sealed class StatefulCrudAttackRunner
             request.Headers.TryAddWithoutValidation("X-Forwarded-For", forwardedForIpOverride);
         }
 
+        string[] sentRequestHeaderValues = ExtractSentRequestHeaderValues(request);
+
         string? sentRequestBody = BuildEffectiveRequestJsonBody(
             endpoint,
             cfg,
             runState,
             propertyOverrides,
             rawJsonBodyOverride,
-            out bool usedPayloadOverride);
+            out bool usedPayloadOverride,
+            bypassPayloadOverride,
+            effectiveParameterOverrides);
 
         if (sentRequestBody is not null)
         {
-            request.Content = new StringContent(sentRequestBody, Encoding.UTF8, "application/json");
+            if (EndpointPayloadSynthesizer.IsFormEndpoint(endpoint))
+            {
+                JsonObject? formPayload = TryParseJsonObject(sentRequestBody, _logger, endpoint.EndpointId);
+                request.Content = EndpointPayloadSynthesizer.BuildMultipartFormContent(endpoint, formPayload);
+            }
+            else
+            {
+                request.Content = new StringContent(sentRequestBody, Encoding.UTF8, "application/json");
+            }
         }
 
-        using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona);
-        long virtualGrpcBefore = GetVirtualGrpcInterceptCount();
+        using Activity probeActivity = new Activity("Muonroi.SecurityProbe")
+            .SetIdFormat(ActivityIdFormat.W3C)
+            .Start();
+        string probeTraceId = probeActivity.TraceId.ToString();
+        if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+        {
+            request.Headers.Remove("traceparent");
+            request.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+        }
+
+        using IDisposable probeCorrelationScope = SecurityProbeCorrelationContext.BeginScope(probeCorrelationId, probeTraceId);
+        using SecurityProbeCaptureScope scope = _captureContext.BeginScope(endpoint, persona, probeCorrelationId, probeTraceId);
+        long virtualGrpcBefore = RuntimeFailureClassifier.GetVirtualGrpcInterceptCount(hostServices);
+        Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? ossHttpSpy =
+            hostServices.GetService<Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy>();
+        int outboundHttpBefore = ossHttpSpy?.AttemptedRequests.Count ?? 0;
 
         try
         {
-            HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
-            bool hitVirtualGrpc = GetVirtualGrpcInterceptCount() > virtualGrpcBefore;
-            string? responseBody = response.Content is not null
-                ? await response.Content.ReadAsStringAsync(cancellationToken)
-                : null;
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    persona.ToString(),
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+
+            if (timedOut || maybeResponse is null)
+            {
+                _logger?.Warn(
+                    "[StatefulCrudAttackRunner] Request timed out on {EndpointId} ({Persona}); skipping endpoint in subsequent passes.",
+                    endpoint.EndpointId,
+                    persona);
+                return ProbeExecutionOutcome.Skipped();
+            }
+
+            HttpResponseMessage response = maybeResponse;
+
+            // Z4: When AuthorizedOwner hits HTTP 429 (per-IP/per-window rate limit), retry up to 2 times
+            // rotating a fresh TEST-NET-2 X-Forwarded-For IP and respecting bounded Retry-After backoff
+            // so rate limiting does not break owner baseline coverage.
+            if (persona == SecurityPersonaKind.AuthorizedOwner
+                && response.StatusCode == HttpStatusCode.TooManyRequests
+                && string.IsNullOrWhiteSpace(forwardedForIpOverride))
+            {
+                const int maxOwnerRateLimitRetries = 2;
+                for (int retryAttempt = 0; retryAttempt < maxOwnerRateLimitRetries && response.StatusCode == HttpStatusCode.TooManyRequests; retryAttempt++)
+                {
+                    int delayMs = ComputeOwnerRateLimitRetryDelayMs(response.Headers, retryAttempt);
+                    response.Dispose();
+                    if (delayMs > 0)
+                    {
+                        await Task.Delay(delayMs, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    int retrySeq = Interlocked.Increment(ref _iastRateLimitRetrySequence);
+                    string syntheticForwardedIp = $"198.51.100.{1 + ((retrySeq - 1) % 250)}";
+                    using HttpRequestMessage retryRequest = new(new HttpMethod(endpoint.Transport.HttpMethod.ToUpperInvariant()), requestUri);
+                    envelope.ApplyTo(retryRequest);
+                    retryRequest.Headers.Remove("X-Correlation-Id");
+                    retryRequest.Headers.TryAddWithoutValidation("X-Correlation-Id", probeCorrelationId);
+                    if (!string.IsNullOrWhiteSpace(probeActivity.Id))
+                    {
+                        retryRequest.Headers.Remove("traceparent");
+                        retryRequest.Headers.TryAddWithoutValidation("traceparent", probeActivity.Id);
+                    }
+
+                    retryRequest.Headers.TryAddWithoutValidation("X-Forwarded-For", syntheticForwardedIp);
+                    if (sentRequestBody is not null)
+                    {
+                        if (EndpointPayloadSynthesizer.IsFormEndpoint(endpoint))
+                        {
+                            JsonObject? retryFormPayload = TryParseJsonObject(sentRequestBody, _logger, endpoint.EndpointId);
+                            retryRequest.Content = EndpointPayloadSynthesizer.BuildMultipartFormContent(endpoint, retryFormPayload);
+                        }
+                        else
+                        {
+                            retryRequest.Content = new StringContent(sentRequestBody, Encoding.UTF8, "application/json");
+                        }
+                    }
+
+                    using IDisposable retryCorrScope = SecurityProbeCorrelationContext.BeginScope(probeCorrelationId, probeTraceId);
+                    (HttpResponseMessage? maybeRetryResponse, bool retryTimedOut) = await SecurityEndpointTimeoutGuard
+                        .SendAsync(
+                            client,
+                            retryRequest,
+                            runState.HostContext,
+                            endpoint.EndpointId,
+                            MSecurityRuleIds.MSEC101,
+                            persona.ToString(),
+                            timeoutOverride: cfg.PerRequestTimeout,
+                            outerCancellationToken: cancellationToken)
+                        .ConfigureAwait(false);
+                    if (retryTimedOut || maybeRetryResponse is null)
+                    {
+                        return ProbeExecutionOutcome.Skipped();
+                    }
+
+                    response = maybeRetryResponse;
+                }
+            }
+
+            // Gate item 5 (corrected rule): record final response status on the capture scope so
+            // per-request pipeline writes (>=3 endpoints + refusal before handler) and persona-scoped
+            // read-back tracking immediately observe the response outcome.
+            scope.RecordResponseStatusCode((int)response.StatusCode);
+            runState.ProbeScopesByCorrelationId[probeCorrelationId] = scope;
+
+            IReadOnlyList<CapturedGrpcCallRecord> probeVirtualGrpcCalls = RuntimeFailureClassifier.GetVirtualGrpcCallsForProbe(
+                hostServices,
+                virtualGrpcBefore,
+                probeCorrelationId,
+                probeTraceId);
+            bool hitVirtualGrpc = probeVirtualGrpcCalls.Count > 0;
+            bool hitVirtualHttp = scope.HitVirtualHttpDownstream
+                || RuntimeFailureClassifier.HasVirtualizedOutboundHttpForProbe(
+                    hostServices,
+                    outboundHttpBefore,
+                    probeCorrelationId,
+                    probeTraceId);
+            bool hitVirtualDownstream = hitVirtualGrpc || hitVirtualHttp;
+            IReadOnlyList<DownstreamCallTracePoint> probeDownstreamCalls = BuildProbeDownstreamTracePoints(
+                scope,
+                hostServices,
+                probeCorrelationId,
+                probeVirtualGrpcCalls,
+                ossHttpSpy,
+                outboundHttpBefore,
+                probeTraceId);
+            byte[]? responseBytes = null;
+            string? responseBody = null;
+            if (response.Content is not null)
+            {
+                string? mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (IsBinaryOrFileMediaType(mediaType))
+                {
+                    responseBytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+                    responseBody = responseBytes.Length > 0
+                        ? Encoding.UTF8.GetString(responseBytes)
+                        : string.Empty;
+                }
+                else
+                {
+                    responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                }
+            }
 
             if (persona == SecurityPersonaKind.AuthorizedOwner)
             {
@@ -6381,24 +11212,62 @@ public sealed class StatefulCrudAttackRunner
                     runState.VerifiedOwnerSessionCanary = new OwnerSessionCanary(endpoint, targetEntityId);
                 }
 
+                if (ownerStatusCode is >= 200 and < 300 && structuredErrorSummary is null)
+                {
+                    RecordObservedSqlTablesForEndpoint(
+                        runState,
+                        endpoint.EndpointId,
+                        endpoint.Transport.HttpMethod,
+                        scope,
+                        hostServices,
+                        probeCorrelationId);
+                }
+
                 if (allowCacheSuccessfulOwnerBody &&
                     ownerStatusCode is >= 200 and < 300 &&
-                    structuredErrorSummary is null &&
-                    !string.IsNullOrWhiteSpace(sentRequestBody))
+                    structuredErrorSummary is null)
                 {
-                    runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
-                    if (usedPayloadOverride)
+                    if (!string.IsNullOrWhiteSpace(sentRequestBody) &&
+                        parameterOverrides is null &&
+                        propertyOverrides is null)
                     {
-                        runState.OverrideBackedSuccessfulEndpoints.Add(endpoint.EndpointId);
+                        runState.SuccessfulOwnerBodiesByEndpoint[endpoint.EndpointId] = sentRequestBody;
+                        if (usedPayloadOverride)
+                        {
+                            runState.OverrideBackedSuccessfulEndpoints.Add(endpoint.EndpointId);
+                        }
+                        else
+                        {
+                            runState.OverrideBackedSuccessfulEndpoints.Remove(endpoint.EndpointId);
+                        }
                     }
-                    else
+
+                    if (!string.IsNullOrWhiteSpace(requestUri))
                     {
-                        runState.OverrideBackedSuccessfulEndpoints.Remove(endpoint.EndpointId);
+                        bool isCleanOwnerRequest = parameterOverrides is null && propertyOverrides is null;
+                        bool shouldStoreSample =
+                            !runState.SuccessfulOwnerBaselines.TryGetValue(
+                                endpoint.EndpointId,
+                                out SecuritySuccessfulOwnerBaselineSample? existingSample) ||
+                            (isCleanOwnerRequest && overwriteOwnerBaseline) ||
+                            (isCleanOwnerRequest && !string.IsNullOrWhiteSpace(sentRequestBody) && string.IsNullOrWhiteSpace(existingSample.RequestBodyJson)) ||
+                            (!string.IsNullOrWhiteSpace(targetEntityId) && string.IsNullOrWhiteSpace(existingSample.EntityId));
+
+                        if (shouldStoreSample)
+                        {
+                            runState.SuccessfulOwnerBaselines[endpoint.EndpointId] = new SecuritySuccessfulOwnerBaselineSample(
+                                EndpointId: endpoint.EndpointId,
+                                ResolvedUri: requestUri,
+                                EntityId: targetEntityId,
+                                RequestBodyJson: sentRequestBody,
+                                StatusCode: ownerStatusCode);
+                        }
                     }
                 }
 
                 string ownerCacheKey = BuildOwnerBaselineCacheKey(endpoint.EndpointId, targetEntityId);
-                if ((recordAsOwnerBaseline || (parameterOverrides is null && propertyOverrides is null)) &&
+                if (!skipAutoOwnerBaselineCache &&
+                    (recordAsOwnerBaseline || (parameterOverrides is null && propertyOverrides is null)) &&
                     (overwriteOwnerBaseline || !runState.OwnerBaselines.ContainsKey(ownerCacheKey)))
                 {
                     bool authGatePassedProof = ComputeOwnerAuthGatePassedProof(
@@ -6406,6 +11275,24 @@ public sealed class StatefulCrudAttackRunner
                         responseBody,
                         scope,
                         _logger);
+
+                    IReadOnlyList<SqlStatementEvidenceRecord> ownerAllStatements = CollectCombinedStatementsForProbe(
+                        scope,
+                        hostServices,
+                        probeCorrelationId);
+                    OwnerPostReadEffectProfile? ownerPostReadEffects = null;
+                    bool isPublicHtmlShell = ownerStatusCode is >= 200 and < 300
+                        && string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+                        && scope.ExecutedSqlCommands.Count == 0
+                        && scope.ExecutedWriteSqlCommands.Count == 0
+                        && await SecurityAuditOrchestrator.IsPublicHtmlShellMatchingAnonymousBaselineAsync(
+                            client,
+                            runState.HostContext,
+                            response.Content?.Headers.ContentType?.MediaType,
+                            responseBody,
+                            logger: null,
+                            cancellationToken).ConfigureAwait(false);
+                    bool wasDependencyBlocked = SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response);
 
                     runState.OwnerBaselines[ownerCacheKey] = new OwnerBaselineCapture(
                         StatusCode: response.StatusCode,
@@ -6420,7 +11307,15 @@ public sealed class StatefulCrudAttackRunner
                         StructuredErrorEnvelopeSummary: structuredErrorSummary,
                         AuthGatePassedProof: authGatePassedProof,
                         RequestBody: sentRequestBody,
-                        UsedPayloadOverride: usedPayloadOverride);
+                        UsedPayloadOverride: usedPayloadOverride,
+                        ExecutedWriteDatabaseKeys: [.. scope.ExecutedWriteDatabaseKeys],
+                        HitVirtualDownstream: hitVirtualDownstream,
+                        HasObservedSql: scope.HasObservedSqlCommand,
+                        ObservedSqlStatements: ownerAllStatements,
+                        DownstreamCalls: probeDownstreamCalls,
+                        PostReadEffects: ownerPostReadEffects,
+                        IsPublicHtmlShell: isPublicHtmlShell,
+                        WasDependencyBlockedByScan: wasDependencyBlocked);
                 }
 
                 if (runState.VerifiedOwnerSessionCanary is not null &&
@@ -6439,14 +11334,32 @@ public sealed class StatefulCrudAttackRunner
             }
             else if (persona is SecurityPersonaKind.CrossTenantAttacker
                         or SecurityPersonaKind.InsufficientPermissionOrRole
-                        or SecurityPersonaKind.IntraTenantNonOwner &&
-                     !EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) &&
-                     string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
-                     (int)response.StatusCode is >= 200 and < 300 &&
-                     !TryDetectStructuredErrorEnvelope(responseBody, out _, _logger) &&
-                     !runState.VerifiedPersonaCanaries.ContainsKey(persona))
+                        or SecurityPersonaKind.IntraTenantNonOwner)
             {
-                runState.VerifiedPersonaCanaries[persona] = new OwnerSessionCanary(endpoint, targetEntityId);
+                bool nonOwnerSucceededNonError = (int)response.StatusCode is >= 200 and < 300
+                    && !TryDetectStructuredErrorEnvelope(responseBody, out _, _logger);
+
+                if (persona == SecurityPersonaKind.CrossTenantAttacker
+                    && nonOwnerSucceededNonError
+                    && !hitVirtualDownstream
+                    && scope.ExecutedWriteDatabaseKeys.Count > 0)
+                {
+                    foreach (string dbKey in scope.ExecutedWriteDatabaseKeys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(dbKey))
+                        {
+                            runState.ConfirmedTenantBWriteDatabaseKeys.Add(dbKey);
+                        }
+                    }
+                }
+
+                if (!EndpointPayloadSynthesizer.IsPublicEndpoint(endpoint) &&
+                    string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                    nonOwnerSucceededNonError &&
+                    !runState.VerifiedPersonaCanaries.ContainsKey(persona))
+                {
+                    runState.VerifiedPersonaCanaries[persona] = new OwnerSessionCanary(endpoint, targetEntityId);
+                }
             }
             else if (persona == SecurityPersonaKind.TenantHeaderClaimMismatch &&
                      runState.VerifiedOwnerSessionCanary is not null &&
@@ -6484,12 +11397,16 @@ public sealed class StatefulCrudAttackRunner
                 WasSkipped: false,
                 Envelope: envelope,
                 AppliedHeaders: appliedHeaders,
-                HitVirtualGrpcDownstream: hitVirtualGrpc,
+                HitVirtualGrpcDownstream: hitVirtualDownstream,
                 TargetEntityId: targetEntityId,
                 ProbeCorrelationId: probeCorrelationId,
                 ResolvedRoute: resolvedRoute,
                 HydratedQueryParameters: hydratedConcurrencyQueryParams,
-                SentRequestBody: sentRequestBody);
+                SentRequestBody: sentRequestBody,
+                DownstreamCalls: probeDownstreamCalls,
+                ResponseBytes: responseBytes,
+                SentRequestUri: requestUri,
+                SentRequestHeaderValues: sentRequestHeaderValues);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -6514,19 +11431,53 @@ public sealed class StatefulCrudAttackRunner
                 TargetEntityId: targetEntityId,
                 ProbeCorrelationId: probeCorrelationId,
                 ResolvedRoute: resolvedRoute,
-                SentRequestBody: sentRequestBody);
+                SentRequestBody: sentRequestBody,
+                SentRequestUri: requestUri,
+                SentRequestHeaderValues: sentRequestHeaderValues);
         }
+    }
+
+    private static int ComputeOwnerRateLimitRetryDelayMs(HttpResponseHeaders headers, int retryAttempt)
+    {
+        if (headers.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter.Delta is { } delta)
+            {
+                int deltaMs = (int)Math.Ceiling(delta.TotalMilliseconds);
+                if (retryAttempt == 0)
+                {
+                    // Attempt 0 rotates X-Forwarded-For first; only wait briefly when Retry-After is already small.
+                    return deltaMs <= 2500 ? Math.Max(0, deltaMs) : 0;
+                }
+
+                return Math.Clamp(deltaMs, 250, 15000);
+            }
+
+            if (retryAfter.Date is { } retryDate)
+            {
+                int diffMs = (int)Math.Ceiling((retryDate - DateTimeOffset.UtcNow).TotalMilliseconds);
+                if (retryAttempt == 0)
+                {
+                    return diffMs <= 2500 ? Math.Max(0, diffMs) : 0;
+                }
+
+                return Math.Clamp(diffMs, 250, 15000);
+            }
+        }
+
+        // First retry immediately uses a rotated synthetic TEST-NET-2 X-Forwarded-For IP; second waits 500ms.
+        return retryAttempt == 0 ? 0 : 500;
     }
 
     internal ISecurityAuthAdapter ResolveActiveAuthAdapter(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuthAdapter(hostContext, _options.Value);
     }
 
     internal SecurityAuditProfile ResolveEffectiveAuditProfile(ISecurityTestHostContext hostContext)
     {
-        MGuard.NotNull(hostContext);
+        SecurityGuard.NotNull(hostContext);
         return ResolveAuditProfile(hostContext, _options.Value);
     }
 
@@ -6836,6 +11787,598 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
+    internal sealed record OutOfRangeNumericCandidate(
+        string Path,
+        decimal Owner1Value,
+        decimal Owner2Value,
+        decimal MismatchValue);
+
+    internal sealed class OwnerControlDifferentialResult
+    {
+        public HashSet<string> VolatilePaths { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> DivergedNonVolatilePaths { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> UnverifiableArrayPaths { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> EmptyMismatchArrayPaths { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> MatchedNonVolatileScalars { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<OutOfRangeNumericCandidate> OutOfRangeNumericCandidates { get; } = [];
+        public int UnmaskedComparableDomainUnits { get; set; }
+    }
+
+    internal static bool TryEvaluateOwnerControlDifferential(
+        string? normalizedOwner1Json,
+        string? normalizedOwner2Json,
+        string? normalizedMismatchJson,
+        string? protectedToken,
+        out OwnerControlDifferentialResult result,
+        ILogger? logger = null)
+    {
+        result = new OwnerControlDifferentialResult();
+        if (string.IsNullOrWhiteSpace(normalizedOwner1Json)
+            || string.IsNullOrWhiteSpace(normalizedOwner2Json)
+            || string.IsNullOrWhiteSpace(normalizedMismatchJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            JsonNode? nodeO1 = JsonNode.Parse(normalizedOwner1Json);
+            JsonNode? nodeO2 = JsonNode.Parse(normalizedOwner2Json);
+            JsonNode? nodeM = JsonNode.Parse(normalizedMismatchJson);
+            EvaluateOwnerControlDifferentialRecursive(
+                nodeO1,
+                nodeO2,
+                nodeM,
+                currentPath: "$",
+                propertyName: null,
+                protectedToken: protectedToken,
+                result: result);
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Response body is not valid JSON during three-way owner-control differential evaluation: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static void EvaluateOwnerControlDifferentialRecursive(
+        JsonNode? nodeO1,
+        JsonNode? nodeO2,
+        JsonNode? nodeM,
+        string currentPath,
+        string? propertyName,
+        string? protectedToken,
+        OwnerControlDifferentialResult result)
+    {
+        // 1. Both owner controls are JSON arrays: compare by row-set (never by positional index and never mask the whole array).
+        if (nodeO1 is JsonArray arrO1 && nodeO2 is JsonArray arrO2)
+        {
+            if (nodeM is not JsonArray arrM)
+            {
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            HashSet<string> setO1 = ToCanonicalArrayRowSet(arrO1);
+            HashSet<string> setO2 = ToCanonicalArrayRowSet(arrO2);
+            HashSet<string> setM = ToCanonicalArrayRowSet(arrM);
+
+            if (setO1.SetEquals(setO2))
+            {
+                if (setM.SetEquals(setO1))
+                {
+                    if (setM.Count > 0)
+                    {
+                        result.UnmaskedComparableDomainUnits += setM.Count;
+                    }
+
+                    return;
+                }
+
+                // Y3: Empty list on spoofed header without other evidence may be a safe claim/header mismatch filter -> NotEvaluated.
+                if (setM.Count == 0 && setO1.Count > 0)
+                {
+                    result.EmptyMismatchArrayPaths.Add(currentPath);
+                    return;
+                }
+
+                // Deterministic owner array diverged in M -> Critical.
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            // Dynamic list between O1 and O2 (e.g. growing list, sliding page, or per-row read stamps).
+            result.VolatilePaths.Add(currentPath);
+            HashSet<string> ownerUnion = new(setO1, StringComparer.Ordinal);
+            ownerUnion.UnionWith(setO2);
+            HashSet<string> ownerIntersection = new(setO1, StringComparer.Ordinal);
+            ownerIntersection.IntersectWith(setO2);
+
+            if (setM.Count == 0 && ownerUnion.Count > 0)
+            {
+                // Y3: Safe apps can return an empty list when claim and header mismatch -> NotEvaluated.
+                result.EmptyMismatchArrayPaths.Add(currentPath);
+                return;
+            }
+
+            if (setM.Count > 0 && setM.IsSubsetOf(ownerUnion))
+            {
+                // M occurred between O1 and O2 and every row in M belongs to O1 or O2 -> verified row-set match.
+                result.UnmaskedComparableDomainUnits += setM.Count;
+                return;
+            }
+
+            if (ownerIntersection.Count > 0 && !setM.Overlaps(ownerUnion))
+            {
+                // O1 and O2 share owner rows, yet M contains zero rows from O1 or O2 -> foreign tenant data -> Critical.
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            // Y4 (MIXED_LEAK): When owner's list grew strictly monotonically (O1 proper subset of O2,
+            // so no owner rows disappeared between O1 and O2), any row in M absent from (O1 union O2)
+            // is a foreign row injected alongside owner rows -> Critical.
+            if (setO1.Count > 0 && setO1.IsProperSubsetOf(setO2) && !setM.IsSubsetOf(ownerUnion))
+            {
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            // Y4 (ROWSTAMP_LEAK / ROWSTAMP_SAFE): When raw rows are disjoint only because each row object
+            // carries a per-read volatile field (e.g. "seen": 1001/1002/1003), discover volatile row keys
+            // between O1 and O2 (requiring stable non-metadata keys to remain) and compare stripped row-sets.
+            if (TryEvaluateObjectArrayIgnoringPerRowVolatileKeys(arrO1, arrO2, arrM, currentPath, protectedToken, result))
+            {
+                return;
+            }
+
+            // Cannot prove match or foreign-tenant disjointness (e.g. all 3 snapshots disjoint or partial novel rows).
+            result.UnverifiableArrayPaths.Add(currentPath);
+            return;
+        }
+
+        // 2. Both owner controls are JSON objects: recurse per property key.
+        if (nodeO1 is JsonObject objO1 && nodeO2 is JsonObject objO2)
+        {
+            if (nodeM is not JsonObject objM)
+            {
+                result.DivergedNonVolatilePaths.Add(currentPath);
+                return;
+            }
+
+            HashSet<string> allKeys = new(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, JsonNode?> kvp in objO1)
+            {
+                allKeys.Add(kvp.Key);
+            }
+
+            foreach (KeyValuePair<string, JsonNode?> kvp in objO2)
+            {
+                allKeys.Add(kvp.Key);
+            }
+
+            foreach (KeyValuePair<string, JsonNode?> kvp in objM)
+            {
+                allKeys.Add(kvp.Key);
+            }
+
+            foreach (string key in allKeys)
+            {
+                string childPath = $"{currentPath}.{key}";
+                bool hasO1 = objO1.TryGetPropertyValue(key, out JsonNode? valO1);
+                bool hasO2 = objO2.TryGetPropertyValue(key, out JsonNode? valO2);
+                bool hasM = objM.TryGetPropertyValue(key, out JsonNode? valM);
+
+                if (hasO1 != hasO2)
+                {
+                    result.VolatilePaths.Add(childPath);
+                    if (hasM && ContainsProtectedToken(valM, protectedToken)
+                        && !ContainsProtectedToken(valO1, protectedToken)
+                        && !ContainsProtectedToken(valO2, protectedToken))
+                    {
+                        result.DivergedNonVolatilePaths.Add(childPath);
+                    }
+
+                    continue;
+                }
+
+                if (hasO1 && hasO2 && !hasM)
+                {
+                    result.DivergedNonVolatilePaths.Add(childPath);
+                    continue;
+                }
+
+                if (!hasO1 && !hasO2 && hasM)
+                {
+                    result.DivergedNonVolatilePaths.Add(childPath);
+                    continue;
+                }
+
+                EvaluateOwnerControlDifferentialRecursive(
+                    valO1,
+                    valO2,
+                    valM,
+                    childPath,
+                    key,
+                    protectedToken,
+                    result);
+            }
+
+            return;
+        }
+
+        // 3. Scalars, nulls, or mismatched node kinds.
+        string rawO1 = nodeO1?.ToJsonString() ?? "null";
+        string rawO2 = nodeO2?.ToJsonString() ?? "null";
+        string rawM = nodeM?.ToJsonString() ?? "null";
+
+        if (string.Equals(rawO1, rawO2, StringComparison.Ordinal))
+        {
+            if (string.Equals(rawO1, rawM, StringComparison.Ordinal))
+            {
+                if (nodeM is JsonValue scalarVal)
+                {
+                    string token = scalarVal.TryGetValue(out string? strVal) && strVal is not null
+                        ? strVal.Trim()
+                        : rawM.Trim('"');
+                    if (!string.IsNullOrWhiteSpace(token))
+                    {
+                        result.MatchedNonVolatileScalars.Add(token);
+                    }
+                }
+
+                bool isMetadataOnlyKey = !string.IsNullOrWhiteSpace(propertyName)
+                    && EnvelopeMetadataKeys.Contains(propertyName);
+                if (!isMetadataOnlyKey && nodeM is not null)
+                {
+                    result.UnmaskedComparableDomainUnits++;
+                }
+
+                return;
+            }
+
+            result.DivergedNonVolatilePaths.Add(currentPath);
+            return;
+        }
+
+        // Volatile between O1 and O2: never mask a spoofed tenant token that only appeared in M.
+        if (ContainsProtectedToken(nodeM, protectedToken)
+            && !ContainsProtectedToken(nodeO1, protectedToken)
+            && !ContainsProtectedToken(nodeO2, protectedToken))
+        {
+            result.DivergedNonVolatilePaths.Add(currentPath);
+            return;
+        }
+
+        result.VolatilePaths.Add(currentPath);
+
+        // Y4 (COUNT_LEAK): Track volatile numeric scalars where M falls strictly outside [min(O1, O2), max(O1, O2)]
+        // so a third Owner control call (O3) can confirm strictly monotonic owner progression vs out-of-range M.
+        if (TryGetDecimalScalar(nodeO1, out decimal numO1)
+            && TryGetDecimalScalar(nodeO2, out decimal numO2)
+            && TryGetDecimalScalar(nodeM, out decimal numM)
+            && numO1 != numO2)
+        {
+            decimal lo = Math.Min(numO1, numO2);
+            decimal hi = Math.Max(numO1, numO2);
+            if (numM < lo || numM > hi)
+            {
+                result.OutOfRangeNumericCandidates.Add(new OutOfRangeNumericCandidate(currentPath, numO1, numO2, numM));
+            }
+        }
+    }
+
+    private static bool TryEvaluateObjectArrayIgnoringPerRowVolatileKeys(
+        JsonArray arrO1,
+        JsonArray arrO2,
+        JsonArray arrM,
+        string currentPath,
+        string? protectedToken,
+        OwnerControlDifferentialResult result)
+    {
+        if (arrO1.Count == 0 || arrO1.Count != arrO2.Count)
+        {
+            return false;
+        }
+
+        List<JsonObject> objsO1 = [];
+        List<JsonObject> objsO2 = [];
+        List<JsonObject> objsM = [];
+        foreach (JsonNode? n in arrO1)
+        {
+            if (n is not JsonObject o) return false;
+            objsO1.Add(o);
+        }
+
+        foreach (JsonNode? n in arrO2)
+        {
+            if (n is not JsonObject o) return false;
+            objsO2.Add(o);
+        }
+
+        foreach (JsonNode? n in arrM)
+        {
+            if (n is not JsonObject o) return false;
+            objsM.Add(o);
+        }
+
+        // Discover property keys that differ between corresponding O1/O2 row objects while leaving
+        // at least one stable non-metadata domain property intact on every row.
+        HashSet<string> volatileRowKeys = new(StringComparer.Ordinal);
+        HashSet<string> stableDomainKeys = new(StringComparer.Ordinal);
+
+        for (int i = 0; i < objsO1.Count; i++)
+        {
+            JsonObject r1 = objsO1[i];
+            JsonObject r2 = objsO2[i];
+            HashSet<string> keys = new(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, JsonNode?> kvp in r1) keys.Add(kvp.Key);
+            foreach (KeyValuePair<string, JsonNode?> kvp in r2) keys.Add(kvp.Key);
+
+            bool rowHasStableDomainKey = false;
+            foreach (string key in keys)
+            {
+                bool has1 = r1.TryGetPropertyValue(key, out JsonNode? v1);
+                bool has2 = r2.TryGetPropertyValue(key, out JsonNode? v2);
+                if (!has1 || !has2 || !string.Equals(v1?.ToJsonString() ?? "null", v2?.ToJsonString() ?? "null", StringComparison.Ordinal))
+                {
+                    volatileRowKeys.Add(key);
+                }
+                else if (!EnvelopeMetadataKeys.Contains(key))
+                {
+                    rowHasStableDomainKey = true;
+                    stableDomainKeys.Add(key);
+                }
+            }
+
+            if (!rowHasStableDomainKey)
+            {
+                return false;
+            }
+        }
+
+        if (volatileRowKeys.Count == 0 || stableDomainKeys.Count == 0)
+        {
+            return false;
+        }
+
+        // Strip only the discovered per-row volatile keys (never stripping protectedToken values in M).
+        HashSet<string> strippedO1 = ToStrippedObjectRowSet(objsO1, volatileRowKeys, protectedToken: null);
+        HashSet<string> strippedO2 = ToStrippedObjectRowSet(objsO2, volatileRowKeys, protectedToken: null);
+        if (!strippedO1.SetEquals(strippedO2))
+        {
+            return false;
+        }
+
+        HashSet<string> strippedM = ToStrippedObjectRowSet(objsM, volatileRowKeys, protectedToken);
+        if (strippedM.SetEquals(strippedO1))
+        {
+            result.UnmaskedComparableDomainUnits += strippedM.Count;
+            return true;
+        }
+
+        if (strippedM.Count == 0)
+        {
+            result.EmptyMismatchArrayPaths.Add(currentPath);
+            return true;
+        }
+
+        result.DivergedNonVolatilePaths.Add(currentPath);
+        return true;
+    }
+
+    private static HashSet<string> ToStrippedObjectRowSet(
+        List<JsonObject> objects,
+        HashSet<string> volatileKeys,
+        string? protectedToken)
+    {
+        HashSet<string> set = new(StringComparer.Ordinal);
+        foreach (JsonObject obj in objects)
+        {
+            JsonObject clone = new();
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (volatileKeys.Contains(kvp.Key) && !ContainsProtectedToken(kvp.Value, protectedToken))
+                {
+                    continue;
+                }
+
+                clone[kvp.Key] = kvp.Value?.DeepClone();
+            }
+
+            set.Add(clone.ToJsonString());
+        }
+
+        return set;
+    }
+
+    private static bool TryGetDecimalScalar(JsonNode? node, out decimal value)
+    {
+        value = 0m;
+        if (node is not JsonValue jv)
+        {
+            return false;
+        }
+
+        if (jv.TryGetValue(out decimal d))
+        {
+            value = d;
+            return true;
+        }
+
+        if (jv.TryGetValue(out long l))
+        {
+            value = l;
+            return true;
+        }
+
+        if (jv.TryGetValue(out int i))
+        {
+            value = i;
+            return true;
+        }
+
+        if (jv.TryGetValue(out double dbl)
+            && !double.IsNaN(dbl)
+            && !double.IsInfinity(dbl)
+            && dbl >= -7.9e28d
+            && dbl <= 7.9e28d)
+        {
+            value = Convert.ToDecimal(dbl, CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static int CountVirtualizedOutboundHttpRequests(Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? spy)
+    {
+        if (spy is null)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord record in spy.AttemptedRequests)
+        {
+            if (!record.WasBlocked)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static void EvaluateMonotonicNumericDivergenceWithOwnerControls(
+        string? normalizedOwner3Json,
+        string? normalizedOwner4Json,
+        OwnerControlDifferentialResult diffResult,
+        ILogger? logger)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedOwner3Json)
+            || string.IsNullOrWhiteSpace(normalizedOwner4Json)
+            || diffResult.OutOfRangeNumericCandidates.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            JsonNode? rootO3 = JsonNode.Parse(normalizedOwner3Json);
+            JsonNode? rootO4 = JsonNode.Parse(normalizedOwner4Json);
+            foreach (OutOfRangeNumericCandidate candidate in diffResult.OutOfRangeNumericCandidates)
+            {
+                JsonNode? nodeO3 = ResolveJsonPathNode(rootO3, candidate.Path);
+                JsonNode? nodeO4 = ResolveJsonPathNode(rootO4, candidate.Path);
+                if (!TryGetDecimalScalar(nodeO3, out decimal numO3)
+                    || !TryGetDecimalScalar(nodeO4, out decimal numO4))
+                {
+                    continue;
+                }
+
+                bool strictlyIncreasing = candidate.Owner1Value < candidate.Owner2Value
+                    && candidate.Owner2Value < numO3
+                    && numO3 < numO4;
+                bool strictlyDecreasing = candidate.Owner1Value > candidate.Owner2Value
+                    && candidate.Owner2Value > numO3
+                    && numO3 > numO4;
+                if (!strictlyIncreasing && !strictlyDecreasing)
+                {
+                    continue;
+                }
+
+                decimal step1 = Math.Abs(candidate.Owner2Value - candidate.Owner1Value);
+                decimal step2 = Math.Abs(numO3 - candidate.Owner2Value);
+                decimal step3 = Math.Abs(numO4 - numO3);
+                decimal minStep = Math.Min(step1, Math.Min(step2, step3));
+                decimal maxStep = Math.Max(step1, Math.Max(step2, step3));
+                if (minStep <= 0m || maxStep > minStep * 3m)
+                {
+                    continue;
+                }
+
+                decimal ownerMin = Math.Min(candidate.Owner1Value, numO4);
+                decimal ownerMax = Math.Max(candidate.Owner1Value, numO4);
+                decimal ownerSpan = ownerMax - ownerMin;
+                decimal distanceOutside = candidate.MismatchValue < ownerMin
+                    ? ownerMin - candidate.MismatchValue
+                    : candidate.MismatchValue > ownerMax
+                        ? candidate.MismatchValue - ownerMax
+                        : 0m;
+
+                bool reversedMonotonicDirection =
+                    (strictlyIncreasing && candidate.MismatchValue <= candidate.Owner1Value - step2)
+                    || (strictlyDecreasing && candidate.MismatchValue >= candidate.Owner1Value + step2);
+
+                if (distanceOutside > ownerSpan * 2m || reversedMonotonicDirection)
+                {
+                    diffResult.DivergedNonVolatilePaths.Add(candidate.Path);
+                }
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.LogDebug(
+                ex,
+                "[StatefulCrudAttackRunner] Failed parsing owner control JSON during monotonic numeric check: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static JsonNode? ResolveJsonPathNode(JsonNode? root, string path)
+    {
+        if (root is null || string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        if (string.Equals(path, "$", StringComparison.Ordinal))
+        {
+            return root;
+        }
+
+        JsonNode? current = root;
+        string remainder = path.StartsWith("$.", StringComparison.Ordinal) ? path[2..] : path.TrimStart('$', '.');
+        foreach (string segment in remainder.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (current is JsonObject obj && obj.TryGetPropertyValue(segment, out JsonNode? next))
+            {
+                current = next;
+                continue;
+            }
+
+            return null;
+        }
+
+        return current;
+    }
+
+    private static HashSet<string> ToCanonicalArrayRowSet(JsonArray array)
+    {
+        HashSet<string> rows = new(StringComparer.Ordinal);
+        foreach (JsonNode? item in array)
+        {
+            rows.Add(item?.ToJsonString() ?? "null");
+        }
+
+        return rows;
+    }
+
+    private static bool ContainsProtectedToken(JsonNode? node, string? protectedToken)
+    {
+        if (node is null || string.IsNullOrWhiteSpace(protectedToken))
+        {
+            return false;
+        }
+
+        return node.ToJsonString().Contains(protectedToken, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static string NormalizeResponseBodyForComparison(
         string? body,
         bool maskGeneratedCreationFields = false,
@@ -6911,7 +12454,11 @@ public sealed class StatefulCrudAttackRunner
                          || kvp.Key.Equals("rowVer", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.Equals("rowVersion", StringComparison.OrdinalIgnoreCase)
                          || kvp.Key.Equals("etag", StringComparison.OrdinalIgnoreCase)
-                         || kvp.Key.Equals("concurrencyStamp", StringComparison.OrdinalIgnoreCase)))
+                         || kvp.Key.Equals("concurrencyStamp", StringComparison.OrdinalIgnoreCase)
+                         || (!CrossTenantOwnershipResolver.IsTenantColumnNameHint(kvp.Key)
+                             && kvp.Key.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                             && scalarNode.TryGetValue(out string? guidCandidate)
+                             && Guid.TryParse(guidCandidate, out _))))
                     {
                         sorted[kvp.Key] = "<VOLATILE>";
                         continue;
@@ -6936,6 +12483,33 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return node.DeepClone();
+    }
+
+    private static bool IsSpoofedTenantHeaderEchoOnly(
+        string? mismatchBody,
+        string? ownerBody,
+        string? spoofedTenantId,
+        string? ownerTenantId)
+    {
+        if (string.IsNullOrWhiteSpace(mismatchBody)
+            || string.IsNullOrWhiteSpace(ownerBody)
+            || string.IsNullOrWhiteSpace(spoofedTenantId)
+            || string.IsNullOrWhiteSpace(ownerTenantId)
+            || string.Equals(spoofedTenantId, ownerTenantId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string substituted = mismatchBody.Replace(spoofedTenantId, ownerTenantId, StringComparison.OrdinalIgnoreCase);
+        string normSubstituted = NormalizeResponseBodyForComparison(
+            substituted,
+            maskGeneratedCreationFields: false,
+            protectedToken: ownerTenantId);
+        string normOwner = NormalizeResponseBodyForComparison(
+            ownerBody,
+            maskGeneratedCreationFields: false,
+            protectedToken: ownerTenantId);
+        return string.Equals(normSubstituted, normOwner, StringComparison.Ordinal);
     }
 
     private static bool IntroducedSpoofedTenantInResponse(
@@ -7823,7 +13397,7 @@ public sealed class StatefulCrudAttackRunner
     internal static string? TryHarvestFirstEntityIdFromCollectionResponse(
         string? responseBody,
         string? resourceSegmentHint = null,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -8066,7 +13640,29 @@ public sealed class StatefulCrudAttackRunner
             char.IsDigit(segment[1]);
     }
 
-    private static string? ExtractPrimaryResourceSegment(string? routeTemplate)
+    private static readonly HashSet<string> CollectionTrailingActionSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "root",
+        "list",
+        "all",
+        "items",
+        "search",
+        "filter",
+        "tree",
+        "ancestors",
+        "children",
+        "paged",
+        "summary",
+        "dropdown",
+        "options",
+        "lookup",
+        "active"
+    };
+
+    internal static string? ExtractPrimaryResourceSegment(string? routeTemplate)
+        => ExtractPrimaryResourceSegment(routeTemplate, graph: null);
+
+    internal static string? ExtractPrimaryResourceSegment(string? routeTemplate, MApiSecurityGraph? graph)
     {
         if (string.IsNullOrWhiteSpace(routeTemplate))
         {
@@ -8074,7 +13670,9 @@ public sealed class StatefulCrudAttackRunner
         }
 
         string[] parts = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        string? lastStaticBeforeEntityParam = null;
+        List<string> staticSegmentsBeforeEntityParam = [];
+        List<string> staticPrefixesBeforeEntityParam = [];
+        List<string> rawPrefixAccum = [];
 
         foreach (string part in parts)
         {
@@ -8085,16 +13683,263 @@ public sealed class StatefulCrudAttackRunner
                     break;
                 }
 
+                rawPrefixAccum.Add(part);
                 continue;
             }
 
+            rawPrefixAccum.Add(part);
             if (!IsVersionOrPrefixSegment(part))
             {
-                lastStaticBeforeEntityParam = part;
+                staticSegmentsBeforeEntityParam.Add(part);
+                staticPrefixesBeforeEntityParam.Add(string.Join('/', rawPrefixAccum));
             }
         }
 
-        return lastStaticBeforeEntityParam;
+        if (staticSegmentsBeforeEntityParam.Count == 0)
+        {
+            return null;
+        }
+
+        // Route-graph topology first (no word list): if the trailing segment is a leaf with no parameterized
+        // entity route (.../leaf/{id}) and no child sub-routes, while its parent prefix has a parameterized
+        // sibling (.../parent/{id}) or >= 2 sibling child routes sharing that prefix, step back to parent.
+        if (graph is not null && staticSegmentsBeforeEntityParam.Count >= 2)
+        {
+            HashSet<string> parameterizedPrefixes = new(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, HashSet<string>> childSegmentsByPrefix = new(StringComparer.OrdinalIgnoreCase);
+
+            foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+            {
+                if (string.IsNullOrWhiteSpace(ep.Transport.RouteTemplate))
+                {
+                    continue;
+                }
+
+                string[] epParts = ep.Transport.RouteTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+                for (int idx = 0; idx < epParts.Length; idx++)
+                {
+                    string seg = epParts[idx];
+                    if (seg.StartsWith('{') && seg.EndsWith('}'))
+                    {
+                        if (idx > 0 && IsEntityRouteSegment(seg))
+                        {
+                            parameterizedPrefixes.Add(string.Join('/', epParts[..idx]));
+                        }
+
+                        continue;
+                    }
+
+                    if (idx > 0)
+                    {
+                        string parentPrefix = string.Join('/', epParts[..idx]);
+                        if (!childSegmentsByPrefix.TryGetValue(parentPrefix, out HashSet<string>? kids))
+                        {
+                            kids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            childSegmentsByPrefix[parentPrefix] = kids;
+                        }
+
+                        kids.Add(seg);
+                    }
+                }
+            }
+
+            int lastIdx = staticSegmentsBeforeEntityParam.Count - 1;
+            string leafPrefix = staticPrefixesBeforeEntityParam[lastIdx];
+            bool leafHasEntityRoute = parameterizedPrefixes.Contains(leafPrefix);
+            bool leafHasChildren = childSegmentsByPrefix.TryGetValue(leafPrefix, out HashSet<string>? leafKids) && leafKids.Count > 0;
+
+            if (!leafHasEntityRoute && !leafHasChildren)
+            {
+                for (int i = lastIdx - 1; i >= 0; i--)
+                {
+                    string candidatePrefix = staticPrefixesBeforeEntityParam[i];
+                    bool hasEntityRoute = parameterizedPrefixes.Contains(candidatePrefix);
+                    bool hasSiblingFanout = childSegmentsByPrefix.TryGetValue(candidatePrefix, out HashSet<string>? kids) && kids.Count >= 2;
+                    if (hasEntityRoute || hasSiblingFanout)
+                    {
+                        return staticSegmentsBeforeEntityParam[i];
+                    }
+                }
+            }
+        }
+
+        // Fallback when graph is absent or route is isolated without siblings:
+        // step back over generic collection/action leaf segments.
+        for (int i = staticSegmentsBeforeEntityParam.Count - 1; i >= 0; i--)
+        {
+            string seg = staticSegmentsBeforeEntityParam[i];
+            if (!CollectionTrailingActionSegments.Contains(seg) && !NonResourceActionSegments.Contains(seg))
+            {
+                return seg;
+            }
+        }
+
+        return staticSegmentsBeforeEntityParam[^1];
+    }
+
+    private static void HarvestCollectionAndObjectFieldsFromResponse(
+        string? responseBody,
+        string? primarySegment,
+        string? resourceFamily,
+        Dictionary<string, string> seededIds,
+        RunTrackingState runState,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && EndpointPayloadSynthesizer.IsStructuredErrorEnvelopeObject(root, depth: 0))
+            {
+                return;
+            }
+
+            string effectiveFamily = !string.IsNullOrWhiteSpace(resourceFamily)
+                ? resourceFamily
+                : EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(primarySegment) ?? string.Empty;
+
+            if (TryFindCollectionArray(root, depth: 0, out JsonElement arrayElement))
+            {
+                int harvested = 0;
+                foreach (JsonElement item in arrayElement.EnumerateArray())
+                {
+                    if (harvested++ >= 5)
+                    {
+                        break;
+                    }
+
+                    if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        HarvestObjectEntityIdsAndFields(item, effectiveFamily, primarySegment, seededIds, runState, depth: 0);
+                    }
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                HarvestObjectEntityIdsAndFields(root, effectiveFamily, primarySegment, seededIds, runState, depth: 0);
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Unable to parse GET response JSON for Workstream A field/ID harvesting: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static void HarvestObjectEntityIdsAndFields(
+        JsonElement obj,
+        string effectiveFamily,
+        string? primarySegment,
+        Dictionary<string, string> seededIds,
+        RunTrackingState runState,
+        int depth)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || depth > 2)
+        {
+            return;
+        }
+
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            string propName = prop.Name;
+            if (propName.Contains("password", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                || propName.Contains("hash", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.Object)
+            {
+                string childFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(propName) ?? effectiveFamily;
+                HarvestObjectEntityIdsAndFields(prop.Value, childFamily, propName, seededIds, runState, depth + 1);
+                continue;
+            }
+
+            if (prop.Value.ValueKind == JsonValueKind.Array && depth == 0)
+            {
+                string childFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(propName) ?? effectiveFamily;
+                int childCount = 0;
+                foreach (JsonElement child in prop.Value.EnumerateArray())
+                {
+                    if (childCount++ >= 3)
+                    {
+                        break;
+                    }
+
+                    if (child.ValueKind == JsonValueKind.Object)
+                    {
+                        HarvestObjectEntityIdsAndFields(child, childFamily, propName, seededIds, runState, depth + 1);
+                    }
+                }
+
+                continue;
+            }
+
+            string? scalar = prop.Value.ValueKind == JsonValueKind.String
+                ? prop.Value.GetString()?.Trim()
+                : prop.Value.ValueKind == JsonValueKind.Number
+                    ? prop.Value.GetRawText().Trim()
+                    : null;
+
+            if (string.IsNullOrWhiteSpace(scalar)
+                || scalar.Length > 128
+                || string.Equals(scalar, "0", StringComparison.Ordinal)
+                || (Guid.TryParse(scalar, out Guid g) && g == Guid.Empty)
+                || EndpointPayloadSynthesizer.IsProtectedPersonaId(scalar, runState.ProtectedPersonaIds))
+            {
+                continue;
+            }
+
+            bool isPrimaryIdProp = string.Equals(propName, "id", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propName, "key", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(propName, "unique", StringComparison.OrdinalIgnoreCase);
+
+            if (isPrimaryIdProp && !string.IsNullOrWhiteSpace(effectiveFamily))
+            {
+                RegisterCatalogResourceId(runState, seededIds, effectiveFamily, scalar, "GetCollectionHarvest");
+                if (!string.IsNullOrWhiteSpace(primarySegment)
+                    && !string.Equals(primarySegment, effectiveFamily, StringComparison.OrdinalIgnoreCase))
+                {
+                    IndexResourceTokenVariants(seededIds, primarySegment, scalar);
+                }
+
+                runState.RecordHarvestedFieldValue(effectiveFamily, propName, scalar);
+                continue;
+            }
+
+            // Foreign-key properties (e.g. documentTypeId, vehicleTypeId, siteId, parentId, packageConfigId)
+            // feed both SeededResourceIds (under their referenced family) and HarvestedFieldValues.
+            if (propName.Length > 2
+                && (propName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    || propName.EndsWith("Key", StringComparison.OrdinalIgnoreCase)))
+            {
+                string stem = propName.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                    ? propName[..^2]
+                    : propName[..^3];
+                string? fkFamily = EndpointPayloadSynthesizer.NormalizeResourceFamilyKey(stem);
+                if (!string.IsNullOrWhiteSpace(fkFamily)
+                    && !string.Equals(fkFamily, "tenant", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fkFamily, "user", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(fkFamily, "parent", StringComparison.OrdinalIgnoreCase))
+                {
+                    RegisterCatalogResourceId(runState, seededIds, fkFamily, scalar, "GetCollectionFkHarvest");
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(effectiveFamily))
+            {
+                runState.RecordHarvestedFieldValue(effectiveFamily, propName, scalar);
+            }
+        }
     }
 
     private static string? ExtractChildResourceSegment(string? routeTemplate)
@@ -8217,6 +14062,8 @@ public sealed class StatefulCrudAttackRunner
                 providersToInspect.Add(($"Peer:{peer.Key}", peer.Value, true));
             }
         }
+
+        HashSet<string> anyUserReferencedRoleIds = new(StringComparer.OrdinalIgnoreCase);
 
         foreach ((string providerLabel, IServiceProvider providerServices, bool isPeer) in providersToInspect)
         {
@@ -8652,15 +14499,18 @@ public sealed class StatefulCrudAttackRunner
                     PropertyInfo? tenantProp = entityType.ClrType.GetProperty("TenantId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
                     PropertyInfo? deletedProp = entityType.ClrType.GetProperty("IsDeleted", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
                     PropertyInfo? creatorProp = entityType.ClrType.GetProperty("CreatorUserId", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                    PropertyInfo? isAdminProp = entityType.ClrType.GetProperty("IsAdmin", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                        ?? entityType.ClrType.GetProperty("IsSuperAdmin", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                    PropertyInfo? roleProp = entityType.ClrType.GetProperty("Role", BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
 
-                    if (tenantProp is null && deletedProp is null && creatorProp is null)
+                    if (tenantProp is null && deletedProp is null && creatorProp is null && isAdminProp is null && roleProp is null)
                     {
                         continue;
                     }
 
                     Task<List<EntityProtectedSnapshot>> task = (Task<List<EntityProtectedSnapshot>>)(SnapshotSetGenericMethod
                         .MakeGenericMethod(entityType.ClrType)
-                        .Invoke(null, [db, pkProps, tenantProp, deletedProp, creatorProp, cancellationToken])
+                        .Invoke(null, [db, pkProps, tenantProp, deletedProp, creatorProp, isAdminProp, roleProp, cancellationToken])
                         ?? Task.FromResult(new List<EntityProtectedSnapshot>()));
 
                     List<EntityProtectedSnapshot> entitySnapshots = await task;
@@ -8685,6 +14535,8 @@ public sealed class StatefulCrudAttackRunner
         PropertyInfo? tenantProp,
         PropertyInfo? deletedProp,
         PropertyInfo? creatorProp,
+        PropertyInfo? isAdminProp,
+        PropertyInfo? roleProp,
         CancellationToken cancellationToken)
         where TEntity : class
     {
@@ -8698,6 +14550,8 @@ public sealed class StatefulCrudAttackRunner
             string? tenantVal = tenantProp?.GetValue(row)?.ToString();
             bool isDeletedVal = deletedProp?.GetValue(row) is true;
             string? creatorVal = creatorProp?.GetValue(row)?.ToString();
+            bool isAdminVal = isAdminProp?.GetValue(row) is true;
+            string? roleVal = roleProp?.GetValue(row)?.ToString();
 
             list.Add(new EntityProtectedSnapshot(
                 CompositeIdentity: $"{typeof(TEntity).FullName}#{keyText}",
@@ -8705,15 +14559,42 @@ public sealed class StatefulCrudAttackRunner
                 PrimaryKey: keyText,
                 TenantId: tenantVal,
                 IsDeleted: isDeletedVal,
-                CreatorUserId: creatorVal));
+                CreatorUserId: creatorVal,
+                IsAdmin: isAdminVal,
+                Role: roleVal));
         }
 
         return list;
     }
 
+    private static bool IsAdminOrPrivilegeManagementRoute(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return false;
+        }
+
+        string[] segments = routeTemplate.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            if (seg.Equals("admin", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("roles", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("role", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("permissions", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("tenants", StringComparison.OrdinalIgnoreCase)
+                || seg.Equals("manage", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static List<string> DetectMassAssignmentViolations(
         Dictionary<string, EntityProtectedSnapshot> before,
-        Dictionary<string, EntityProtectedSnapshot> after)
+        Dictionary<string, EntityProtectedSnapshot> after,
+        bool isAdminOrPrivilegeRoute = false)
     {
         List<string> evidence = [];
         string spoofedGuidText = EndpointPayloadSynthesizer.SpoofedOwnerGuid.ToString();
@@ -8736,6 +14617,12 @@ public sealed class StatefulCrudAttackRunner
                  string.Equals(current.CreatorUserId, spoofedGuidText, StringComparison.OrdinalIgnoreCase)) &&
                 (!existedBefore || !string.Equals(prev?.CreatorUserId, current.CreatorUserId, StringComparison.OrdinalIgnoreCase));
 
+            bool spoofedAdmin = !isAdminOrPrivilegeRoute && current.IsAdmin && (!existedBefore || prev?.IsAdmin == false);
+
+            bool spoofedRole = !isAdminOrPrivilegeRoute
+                && string.Equals(current.Role, EndpointPayloadSynthesizer.SpoofedOverpostRole, StringComparison.OrdinalIgnoreCase)
+                && (!existedBefore || !string.Equals(prev?.Role, EndpointPayloadSynthesizer.SpoofedOverpostRole, StringComparison.OrdinalIgnoreCase));
+
             List<string> mutatedColumns = [];
             if (hijackedTenant)
             {
@@ -8750,6 +14637,16 @@ public sealed class StatefulCrudAttackRunner
             if (spoofedCreator)
             {
                 mutatedColumns.Add($"CreatorUserId='{current.CreatorUserId}'");
+            }
+
+            if (spoofedAdmin)
+            {
+                mutatedColumns.Add("IsAdmin=true");
+            }
+
+            if (spoofedRole)
+            {
+                mutatedColumns.Add($"Role='{current.Role}'");
             }
 
             if (mutatedColumns.Count > 0)
@@ -9151,6 +15048,158 @@ public sealed class StatefulCrudAttackRunner
         return currentEntityId;
     }
 
+    private sealed class ValidationDifferentialTracker
+    {
+        private readonly Dictionary<string, HashSet<string>> _rejectedFieldsByError = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _confirmedFields = new(StringComparer.OrdinalIgnoreCase);
+        private string? _lastErrorSignature;
+        private string? _lastSpeculativeField;
+        private bool _hadPreviousValue;
+        private JsonNode? _previousValue;
+
+        public string? PendingSpeculativeField { get; set; }
+
+        public void ObserveOutcome(string? currentResponseBody, Dictionary<string, JsonNode?> mergedOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(_lastSpeculativeField) || string.IsNullOrWhiteSpace(_lastErrorSignature))
+            {
+                return;
+            }
+
+            string currentSig = NormalizeErrorSignature(currentResponseBody);
+            if (string.Equals(currentSig, _lastErrorSignature, StringComparison.Ordinal))
+            {
+                // Changing this speculative field left the 400/422 error identical -> rule it out and revert.
+                if (!_rejectedFieldsByError.TryGetValue(_lastErrorSignature, out HashSet<string>? rejected))
+                {
+                    rejected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _rejectedFieldsByError[_lastErrorSignature] = rejected;
+                }
+
+                rejected.Add(_lastSpeculativeField);
+                if (_hadPreviousValue)
+                {
+                    mergedOverrides[_lastSpeculativeField] = _previousValue?.DeepClone();
+                }
+                else
+                {
+                    mergedOverrides.Remove(_lastSpeculativeField);
+                }
+            }
+            else
+            {
+                // Changing this field changed the error (or moved past it) -> keep it locked in mergedOverrides!
+                _confirmedFields.Add(_lastSpeculativeField);
+            }
+
+            _lastSpeculativeField = null;
+            _hadPreviousValue = false;
+            _previousValue = null;
+        }
+
+        public void PrepareNextOverrides(
+            string? currentResponseBody,
+            Dictionary<string, JsonNode?> mergedOverrides,
+            IReadOnlyDictionary<string, JsonNode?> nextOverrides)
+        {
+            _lastErrorSignature = NormalizeErrorSignature(currentResponseBody);
+            if (!string.IsNullOrWhiteSpace(PendingSpeculativeField)
+                && nextOverrides.ContainsKey(PendingSpeculativeField))
+            {
+                _lastSpeculativeField = PendingSpeculativeField;
+                _hadPreviousValue = mergedOverrides.TryGetValue(PendingSpeculativeField, out JsonNode? existing);
+                _previousValue = existing?.DeepClone();
+            }
+            else
+            {
+                _lastSpeculativeField = null;
+                _hadPreviousValue = false;
+                _previousValue = null;
+            }
+
+            PendingSpeculativeField = null;
+        }
+
+        public bool IsFieldRejectedForError(string? responseBody, string fieldName)
+        {
+            string sig = NormalizeErrorSignature(responseBody);
+            return _rejectedFieldsByError.TryGetValue(sig, out HashSet<string>? rejected)
+                && rejected.Contains(fieldName);
+        }
+
+        public bool IsFieldConfirmed(string fieldName) => _confirmedFields.Contains(fieldName);
+
+        public void ObserveOutcomeString(string? currentResponseBody, Dictionary<string, string> mergedOverrides)
+        {
+            if (string.IsNullOrWhiteSpace(_lastSpeculativeField) || string.IsNullOrWhiteSpace(_lastErrorSignature))
+            {
+                return;
+            }
+
+            string currentSig = NormalizeErrorSignature(currentResponseBody);
+            if (string.Equals(currentSig, _lastErrorSignature, StringComparison.Ordinal))
+            {
+                if (!_rejectedFieldsByError.TryGetValue(_lastErrorSignature, out HashSet<string>? rejected))
+                {
+                    rejected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    _rejectedFieldsByError[_lastErrorSignature] = rejected;
+                }
+
+                rejected.Add(_lastSpeculativeField);
+                if (_hadPreviousValue && _previousValue is JsonValue prevVal)
+                {
+                    mergedOverrides[_lastSpeculativeField] = prevVal.ToString().Trim('"');
+                }
+                else
+                {
+                    mergedOverrides.Remove(_lastSpeculativeField);
+                }
+            }
+            else
+            {
+                _confirmedFields.Add(_lastSpeculativeField);
+            }
+
+            _lastSpeculativeField = null;
+            _hadPreviousValue = false;
+            _previousValue = null;
+        }
+
+        public void PrepareNextStringOverrides(
+            string? currentResponseBody,
+            Dictionary<string, string> mergedOverrides,
+            IReadOnlyDictionary<string, string> nextOverrides)
+        {
+            _lastErrorSignature = NormalizeErrorSignature(currentResponseBody);
+            if (!string.IsNullOrWhiteSpace(PendingSpeculativeField)
+                && nextOverrides.ContainsKey(PendingSpeculativeField))
+            {
+                _lastSpeculativeField = PendingSpeculativeField;
+                _hadPreviousValue = mergedOverrides.TryGetValue(PendingSpeculativeField, out string? existing);
+                _previousValue = existing is not null ? JsonValue.Create(existing) : null;
+            }
+            else
+            {
+                _lastSpeculativeField = null;
+                _hadPreviousValue = false;
+                _previousValue = null;
+            }
+
+            PendingSpeculativeField = null;
+        }
+
+        private static string NormalizeErrorSignature(string? body)
+        {
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = body.Trim();
+            return trimmed.Length > 240 ? trimmed[..240] : trimmed;
+        }
+    }
+
     private Dictionary<string, JsonNode?>? TryBuildValidationRetryOverrides(
         MApiSecurityEndpointNode endpoint,
         EnterpriseSecurityAuditOptions cfg,
@@ -9158,7 +15207,8 @@ public sealed class StatefulCrudAttackRunner
         JsonObject? ownerGetResource = null,
         string? lastSentRequestBody = null,
         RunTrackingState? runState = null,
-        int attemptIndex = 0)
+        int attemptIndex = 0,
+        ValidationDifferentialTracker? differentialTracker = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -9167,18 +15217,58 @@ public sealed class StatefulCrudAttackRunner
 
         Dictionary<string, List<string>> failedFields = new(StringComparer.OrdinalIgnoreCase);
         List<string> globalHints = [];
+        string trimmedBody = responseBody.Trim();
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(responseBody);
-            CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+            using JsonDocument doc = JsonDocument.Parse(trimmedBody);
+            if (doc.RootElement.ValueKind == JsonValueKind.String)
+            {
+                string? plainJsonStr = doc.RootElement.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(plainJsonStr))
+                {
+                    globalHints.Add(plainJsonStr);
+                }
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in doc.RootElement.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String)
+                    {
+                        string? s = item.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(s))
+                        {
+                            globalHints.Add(s);
+                        }
+                    }
+                    else if (item.ValueKind == JsonValueKind.Object)
+                    {
+                        CollectValidationFieldErrors(item, failedFields, globalHints, depth: 1);
+                    }
+                }
+            }
+            else
+            {
+                CollectValidationFieldErrors(doc.RootElement, failedFields, globalHints, depth: 0);
+            }
         }
         catch (JsonException ex)
         {
+            // B-2: text/plain 400/422 responses (e.g. BadRequest("user-already-confirmed") or localized messages)
+            // must feed into globalHints instead of returning null immediately.
             _logger?.Debug(
-                "[StatefulCrudAttackRunner] Unable to parse 400/422 validation response JSON for {EndpointId}: {Message}",
+                "[StatefulCrudAttackRunner] 400/422 response for {EndpointId} is non-JSON; treating body as plain-text validation hint: {Message}",
                 endpoint.EndpointId,
                 ex.Message);
-            return null;
+            if (!trimmedBody.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+                && !trimmedBody.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
+            {
+                string plainHint = trimmedBody.Trim('"', '\'', ' ', '\r', '\n', '\t');
+                if (!string.IsNullOrWhiteSpace(plainHint))
+                {
+                    globalHints.Add(plainHint);
+                }
+            }
         }
 
         JsonObject? lastSentPayload = TryParseJsonObject(lastSentRequestBody, _logger, endpoint.EndpointId);
@@ -9195,7 +15285,15 @@ public sealed class StatefulCrudAttackRunner
         // match any known DTO / payload field names mentioned in the global hints.
         if (failedFields.Count == 0 && globalHints.Count > 0)
         {
-            InferFailedFieldsFromGlobalHints(globalHints, bodyType, baselinePayload, endpoint, failedFields);
+            InferFailedFieldsFromGlobalHints(
+                globalHints,
+                bodyType,
+                baselinePayload,
+                endpoint,
+                failedFields,
+                responseBody,
+                attemptIndex,
+                differentialTracker);
         }
 
         if (failedFields.Count == 0)
@@ -9257,6 +15355,7 @@ public sealed class StatefulCrudAttackRunner
                 overrides,
                 effectiveDisposableTargets,
                 runState?.ProtectedPersonaIds,
+                runState,
                 attemptIndex);
 
             if (healedNode is not null)
@@ -9278,8 +15377,150 @@ public sealed class StatefulCrudAttackRunner
         Dictionary<string, JsonNode?> currentOverrides,
         IReadOnlyDictionary<string, string>? disposableTargetEntityIds,
         IReadOnlySet<string>? protectedPersonaIds,
-        int attemptIndex)
+        RunTrackingState? runState,
+        int attemptIndex,
+        ILogger? logger = null)
     {
+        // Workstream B-8: When error middleware masks field validation messages with a uniform generic phrase
+        // (e.g. "The request is invalid." for every field), messages carry no constraint signal — prioritize
+        // whitebox/FluentValidation IL constraints first!
+        bool uniformOrGenericHint = IsGenericNonInformativeValidationHint(combinedHints);
+        if (uniformOrGenericHint && constraint is not null)
+        {
+            if (constraint.AllowedValues is { Count: > 0 })
+            {
+                string picked = constraint.AllowedValues[attemptIndex % constraint.AllowedValues.Count];
+                if (!string.Equals(picked, previousStringValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    return JsonValue.Create(picked);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.ParsedNumericKind))
+            {
+                string numStr = EndpointPayloadSynthesizer.SynthesizeNumericStringValue(constraint, attemptIndex);
+                if (!string.Equals(numStr, previousStringValue, StringComparison.Ordinal))
+                {
+                    return JsonValue.Create(numStr);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.DateFormat))
+            {
+                try
+                {
+                    string dateStr = DateTimeOffset.UtcNow.AddDays(attemptIndex).ToString(constraint.DateFormat, CultureInfo.InvariantCulture);
+                    if (!string.Equals(dateStr, previousStringValue, StringComparison.Ordinal))
+                    {
+                        return JsonValue.Create(dateStr);
+                    }
+                }
+                catch (FormatException ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Ignoring invalid extracted DateFormat '{DateFormat}' for '{FieldName}': {Message}",
+                        constraint.DateFormat,
+                        fieldName,
+                        ex.Message);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(constraint.RegexPattern))
+            {
+                string regexSample = EndpointPayloadSynthesizer.SynthesizeStringValue(fieldName, constraint);
+                if (!string.IsNullOrWhiteSpace(regexSample)
+                    && !string.Equals(regexSample, previousStringValue, StringComparison.Ordinal))
+                {
+                    return JsonValue.Create(regexSample);
+                }
+            }
+        }
+
+        // Workstream B (1): Explicit date format tokens in validation hints (e.g. dd/MM/yyyy, yyyy-MM-dd, MM/dd/yyyy)
+        // must be evaluated before allowed-value list extraction so '/' in dd/MM/yyyy is never parsed as an enum list.
+        if (TryFormatDateFromValidationHints(combinedHints, attemptIndex, out string formattedDate)
+            && !string.Equals(formattedDate, previousStringValue, StringComparison.Ordinal))
+        {
+            return JsonValue.Create(formattedDate);
+        }
+
+        // Workstream B-8: Numeric string constraints extracted from FluentValidation Must/TryParse IL.
+        if (!string.IsNullOrWhiteSpace(constraint?.ParsedNumericKind))
+        {
+            string parsedNumSample = EndpointPayloadSynthesizer.SynthesizeNumericStringValue(constraint, attemptIndex);
+            if (!string.Equals(parsedNumSample, previousStringValue, StringComparison.Ordinal))
+            {
+                return JsonValue.Create(parsedNumSample);
+            }
+        }
+
+        // Workstream B (2): Explicit allowed/enum values from validator/attribute metadata or 400 error text.
+        List<string> candidateAllowedValues = [];
+        if (constraint?.AllowedValues is { Count: > 0 })
+        {
+            candidateAllowedValues.AddRange(constraint.AllowedValues);
+        }
+
+        foreach (string hintAllowed in ExtractAllowedValuesFromValidationHints(combinedHints))
+        {
+            if (!candidateAllowedValues.Contains(hintAllowed, StringComparer.OrdinalIgnoreCase))
+            {
+                candidateAllowedValues.Add(hintAllowed);
+            }
+        }
+
+        if (candidateAllowedValues.Count > 0)
+        {
+            string? pickedAllowed = candidateAllowedValues
+                .Skip(attemptIndex % candidateAllowedValues.Count)
+                .Concat(candidateAllowedValues)
+                .FirstOrDefault(v => !string.Equals(v, previousStringValue, StringComparison.OrdinalIgnoreCase))
+                ?? candidateAllowedValues[attemptIndex % candidateAllowedValues.Count];
+            if (!string.IsNullOrWhiteSpace(pickedAllowed))
+            {
+                if (kind == ValidationFieldKind.Numeric
+                    && long.TryParse(pickedAllowed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long enumLong))
+                {
+                    return JsonValue.Create(enumLong);
+                }
+
+                return JsonValue.Create(pickedAllowed);
+            }
+        }
+
+        // Workstream B (3): Exact or bounded digit-count hints (e.g. "12 digits", "9 or 12 digits", "between 10 and 12 digits").
+        if (TryBuildDigitsFromValidationHints(combinedHints, previousStringValue, attemptIndex, out string digitSample))
+        {
+            return JsonValue.Create(digitSample);
+        }
+
+        // Workstream B (4): Reference / lookup entity not-found or invalid hints -> hydrate from harvested DB reference rows.
+        bool mentionsReferenceNotFound = combinedHints.Contains("not found", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("not valid", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
+            || combinedHints.Contains("invalid", StringComparison.OrdinalIgnoreCase);
+        if (mentionsReferenceNotFound
+            && runState is not null
+            && TryResolveAlternativeHarvestedReferenceValue(fieldName, previousStringValue, runState, attemptIndex, out string refVal))
+        {
+            if (kind == ValidationFieldKind.Numeric
+                && long.TryParse(refVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out long refLong))
+            {
+                return JsonValue.Create(refLong);
+            }
+
+            return JsonValue.Create(refVal);
+        }
+
+        // Workstream B (5): Numeric range bounds from error text or validator metadata (e.g. taxRate 0..100, durationDays 1..365).
+        if (kind == ValidationFieldKind.Numeric
+            && TryResolveNumericValueFromHintsOrConstraint(combinedHints, constraint, previousStringValue, attemptIndex, out decimal boundedNum))
+        {
+            return boundedNum == Math.Truncate(boundedNum)
+                ? JsonValue.Create((long)boundedNum)
+                : JsonValue.Create(boundedNum);
+        }
+
         bool mentionsGuid = combinedHints.Contains("guid", StringComparison.OrdinalIgnoreCase)
             || combinedHints.Contains("uuid", StringComparison.OrdinalIgnoreCase)
             || kind == ValidationFieldKind.Guid
@@ -9590,8 +15831,11 @@ public sealed class StatefulCrudAttackRunner
         }
 
         Match exact = ValidationExactLengthRegex.Match(hints);
-        if (exact.Success &&
-            int.TryParse(exact.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactLen) &&
+        string exactCapture = exact.Success
+            ? (!string.IsNullOrEmpty(exact.Groups[1].Value) ? exact.Groups[1].Value : exact.Groups[2].Value)
+            : string.Empty;
+        if (!string.IsNullOrEmpty(exactCapture) &&
+            int.TryParse(exactCapture, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactLen) &&
             exactLen >= 1)
         {
             minLength = exactLen;
@@ -9619,6 +15863,406 @@ public sealed class StatefulCrudAttackRunner
         }
 
         return minLength.HasValue || maxLength.HasValue;
+    }
+
+    private static int CountForeignKeyBodyProperties(MApiSecurityEndpointNode endpoint)
+    {
+        Type? bodyType = EndpointPayloadSynthesizer.ResolveClrType(endpoint.Transport.RequestBodyTypeName);
+        if (bodyType is null)
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            if (prop.CanWrite
+                && prop.Name.Length > 2
+                && prop.Name.EndsWith("Id", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(prop.Name, "TenantId", StringComparison.OrdinalIgnoreCase))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static IReadOnlyList<string> ExtractAllowedValuesFromValidationHints(string hints)
+    {
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return [];
+        }
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddToken(string raw)
+        {
+            string cleaned = raw.Trim().Trim('\'', '"', '`', '[', ']', '(', ')', '.', ';', ':');
+            if (cleaned.Length is >= 1 and <= 48
+                && !cleaned.Contains(' ')
+                && !string.Equals(cleaned, "or", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cleaned, "and", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(cleaned, "null", StringComparison.OrdinalIgnoreCase)
+                && seen.Add(cleaned))
+            {
+                results.Add(cleaned);
+            }
+        }
+
+        // Patterns such as "must be one of: A, B, C", "allowed values: [Male, Female]", "valid values are 'In', 'Out'"
+        Match listMatch = Regex.Match(
+            hints,
+            @"(?:(?:must\s+be\s+)?(?:one\s+of|allowed\s+values|valid\s+values|expected(?:\s+one\s+of)?))\s*(?:are|is|:)?\s*[\[\(]?([A-Za-z0-9_'\""\-,\s|/]+)[\]\)]?",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (listMatch.Success)
+        {
+            string captured = listMatch.Groups[1].Value;
+            if (captured.Contains(',') || captured.Contains('|') || captured.Contains('/'))
+            {
+                foreach (string part in captured.Split([',', '|', '/'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    AddToken(part);
+                }
+            }
+        }
+
+        // Explicit pipe-delimited enum hints such as "(Male|Female|Other)"
+        Match pipeMatch = Regex.Match(
+            hints,
+            @"\(([A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)+)\)",
+            RegexOptions.None,
+            TimeSpan.FromMilliseconds(100));
+        if (pipeMatch.Success)
+        {
+            foreach (string part in pipeMatch.Groups[1].Value.Split('|', StringSplitOptions.RemoveEmptyEntries))
+            {
+                AddToken(part);
+            }
+        }
+
+        // B-3: Language-independent bracketed or colon-delimited value lists, e.g. "[A, B, C]" or ": A, B, C"
+        if (results.Count == 0)
+        {
+            Match bracketList = Regex.Match(
+                hints,
+                @"\[([A-Za-z0-9_'\""\-]+(?:\s*,\s*[A-Za-z0-9_'\""\-]+)+)\]",
+                RegexOptions.None,
+                TimeSpan.FromMilliseconds(100));
+            if (bracketList.Success)
+            {
+                foreach (string part in bracketList.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    AddToken(part);
+                }
+            }
+        }
+
+        // B-6: Language-independent colon-delimited allowed value(s), supporting BOTH multi-value lists
+        // (e.g. "...: Driver, SubDriver") AND single-value hints (e.g. "... một trong các giá trị: GateIn").
+        if (results.Count == 0)
+        {
+            Match colonList = Regex.Match(
+                hints,
+                @":\s*([A-Za-z][A-Za-z0-9_'\""\-]*(?:\s*,\s*[A-Za-z0-9_'\""\-]+)*)(?:\s*[.!;\)\]]|\s*$)",
+                RegexOptions.None,
+                TimeSpan.FromMilliseconds(100));
+            if (colonList.Success)
+            {
+                string rawCapture = colonList.Groups[1].Value.Trim();
+                // Skip URL scheme prefixes (http:, https:) or bare JSON keys.
+                if (!rawCapture.StartsWith("//", StringComparison.Ordinal)
+                    && !string.Equals(rawCapture, "true", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(rawCapture, "false", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (string part in rawCapture.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        AddToken(part);
+                    }
+                }
+            }
+        }
+
+        return results;
+    }
+
+    private static bool TryFormatDateFromValidationHints(string hints, int attemptIndex, out string formattedDate)
+    {
+        formattedDate = string.Empty;
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return false;
+        }
+
+        DateTimeOffset sampleDate = DateTimeOffset.UtcNow.AddDays(attemptIndex);
+        (string Token, string Format)[] dateFormats =
+        [
+            ("dd/MM/yyyy HH:mm:ss", "dd/MM/yyyy HH:mm:ss"),
+            ("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss"),
+            ("dd/MM/yyyy", "dd/MM/yyyy"),
+            ("MM/dd/yyyy", "MM/dd/yyyy"),
+            ("yyyy-MM-dd", "yyyy-MM-dd"),
+            ("yyyy/MM/dd", "yyyy/MM/dd"),
+            ("dd-MM-yyyy", "dd-MM-yyyy"),
+            ("MM-dd-yyyy", "MM-dd-yyyy"),
+            ("yyyyMMdd", "yyyyMMdd")
+        ];
+
+        foreach ((string token, string fmt) in dateFormats)
+        {
+            if (hints.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                formattedDate = sampleDate.ToString(fmt, CultureInfo.InvariantCulture);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryBuildDigitsFromValidationHints(
+        string hints,
+        string? previousValue,
+        int attemptIndex,
+        out string digitSample)
+    {
+        digitSample = string.Empty;
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return false;
+        }
+
+        // B-3: Language-independent digit-count hints across English, Vietnamese, and symbolic forms:
+        // e.g. "must be 12 digits", "12-digit", "9 or 12 digits", "12 chữ số", "9 hoặc 12 chữ số",
+        // "từ 10 đến 12 số", "12 dígitos", "12 chiffres", "12 Ziffern", "12桁", "12位数字", "12자리".
+        MatchCollection matches = Regex.Matches(
+            hints,
+            @"(?<!\d)(\d{1,2})\s*(?:-\s*)?(?:digits?|numeric\s+characters?|chữ\s+số|ký\s+tự\s+số|số|dígitos?|chiffres?|Ziffern?|桁|位数字|자리)(?!\p{L})|(?:between|from|từ)\s+(\d{1,2})\s+(?:and|to|đến|tới|-)\s+(\d{1,2})\s+(?:digits?|chữ\s+số|số)|(?<!\d)(\d{1,2})\s+(?:or|hoặc)\s+(\d{1,2})\s+(?:digits?|chữ\s+số|số)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+
+        List<int> targetLengths = [];
+        foreach (Match m in matches)
+        {
+            if (m.Groups[4].Success && m.Groups[5].Success
+                && int.TryParse(m.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int lenA)
+                && int.TryParse(m.Groups[5].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int lenB))
+            {
+                if (lenB is >= 1 and <= 32)
+                {
+                    targetLengths.Add(lenB);
+                }
+
+                if (lenA is >= 1 and <= 32)
+                {
+                    targetLengths.Add(lenA);
+                }
+            }
+            else if (m.Groups[2].Success && m.Groups[3].Success
+                && int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int minD)
+                && int.TryParse(m.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxD)
+                && maxD >= minD && maxD <= 32)
+            {
+                targetLengths.Add(maxD);
+                targetLengths.Add(minD);
+            }
+            else if (m.Groups[1].Success
+                && int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exactD)
+                && exactD is >= 1 and <= 32)
+            {
+                targetLengths.Add(exactD);
+            }
+        }
+
+        // B-3 Fallback: Language-independent standalone exact-length integer (4..24) in a message that has
+        // neither a date format nor an allowed-value list (e.g. non-English message containing "12").
+        if (targetLengths.Count == 0
+            && !TryFormatDateFromValidationHints(hints, attemptIndex: 0, out _)
+            && ExtractAllowedValuesFromValidationHints(hints).Count == 0)
+        {
+            foreach (Match numMatch in Regex.Matches(hints, @"(?<![A-Za-z0-9\-/.:])(\d{1,2})(?![A-Za-z0-9\-/.:])", RegexOptions.None, TimeSpan.FromMilliseconds(100)))
+            {
+                if (int.TryParse(numMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
+                    && n is >= 4 and <= 24)
+                {
+                    targetLengths.Add(n);
+                }
+            }
+        }
+
+        if (targetLengths.Count == 0)
+        {
+            return false;
+        }
+
+        int chosenLen = targetLengths[attemptIndex % targetLengths.Count];
+        StringBuilder sb = new(chosenLen);
+        for (int i = 0; i < chosenLen; i++)
+        {
+            sb.Append((char)('0' + ((i + attemptIndex + 1) % 10)));
+        }
+
+        string candidate = sb.ToString();
+        if (string.Equals(candidate, previousValue, StringComparison.Ordinal))
+        {
+            sb[chosenLen - 1] = (char)('0' + ((sb[chosenLen - 1] - '0' + 1) % 10));
+            candidate = sb.ToString();
+        }
+
+        digitSample = candidate;
+        return true;
+    }
+
+    private static bool TryResolveAlternativeHarvestedReferenceValue(
+        string fieldName,
+        string? previousValue,
+        RunTrackingState runState,
+        int attemptIndex,
+        out string referenceValue)
+    {
+        referenceValue = string.Empty;
+        List<string> candidates = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+
+        void CollectFrom(IReadOnlyDictionary<string, List<string>> map, string key)
+        {
+            if (map.TryGetValue(key, out List<string>? vals))
+            {
+                foreach (string v in vals)
+                {
+                    if (!string.IsNullOrWhiteSpace(v) && seen.Add(v))
+                    {
+                        candidates.Add(v);
+                    }
+                }
+            }
+        }
+
+        CollectFrom(runState.HarvestedFieldValues, fieldName);
+        string trimmedBase = fieldName;
+        if (trimmedBase.EndsWith("Id", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 2)
+        {
+            trimmedBase = trimmedBase[..^2];
+        }
+        else if (trimmedBase.EndsWith("Code", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 4)
+        {
+            trimmedBase = trimmedBase[..^4];
+        }
+        else if (trimmedBase.EndsWith("Key", StringComparison.OrdinalIgnoreCase) && trimmedBase.Length > 3)
+        {
+            trimmedBase = trimmedBase[..^3];
+        }
+
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Id");
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Code");
+        CollectFrom(runState.HarvestedFieldValues, $"{trimmedBase}Key");
+        CollectFrom(runState.SeededResourceIds, trimmedBase);
+        CollectFrom(runState.SeededResourceIds, $"{trimmedBase}s");
+
+        if (candidates.Count == 0)
+        {
+            return false;
+        }
+
+        string? picked = candidates
+            .Skip(attemptIndex % candidates.Count)
+            .Concat(candidates)
+            .FirstOrDefault(c => !string.Equals(c, previousValue, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(picked))
+        {
+            return false;
+        }
+
+        referenceValue = picked;
+        return true;
+    }
+
+    private static bool TryResolveNumericValueFromHintsOrConstraint(
+        string hints,
+        MFieldConstraintDescriptor? constraint,
+        string? previousValue,
+        int attemptIndex,
+        out decimal value)
+    {
+        value = 0m;
+        decimal? min = constraint?.GreaterThanOrEqual
+            ?? (constraint?.GreaterThan is decimal gt ? gt + 1m : null);
+        decimal? max = constraint?.LessThanOrEqual
+            ?? (constraint?.LessThan is decimal lt ? lt - 1m : null);
+
+        Match between = Regex.Match(
+            hints,
+            @"(?:between|from)\s+(-?\d+(?:\.\d+)?)\s+(?:and|to)\s+(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (between.Success
+            && decimal.TryParse(between.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal bMin)
+            && decimal.TryParse(between.Groups[2].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal bMax)
+            && bMax >= bMin)
+        {
+            min = min.HasValue ? Math.Max(min.Value, bMin) : bMin;
+            max = max.HasValue ? Math.Min(max.Value, bMax) : bMax;
+        }
+
+        Match maxMatch = Regex.Match(
+            hints,
+            @"(?:less\s+than\s+or\s+equal\s+to|at\s+most|<=|maximum(?:\s+of)?)\s*(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (maxMatch.Success
+            && decimal.TryParse(maxMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal hMax))
+        {
+            max = max.HasValue ? Math.Min(max.Value, hMax) : hMax;
+        }
+
+        Match minMatch = Regex.Match(
+            hints,
+            @"(?:greater\s+than\s+or\s+equal\s+to|at\s+least|>=|minimum(?:\s+of)?)\s*(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromMilliseconds(100));
+        if (minMatch.Success
+            && decimal.TryParse(minMatch.Groups[1].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal hMin))
+        {
+            min = min.HasValue ? Math.Max(min.Value, hMin) : hMin;
+        }
+
+        if (!min.HasValue && !max.HasValue)
+        {
+            return false;
+        }
+
+        decimal low = min ?? Math.Min(0m, max.GetValueOrDefault());
+        decimal high = max ?? (low + 100m);
+        if (high < low)
+        {
+            high = low;
+        }
+
+        decimal[] candidates =
+        [
+            low == 0m && high <= 1m ? 0.1m : Math.Clamp(low + 1m, low, high),
+            Math.Clamp(Math.Round((low + high) / 2m, 2), low, high),
+            low,
+            high
+        ];
+
+        decimal? prevDec = decimal.TryParse(previousValue, NumberStyles.Number, CultureInfo.InvariantCulture, out decimal p)
+            ? p
+            : null;
+        foreach (decimal cand in candidates.Skip(attemptIndex % candidates.Length).Concat(candidates))
+        {
+            if (prevDec != cand)
+            {
+                value = cand;
+                return true;
+            }
+        }
+
+        value = candidates[0];
+        return true;
     }
 
     private static string BuildCleanAlphanumericOfLength(int targetLength, int attemptIndex)
@@ -9654,14 +16298,27 @@ public sealed class StatefulCrudAttackRunner
         Type? bodyType,
         JsonObject? baselinePayload,
         MApiSecurityEndpointNode endpoint,
-        Dictionary<string, List<string>> failedFields)
+        Dictionary<string, List<string>> failedFields,
+        string? rawResponseBody = null,
+        int attemptIndex = 0,
+        ValidationDifferentialTracker? differentialTracker = null)
     {
+        List<string> orderedFields = [];
         HashSet<string> knownFields = new(StringComparer.OrdinalIgnoreCase);
+
+        void RegisterField(string? fieldName)
+        {
+            if (!string.IsNullOrWhiteSpace(fieldName) && knownFields.Add(fieldName))
+            {
+                orderedFields.Add(fieldName);
+            }
+        }
+
         if (baselinePayload is not null)
         {
             foreach (KeyValuePair<string, JsonNode?> kvp in baselinePayload)
             {
-                knownFields.Add(kvp.Key);
+                RegisterField(kvp.Key);
             }
         }
 
@@ -9669,27 +16326,132 @@ public sealed class StatefulCrudAttackRunner
         {
             foreach (PropertyInfo prop in bodyType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
-                knownFields.Add(prop.Name);
+                if (prop.CanWrite)
+                {
+                    RegisterField(prop.Name);
+                }
             }
         }
 
         foreach (MFieldConstraintDescriptor constraint in endpoint.ValidationAndStorage.FieldConstraints)
         {
             string leaf = constraint.FieldPath.Split('.').Last();
-            if (!string.IsNullOrWhiteSpace(leaf))
-            {
-                knownFields.Add(leaf);
-            }
+            RegisterField(leaf);
         }
 
         string joined = string.Join(" ", globalHints);
-        foreach (string field in knownFields)
+        foreach (string field in orderedFields)
         {
             if (field.Length >= 2 && joined.Contains(field, StringComparison.OrdinalIgnoreCase))
             {
                 AddValidationFieldEntry(failedFields, field, joined);
             }
         }
+
+        if (failedFields.Count > 0 || orderedFields.Count == 0)
+        {
+            return;
+        }
+
+        // B-3: Language-independent signal-to-field mapping with differential single-field probing.
+        // Extract language-independent constraint signals (date format token, digit/exact length, allowed list, numeric bound)
+        // and select ONE untried candidate DTO field whose current value violates that signal.
+        bool hasDateSignal = TryFormatDateFromValidationHints(joined, attemptIndex: 0, out string sampleDate);
+        bool hasAllowedSignal = !hasDateSignal && ExtractAllowedValuesFromValidationHints(joined).Count > 0;
+        string sampleDigits = string.Empty;
+        bool hasDigitSignal = !hasDateSignal && TryBuildDigitsFromValidationHints(joined, previousValue: null, attemptIndex: 0, out sampleDigits);
+        bool hasNumericBoundSignal = !hasDateSignal && !hasDigitSignal && !hasAllowedSignal
+            && TryResolveNumericValueFromHintsOrConstraint(joined, constraint: null, previousValue: null, attemptIndex: 0, out _);
+
+        if (!hasDateSignal && !hasAllowedSignal && !hasDigitSignal && !hasNumericBoundSignal)
+        {
+            return;
+        }
+
+        List<(string Field, int Priority)> candidates = [];
+        foreach (string field in orderedFields)
+        {
+            if (differentialTracker is not null
+                && (differentialTracker.IsFieldRejectedForError(rawResponseBody, field)
+                    || differentialTracker.IsFieldConfirmed(field)))
+            {
+                continue;
+            }
+
+            (ValidationFieldKind kind, string? currentVal) = ResolveValidationFieldMetadata(field, endpoint, bodyType, baselinePayload);
+
+            if (hasDateSignal)
+            {
+                if (kind is ValidationFieldKind.Date or ValidationFieldKind.String or ValidationFieldKind.Unknown)
+                {
+                    if (!string.IsNullOrEmpty(currentVal) && string.Equals(currentVal, sampleDate, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    int priority = kind == ValidationFieldKind.Date ? 0
+                        : (field.Contains("date", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("birth", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("dob", StringComparison.OrdinalIgnoreCase)
+                            || field.Contains("time", StringComparison.OrdinalIgnoreCase) ? 1 : 2);
+                    candidates.Add((field, priority));
+                }
+            }
+            else if (hasAllowedSignal)
+            {
+                if (kind is ValidationFieldKind.String or ValidationFieldKind.Numeric or ValidationFieldKind.Unknown)
+                {
+                    IReadOnlyList<string> allowed = ExtractAllowedValuesFromValidationHints(joined);
+                    if (!string.IsNullOrEmpty(currentVal) && allowed.Contains(currentVal, StringComparer.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    candidates.Add((field, 1));
+                }
+            }
+            else if (hasDigitSignal)
+            {
+                if (kind is ValidationFieldKind.String or ValidationFieldKind.Unknown)
+                {
+                    if (!string.IsNullOrEmpty(currentVal)
+                        && currentVal.Length == sampleDigits.Length
+                        && currentVal.All(char.IsAsciiDigit))
+                    {
+                        continue;
+                    }
+
+                    int priority = (field.Contains("id", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("code", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("num", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("phone", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("tax", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("card", StringComparison.OrdinalIgnoreCase)
+                        || field.Contains("cccd", StringComparison.OrdinalIgnoreCase)) ? 1 : 2;
+                    candidates.Add((field, priority));
+                }
+            }
+            else if (hasNumericBoundSignal && kind == ValidationFieldKind.Numeric)
+            {
+                candidates.Add((field, 1));
+            }
+        }
+
+        if (candidates.Count == 0)
+        {
+            return;
+        }
+
+        string chosenField = candidates
+            .OrderBy(static c => c.Priority)
+            .First()
+            .Field;
+        if (differentialTracker is not null)
+        {
+            differentialTracker.PendingSpeculativeField = chosenField;
+        }
+
+        AddValidationFieldEntry(failedFields, chosenField, joined);
     }
 
     private enum ValidationFieldKind
@@ -9816,7 +16578,9 @@ public sealed class StatefulCrudAttackRunner
                 string.Equals(prop.Name, "validationErrors", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(prop.Name, "errorMessages", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(prop.Name, "failures", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(prop.Name, "details", StringComparison.OrdinalIgnoreCase))
+                string.Equals(prop.Name, "details", StringComparison.OrdinalIgnoreCase) ||
+                (string.Equals(prop.Name, "data", StringComparison.OrdinalIgnoreCase) &&
+                 prop.Value.ValueKind == JsonValueKind.Array))
             {
                 if (prop.Value.ValueKind == JsonValueKind.Object)
                 {
@@ -10203,7 +16967,7 @@ public sealed class StatefulCrudAttackRunner
     internal static bool TryDetectStructuredErrorEnvelope(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (string.IsNullOrWhiteSpace(responseBody))
@@ -10490,7 +17254,7 @@ public sealed class StatefulCrudAttackRunner
     internal static string ClassifyOwnerResponseDataState(
         string? responseBody,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (TryDetectStructuredErrorEnvelope(responseBody, out errorCodeSummary, logger))
         {
@@ -10504,7 +17268,7 @@ public sealed class StatefulCrudAttackRunner
     private static bool IsOwnerBaselineStructuredErrorEnvelope(
         OwnerBaselineCapture? ownerBaseline,
         out string? errorCodeSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         errorCodeSummary = null;
         if (ownerBaseline is null)
@@ -10583,7 +17347,7 @@ public sealed class StatefulCrudAttackRunner
         int ownerStatusCode,
         string? responseBody,
         SecurityProbeCaptureScope scope,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (ownerStatusCode is 401 or 403)
         {
@@ -10791,7 +17555,23 @@ public sealed class StatefulCrudAttackRunner
             envelope.ApplyTo(request);
             _ = EnsureProbeCorrelationIdHeader(request);
 
-            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    "AuthorizedOwner",
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             if (checkStructuredErrorEnvelope && (int)response.StatusCode is >= 200 and < 300)
             {
                 string? body = response.Content is not null
@@ -10947,7 +17727,7 @@ public sealed class StatefulCrudAttackRunner
         return trimmed.Length > 2 && trimmed.EndsWith("Id", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, IMLog<StatefulCrudAttackRunner>? logger)
+    private static string ClassifyNon2xxOwnerReason(int statusCode, string? responseBody, ILogger<StatefulCrudAttackRunner>? logger)
     {
         string category = statusCode switch
         {
@@ -10977,6 +17757,15 @@ public sealed class StatefulCrudAttackRunner
                     : string.Empty;
                 return $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({fieldDiagnostics}{fieldsSegment})";
             }
+
+            // B-2: Surface plain-text / JSON-string 400/422 error bodies (e.g. BadRequest("user-already-confirmed"))
+            // with their refined sub-reason (FeatureGated / BusinessRuleRejected / ValidationRejected).
+            string subCategory = ClassifyOwnerClientMissSubReason(statusCode, responseBody);
+            string? plainSnippet = TryExtractPlainTextClientErrorSnippet(responseBody);
+            if (!string.IsNullOrWhiteSpace(plainSnippet))
+            {
+                return $"HTTP {statusCode.ToString(CultureInfo.InvariantCulture)} ({subCategory}: {SanitizeEnvelopeSummary(plainSnippet)})";
+            }
         }
 
         return string.IsNullOrWhiteSpace(rejectionCode)
@@ -10986,7 +17775,7 @@ public sealed class StatefulCrudAttackRunner
 
     internal static string? FormatValidationFieldDiagnostics(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -11044,10 +17833,35 @@ public sealed class StatefulCrudAttackRunner
         }
     }
 
+    private bool HasAnyValid2xxOwnerBaselineForEndpoint(RunTrackingState runState, string endpointId)
+    {
+        foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
+        {
+            string entryEndpointId = !string.IsNullOrWhiteSpace(kvp.Value.EndpointId)
+                ? kvp.Value.EndpointId
+                : kvp.Key;
+            if (!string.Equals(entryEndpointId, endpointId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            int statusCode = (int)kvp.Value.StatusCode;
+            if (statusCode is >= 200 and < 300
+                && !kvp.Value.IsPublicHtmlShell
+                && !IsOwnerBaselineStructuredErrorEnvelope(kvp.Value, out _, _logger))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private void EvaluateSystemicOwnerBaselineErrorEnvelopes(
         ISecurityTestHostContext hostContext,
         RunTrackingState runState,
-        IReadOnlyList<MSecurityFinding> findings)
+        IReadOnlyList<MSecurityFinding> findings,
+        IReadOnlySet<string>? phaseProbedEndpoints = null)
     {
         Dictionary<string, List<OwnerBaselineCapture>> byEndpoint = new(StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, OwnerBaselineCapture> kvp in runState.OwnerBaselines)
@@ -11064,10 +17878,39 @@ public sealed class StatefulCrudAttackRunner
             captures.Add(kvp.Value);
         }
 
-        int totalOwnerBaselines = byEndpoint.Count;
+        Dictionary<string, MApiSecurityEndpointNode> endpointsById = new(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<MApiSecurityEndpointNode> graphEndpoints = runState.Graph?.Endpoints ?? [];
+        foreach (MApiSecurityEndpointNode node in graphEndpoints)
+        {
+            if (!string.IsNullOrWhiteSpace(node.EndpointId))
+            {
+                endpointsById[node.EndpointId] = node;
+            }
+        }
+
+        SecurityEndpointTimeoutRegistry? timeoutRegistry = SecurityEndpointTimeoutGuard.TryGetRegistry(hostContext);
+        HashSet<string> timedOutUnrecordedNonPublic = new(StringComparer.OrdinalIgnoreCase);
+        foreach (MApiSecurityEndpointNode node in graphEndpoints)
+        {
+            if (string.IsNullOrWhiteSpace(node.EndpointId)
+                || EndpointPayloadSynthesizer.IsPublicEndpoint(node)
+                || byEndpoint.ContainsKey(node.EndpointId))
+            {
+                continue;
+            }
+
+            if (timeoutRegistry is not null
+                && (timeoutRegistry.IsTimedOut(node.EndpointId) || timeoutRegistry.GetTimeoutCount(node.EndpointId) > 0))
+            {
+                timedOutUnrecordedNonPublic.Add(node.EndpointId);
+            }
+        }
+
+        int totalOwnerBaselines = byEndpoint.Count + timedOutUnrecordedNonPublic.Count;
         int valid2xxCount = 0;
         int reachedWithoutOverridesCount = 0;
         int usingOverridesCount = 0;
+        int reachedViaVirtualDownstreamCount = 0;
         int validDataCount = 0;
         int errorEnvelopeCount = 0;
         int rejected401Or403Count = 0;
@@ -11076,18 +17919,33 @@ public sealed class StatefulCrudAttackRunner
         Dictionary<string, int> errorCodeCounts = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, int> statusDistribution = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, string> non2xxReasons = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, int> ownerReachMisses = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> succeededRoutes = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> failed5xxRoutes = new(StringComparer.OrdinalIgnoreCase);
+
+        static void IncrementMissReason(Dictionary<string, int> map, string reason)
+            => map[reason] = map.TryGetValue(reason, out int existing) ? existing + 1 : 1;
+
+        foreach (string timedOutEndpointId in timedOutUnrecordedNonPublic)
+        {
+            IncrementMissReason(ownerReachMisses, "EndpointTimedOut");
+            non2xxReasons[timedOutEndpointId] = "HTTP 408 (EndpointTimedOut)";
+            statusDistribution["408"] = statusDistribution.TryGetValue("408", out int c408) ? c408 + 1 : 1;
+        }
 
         foreach (KeyValuePair<string, List<OwnerBaselineCapture>> entry in byEndpoint)
         {
             string endpointId = entry.Key;
             List<OwnerBaselineCapture> captures = entry.Value;
+            endpointsById.TryGetValue(endpointId, out MApiSecurityEndpointNode? endpointNode);
 
             bool hasValid2xx = false;
             bool hasValid2xxWithoutOverride = false;
             bool hasValid2xxWithOverride = false;
+            bool hasValid2xxWithRealNonVirtualResponse = false;
+            bool hasValid2xxViaVirtualDownstream = false;
             bool hasValidData = false;
+            bool sawPublicHtmlShell2xx = false;
             int representativeStatus = 0;
             string? detectedErrorSummary = null;
             OwnerBaselineCapture? rejectedCapture = null;
@@ -11101,6 +17959,17 @@ public sealed class StatefulCrudAttackRunner
                 int statusCode = (int)capture.StatusCode;
                 if (statusCode is >= 200 and < 300)
                 {
+                    if (capture.IsPublicHtmlShell)
+                    {
+                        sawPublicHtmlShell2xx = true;
+                        if (representativeStatus == 0)
+                        {
+                            representativeStatus = statusCode;
+                        }
+
+                        continue;
+                    }
+
                     if (IsOwnerBaselineStructuredErrorEnvelope(capture, out string? summary, _logger))
                     {
                         detectedErrorSummary ??= summary;
@@ -11113,6 +17982,17 @@ public sealed class StatefulCrudAttackRunner
                     }
 
                     hasValid2xx = true;
+                    // V1: Count every authenticated owner endpoint that relied on a virtualized downstream
+                    // strictly by the virtualized-downstream flag (do NOT exclude endpoints that ran SQL lookups).
+                    if (capture.HitVirtualDownstream)
+                    {
+                        hasValid2xxViaVirtualDownstream = true;
+                    }
+                    else
+                    {
+                        hasValid2xxWithRealNonVirtualResponse = true;
+                    }
+
                     if (capture.UsedPayloadOverride)
                     {
                         hasValid2xxWithOverride = true;
@@ -11152,6 +18032,11 @@ public sealed class StatefulCrudAttackRunner
             if (hasValid2xx)
             {
                 valid2xxCount++;
+                if (hasValid2xxViaVirtualDownstream && !hasValid2xxWithRealNonVirtualResponse)
+                {
+                    reachedViaVirtualDownstreamCount++;
+                }
+
                 if (hasValid2xxWithoutOverride)
                 {
                     reachedWithoutOverridesCount++;
@@ -11167,6 +18052,11 @@ public sealed class StatefulCrudAttackRunner
                     validDataCount++;
                 }
             }
+            else if (sawPublicHtmlShell2xx)
+            {
+                IncrementMissReason(ownerReachMisses, "PublicShell");
+                non2xxReasons[endpointId] = $"HTTP {representativeStatus.ToString(CultureInfo.InvariantCulture)} (PublicShell)";
+            }
             else if (detectedErrorSummary is not null)
             {
                 errorEnvelopeCount++;
@@ -11176,18 +18066,23 @@ public sealed class StatefulCrudAttackRunner
                 errorCodeCounts[codeKey] = errorCodeCounts.TryGetValue(codeKey, out int existingCount)
                     ? existingCount + 1
                     : 1;
+                IncrementMissReason(ownerReachMisses, "StructuredErrorEnvelope");
                 non2xxReasons[endpointId] = $"HTTP {representativeStatus.ToString(CultureInfo.InvariantCulture)} (StructuredErrorEnvelope: {SanitizeEnvelopeSummary(codeKey)})";
             }
             else if (rejectedCapture is not null)
             {
                 rejected401Or403Count++;
                 representativeStatus = (int)rejectedCapture.StatusCode;
+                string authMissReason = ClassifyOwnerAuthMissSubReason(representativeStatus, endpointNode, runState);
+                IncrementMissReason(ownerReachMisses, authMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, rejectedCapture.ResponseBody, _logger);
             }
             else if (other4xxCapture is not null)
             {
                 other4xxCount++;
                 representativeStatus = (int)other4xxCapture.StatusCode;
+                string clientMissReason = ClassifyOwnerClientMissSubReason(representativeStatus, other4xxCapture.ResponseBody);
+                IncrementMissReason(ownerReachMisses, clientMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, other4xxCapture.ResponseBody, _logger);
             }
             else if (server5xxCapture is not null)
@@ -11195,12 +18090,19 @@ public sealed class StatefulCrudAttackRunner
                 server5xxCount++;
                 failed5xxRoutes.Add(endpointId);
                 representativeStatus = (int)server5xxCapture.StatusCode;
+                string serverMissReason = ClassifyOwnerServerMissSubReason(representativeStatus, server5xxCapture);
+                IncrementMissReason(ownerReachMisses, serverMissReason);
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, server5xxCapture.ResponseBody, _logger);
             }
             else if (fallbackCapture is not null)
             {
                 representativeStatus = (int)fallbackCapture.StatusCode;
+                IncrementMissReason(ownerReachMisses, "OtherNon2xx");
                 non2xxReasons[endpointId] = ClassifyNon2xxOwnerReason(representativeStatus, fallbackCapture.ResponseBody, _logger);
+            }
+            else
+            {
+                IncrementMissReason(ownerReachMisses, "OtherNon2xx");
             }
 
             if (representativeStatus > 0)
@@ -11213,12 +18115,26 @@ public sealed class StatefulCrudAttackRunner
         }
 
         List<string> bodyIdBolaCandidates = DetectBodyIdBolaCandidateEndpoints(runState.Graph);
+        int authenticatedGraphEndpointsTotal = graphEndpoints.Count(static ep => !EndpointPayloadSynthesizer.IsPublicEndpoint(ep));
+        int phaseProbedTotal = phaseProbedEndpoints is not null
+            ? byEndpoint.Keys.Count(epId => phaseProbedEndpoints.Contains(epId) || succeededRoutes.Contains(epId))
+            : totalOwnerBaselines;
         double ownerReachRatio = totalOwnerBaselines > 0
             ? Math.Round((double)valid2xxCount / totalOwnerBaselines, 4)
             : 0.0;
         double ownerReachRatioWithoutOverrides = totalOwnerBaselines > 0
             ? Math.Round((double)reachedWithoutOverridesCount / totalOwnerBaselines, 4)
             : 0.0;
+        double authenticatedGraphOwnerReach = authenticatedGraphEndpointsTotal > 0
+            ? Math.Round((double)valid2xxCount / authenticatedGraphEndpointsTotal, 4)
+            : 0.0;
+        double phaseProbedOwnerReach = phaseProbedTotal > 0
+            ? Math.Round((double)valid2xxCount / phaseProbedTotal, 4)
+            : 0.0;
+        Dictionary<string, int> sortedOwnerReachMisses = ownerReachMisses
+            .OrderByDescending(static kv => kv.Value)
+            .ThenBy(static kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.OrdinalIgnoreCase);
 
         hostContext.Properties[OwnerBaselineTelemetryPropertyKey] = new SecurityOwnerBaselineTelemetry
         {
@@ -11226,14 +18142,76 @@ public sealed class StatefulCrudAttackRunner
             AuthenticatedOwnerEndpointsReached = valid2xxCount,
             AuthenticatedOwnerEndpointsReachedWithoutOverrides = reachedWithoutOverridesCount,
             AuthenticatedOwnerEndpointsUsingOverrides = usingOverridesCount,
+            AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream = reachedViaVirtualDownstreamCount,
             AuthenticatedOwnerReachRatio = ownerReachRatio,
             AuthenticatedOwnerReachRatioWithoutOverrides = ownerReachRatioWithoutOverrides,
+            OwnerReach = ownerReachRatio,
+            AuthenticatedGraphEndpointsTotal = authenticatedGraphEndpointsTotal,
+            AuthenticatedGraphOwnerReach = authenticatedGraphOwnerReach,
+            PhaseProbedOwnerEndpointsTotal = phaseProbedTotal,
+            PhaseProbedOwnerReach = phaseProbedOwnerReach,
+            OwnerReachDenominatorDefinition = "AllProbedNonPublicEndpoints (also see PhaseProbedOwnerReach for pre-Wave-3.4 denominator and AuthenticatedGraphOwnerReach for invariant graph denominator)",
+            OwnerReachMisses = sortedOwnerReachMisses,
             OwnerBaselineStatusDistribution = statusDistribution,
             OwnerBaselineNon2xxReasons = non2xxReasons,
-            BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates
+            BodyIdBolaCandidateEndpoints = bodyIdBolaCandidates,
+            SuccessfulOwnerBaselines = new Dictionary<string, SecuritySuccessfulOwnerBaselineSample>(
+                runState.SuccessfulOwnerBaselines,
+                StringComparer.OrdinalIgnoreCase),
+            AutoSeededEmptyReadOnlyTables = [.. runState.AutoSyntheticSeededTableNames.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)]
         };
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineSucceededRoutes] = succeededRoutes;
         hostContext.Properties[SimulationPropertyKeys.OwnerBaselineFailed5xxRoutes] = failed5xxRoutes;
+        if (runState.ObservedSqlTablesByEndpoint.Count > 0)
+        {
+            Dictionary<string, IReadOnlyCollection<string>> observedTablesSnapshot = new(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, HashSet<string>> kvp in runState.ObservedSqlTablesByEndpoint)
+            {
+                if (kvp.Value.Count > 0)
+                {
+                    observedTablesSnapshot[kvp.Key] = [.. kvp.Value.OrderBy(static t => t, StringComparer.OrdinalIgnoreCase)];
+                }
+            }
+
+            if (observedTablesSnapshot.Count > 0)
+            {
+                hostContext.Properties[SimulationPropertyKeys.ObservedSqlTablesByEndpoint] = observedTablesSnapshot;
+            }
+        }
+
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? discoveredIdsSnapshot = runState.GetReadOnlySeededResourceIds();
+        if (discoveredIdsSnapshot is { Count: > 0 })
+        {
+            hostContext.Properties[SimulationPropertyKeys.DiscoveredDbResourceIds] = discoveredIdsSnapshot;
+        }
+
+        if (runState.HostTenantCandidateA is not null)
+        {
+            ResolvedTenantCandidate candidateA = runState.HostTenantCandidateA;
+            ResolvedTenantCandidate? candidateB = runState.HostTenantCandidateB;
+            string? attackerTenantId = runState.ConfiguredAttackerTenantId;
+            IReadOnlyList<ServiceDescriptor> hostDescriptors = runState.ServiceDescriptors;
+            Func<IServiceProvider, string?, IDisposable?> tenantBootstrapper = (scopeServices, requestedTenantId) =>
+            {
+                ResolvedTenantCandidate selected = candidateA;
+                if (!string.IsNullOrWhiteSpace(requestedTenantId) &&
+                    candidateB is not null &&
+                    (string.Equals(requestedTenantId, attackerTenantId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(requestedTenantId, candidateB.EffectiveTenantId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(requestedTenantId, candidateB.EffectiveTenantIdentifier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    selected = candidateB;
+                }
+
+                return ApplyResolvedTenantSynchronouslyInScope(scopeServices, selected, hostDescriptors);
+            };
+            hostContext.Properties[SimulationPropertyKeys.TenantScopeBootstrapper] = tenantBootstrapper;
+        }
+
+        if (!string.IsNullOrWhiteSpace(runState.ConfiguredAttackerTenantId))
+        {
+            hostContext.Properties[SimulationPropertyKeys.AttackerTenantId] = runState.ConfiguredAttackerTenantId;
+        }
 
         if (totalOwnerBaselines >= 2 &&
             errorEnvelopeCount > 0 &&
@@ -11500,7 +18478,7 @@ public sealed class StatefulCrudAttackRunner
 
     internal static IReadOnlyList<string> DiscoverOptimisticConcurrencyQueryParameters(
         MApiSecurityEndpointNode endpoint,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (!IsMutatingResourceMethod(endpoint.Transport.HttpMethod))
         {
@@ -11806,9 +18784,13 @@ public sealed class StatefulCrudAttackRunner
         SecurityAuditProfile effectiveProfile,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefreshSiblingGet = false)
     {
-        if (!IsPutOrPatchMethod(endpoint.Transport.HttpMethod))
+        bool isPutOrPatch = IsPutOrPatchMethod(endpoint.Transport.HttpMethod);
+        bool isPostWithRouteId = string.Equals(endpoint.Transport.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            && EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint);
+        if (!isPutOrPatch && !isPostWithRouteId)
         {
             return (null, null);
         }
@@ -11827,6 +18809,12 @@ public sealed class StatefulCrudAttackRunner
                 StringComparison.OrdinalIgnoreCase)
                 ? targetEntityId
                 : ResolveSeededEntityIdFromMap(siblingGet, runState.SeededIds) ?? targetEntityId;
+
+            if (forceRefreshSiblingGet)
+            {
+                string siblingCacheKey = BuildOwnerBaselineCacheKey(siblingGet.EndpointId, siblingTargetId);
+                runState.OwnerBaselines.Remove(siblingCacheKey);
+            }
 
             OwnerBaselineCapture? siblingBaseline = await EnsureOwnerBaselineAsync(
                 client,
@@ -11848,7 +18836,8 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        if (runState.SuccessfulMutationOverrides.TryGetValue(cacheKey, out IReadOnlyDictionary<string, JsonNode?>? cachedOverrides))
+        if (!forceRefreshSiblingGet &&
+            runState.SuccessfulMutationOverrides.TryGetValue(cacheKey, out IReadOnlyDictionary<string, JsonNode?>? cachedOverrides))
         {
             return (cachedOverrides, ownerResource);
         }
@@ -11917,12 +18906,12 @@ public sealed class StatefulCrudAttackRunner
     {
         HashSet<string> excludedEchoKeys = new(StringComparer.OrdinalIgnoreCase)
         {
-            nameof(MEntity.IsDeleted),
-            nameof(MEntity.DeletionTime),
-            nameof(MEntity.DeletedDateTs),
-            nameof(MEntity.DeletedUserId),
-            nameof(MEntity.DomainEvents),
-            nameof(MEntity.CreatorUserId),
+            "IsDeleted",
+            "DeletionTime",
+            "DeletedDateTs",
+            "DeletedUserId",
+            "DomainEvents",
+            "CreatorUserId",
             "tenantId"
         };
 
@@ -12260,7 +19249,9 @@ public sealed class StatefulCrudAttackRunner
         string? targetEntityId,
         Dictionary<string, string> seededIds,
         IReadOnlyDictionary<string, string>? explicitOverrides = null,
-        EnterpriseSecurityAuditOptions? cfg = null)
+        EnterpriseSecurityAuditOptions? cfg = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? harvestedFieldValues = null,
+        IReadOnlySet<string>? protectedPersonaIds = null)
     {
         List<(string ParamName, string? PrecedingSegment)> entityParams =
             ExtractRouteParameterPrecedingSegments(endpoint.Transport.RouteTemplate);
@@ -12277,6 +19268,23 @@ public sealed class StatefulCrudAttackRunner
         {
             (string paramName, string? precedingSegment) = entityParams[i];
             bool isLeaf = i == entityParams.Count - 1;
+            bool isGuidRouteParam = EndpointPayloadSynthesizer.IsGuidLikeStringParameterName(paramName)
+                || endpoint.Transport.RouteTemplate.Contains($"{{{paramName}:guid}}", StringComparison.OrdinalIgnoreCase);
+
+            // For non-GUID natural-key route parameters (e.g. {code}, {listKey}, {linerCode}, {vesCd}, {topicName}, {username}),
+            // prefer a real harvested natural key over a surrogate GUID primary key.
+            if (!isGuidRouteParam &&
+                EndpointPayloadSynthesizer.TryResolveHarvestedFieldValue(
+                    paramName,
+                    endpoint.Transport.RouteTemplate,
+                    harvestedFieldValues,
+                    protectedPersonaIds,
+                    out string naturalKeyVal))
+            {
+                merged[paramName] = naturalKeyVal;
+                parentAssignedIds.Add(naturalKeyVal);
+                continue;
+            }
 
             if (!isLeaf)
             {
@@ -12524,7 +19532,7 @@ public sealed class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode != (int)HttpStatusCode.BadRequest)
         {
@@ -12612,7 +19620,7 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
-    private static string? ExtractRejectionCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    private static string? ExtractRejectionCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -12729,7 +19737,7 @@ public sealed class StatefulCrudAttackRunner
         int statusCode,
         string? rejectionCode,
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (statusCode is < 400 or >= 500)
         {
@@ -12756,7 +19764,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static bool HasRecognizedBusinessErrorPayload(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -12928,13 +19936,53 @@ public sealed class StatefulCrudAttackRunner
         return [];
     }
 
+    private void RecordUnavailableDbContext(
+        ISecurityTestHostContext? hostContext,
+        RunTrackingState? runState,
+        string entry)
+    {
+        if (string.IsNullOrWhiteSpace(entry))
+        {
+            return;
+        }
+
+        if (runState is not null && !runState.RecordedUnavailableDbContexts.Add(entry))
+        {
+            return;
+        }
+
+        if (hostContext is not null)
+        {
+            AppendEnvironmentHealthGap(hostContext, entry);
+        }
+
+        runState?.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC103,
+            Persona: "Setup",
+            EndpointId: "DbContext:Initialization",
+            Outcome: "NotEvaluated",
+            StatusCode: 0,
+            Reason: "DbContextUnavailable",
+            Details: entry));
+    }
+
     private IReadOnlyList<DbContext> ResolveScopedDbContextsResilient(
         IServiceProvider scopedServices,
-        string operationContext)
+        string operationContext,
+        RunTrackingState? runState = null)
     {
+        Action<string> onUnavailable = entry =>
+        {
+            _logger?.Warn(
+                "[StatefulCrudAttackRunner] {Entry} during {Context}",
+                entry,
+                operationContext);
+            RecordUnavailableDbContext(runState?.HostContext, runState, entry);
+        };
+
         try
         {
-            return EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices);
+            return EndpointPayloadSynthesizer.ResolveScopedDbContexts(scopedServices, onUnavailable);
         }
         catch (Exception ex)
         {
@@ -12947,6 +19995,8 @@ public sealed class StatefulCrudAttackRunner
         List<DbContext> contexts = [];
         HashSet<DbContext> unique = new(ReferenceEqualityComparer.Instance);
         HashSet<Type> candidateTypes = [];
+
+        using IDisposable httpScope = SecurityEntityOwnershipResolver.EnsureDefaultHttpContextIfMissing(scopedServices);
 
         try
         {
@@ -12979,16 +20029,18 @@ public sealed class StatefulCrudAttackRunner
             {
                 if (scopedServices.GetService(dbType) is DbContext db && unique.Add(db))
                 {
+                    _ = db.Model.GetEntityTypes();
+                    if (db.Database.IsRelational())
+                    {
+                        _ = db.Database.GetDbConnection();
+                    }
+
                     contexts.Add(db);
                 }
             }
             catch (Exception ex)
             {
-                _logger?.Warn(
-                    "[StatefulCrudAttackRunner] Failed resolving DbContext '{DbContextType}' during {Context}: {Message}",
-                    dbType.FullName ?? dbType.Name,
-                    operationContext,
-                    ex.Message);
+                onUnavailable($"DbContextUnavailable: {dbType.Name}: {ex.Message}");
             }
         }
 
@@ -13185,7 +20237,7 @@ public sealed class StatefulCrudAttackRunner
         string? tenantIdentifier,
         IReadOnlyList<IDisposable> disposables,
         Action? cleanupAction,
-        IMLog<StatefulCrudAttackRunner>? logger) : IDisposable
+        ILogger<StatefulCrudAttackRunner>? logger) : IDisposable
     {
         public bool IsBootstrapped { get; } = isBootstrapped;
 
@@ -13550,7 +20602,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static CachedTenantServiceTypes ScanAssemblyForTenantServiceTypes(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         HashSet<Type> stores = [];
         HashSet<Type> setters = [];
@@ -14072,7 +21124,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static CachedTenantExtensions ScanAssemblyForTenantExtensions(
         Assembly assembly,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         List<MethodInfo> resolveMethods = [];
         List<MethodInfo> applyMethods = [];
@@ -14723,6 +21775,110 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, List<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public Dictionary<string, List<string>> HarvestedFieldValues { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> ProtectedRoleIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> AutoSyntheticSeededEntityTypes { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> AutoSyntheticSeededTableNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> RecordedUnavailableDbContexts { get; } = new(StringComparer.Ordinal);
+
+        public bool RevocationProofEvaluated { get; set; }
+
+        public SecurityTokenRevocationProof? VerifiedRevocationProof { get; set; }
+
+        public Dictionary<string, PersonaGrantedRights> PersonaGrantedRightsCache { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, HashSet<string>> ObservedSqlTablesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, (MApiSecurityEndpointNode Endpoint, string? ResourceId)> IastTaintedMutatingEndpoints { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public ResolvedTenantCandidate? HostTenantCandidateA { get; set; }
+
+        public ResolvedTenantCandidate? HostTenantCandidateB { get; set; }
+
+        public string? ConfiguredVictimTenantId { get; set; }
+
+        public string? ConfiguredAttackerTenantId { get; set; }
+
+        public Dictionary<string, (bool Success, string? Body)> CachedNonDbCollectionResponses { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public IReadOnlyList<EntityTableSchemaInfo>? CachedEntityTableSchemas { get; set; }
+
+        public Dictionary<string, (bool Succeeded, HashSet<string> ConstantValues)> CachedNonExistentIdProbeConstants { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public IReadOnlyDictionary<string, IReadOnlyList<string>>? GetReadOnlyHarvestedFieldValues()
+        {
+            if (HarvestedFieldValues.Count == 0)
+            {
+                return null;
+            }
+
+            Dictionary<string, IReadOnlyList<string>> snapshot = new(HarvestedFieldValues.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, List<string>> kvp in HarvestedFieldValues)
+            {
+                snapshot[kvp.Key] = kvp.Value;
+            }
+
+            return snapshot;
+        }
+
+        public IReadOnlyDictionary<string, IReadOnlyList<string>>? GetReadOnlySeededResourceIds()
+        {
+            if (SeededResourceIds.Count == 0)
+            {
+                return null;
+            }
+
+            Dictionary<string, IReadOnlyList<string>> snapshot = new(SeededResourceIds.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, List<string>> kvp in SeededResourceIds)
+            {
+                snapshot[kvp.Key] = kvp.Value;
+            }
+
+            return snapshot;
+        }
+
+        public void RecordHarvestedFieldValue(string? family, string propName, string value)
+        {
+            if (string.IsNullOrWhiteSpace(propName) || string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            string trimmedVal = value.Trim();
+            if (trimmedVal.Length == 0 || trimmedVal.Length > 128)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(family))
+            {
+                AddHarvestedFieldKey($"{family}:{propName}", trimmedVal);
+            }
+
+            AddHarvestedFieldKey(propName, trimmedVal);
+        }
+
+        private void AddHarvestedFieldKey(string key, string value)
+        {
+            if (!HarvestedFieldValues.TryGetValue(key, out List<string>? values))
+            {
+                values = [];
+                HarvestedFieldValues[key] = values;
+            }
+
+            if (values.Count < 10 && !values.Contains(value, StringComparer.OrdinalIgnoreCase))
+            {
+                values.Add(value);
+            }
+        }
+
         public Dictionary<string, string> EntitySeedSources { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, string> EntityResourceFamilies { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -14738,6 +21894,9 @@ public sealed class StatefulCrudAttackRunner
         public Dictionary<string, string> OwnerBaselinePayloadOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public Dictionary<string, string> SuccessfulOwnerBodiesByEndpoint { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, SecuritySuccessfulOwnerBaselineSample> SuccessfulOwnerBaselines { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public HashSet<string> OverrideBackedSuccessfulEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -14765,6 +21924,8 @@ public sealed class StatefulCrudAttackRunner
 
         public Dictionary<string, IReadOnlyDictionary<string, JsonNode?>> SuccessfulMutationOverrides { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+        public HashSet<string> BusinessErrorRetryAttempted { get; } = new(StringComparer.OrdinalIgnoreCase);
+
         public OwnerSessionCanary? VerifiedOwnerSessionCanary { get; set; }
 
         public SecurityAuthEnvelope? ActiveOwnerEnvelope { get; set; }
@@ -14772,11 +21933,1232 @@ public sealed class StatefulCrudAttackRunner
         public HashSet<string> SessionInvalidatingEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public bool OwnerSessionInvalidatedUnrecovered { get; set; }
+
+        public HashSet<string> ConfirmedTenantBWriteDatabaseKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<string, string> TenantBSeededEntities { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool TenantBSeedAttempted { get; set; }
+
+        public Dictionary<string, SecurityProbeCaptureScope> ProbeScopesByCorrelationId { get; } =
+            new(StringComparer.OrdinalIgnoreCase);
+
+        public List<DeferredSideEffectOnlyFinding> SideEffectOnlyFindings { get; } = [];
+
+        public HashSet<string> AnonymousAccepted2xxEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> EmittedMsec102Endpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public HashSet<string> RoleMatrixProbedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public Dictionary<(string EndpointId, SecurityPersonaKind Persona), CachedRoleMatrixCell> CachedRoleMatrixCells { get; } = [];
+
+        public bool? IntraTenantNonOwnerSharesCredentialWithInsufficientRole { get; set; }
+    }
+
+    private sealed record DeferredSideEffectOnlyFinding(
+        MSecurityFinding Finding,
+        SecurityProbeCaptureScope Scope,
+        int? OracleVerificationIndex);
+
+    /// <summary>
+    /// Reconciles non-2xx side-effect-only findings from early endpoints (endpoints #1 and #2) once a pure
+    /// <c>INSERT</c> statement shape crosses the per-request pipeline write threshold (&gt;= 3 distinct endpoints
+    /// with at least one pre-handler refusal) later in the same run (Gate item 5 corrected rule), and annotates
+    /// oracle verification records with auditable <c>PassiveReason=...</c> whenever passive writes occurred.
+    /// </summary>
+    private static void ReconcileDeferredPerRequestPipelineFindings(
+        RunTrackingState runState,
+        List<MSecurityFinding> findings)
+    {
+        foreach (DeferredSideEffectOnlyFinding candidate in runState.SideEffectOnlyFindings)
+        {
+            // Scope evaluates HasSideEffects live over captured writes against the completed run state.
+            if (candidate.Scope.HasSideEffects)
+            {
+                continue;
+            }
+
+            findings.Remove(candidate.Finding);
+
+            if (candidate.OracleVerificationIndex is int idx
+                && idx >= 0
+                && idx < runState.OracleVerifications.Count)
+            {
+                SecurityOracleVerificationRecord existing = runState.OracleVerifications[idx];
+                if (string.Equals(existing.Outcome, "Fail", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(existing.Reason, "SideEffectLeakOnRejectedToken", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(existing.Reason, "PreDenialDbWriteOccurred", StringComparison.OrdinalIgnoreCase)))
+                {
+                    IReadOnlyList<PassiveWriteClassificationRecord> passive = candidate.Scope.PassiveWriteClassifications;
+                    string passiveReasonSegment = passive.Count > 0
+                        ? $"; PassiveDbWrites={passive.Count}; PassiveReason={string.Join("|", passive.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal))}"
+                        : string.Empty;
+                    string reconciledOutcome = existing.StatusCode is 401 or 403 or 404
+                        && existing.OwnerStatusCode is >= 200 and < 300
+                            ? "Pass"
+                            : "NotEvaluated";
+                    string reconciledReason = string.Equals(reconciledOutcome, "Pass", StringComparison.Ordinal)
+                        ? "RejectedWithPassivePipelineWriteOnly"
+                        : "PassivePipelineWriteOnly";
+                    runState.OracleVerifications[idx] = existing with
+                    {
+                        Outcome = reconciledOutcome,
+                        Reason = reconciledReason,
+                        Details = $"{existing.Details}{passiveReasonSegment}"
+                    };
+                }
+            }
+        }
+
+        // Annotate any oracle verification record whose probe recorded passive writes with PassiveReason=...
+        // so every passive classification is auditable in summary.json / oracle ledgers.
+        if (runState.ProbeScopesByCorrelationId.Count == 0 || runState.OracleVerifications.Count == 0)
+        {
+            return;
+        }
+
+        const string corrPrefix = "ProbeCorrelationId=";
+        for (int i = 0; i < runState.OracleVerifications.Count; i++)
+        {
+            SecurityOracleVerificationRecord rec = runState.OracleVerifications[i];
+            if (string.IsNullOrWhiteSpace(rec.Details)
+                || rec.Details.Contains("PassiveReason=", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int corrStart = rec.Details.IndexOf(corrPrefix, StringComparison.Ordinal);
+            if (corrStart < 0)
+            {
+                continue;
+            }
+
+            int valStart = corrStart + corrPrefix.Length;
+            int valEnd = rec.Details.IndexOf(';', valStart);
+            string corrId = (valEnd >= 0 ? rec.Details[valStart..valEnd] : rec.Details[valStart..]).Trim();
+            if (string.IsNullOrWhiteSpace(corrId)
+                || !runState.ProbeScopesByCorrelationId.TryGetValue(corrId, out SecurityProbeCaptureScope? scope))
+            {
+                continue;
+            }
+
+            IReadOnlyList<PassiveWriteClassificationRecord> passive = scope.PassiveWriteClassifications;
+            if (passive.Count == 0)
+            {
+                continue;
+            }
+
+            string passiveReasons = string.Join(
+                "|",
+                passive.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal).OrderBy(static s => s, StringComparer.Ordinal));
+            runState.OracleVerifications[i] = rec with
+            {
+                Details = $"{rec.Details}; PassiveDbWrites={passive.Count}; PassiveReason={passiveReasons}"
+            };
+        }
+    }
+
+    private async Task<string?> TryResolveTenantBOwnEntityIdAsync(
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        string? ownerTargetEntityId,
+        CancellationToken cancellationToken)
+    {
+        if (!EndpointPayloadSynthesizer.HasEntityRouteParameter(endpoint))
+        {
+            return null;
+        }
+
+        if (!runState.TenantBSeedAttempted)
+        {
+            runState.TenantBSeedAttempted = true;
+            try
+            {
+                using IServiceScope scope = hostServices.CreateScope();
+                IEnumerable<ISecurityDataSeeder> seeders = scope.ServiceProvider.GetServices<ISecurityDataSeeder>();
+                foreach (ISecurityDataSeeder seeder in seeders)
+                {
+                    IReadOnlyDictionary<string, string> seededB = await seeder
+                        .SeedAsync(scope.ServiceProvider, cfg.TenantBId, cfg.UserBId, cancellationToken)
+                        .ConfigureAwait(false);
+                    foreach (KeyValuePair<string, string> kvp in seededB)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrWhiteSpace(kvp.Value))
+                        {
+                            runState.TenantBSeededEntities[kvp.Key.Trim()] = kvp.Value.Trim();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogDebug(
+                    ex,
+                    "[StatefulCrudAttackRunner] Optional Tenant B entity seeding failed while resolving own-record ID for '{EndpointId}': {Message}",
+                    endpoint.EndpointId,
+                    ex.Message);
+            }
+        }
+
+        if (runState.TenantBSeededEntities.Count == 0)
+        {
+            return null;
+        }
+
+        string normalizedRoute = endpoint.Transport.RouteTemplate.Trim('/');
+        foreach (KeyValuePair<string, string> kvp in runState.TenantBSeededEntities)
+        {
+            string normalizedKey = kvp.Key.Trim('/');
+            if (!string.IsNullOrWhiteSpace(normalizedKey)
+                && normalizedRoute.StartsWith(normalizedKey, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(kvp.Value, ownerTargetEntityId, StringComparison.OrdinalIgnoreCase))
+            {
+                return kvp.Value;
+            }
+        }
+
+        return null;
     }
 
     private sealed record OwnerSessionCanary(
         MApiSecurityEndpointNode Endpoint,
         string? TargetEntityId);
+
+    private static string ClassifyOwnerAuthMissSubReason(
+        int statusCode,
+        MApiSecurityEndpointNode? endpointNode,
+        RunTrackingState runState)
+    {
+        if (statusCode == 403)
+        {
+            bool hasExplicitRoleOrPolicy = endpointNode is not null
+                && ((endpointNode.EndpointAuth.Roles?.Count ?? 0) > 0
+                    || (endpointNode.EndpointAuth.Policies?.Count ?? 0) > 0
+                    || runState.SkippedRoleGatedEndpoints.Contains(endpointNode.EndpointId));
+            if (hasExplicitRoleOrPolicy)
+            {
+                return "AdminOrRoleGated";
+            }
+        }
+
+        return "OwnerAuthRefused";
+    }
+
+    internal static string ClassifyOwnerClientMissSubReason(int statusCode, string? responseBody = null)
+    {
+        if (statusCode == 404)
+        {
+            return "UnresolvedId";
+        }
+
+        if (statusCode is 406 or 415)
+        {
+            return "MediaTypeMismatch";
+        }
+
+        if (statusCode == 408)
+        {
+            return "EndpointTimedOut";
+        }
+
+        if (statusCode is 409 or 412)
+        {
+            return "ConflictOrPrecondition";
+        }
+
+        if (statusCode is 400 or 422)
+        {
+            return Classify400Or422SubReason(responseBody);
+        }
+
+        return "OtherNon2xx";
+    }
+
+    private static bool IsGenericNonInformativeValidationHint(string? hints)
+    {
+        if (string.IsNullOrWhiteSpace(hints))
+        {
+            return true;
+        }
+
+        string trimmed = hints.Trim().TrimEnd('.').Trim();
+        return string.Equals(trimmed, "The request is invalid", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Invalid request", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "One or more validation errors occurred", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Validation failed", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Bad Request", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Invalid input", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Classify400Or422SubReason(string? responseBody, ILogger? logger = null)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return "ValidationRejected";
+        }
+
+        string trimmed = responseBody.Trim();
+        string effectiveText = trimmed;
+        bool hasStructuredErrors = false;
+        if (trimmed.StartsWith('{'))
+        {
+            hasStructuredErrors = trimmed.Contains("\"errors\"", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains("One or more validation errors occurred", StringComparison.OrdinalIgnoreCase);
+            if (TryExtractJsonMessageText(trimmed, out string extractedJsonMsg, logger))
+            {
+                effectiveText = extractedJsonMsg;
+            }
+        }
+
+        string normalized = effectiveText
+            .Trim('"', '\'')
+            .ToLowerInvariant()
+            .Replace('_', '-')
+            .Replace(' ', '-');
+
+        // B-2 (1): Feature / license / subscription / tier gated refusals.
+        if (normalized.Contains("not-licensed", StringComparison.Ordinal)
+            || normalized.Contains("requires-license", StringComparison.Ordinal)
+            || normalized.Contains("license-required", StringComparison.Ordinal)
+            || normalized.Contains("license-invalid", StringComparison.Ordinal)
+            || normalized.Contains("invalid-license", StringComparison.Ordinal)
+            || normalized.Contains("no-license", StringComparison.Ordinal)
+            || normalized.Contains("license-expired", StringComparison.Ordinal)
+            || normalized.Contains("subscription-required", StringComparison.Ordinal)
+            || normalized.Contains("requires-subscription", StringComparison.Ordinal)
+            || normalized.Contains("feature-disabled", StringComparison.Ordinal)
+            || normalized.Contains("feature-not-enabled", StringComparison.Ordinal)
+            || normalized.Contains("feature-not-available", StringComparison.Ordinal)
+            || normalized.Contains("feature-gated", StringComparison.Ordinal)
+            || normalized.Contains("plan-does-not-include", StringComparison.Ordinal)
+            || normalized.Contains("upgrade-required", StringComparison.Ordinal)
+            || normalized.Contains("paid-feature", StringComparison.Ordinal)
+            || normalized.Contains("plus-only", StringComparison.Ordinal)
+            || normalized.Contains("pro-only", StringComparison.Ordinal)
+            || normalized.Contains("enterprise-only", StringComparison.Ordinal)
+            || normalized.Contains("requires-plus", StringComparison.Ordinal)
+            || normalized.Contains("kavita-plus", StringComparison.Ordinal)
+            || normalized.Contains("kavita+", StringComparison.Ordinal))
+        {
+            return "FeatureGated";
+        }
+
+        // B-8: Entity lookup / reference not found in business state (e.g. "Order not found in the selected site",
+        // "plan not found by EIR at this site") -> UnresolvedId, not ValidationRejected.
+        if (normalized.Contains("not-found", StringComparison.Ordinal)
+            || normalized.Contains("does-not-exist", StringComparison.Ordinal)
+            || normalized.Contains("do-not-exist", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-found", StringComparison.Ordinal)
+            || normalized.Contains("could-not-be-found", StringComparison.Ordinal)
+            || normalized.Contains("no-such-", StringComparison.Ordinal)
+            || normalized.Contains("không-tìm-thấy", StringComparison.Ordinal)
+            || normalized.Contains("không-tồn-tại", StringComparison.Ordinal))
+        {
+            return "UnresolvedId";
+        }
+
+        // Never misclassify explicit field-format/input-validation errors as BusinessRuleRejected.
+        if (normalized.Contains("required", StringComparison.Ordinal)
+            || normalized.Contains("invalid-format", StringComparison.Ordinal)
+            || normalized.Contains("must-be", StringComparison.Ordinal)
+            || normalized.Contains("digits", StringComparison.Ordinal)
+            || normalized.Contains("chữ-số", StringComparison.Ordinal)
+            || normalized.Contains("định-dạng", StringComparison.Ordinal)
+            || normalized.Contains("characters", StringComparison.Ordinal)
+            || normalized.Contains("length", StringComparison.Ordinal)
+            || normalized.Contains("parse", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-empty", StringComparison.Ordinal)
+            || normalized.Contains("cannot-be-null", StringComparison.Ordinal))
+        {
+            return "ValidationRejected";
+        }
+
+        // B-2 (2) + B-8: Business-state / lifecycle / selection / configuration precondition refusals
+        // (e.g. "user-already-confirmed", "Select 1 to 100 plans").
+        if (normalized.Contains("already-confirmed", StringComparison.Ordinal)
+            || normalized.Contains("already-exists", StringComparison.Ordinal)
+            || normalized.Contains("already-active", StringComparison.Ordinal)
+            || normalized.Contains("already-completed", StringComparison.Ordinal)
+            || normalized.Contains("already-approved", StringComparison.Ordinal)
+            || normalized.Contains("already-cancelled", StringComparison.Ordinal)
+            || normalized.Contains("already-invited", StringComparison.Ordinal)
+            || normalized.Contains("already-sent", StringComparison.Ordinal)
+            || normalized.Contains("already-linked", StringComparison.Ordinal)
+            || normalized.Contains("already-verified", StringComparison.Ordinal)
+            || normalized.Contains("already-enabled", StringComparison.Ordinal)
+            || normalized.Contains("already-disabled", StringComparison.Ordinal)
+            || normalized.Contains("cannot-delete", StringComparison.Ordinal)
+            || normalized.Contains("can-not-delete", StringComparison.Ordinal)
+            || normalized.Contains("cant-delete", StringComparison.Ordinal)
+            || normalized.Contains("self-delete", StringComparison.Ordinal)
+            || normalized.Contains("invalid-state", StringComparison.Ordinal)
+            || normalized.Contains("wrong-state", StringComparison.Ordinal)
+            || normalized.Contains("not-configured", StringComparison.Ordinal)
+            || normalized.Contains("not-enabled", StringComparison.Ordinal)
+            || normalized.Contains("is-disabled", StringComparison.Ordinal)
+            || normalized.Contains("is-locked", StringComparison.Ordinal)
+            || normalized.Contains("nothing-to-", StringComparison.Ordinal)
+            || normalized.Contains("no-changes", StringComparison.Ordinal)
+            || normalized.Contains("in-use", StringComparison.Ordinal)
+            || normalized.Contains("not-allowed", StringComparison.Ordinal)
+            || normalized.Contains("does-not-allow", StringComparison.Ordinal)
+            || normalized.Contains("must-be-enabled", StringComparison.Ordinal)
+            || normalized.Contains("not-supported", StringComparison.Ordinal)
+            || normalized.Contains("select-1-to-", StringComparison.Ordinal)
+            || normalized.Contains("select-at-least-", StringComparison.Ordinal)
+            || normalized.Contains("at-least-one-", StringComparison.Ordinal)
+            || normalized.Contains("not-belong-to-", StringComparison.Ordinal)
+            || normalized.Contains("does-not-belong", StringComparison.Ordinal)
+            || normalized.Contains("no-eligible-", StringComparison.Ordinal)
+            || normalized.Contains("no-available-", StringComparison.Ordinal)
+            || normalized.Contains("oidc-", StringComparison.Ordinal)
+            || normalized.Contains("smtp-", StringComparison.Ordinal))
+        {
+            return "BusinessRuleRejected";
+        }
+
+        return hasStructuredErrors ? "ValidationRejected" : "ValidationRejected";
+    }
+
+    private static bool TryExtractJsonMessageText(string jsonBody, out string extracted, ILogger? logger = null)
+    {
+        extracted = string.Empty;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(jsonBody);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            List<string> parts = [];
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if ((prop.Name.Equals("message", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("detail", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("error", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("errorMessage", StringComparison.OrdinalIgnoreCase)
+                        || prop.Name.Equals("title", StringComparison.OrdinalIgnoreCase))
+                    && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? s = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        parts.Add(s);
+                    }
+                }
+                else if (prop.Name.Equals("errors", StringComparison.OrdinalIgnoreCase)
+                    && prop.Value.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (JsonProperty errField in prop.Value.EnumerateObject())
+                    {
+                        if (errField.Value.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (JsonElement item in errField.Value.EnumerateArray())
+                            {
+                                if (item.ValueKind == JsonValueKind.String)
+                                {
+                                    string? s = item.GetString();
+                                    if (!string.IsNullOrWhiteSpace(s))
+                                    {
+                                        parts.Add(s);
+                                    }
+                                }
+                            }
+                        }
+                        else if (errField.Value.ValueKind == JsonValueKind.String)
+                        {
+                            string? s = errField.Value.GetString();
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                parts.Add(s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (parts.Count > 0)
+            {
+                extracted = string.Join(" ", parts);
+                return true;
+            }
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] 400/422 body is not structured JSON while classifying sub-reason: {Message}",
+                ex.Message);
+        }
+
+        return false;
+    }
+
+    private static string? TryExtractPlainTextClientErrorSnippet(string? responseBody)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody))
+        {
+            return null;
+        }
+
+        string trimmed = responseBody.Trim();
+        if (trimmed.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith('{'))
+        {
+            return null;
+        }
+
+        string unquoted = trimmed.Trim('"', '\'', ' ', '\r', '\n', '\t');
+        if (string.IsNullOrWhiteSpace(unquoted))
+        {
+            return null;
+        }
+
+        return unquoted.Length > 100 ? unquoted[..100] : unquoted;
+    }
+
+    private static string ClassifyOwnerServerMissSubReason(int statusCode, OwnerBaselineCapture capture)
+    {
+        if (capture.WasDependencyBlockedByScan
+            || (!string.IsNullOrWhiteSpace(capture.ResponseBody)
+                && (capture.ResponseBody.Contains("BlockedByOutboundGuard", StringComparison.OrdinalIgnoreCase)
+                    || capture.ResponseBody.Contains("SecurityOutboundHttpGuard", StringComparison.OrdinalIgnoreCase))))
+        {
+            return "DependencyBlockedByScan";
+        }
+
+        if (statusCode is 502 or 503 or 504)
+        {
+            return "UpstreamGateway5xx";
+        }
+
+        return "ServerError";
+    }
+
+    private sealed record PersonaGrantedRights(
+        IReadOnlyList<string> Roles,
+        IReadOnlyList<string> Permissions,
+        IReadOnlyList<string> TokenPermissionClaims,
+        IReadOnlyList<long> NumericPermissionBitmasks);
+
+    private static string ComputeTokenRightsFingerprint(SecurityAuthEnvelope envelope)
+    {
+        StringBuilder sb = new();
+        sb.Append(envelope.Persona).Append('|');
+        sb.Append(envelope.SubjectUserId ?? "anon").Append('|');
+        sb.Append(envelope.ClaimTenantId ?? envelope.TenantHeaderValue ?? "default").Append('|');
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            sb.Append("B:").Append(envelope.BearerToken).Append('|');
+        }
+
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers.OrderBy(static k => k.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("role", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("perm", StringComparison.OrdinalIgnoreCase)
+                || hdr.Key.Contains("scope", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.Append(hdr.Key).Append('=').Append(hdr.Value).Append('|');
+            }
+        }
+
+        if (envelope.GrantedRoles.Count > 0)
+        {
+            sb.Append("GR:").Append(string.Join(',', envelope.GrantedRoles)).Append('|');
+        }
+
+        if (envelope.GrantedPermissions.Count > 0)
+        {
+            sb.Append("GP:").Append(string.Join(',', envelope.GrantedPermissions)).Append('|');
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+        return Convert.ToHexString(hash)[..24];
+    }
+
+    private static string? ResolveSentBearerToken(SecurityAuthEnvelope envelope)
+    {
+        if (!string.IsNullOrWhiteSpace(envelope.BearerToken))
+        {
+            return envelope.BearerToken.Trim();
+        }
+
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers)
+        {
+            if (string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(hdr.Value))
+            {
+                string val = hdr.Value.Trim();
+                if (val.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    return val["Bearer ".Length..].Trim();
+                }
+
+                if (val.Count(static c => c == '.') >= 2)
+                {
+                    return val;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<PersonaGrantedRights> ResolvePersonaGrantedRightsAsync(
+        SecurityAuthEnvelope? envelope,
+        IServiceProvider hostServices,
+        RunTrackingState runState,
+        ILogger<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        if (envelope is null)
+        {
+            return new PersonaGrantedRights([], [], [], []);
+        }
+
+        // GAP 112-3: Key cache by actual sent token/header fingerprint so per-endpoint minted tokens
+        // (e.g. Auth_GetRoles=8 on /auth/roles vs CRM_Ticket_Assign=16 on /CRM/.../assign) never collide!
+        string cacheKey = ComputeTokenRightsFingerprint(envelope);
+        if (runState.PersonaGrantedRightsCache.TryGetValue(cacheKey, out PersonaGrantedRights? cached))
+        {
+            return cached;
+        }
+
+        HashSet<string> roles = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> permissions = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> tokenPermissionClaims = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<long> numericBitmasks = [];
+
+        foreach (string r in envelope.GrantedRoles)
+        {
+            if (!string.IsNullOrWhiteSpace(r))
+            {
+                roles.Add(r.Trim());
+            }
+        }
+
+        foreach (string p in envelope.GrantedPermissions)
+        {
+            if (!string.IsNullOrWhiteSpace(p))
+            {
+                string trimmed = p.Trim();
+                permissions.Add(trimmed);
+                if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                {
+                    numericBitmasks.Add(bm);
+                }
+            }
+        }
+
+        // Decode claims directly from the ACTUAL JWT sent (BearerToken or Authorization header).
+        string? sentBearer = ResolveSentBearerToken(envelope);
+        if (!string.IsNullOrWhiteSpace(sentBearer))
+        {
+            TryExtractJwtGrantedRights(sentBearer, roles, permissions, tokenPermissionClaims, numericBitmasks, logger);
+        }
+
+        // Parse explicit role/permission headers if present (e.g. DevHeader adapters).
+        foreach (KeyValuePair<string, string> hdr in envelope.Headers)
+        {
+            if (string.IsNullOrWhiteSpace(hdr.Value)
+                || string.Equals(hdr.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (hdr.Key.Contains("role", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (string part in hdr.Value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    roles.Add(part);
+                }
+            }
+            else if (hdr.Key.Contains("perm", StringComparison.OrdinalIgnoreCase)
+                     || hdr.Key.Contains("scope", StringComparison.OrdinalIgnoreCase))
+            {
+                tokenPermissionClaims.Add($"{hdr.Key}={hdr.Value.Trim()}");
+                foreach (string part in hdr.Value.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    permissions.Add(part);
+                    if (long.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                    {
+                        numericBitmasks.Add(bm);
+                    }
+                }
+            }
+        }
+
+        // Inspect live EF Core DB user-role and role-permission/claim tables for this SubjectUserId when available.
+        if (!string.IsNullOrWhiteSpace(envelope.SubjectUserId))
+        {
+            await TryPopulateDbGrantedRightsAsync(
+                hostServices,
+                envelope.SubjectUserId.Trim(),
+                roles,
+                permissions,
+                logger,
+                cancellationToken).ConfigureAwait(false);
+            foreach (string p in permissions)
+            {
+                if (long.TryParse(p, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                {
+                    numericBitmasks.Add(bm);
+                }
+            }
+        }
+
+        PersonaGrantedRights resolved = new(
+            Roles: [.. roles.OrderBy(static r => r, StringComparer.OrdinalIgnoreCase)],
+            Permissions: [.. permissions.OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)],
+            TokenPermissionClaims: [.. tokenPermissionClaims.OrderBy(static c => c, StringComparer.OrdinalIgnoreCase)],
+            NumericPermissionBitmasks: [.. numericBitmasks.OrderBy(static b => b)]);
+
+        runState.PersonaGrantedRightsCache[cacheKey] = resolved;
+        return resolved;
+    }
+
+    private static string FormatPersonaGrantedRightsEvidence(
+        MApiSecurityEndpointNode endpoint,
+        PersonaGrantedRights rights)
+    {
+        string roleText = rights.Roles.Count > 0 ? string.Join(",", rights.Roles.Take(12)) : "none";
+        string permText = rights.Permissions.Count > 0 ? string.Join(",", rights.Permissions.Take(16)) : "none";
+        string tokenClaimText = rights.TokenPermissionClaims.Count > 0
+            ? string.Join(",", rights.TokenPermissionClaims.Take(12))
+            : "none";
+
+        List<string> requiredRights = [];
+        foreach (string r in endpoint.EndpointAuth.Roles)
+        {
+            if (!string.IsNullOrWhiteSpace(r))
+            {
+                requiredRights.Add($"Role:{r.Trim()}");
+            }
+        }
+
+        foreach (MPermissionRequirementDescriptor p in endpoint.EndpointAuth.Permissions)
+        {
+            if (!string.IsNullOrWhiteSpace(p.PermissionName))
+            {
+                requiredRights.Add(p.BitmaskValue != 0
+                    ? $"{p.PermissionName.Trim()}(bit={p.BitmaskValue})"
+                    : p.PermissionName.Trim());
+            }
+            else if (p.BitmaskValue != 0)
+            {
+                requiredRights.Add($"bit={p.BitmaskValue}");
+            }
+        }
+
+        foreach (string pol in endpoint.EndpointAuth.Policies)
+        {
+            if (!string.IsNullOrWhiteSpace(pol))
+            {
+                requiredRights.Add($"Policy:{pol.Trim()}");
+            }
+        }
+
+        string requiredText = requiredRights.Count > 0 ? string.Join(",", requiredRights.Take(12)) : "none";
+        return $"PersonaRoles=[{roleText}]; PersonaPermissions=[{permText}]; TokenPermissionClaims=[{tokenClaimText}]; RequiredEndpointRights=[{requiredText}]";
+    }
+
+    private static bool DoesPersonaHoldRequiredEndpointRight(
+        MApiSecurityEndpointNode endpoint,
+        PersonaGrantedRights rights,
+        RunTrackingState runState,
+        SecurityPersonaKind persona,
+        out string matchedRight)
+    {
+        matchedRight = string.Empty;
+        HashSet<string> roleSet = new(rights.Roles, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> permSet = new(rights.Permissions, StringComparer.OrdinalIgnoreCase);
+
+        if (endpoint.EndpointAuth.Roles is { Count: > 0 })
+        {
+            foreach (string reqRole in endpoint.EndpointAuth.Roles)
+            {
+                if (!string.IsNullOrWhiteSpace(reqRole) && roleSet.Contains(reqRole.Trim()))
+                {
+                    matchedRight = $"Role:{reqRole.Trim()}";
+                    return true;
+                }
+            }
+        }
+
+        if (endpoint.EndpointAuth.Policies is { Count: > 0 })
+        {
+            foreach (string reqPolicy in endpoint.EndpointAuth.Policies)
+            {
+                if (string.IsNullOrWhiteSpace(reqPolicy))
+                {
+                    continue;
+                }
+
+                string trimmedPolicy = reqPolicy.Trim();
+                if (permSet.Contains(trimmedPolicy) || roleSet.Contains(trimmedPolicy))
+                {
+                    matchedRight = $"PolicyOrPermission:{trimmedPolicy}";
+                    return true;
+                }
+
+                int colon = trimmedPolicy.IndexOf(':');
+                if (colon > 0 && colon + 1 < trimmedPolicy.Length)
+                {
+                    string suffix = trimmedPolicy[(colon + 1)..].Trim();
+                    if (permSet.Contains(suffix) || roleSet.Contains(suffix))
+                    {
+                        matchedRight = $"Permission:{suffix}";
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Check declared MPermissionRequirementDescriptor entries by BOTH name AND bitmask value.
+        if (endpoint.EndpointAuth.Permissions is { Count: > 0 })
+        {
+            foreach (MPermissionRequirementDescriptor req in endpoint.EndpointAuth.Permissions)
+            {
+                if (req.BitmaskValue != 0)
+                {
+                    foreach (long mask in rights.NumericPermissionBitmasks)
+                    {
+                        if ((mask & req.BitmaskValue) == req.BitmaskValue)
+                        {
+                            matchedRight = $"PermissionBitmask:{req.PermissionName}({req.BitmaskValue})&{mask}";
+                            return true;
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(req.PermissionName))
+                {
+                    string reqName = req.PermissionName.Trim();
+                    if (permSet.Contains(reqName) || roleSet.Contains(reqName))
+                    {
+                        matchedRight = $"Permission:{reqName}";
+                        return true;
+                    }
+                }
+            }
+
+            // Live app permission-gate corroboration (GAP 112-3): if this endpoint explicitly carries the app's
+            // own permission gate attribute (e.g. PermissionAttribute / PermissionFilter) AND that exact gate
+            // actively enforced HTTP 403 on at least one other endpoint in this run for this same persona,
+            // then passing the gate with HTTP 2xx confirms the persona holds the gate's evaluated right.
+            HashSet<string> endpointGateSources = new(
+                endpoint.EndpointAuth.Permissions
+                    .Where(static p => !string.IsNullOrWhiteSpace(p.SourceAttribute))
+                    .Select(static p => p.SourceAttribute.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+
+            if (endpointGateSources.Count > 0)
+            {
+                foreach (CachedRoleMatrixCell siblingCell in runState.CachedRoleMatrixCells.Values)
+                {
+                    if (siblingCell.Persona != persona
+                        || siblingCell.StatusCode != HttpStatusCode.Forbidden
+                        || string.Equals(siblingCell.Endpoint.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    foreach (MPermissionRequirementDescriptor siblingPerm in siblingCell.Endpoint.EndpointAuth.Permissions)
+                    {
+                        if (!string.IsNullOrWhiteSpace(siblingPerm.SourceAttribute)
+                            && endpointGateSources.Contains(siblingPerm.SourceAttribute.Trim()))
+                        {
+                            matchedRight = $"AppPermissionGatePassed({siblingPerm.SourceAttribute.Trim()};Enforced403On={siblingCell.Endpoint.EndpointId})";
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (string reqPerm in CollectRequiredPermissions(endpoint))
+        {
+            if (permSet.Contains(reqPerm) || roleSet.Contains(reqPerm))
+            {
+                matchedRight = $"Permission:{reqPerm}";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void TryExtractJwtGrantedRights(
+        string bearerToken,
+        HashSet<string> roles,
+        HashSet<string> permissions,
+        HashSet<string> tokenPermissionClaims,
+        HashSet<long> numericBitmasks,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        try
+        {
+            string[] parts = bearerToken.Split('.');
+            if (parts.Length < 2)
+            {
+                return;
+            }
+
+            string payloadB64 = parts[1].Replace('-', '+').Replace('_', '/');
+            int pad = payloadB64.Length % 4;
+            if (pad > 0)
+            {
+                payloadB64 += new string('=', 4 - pad);
+            }
+
+            byte[] bytes = Convert.FromBase64String(payloadB64);
+            using JsonDocument doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                bool isRoleClaim = string.Equals(prop.Name, "role", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "roles", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("/claims/role", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("_roles", StringComparison.OrdinalIgnoreCase);
+                bool isPermClaim = string.Equals(prop.Name, "permission", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "permissions", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "perm", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "perms", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "scope", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(prop.Name, "scp", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.Contains("bitmask", StringComparison.OrdinalIgnoreCase)
+                    || prop.Name.EndsWith("/claims/permission", StringComparison.OrdinalIgnoreCase);
+
+                if (!isRoleClaim && !isPermClaim)
+                {
+                    continue;
+                }
+
+                HashSet<string> target = isRoleClaim ? roles : permissions;
+                if (prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    string? raw = prop.Value.GetString();
+                    if (!string.IsNullOrWhiteSpace(raw))
+                    {
+                        if (isPermClaim)
+                        {
+                            tokenPermissionClaims.Add($"{prop.Name}={raw.Trim()}");
+                        }
+
+                        foreach (string item in raw.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        {
+                            target.Add(item);
+                            if (isPermClaim && long.TryParse(item, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                            {
+                                numericBitmasks.Add(bm);
+                            }
+                        }
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Number)
+                {
+                    if (prop.Value.TryGetInt64(out long numVal))
+                    {
+                        string numText = numVal.ToString(CultureInfo.InvariantCulture);
+                        target.Add(numText);
+                        if (isPermClaim)
+                        {
+                            tokenPermissionClaims.Add($"{prop.Name}={numText}");
+                            if (numVal > 0)
+                            {
+                                numericBitmasks.Add(numVal);
+                            }
+                        }
+                    }
+                }
+                else if (prop.Value.ValueKind == JsonValueKind.Array)
+                {
+                    List<string> arrItems = [];
+                    foreach (JsonElement elem in prop.Value.EnumerateArray())
+                    {
+                        if (elem.ValueKind == JsonValueKind.String)
+                        {
+                            string? item = elem.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(item))
+                            {
+                                target.Add(item);
+                                arrItems.Add(item);
+                                if (isPermClaim && long.TryParse(item, NumberStyles.Integer, CultureInfo.InvariantCulture, out long bm) && bm > 0)
+                                {
+                                    numericBitmasks.Add(bm);
+                                }
+                            }
+                        }
+                        else if (elem.ValueKind == JsonValueKind.Number && elem.TryGetInt64(out long elemNum))
+                        {
+                            string elemText = elemNum.ToString(CultureInfo.InvariantCulture);
+                            target.Add(elemText);
+                            arrItems.Add(elemText);
+                            if (isPermClaim && elemNum > 0)
+                            {
+                                numericBitmasks.Add(elemNum);
+                            }
+                        }
+                    }
+
+                    if (isPermClaim && arrItems.Count > 0)
+                    {
+                        tokenPermissionClaims.Add($"{prop.Name}=[{string.Join(",", arrItems)}]");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not decode JWT claims for MSEC102 granted-rights extraction: {Message}",
+                ex.Message);
+        }
+    }
+
+    private static async Task TryPopulateDbGrantedRightsAsync(
+        IServiceProvider hostServices,
+        string subjectUserId,
+        HashSet<string> roles,
+        HashSet<string> permissions,
+        ILogger<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using IServiceScope scope = hostServices.CreateScope();
+            HashSet<Type> candidateDbTypes = [];
+            RegisteredDbContextRegistry? registry = scope.ServiceProvider.GetService<RegisteredDbContextRegistry>();
+            if (registry is not null)
+            {
+                foreach (Type dbType in registry.DbContextTypes)
+                {
+                    candidateDbTypes.Add(dbType);
+                }
+            }
+
+            candidateDbTypes.Add(typeof(DbContext));
+            foreach (Type dbCtxType in candidateDbTypes)
+            {
+                DbContext? db = null;
+                try
+                {
+                    db = scope.ServiceProvider.GetService(dbCtxType) as DbContext;
+                }
+                catch (Exception ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Skipped DbContext '{DbContext}' during granted-rights lookup: {Message}",
+                        dbCtxType.Name,
+                        ex.Message);
+                    continue;
+                }
+
+                if (db is null)
+                {
+                    continue;
+                }
+
+                IReadOnlyList<IEntityType> entityTypes = db.Model.GetEntityTypes().ToList();
+                IEntityType? userRoleEntity = entityTypes.FirstOrDefault(static et =>
+                {
+                    string? tbl = et.GetTableName();
+                    string clr = et.ClrType.Name;
+                    return (tbl is not null && tbl.Contains("UserRole", StringComparison.OrdinalIgnoreCase))
+                        || clr.Contains("UserRole", StringComparison.OrdinalIgnoreCase);
+                });
+
+                HashSet<string> userRoleIds = new(StringComparer.OrdinalIgnoreCase);
+                if (userRoleEntity is not null && db.Database.IsRelational())
+                {
+                    string? urTable = userRoleEntity.GetTableName();
+                    IProperty? userIdProp = userRoleEntity.GetProperties()
+                        .FirstOrDefault(static p => p.Name.Contains("UserId", StringComparison.OrdinalIgnoreCase));
+                    IProperty? roleIdProp = userRoleEntity.GetProperties()
+                        .FirstOrDefault(static p => p.Name.Contains("RoleId", StringComparison.OrdinalIgnoreCase));
+                    if (!string.IsNullOrWhiteSpace(urTable) && userIdProp is not null && roleIdProp is not null)
+                    {
+                        string userIdCol = userIdProp.GetColumnName();
+                        string roleIdCol = roleIdProp.GetColumnName();
+                        await ReadSingleColumnMatchingValuesAsync(
+                            db,
+                            urTable,
+                            roleIdCol,
+                            userIdCol,
+                            [subjectUserId],
+                            userRoleIds,
+                            logger,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                if (userRoleIds.Count > 0 && db.Database.IsRelational())
+                {
+                    IEntityType? roleEntity = entityTypes.FirstOrDefault(static et =>
+                    {
+                        string? tbl = et.GetTableName();
+                        string clr = et.ClrType.Name;
+                        return ((tbl is not null && (tbl.EndsWith("Roles", StringComparison.OrdinalIgnoreCase) || tbl.Equals("Role", StringComparison.OrdinalIgnoreCase)))
+                                || clr.EndsWith("Role", StringComparison.OrdinalIgnoreCase))
+                            && !clr.Contains("UserRole", StringComparison.OrdinalIgnoreCase)
+                            && !clr.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase)
+                            && !clr.Contains("RolePermission", StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (roleEntity is not null)
+                    {
+                        string? rTable = roleEntity.GetTableName();
+                        IProperty? pkProp = roleEntity.FindPrimaryKey()?.Properties.FirstOrDefault();
+                        IProperty? nameProp = roleEntity.GetProperties()
+                            .FirstOrDefault(static p => string.Equals(p.Name, "Name", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Name, "Code", StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrWhiteSpace(rTable) && pkProp is not null && nameProp is not null)
+                        {
+                            await ReadSingleColumnMatchingValuesAsync(
+                                db,
+                                rTable,
+                                nameProp.GetColumnName(),
+                                pkProp.GetColumnName(),
+                                userRoleIds,
+                                roles,
+                                logger,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+
+                    IEntityType? rolePermEntity = entityTypes.FirstOrDefault(static et =>
+                    {
+                        string? tbl = et.GetTableName();
+                        string clr = et.ClrType.Name;
+                        return (tbl is not null && (tbl.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase) || tbl.Contains("RolePermission", StringComparison.OrdinalIgnoreCase)))
+                            || clr.Contains("RoleClaim", StringComparison.OrdinalIgnoreCase)
+                            || clr.Contains("RolePermission", StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (rolePermEntity is not null)
+                    {
+                        string? rpTable = rolePermEntity.GetTableName();
+                        IProperty? rpRoleId = rolePermEntity.GetProperties()
+                            .FirstOrDefault(static p => p.Name.Contains("RoleId", StringComparison.OrdinalIgnoreCase));
+                        IProperty? rpVal = rolePermEntity.GetProperties()
+                            .FirstOrDefault(static p => string.Equals(p.Name, "ClaimValue", StringComparison.OrdinalIgnoreCase)
+                                || p.Name.Contains("Permission", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(p.Name, "Code", StringComparison.OrdinalIgnoreCase));
+                        if (!string.IsNullOrWhiteSpace(rpTable) && rpRoleId is not null && rpVal is not null)
+                        {
+                            await ReadSingleColumnMatchingValuesAsync(
+                                db,
+                                rpTable,
+                                rpVal.GetColumnName(),
+                                rpRoleId.GetColumnName(),
+                                userRoleIds,
+                                permissions,
+                                logger,
+                                cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Best-effort DB granted-rights lookup skipped for user '{UserId}': {Message}",
+                subjectUserId,
+                ex.Message);
+        }
+    }
+
+    private static async Task ReadSingleColumnMatchingValuesAsync(
+        DbContext db,
+        string tableName,
+        string selectColumn,
+        string filterColumn,
+        IReadOnlyCollection<string> filterValues,
+        HashSet<string> target,
+        ILogger<StatefulCrudAttackRunner>? logger,
+        CancellationToken cancellationToken)
+    {
+        if (filterValues.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            DbConnection conn = db.Database.GetDbConnection();
+            bool shouldClose = conn.State != System.Data.ConnectionState.Open;
+            if (shouldClose)
+            {
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                using DbCommand cmd = conn.CreateCommand();
+                List<string> paramNames = [];
+                int idx = 0;
+                foreach (string val in filterValues.Take(20))
+                {
+                    string pName = $"@p{idx++}";
+                    DbParameter p = cmd.CreateParameter();
+                    p.ParameterName = pName;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
+                    paramNames.Add(pName);
+                }
+
+                string quoteOpen = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "[" : "\"";
+                string quoteClose = db.Database.ProviderName?.Contains("SqlServer", StringComparison.OrdinalIgnoreCase) == true ? "]" : "\"";
+                cmd.CommandText =
+                    $"SELECT {quoteOpen}{selectColumn}{quoteClose} FROM {quoteOpen}{tableName}{quoteClose} " +
+                    $"WHERE {quoteOpen}{filterColumn}{quoteClose} IN ({string.Join(",", paramNames)})";
+
+                using DbDataReader reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    if (!reader.IsDBNull(0))
+                    {
+                        string? str = Convert.ToString(reader.GetValue(0), CultureInfo.InvariantCulture)?.Trim();
+                        if (!string.IsNullOrWhiteSpace(str))
+                        {
+                            target.Add(str);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (shouldClose && conn.State == System.Data.ConnectionState.Open)
+                {
+                    await conn.CloseAsync().ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Granted-rights query failed on table '{Table}': {Message}",
+                tableName,
+                ex.Message);
+        }
+    }
 
     private sealed record OwnerBaselineCapture(
         HttpStatusCode StatusCode,
@@ -14791,36 +23173,15 @@ public sealed class StatefulCrudAttackRunner
         string? StructuredErrorEnvelopeSummary = null,
         bool AuthGatePassedProof = false,
         string? RequestBody = null,
-        bool UsedPayloadOverride = false);
-
-    private static readonly Lazy<PropertyInfo?> VirtualGrpcGlobalCountProperty = new(static () =>
-    {
-        foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
-        {
-            if (!string.Equals(asm.GetName().Name, "Muonroi.SecurityTesting", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            Type? handlerType = asm.GetType("Muonroi.SecurityTesting.Mesh.VirtualGrpcDownstreamHandler", throwOnError: false);
-            return handlerType?.GetProperty("GlobalVirtualGrpcInterceptCount", BindingFlags.Public | BindingFlags.Static);
-        }
-
-        return null;
-    });
-
-    private long GetVirtualGrpcInterceptCount()
-    {
-        try
-        {
-            return VirtualGrpcGlobalCountProperty.Value?.GetValue(null) is long count ? count : 0L;
-        }
-        catch (Exception ex)
-        {
-            _logger?.Debug("[StatefulCrudAttackRunner] Failed reading VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount: {Message}", ex.Message);
-            return 0L;
-        }
-    }
+        bool UsedPayloadOverride = false,
+        IReadOnlyCollection<string>? ExecutedWriteDatabaseKeys = null,
+        bool HitVirtualDownstream = false,
+        bool HasObservedSql = false,
+        IReadOnlyList<SqlStatementEvidenceRecord>? ObservedSqlStatements = null,
+        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
+        OwnerPostReadEffectProfile? PostReadEffects = null,
+        bool IsPublicHtmlShell = false,
+        bool WasDependencyBlockedByScan = false);
 
     private sealed record ProbeExecutionOutcome(
         HttpResponseMessage? Response,
@@ -14835,17 +23196,38 @@ public sealed class StatefulCrudAttackRunner
         string? ProbeCorrelationId = null,
         string? ResolvedRoute = null,
         IReadOnlyList<string>? HydratedQueryParameters = null,
-        string? SentRequestBody = null)
+        string? SentRequestBody = null,
+        IReadOnlyList<DownstreamCallTracePoint>? DownstreamCalls = null,
+        byte[]? ResponseBytes = null,
+        string? SentRequestUri = null,
+        IReadOnlyList<string>? SentRequestHeaderValues = null)
     {
         public static ProbeExecutionOutcome Skipped() =>
             new(null, null, null, [], WasSkipped: true);
+    }
+
+    private static string[] ExtractSentRequestHeaderValues(HttpRequestMessage request)
+    {
+        List<string> values = [];
+        foreach (KeyValuePair<string, IEnumerable<string>> header in request.Headers)
+        {
+            foreach (string rawValue in header.Value)
+            {
+                if (!string.IsNullOrWhiteSpace(rawValue))
+                {
+                    values.Add(rawValue);
+                }
+            }
+        }
+
+        return [.. values];
     }
 
     private static void LoadPayloadAndDisposableOverrides(
         ISecurityTestHostContext hostContext,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger = null)
+        ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         foreach (KeyValuePair<string, string> entry in cfg.OwnerBaselinePayloadOverrides)
         {
@@ -14947,7 +23329,7 @@ public sealed class StatefulCrudAttackRunner
     private static void RegisterEntityIdsFromOverrideJson(
         string overrideJson,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(overrideJson))
         {
@@ -15123,6 +23505,94 @@ public sealed class StatefulCrudAttackRunner
         PublishProtectedPersonaIdsToHostContext(hostContext, runState.ProtectedPersonaIds);
     }
 
+    private string ResolveEffectiveTenantAId(RunTrackingState? runState, EnterpriseSecurityAuditOptions cfg)
+    {
+        SecurityAuthEnvelope? ownerEnvelope = runState?.ActiveOwnerEnvelope;
+        if (ownerEnvelope is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(ownerEnvelope.TenantHeaderValue))
+            {
+                return ownerEnvelope.TenantHeaderValue.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerEnvelope.BearerToken) &&
+                TryExtractTenantIdFromJwtPayload(ownerEnvelope.BearerToken, _logger, out string jwtTenantId))
+            {
+                return jwtTenantId;
+            }
+        }
+
+        return cfg.TenantAId;
+    }
+
+    private static bool TryExtractTenantIdFromJwtPayload(
+        string bearerToken,
+        ILogger<StatefulCrudAttackRunner>? logger,
+        out string tenantId)
+    {
+        tenantId = string.Empty;
+        string trimmed = bearerToken.Trim();
+        if (trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed[7..].Trim();
+        }
+
+        string[] parts = trimmed.Split('.');
+        if (parts.Length < 2 || string.IsNullOrWhiteSpace(parts[1]))
+        {
+            return false;
+        }
+
+        try
+        {
+            string base64 = parts[1].Replace('-', '+').Replace('_', '/');
+            int mod = base64.Length % 4;
+            if (mod == 2)
+            {
+                base64 += "==";
+            }
+            else if (mod == 3)
+            {
+                base64 += "=";
+            }
+
+            byte[] payloadBytes = Convert.FromBase64String(base64);
+            using JsonDocument doc = JsonDocument.Parse(payloadBytes);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string[] claimNames = ["tenantId", "tenant_id", "tid", "tenant", "TenantId", "org_id"];
+            foreach (string claimName in claimNames)
+            {
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, claimName, StringComparison.OrdinalIgnoreCase) &&
+                        prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        string? val = prop.Value.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(val))
+                        {
+                            tenantId = val;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // Malformed or opaque non-JWT token; caller falls back to EnterpriseSecurityAuditOptions.TenantAId.
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not decode JWT payload while resolving effective TenantAId: {Message}",
+                ex.Message);
+            return false;
+        }
+
+        return false;
+    }
+
     private static void RegisterProtectedPersonaId(RunTrackingState runState, string? subjectUserId)
     {
         if (string.IsNullOrWhiteSpace(subjectUserId))
@@ -15150,7 +23620,9 @@ public sealed class StatefulCrudAttackRunner
         RunTrackingState runState,
         IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
         string? rawJsonBodyOverride,
-        out bool usedPayloadOverride)
+        out bool usedPayloadOverride,
+        bool bypassPayloadOverride = false,
+        IReadOnlyDictionary<string, string>? resolvedRouteParameters = null)
     {
         usedPayloadOverride = false;
         if (!string.IsNullOrWhiteSpace(rawJsonBodyOverride))
@@ -15163,30 +23635,68 @@ public sealed class StatefulCrudAttackRunner
             return null;
         }
 
-        JsonObject? basePayload = TryBuildConfiguredOrCachedJsonObject(endpoint, runState, out usedPayloadOverride);
-        if (basePayload is not null)
+        if (!bypassPayloadOverride)
         {
-            if (propertyOverrides is not null)
+            JsonObject? basePayload = TryBuildConfiguredOrCachedJsonObject(endpoint, runState, out usedPayloadOverride);
+            if (basePayload is not null)
             {
-                foreach (KeyValuePair<string, JsonNode?> entry in propertyOverrides)
+                if (propertyOverrides is not null)
                 {
-                    SetJsonObjectPropertyCaseInsensitive(basePayload, entry.Key, entry.Value?.DeepClone());
+                    foreach (KeyValuePair<string, JsonNode?> entry in propertyOverrides)
+                    {
+                        SetJsonObjectPropertyCaseInsensitive(basePayload, entry.Key, entry.Value?.DeepClone());
+                    }
                 }
-            }
 
-            return basePayload.ToJsonString();
+                return basePayload.ToJsonString();
+            }
         }
 
         IReadOnlyDictionary<string, string>? effectiveDisposableTargets = BuildEffectiveDisposableTargetIdMap(runState);
-        JsonObject? synthesized = EndpointPayloadSynthesizer.BuildJsonPayload(
+        JsonNode? synthesizedNode = EndpointPayloadSynthesizer.BuildJsonPayloadNode(
             endpoint,
             cfg,
             _sensitiveLeakSpy,
             propertyOverrides,
             effectiveDisposableTargets,
-            runState.ProtectedPersonaIds);
+            runState.ProtectedPersonaIds,
+            runState.GetReadOnlyHarvestedFieldValues(),
+            runState.GetReadOnlySeededResourceIds(),
+            _logger,
+            ResolveEffectiveTenantAId(runState, cfg));
 
-        return synthesized?.ToJsonString();
+        // Route-to-body ID sync: when a synthesized body DTO echoes an entity route parameter (e.g. {featureId}, {roleId}),
+        // ensure the body property matches the exact resolved route parameter unless explicitly overridden.
+        if (synthesizedNode is JsonObject synthesized && resolvedRouteParameters is { Count: > 0 })
+        {
+            foreach (KeyValuePair<string, string> routeParam in resolvedRouteParameters)
+            {
+                if (string.IsNullOrWhiteSpace(routeParam.Key) || string.IsNullOrWhiteSpace(routeParam.Value))
+                {
+                    continue;
+                }
+
+                if (!EndpointPayloadSynthesizer.IsRouteParameter(endpoint.Transport.RouteTemplate, routeParam.Key))
+                {
+                    continue;
+                }
+
+                if (propertyOverrides is not null && propertyOverrides.ContainsKey(routeParam.Key))
+                {
+                    continue;
+                }
+
+                string? existingBodyKey = synthesized
+                    .Select(static kvp => kvp.Key)
+                    .FirstOrDefault(k => string.Equals(k, routeParam.Key, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(existingBodyKey))
+                {
+                    synthesized[existingBodyKey] = JsonValue.Create(routeParam.Value);
+                }
+            }
+        }
+
+        return synthesizedNode?.ToJsonString();
     }
 
     private JsonObject? TryBuildConfiguredOrCachedJsonObject(
@@ -15278,7 +23788,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static JsonObject? TryParseJsonObject(
         string? json,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         string endpointId)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -15331,7 +23841,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static List<string> ExtractFailingValidationFieldNames(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -15364,7 +23874,7 @@ public sealed class StatefulCrudAttackRunner
     private static bool TryExtractConcreteBodyEntityIdentifier(
         string? requestBodyJson,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string entityId,
         IReadOnlySet<string>? knownRealEntityIds = null)
@@ -15473,7 +23983,7 @@ public sealed class StatefulCrudAttackRunner
         string? ownerRequestBody,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string fieldName,
         out string targetEntityId,
         out string mutatedRequestBody)
@@ -15726,7 +24236,7 @@ public sealed class StatefulCrudAttackRunner
         OwnerBaselineCapture ownerBaseline,
         EnterpriseSecurityAuditOptions cfg,
         RunTrackingState runState,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         // Priority 0: Strict typed EnterpriseSecurityAuditOptions.SeededResourceIds resolution.
@@ -15763,7 +24273,7 @@ public sealed class StatefulCrudAttackRunner
         IReadOnlySet<string> protectedPersonaIds,
         IReadOnlyDictionary<string, string>? ownerBaselinePayloadOverrides,
         IReadOnlyDictionary<string, string>? successfulOwnerBodiesByEndpoint,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -15865,7 +24375,7 @@ public sealed class StatefulCrudAttackRunner
         string targetIdFieldName,
         IReadOnlyList<string> resourceSegments,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string candidateId)
     {
         candidateId = string.Empty;
@@ -16013,7 +24523,7 @@ public sealed class StatefulCrudAttackRunner
     private static bool TryExtractHarvestedIdFromResponseBody(
         string? responseBody,
         IReadOnlySet<string> protectedPersonaIds,
-        IMLog<StatefulCrudAttackRunner>? logger,
+        ILogger<StatefulCrudAttackRunner>? logger,
         out string harvestedId)
     {
         harvestedId = string.Empty;
@@ -16185,7 +24695,7 @@ public sealed class StatefulCrudAttackRunner
     internal static bool IsDuplicateOrCollisionErrorEnvelope(
         string? responseBody,
         string? errorSummary,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         List<string> candidates = [];
         if (!string.IsNullOrWhiteSpace(errorSummary))
@@ -16386,6 +24896,1212 @@ public sealed class StatefulCrudAttackRunner
         return call.StatusCode is >= 200 and < 300;
     }
 
+    private static readonly HashSet<string> GenericEnvelopeJsonPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ok",
+        "success",
+        "issuccess",
+        "status",
+        "statuscode",
+        "message",
+        "error",
+        "errorcode",
+        "errors",
+        "code",
+        "utctime",
+        "timestamp",
+        "source",
+        "options",
+        "handled",
+        "accepted",
+        "result",
+        "data",
+        "id",
+        "userid",
+        "reportid",
+        "entityid",
+        "targetid",
+        "traceid",
+        "correlationid",
+        "requestid"
+    };
+
+    private static readonly HashSet<string> TrivialGenericStatusValues = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "true",
+        "false",
+        "ok",
+        "done",
+        "handled",
+        "processed",
+        "accepted",
+        "denied",
+        "rejected",
+        "forbidden",
+        "unauthorized",
+        "notfound",
+        "success",
+        "failed",
+        "error"
+    };
+
+    /// <summary>
+    /// Aspect 1 (S2): Unified per-statement proof evaluation for all 3 <c>MSEC103</c> branches under a virtualized
+    /// downstream stub. Delegates strictly to <see cref="SqlStatementProofOracle"/> with zero legacy fallback and
+    /// zero table-name denylists.
+    /// </summary>
+    private async Task<(bool HasLocalTargetDbProof, bool HasRealPeerTargetProof)> EvaluateMsec103VirtualTargetProofAsync(
+        IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint,
+        ProbeExecutionOutcome outcome,
+        OwnerBaselineCapture? ownerBaseline,
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        string? targetEntityId,
+        bool isCrossTenant,
+        string? attackerTenantId,
+        string? attackerUserId,
+        SecurityPersonaKind attackerPersona,
+        CancellationToken cancellationToken,
+        string? bodyIdFieldName = null)
+    {
+        if (!outcome.HitVirtualGrpcDownstream || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return (false, false);
+        }
+
+        IReadOnlyList<EntityTableSchemaInfo> schemas = GetOrCollectEntityTableSchemas(hostServices, runState);
+        IReadOnlyList<SqlStatementEvidenceRecord>? localStatements = outcome.Scope?.ExecutedSqlStatements;
+
+        List<SqlStatementEvidenceRecord> allProbeStatements = [];
+        if (localStatements is { Count: > 0 })
+        {
+            allProbeStatements.AddRange(localStatements);
+        }
+
+        foreach (MeshHttpCallRecord peerCall in realMeshCalls)
+        {
+            if (!peerCall.IsVirtualized && peerCall.PeerSqlStatements is { Count: > 0 })
+            {
+                allProbeStatements.AddRange(peerCall.PeerSqlStatements);
+            }
+        }
+
+        if (allProbeStatements.Count == 0)
+        {
+            return (false, false);
+        }
+
+        bool hasCandidateSelectRead = allProbeStatements.Any(static s =>
+            s.IsProbeAttributed
+            && string.Equals(s.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
+            && !s.IsScalarAggregateQuery
+            && s.RowsReturned is > 0);
+
+        PostReadContinuationContext? continuation = hasCandidateSelectRead
+            ? await BuildPostReadContinuationContextAsync(
+                hostServices,
+                client,
+                authAdapter,
+                profile,
+                cfg,
+                runState,
+                endpoint,
+                outcome,
+                ownerBaseline,
+                allProbeStatements,
+                targetEntityId,
+                attackerTenantId,
+                attackerPersona,
+                schemas,
+                bodyIdFieldName,
+                cancellationToken).ConfigureAwait(false)
+            : null;
+
+        bool hasLocalProof = false;
+        if (localStatements is { Count: > 0 })
+        {
+            SqlProofEvaluationResult localWrite = SqlStatementProofOracle.EvaluateTargetWriteProof(
+                localStatements,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                victimEntityId: targetEntityId,
+                seededTargetTables: null,
+                schemaInfos: schemas,
+                allowInsertForVictimTarget: false);
+            if (localWrite.HasProof)
+            {
+                hasLocalProof = true;
+            }
+            else
+            {
+                SqlProofEvaluationResult localRead = SqlStatementProofOracle.EvaluateTargetReadProof(
+                    localStatements,
+                    endpoint.Transport.RouteTemplate,
+                    victimEntityId: targetEntityId,
+                    isCrossTenant: isCrossTenant,
+                    continuation: continuation,
+                    controllerTypeName: endpoint.Transport.ControllerTypeName,
+                    attackerTenantId: attackerTenantId,
+                    attackerUserId: attackerUserId,
+                    seededTargetTables: null,
+                    schemaInfos: schemas);
+                hasLocalProof = localRead.HasProof;
+            }
+        }
+
+        SqlProofEvaluationResult peerProof = SqlStatementProofOracle.EvaluateRealPeerTargetProof(
+            realMeshCalls,
+            endpoint.Transport.RouteTemplate,
+            victimEntityId: targetEntityId,
+            isCrossTenant: isCrossTenant,
+            continuation: continuation,
+            controllerTypeName: endpoint.Transport.ControllerTypeName,
+            attackerTenantId: attackerTenantId,
+            attackerUserId: attackerUserId,
+            seededTargetTables: null,
+            schemaInfos: schemas,
+            isEligiblePeerCall: static c => !c.IsVirtualized && !IsAuthPlumbingPeerCall(c.RequestUri) && IsSuccessfulPeerCall(c));
+
+        return (hasLocalProof, peerProof.HasProof);
+    }
+
+    private async Task<PostReadContinuationContext> BuildPostReadContinuationContextAsync(
+        IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint,
+        ProbeExecutionOutcome outcome,
+        OwnerBaselineCapture? ownerBaseline,
+        IReadOnlyList<SqlStatementEvidenceRecord> allProbeStatements,
+        string targetEntityId,
+        string? attackerTenantId,
+        SecurityPersonaKind attackerPersona,
+        IReadOnlyList<EntityTableSchemaInfo> schemas,
+        string? bodyIdFieldName,
+        CancellationToken cancellationToken)
+    {
+        bool attackerNonRefusal2xx = outcome.Response is not null
+            && (int)outcome.Response.StatusCode is >= 200 and < 300
+            && !TryDetectStructuredErrorEnvelope(outcome.ResponseBody, out _, _logger);
+
+        bool ownerNonRefusal2xx = ownerBaseline is not null
+            && (int)ownerBaseline.StatusCode is >= 200 and < 300
+            && ownerBaseline.StructuredErrorEnvelopeSummary is null;
+
+        Dictionary<string, HashSet<string>> attackerFields = attackerNonRefusal2xx && !string.IsNullOrWhiteSpace(outcome.ResponseBody)
+            ? ExtractNonGenericLeafJsonFields(outcome.ResponseBody)
+            : new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        Dictionary<string, HashSet<string>> ownerFields = ownerNonRefusal2xx && !string.IsNullOrWhiteSpace(ownerBaseline?.ResponseBody)
+            ? ExtractNonGenericLeafJsonFields(ownerBaseline.ResponseBody)
+            : new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        bool hasVictimRowData = false;
+        bool ownerHadData = false;
+
+        if (attackerFields.Count > 0 || ownerFields.Count > 0)
+        {
+            HashSet<string> positiveTargetTables = SqlStatementProofOracle.ResolvePositiveTargetTables(
+                allProbeStatements,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                seededTargetTables: null,
+                schemaInfos: schemas,
+                victimEntityId: targetEntityId);
+
+            // Aspect 1 Defect 2 (Primary): Read the victim's actual row through the app's EF Core model
+            // in the tool's own read-only scope (IgnoreQueryFilters + AsNoTracking) and require a non-ID
+            // column value from that row to appear in the response (constants & version numbers never match).
+            (bool efFound, HashSet<string> victimRowValues) = await TryReadVictimRowNonIdValuesFromEfAsync(
+                hostServices,
+                positiveTargetTables,
+                endpoint.Transport.RouteTemplate,
+                endpoint.Transport.ControllerTypeName,
+                targetEntityId,
+                cfg.TenantAId,
+                attackerTenantId,
+                cancellationToken).ConfigureAwait(false);
+
+            if (efFound)
+            {
+                HashSet<string> attackerMatched = attackerNonRefusal2xx
+                    ? CollectMatchingVictimRowValues(
+                        attackerFields,
+                        victimRowValues,
+                        targetEntityId,
+                        outcome.ResolvedRoute,
+                        outcome.SentRequestBody)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                HashSet<string> ownerMatched = ownerNonRefusal2xx
+                    ? CollectMatchingVictimRowValues(
+                        ownerFields,
+                        victimRowValues,
+                        targetEntityId,
+                        ownerBaseline?.ResolvedRoute,
+                        ownerBaseline?.RequestBody)
+                    : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                if (attackerMatched.Count == 0)
+                {
+                    hasVictimRowData = false;
+                    ownerHadData = ownerNonRefusal2xx && ownerMatched.Count > 0;
+                }
+                else
+                {
+                    // Aspect 1 Defect 8:
+                    // 1. Always run the random-ID control when a row value matched (not only when EF row read failed),
+                    //    removing every value that also appears in the control response (eliminates shared codes like "VND"/"Active").
+                    // 2. If the control gives no usable answer (404, error, or mutating write), require that ALL row values
+                    //    shown to the owner are also shown to the attacker.
+                    // 3. Otherwise NotEvaluated (hasVictimRowData = false).
+                    (bool controlUsable, HashSet<string> controlValues) = await TryProbeNonExistentEntityConstantsAsync(
+                        hostServices,
+                        client,
+                        authAdapter,
+                        profile,
+                        cfg,
+                        runState,
+                        endpoint,
+                        attackerPersona,
+                        targetEntityId,
+                        bodyIdFieldName,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (controlUsable)
+                    {
+                        attackerMatched.ExceptWith(controlValues);
+                        ownerMatched.ExceptWith(controlValues);
+                        hasVictimRowData = attackerNonRefusal2xx && attackerMatched.Count > 0;
+                        ownerHadData = ownerNonRefusal2xx && ownerMatched.Count > 0;
+                    }
+                    else
+                    {
+                        hasVictimRowData = attackerNonRefusal2xx
+                            && ownerNonRefusal2xx
+                            && ownerMatched.Count > 0
+                            && ownerMatched.IsSubsetOf(attackerMatched);
+                        ownerHadData = ownerNonRefusal2xx && ownerMatched.Count > 0;
+                    }
+                }
+            }
+            else
+            {
+                // Aspect 1 Defect 2/8 (Fallback): When the victim row cannot be read via EF, ask the same
+                // endpoint for a random non-existent ID and subtract every value appearing there as a constant.
+                // If neither works, HasVictimRowDataInResponse stays false (degrades to NotEvaluated).
+                (bool missingProbeOk, HashSet<string> constantValues) = await TryProbeNonExistentEntityConstantsAsync(
+                    hostServices,
+                    client,
+                    authAdapter,
+                    profile,
+                    cfg,
+                    runState,
+                    endpoint,
+                    attackerPersona,
+                    targetEntityId,
+                    bodyIdFieldName,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (missingProbeOk)
+                {
+                    hasVictimRowData = attackerNonRefusal2xx
+                        && HasNonConstantOwnerMatchedField(
+                            attackerFields,
+                            ownerFields,
+                            constantValues,
+                            targetEntityId,
+                            outcome.ResolvedRoute,
+                            outcome.SentRequestBody);
+                    ownerHadData = ownerNonRefusal2xx
+                        && HasAnyNonConstantField(
+                            ownerFields,
+                            constantValues,
+                            targetEntityId,
+                            ownerBaseline?.ResolvedRoute,
+                            ownerBaseline?.RequestBody);
+                }
+                else
+                {
+                    // Neither EF row lookup nor non-existent-ID constant subtraction succeeded:
+                    // cannot prove attacker response contains victim row data.
+                    hasVictimRowData = false;
+                    // Still detect if owner returned non-trivial fields that are absent from attacker's response
+                    // so a refusal response cannot falsely match via post-read effects.
+                    ownerHadData = ownerNonRefusal2xx
+                        && HasNonTrivialOwnerOnlyField(
+                            ownerFields,
+                            attackerFields,
+                            targetEntityId,
+                            ownerBaseline?.ResolvedRoute,
+                            ownerBaseline?.RequestBody);
+                }
+            }
+        }
+
+        OwnerPostReadEffectProfile? ownerPostReadEffects = null;
+        if (ownerBaseline is { ObservedSqlStatements.Count: > 0 })
+        {
+            ownerPostReadEffects = SqlStatementProofOracle.ExtractOwnerPostReadEffectProfile(
+                ownerBaseline.ObservedSqlStatements,
+                ownerBaseline.DownstreamCalls,
+                ownerHadData,
+                endpoint.Transport.RouteTemplate,
+                targetEntityId,
+                endpoint.Transport.ControllerTypeName,
+                seededTargetTables: null,
+                schemaInfos: schemas);
+        }
+
+        return new PostReadContinuationContext(
+            AttackerResponseIsNonRefusal2xx: attackerNonRefusal2xx,
+            HasVictimRowDataInResponse: hasVictimRowData,
+            AttackerDownstreamCalls: outcome.DownstreamCalls,
+            OwnerPostReadEffects: ownerPostReadEffects,
+            AttackerLocalSqlStatements: outcome.Scope?.ExecutedSqlStatements);
+    }
+
+    private async Task<(bool Found, HashSet<string> NonIdValues)> TryReadVictimRowNonIdValuesFromEfAsync(
+        IServiceProvider? hostServices,
+        HashSet<string> positiveTargetTables,
+        string? routeTemplate,
+        string? controllerTypeName,
+        string targetEntityId,
+        string? ownerTenantId,
+        string? attackerTenantId,
+        CancellationToken cancellationToken)
+    {
+        HashSet<string> values = new(StringComparer.OrdinalIgnoreCase);
+        if (hostServices is null || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return (false, values);
+        }
+
+        HashSet<string> routeTokens = SqlStatementProofOracle.ExtractNormalizedRouteResourceTokens(routeTemplate, controllerTypeName);
+        List<IServiceProvider> providers = [hostServices];
+        SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+        if (meshHost is not null)
+        {
+            foreach (IServiceProvider peerProvider in meshHost.PeerServiceProviders.Values)
+            {
+                providers.Add(peerProvider);
+            }
+        }
+
+        foreach (IServiceProvider provider in providers)
+        {
+            try
+            {
+                using IServiceScope scope = provider.CreateScope();
+                IReadOnlyList<DbContext> contexts = ResolveScopedDbContextsResilient(scope.ServiceProvider, "Aspect1VictimRowLookup");
+                foreach (DbContext dbContext in contexts)
+                {
+                    foreach (Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType in dbContext.Model.GetEntityTypes())
+                    {
+                        Microsoft.EntityFrameworkCore.Metadata.IKey? pk = entityType.FindPrimaryKey();
+                        if (pk is null || pk.Properties.Count != 1)
+                        {
+                            continue;
+                        }
+
+                        string? rawTable = entityType.GetTableName();
+                        string bareTable = SqlStatementProofOracle.StripSchemaAndQuotes(rawTable);
+                        if (string.IsNullOrWhiteSpace(bareTable))
+                        {
+                            continue;
+                        }
+
+                        bool matchesTarget;
+                        if (positiveTargetTables.Count > 0)
+                        {
+                            matchesTarget = positiveTargetTables.Contains(bareTable);
+                        }
+                        else
+                        {
+                            string normTable = SqlStatementProofOracle.NormalizeResourceToken(SqlStatementProofOracle.StripLegacyTablePrefix(bareTable));
+                            string normClr = SqlStatementProofOracle.NormalizeResourceToken(entityType.ClrType.Name);
+                            matchesTarget = routeTokens.Count > 0
+                                && ((!string.IsNullOrWhiteSpace(normTable) && routeTokens.Contains(normTable))
+                                    || (!string.IsNullOrWhiteSpace(normClr) && routeTokens.Contains(normClr)));
+                        }
+
+                        if (!matchesTarget)
+                        {
+                            continue;
+                        }
+
+                        Microsoft.EntityFrameworkCore.Metadata.IProperty pkProp = pk.Properties[0];
+                        if (!TryConvertStringToKeyType(targetEntityId, pkProp.ClrType, out object? typedKey) || typedKey is null)
+                        {
+                            continue;
+                        }
+
+                        object? entity = await FindEntityRowIgnoringFiltersAsync(
+                            dbContext,
+                            entityType.ClrType,
+                            pkProp.Name,
+                            pkProp.ClrType,
+                            typedKey,
+                            cancellationToken).ConfigureAwait(false);
+                        if (entity is null)
+                        {
+                            continue;
+                        }
+
+                        foreach (Microsoft.EntityFrameworkCore.Metadata.IProperty prop in entityType.GetProperties())
+                        {
+                            if (prop.IsPrimaryKey()
+                                || SqlStatementSqlParser.IsTenantColumnName(prop.Name)
+                                || SqlStatementSqlParser.IsTenantColumnName(prop.GetColumnName()))
+                            {
+                                continue;
+                            }
+
+                            if (prop.ClrType == typeof(bool) || prop.ClrType == typeof(bool?))
+                            {
+                                continue;
+                            }
+
+                            object? rawVal = prop.PropertyInfo?.GetValue(entity);
+                            if (rawVal is null)
+                            {
+                                continue;
+                            }
+
+                            foreach (string candidate in FormatVictimRowCandidateStrings(rawVal))
+                            {
+                                if (string.IsNullOrWhiteSpace(candidate)
+                                    || candidate.Length < 3
+                                    || TrivialGenericStatusValues.Contains(candidate)
+                                    || string.Equals(candidate, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                                    || (!string.IsNullOrWhiteSpace(ownerTenantId) && string.Equals(candidate, ownerTenantId, StringComparison.OrdinalIgnoreCase))
+                                    || (!string.IsNullOrWhiteSpace(attackerTenantId) && string.Equals(candidate, attackerTenantId, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    continue;
+                                }
+
+                                values.Add(candidate);
+                            }
+                        }
+
+                        return (true, values);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.Debug(
+                    "[StatefulCrudAttackRunner] Victim row EF lookup failed for '{TargetId}': {Message}",
+                    targetEntityId,
+                    ex.Message);
+            }
+        }
+
+        return (false, values);
+    }
+
+    private static IEnumerable<string> FormatVictimRowCandidateStrings(object rawVal)
+    {
+        switch (rawVal)
+        {
+            case DateTime dt:
+                yield return dt.ToString("s", CultureInfo.InvariantCulture);
+                yield return dt.ToString("O", CultureInfo.InvariantCulture);
+                yield return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                yield break;
+            case DateTimeOffset dto:
+                yield return dto.ToString("O", CultureInfo.InvariantCulture);
+                yield return dto.ToString("s", CultureInfo.InvariantCulture);
+                yield return dto.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                yield break;
+            case decimal dec:
+                yield return dec.ToString("G29", CultureInfo.InvariantCulture);
+                yield break;
+            default:
+                string? s = Convert.ToString(rawVal, CultureInfo.InvariantCulture)?.Trim();
+                if (!string.IsNullOrWhiteSpace(s))
+                {
+                    yield return s;
+                }
+
+                yield break;
+        }
+    }
+
+    private static bool TryConvertStringToKeyType(string raw, Type keyType, out object? converted)
+    {
+        converted = null;
+        Type underlying = Nullable.GetUnderlyingType(keyType) ?? keyType;
+        if (underlying == typeof(string))
+        {
+            converted = raw;
+            return true;
+        }
+
+        if (underlying == typeof(Guid))
+        {
+            if (Guid.TryParse(raw, out Guid g))
+            {
+                converted = g;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(int))
+        {
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i))
+            {
+                converted = i;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(long))
+        {
+            if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l))
+            {
+                converted = l;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (underlying == typeof(short))
+        {
+            if (short.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out short s))
+            {
+                converted = s;
+                return true;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    private static readonly MethodInfo? FindEntityRowGenericMethod =
+        typeof(StatefulCrudAttackRunner).GetMethod(
+            nameof(FindEntityRowIgnoringFiltersTypedAsync),
+            BindingFlags.Static | BindingFlags.NonPublic);
+
+    private static async Task<object?> FindEntityRowIgnoringFiltersAsync(
+        DbContext dbContext,
+        Type entityClrType,
+        string pkPropertyName,
+        Type pkClrType,
+        object typedKey,
+        CancellationToken cancellationToken)
+    {
+        if (FindEntityRowGenericMethod is null)
+        {
+            return null;
+        }
+
+        MethodInfo closed = FindEntityRowGenericMethod.MakeGenericMethod(entityClrType, pkClrType);
+        Task<object?>? task = closed.Invoke(null, [dbContext, pkPropertyName, typedKey, cancellationToken]) as Task<object?>;
+        return task is not null ? await task.ConfigureAwait(false) : null;
+    }
+
+    private static async Task<object?> FindEntityRowIgnoringFiltersTypedAsync<TEntity, TKey>(
+        DbContext dbContext,
+        string pkPropertyName,
+        TKey keyValue,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        System.Linq.Expressions.ParameterExpression param =
+            System.Linq.Expressions.Expression.Parameter(typeof(TEntity), "e");
+        System.Linq.Expressions.MethodCallExpression propExpr =
+            System.Linq.Expressions.Expression.Call(
+                typeof(EF),
+                nameof(EF.Property),
+                [typeof(TKey)],
+                param,
+                System.Linq.Expressions.Expression.Constant(pkPropertyName));
+        System.Linq.Expressions.BinaryExpression eqExpr =
+            System.Linq.Expressions.Expression.Equal(
+                propExpr,
+                System.Linq.Expressions.Expression.Constant(keyValue, typeof(TKey)));
+        System.Linq.Expressions.Expression<Func<TEntity, bool>> predicate =
+            System.Linq.Expressions.Expression.Lambda<Func<TEntity, bool>>(eqExpr, param);
+
+        return await dbContext
+            .Set<TEntity>()
+            .IgnoreQueryFilters()
+            .AsNoTracking()
+            .FirstOrDefaultAsync(predicate, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<(bool Succeeded, HashSet<string> ConstantValues)> TryProbeNonExistentEntityConstantsAsync(
+        IServiceProvider? hostServices,
+        HttpClient client,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile profile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint,
+        SecurityPersonaKind persona,
+        string targetEntityId,
+        string? bodyIdFieldName,
+        CancellationToken cancellationToken)
+    {
+        string cacheKey = $"{endpoint.EndpointId}|{persona}";
+        if (runState.CachedNonExistentIdProbeConstants.TryGetValue(cacheKey, out (bool Succeeded, HashSet<string> ConstantValues) cached))
+        {
+            return cached;
+        }
+
+        HashSet<string> constants = new(StringComparer.OrdinalIgnoreCase);
+
+        // Defect 9: Only run the random-ID control for safe read-only verbs (GET and HEAD).
+        // For POST/PUT/PATCH/DELETE, never send a random-ID request (so nothing is ever written
+        // and no undo is ever needed); caller applies Rule 2 (require all owner row values in attacker response).
+        bool isSafeReadVerb = string.Equals(endpoint.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(endpoint.Transport.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase);
+        if (!isSafeReadVerb || hostServices is null)
+        {
+            runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
+            return (false, constants);
+        }
+
+        string randomMissingId = Guid.TryParse(targetEntityId, out _)
+            ? Guid.NewGuid().ToString("D")
+            : long.TryParse(targetEntityId, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)
+                ? "999888777"
+                : $"msec-nonexistent-{Guid.NewGuid():N}"[..28];
+
+        try
+        {
+            Dictionary<string, JsonNode?>? bodyOverrides = !string.IsNullOrWhiteSpace(bodyIdFieldName)
+                ? new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase) { [bodyIdFieldName] = JsonValue.Create(randomMissingId) }
+                : null;
+
+            ProbeExecutionOutcome missingOutcome = await SendProbeAsync(
+                client,
+                hostServices,
+                endpoint,
+                persona,
+                authAdapter,
+                profile,
+                cfg,
+                runState,
+                targetEntityId: string.IsNullOrWhiteSpace(bodyIdFieldName) ? randomMissingId : null,
+                tenantRouteOverride: null,
+                parameterOverrides: null,
+                propertyOverrides: bodyOverrides,
+                cancellationToken: cancellationToken,
+                allowCacheSuccessfulOwnerBody: false).ConfigureAwait(false);
+
+            using (missingOutcome.Response)
+            {
+                bool is2xx = missingOutcome.Response is not null
+                    && (int)missingOutcome.Response.StatusCode is >= 200 and < 300
+                    && !TryDetectStructuredErrorEnvelope(missingOutcome.ResponseBody, out _, _logger);
+                if (is2xx && !string.IsNullOrWhiteSpace(missingOutcome.ResponseBody))
+                {
+                    Dictionary<string, HashSet<string>> fields = ExtractNonGenericLeafJsonFields(missingOutcome.ResponseBody);
+                    foreach (HashSet<string> set in fields.Values)
+                    {
+                        foreach (string v in set)
+                        {
+                            constants.Add(v);
+                        }
+                    }
+
+                    runState.CachedNonExistentIdProbeConstants[cacheKey] = (true, constants);
+                    return (true, constants);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(
+                "[StatefulCrudAttackRunner] Non-existent ID constant probe failed for '{EndpointId}': {Message}",
+                endpoint.EndpointId,
+                ex.Message);
+        }
+
+        runState.CachedNonExistentIdProbeConstants[cacheKey] = (false, constants);
+        return (false, constants);
+    }
+
+    private static HashSet<string> CollectMatchingVictimRowValues(
+        Dictionary<string, HashSet<string>> responseFields,
+        HashSet<string> victimRowValues,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        HashSet<string> matched = new(StringComparer.OrdinalIgnoreCase);
+        if (responseFields.Count == 0 || victimRowValues.Count == 0)
+        {
+            return matched;
+        }
+
+        foreach (HashSet<string> vals in responseFields.Values)
+        {
+            foreach (string val in vals)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (victimRowValues.Contains(val))
+                {
+                    matched.Add(val);
+                }
+            }
+        }
+
+        return matched;
+    }
+
+    private static bool HasNonConstantOwnerMatchedField(
+        Dictionary<string, HashSet<string>> attackerFields,
+        Dictionary<string, HashSet<string>> ownerFields,
+        HashSet<string> constantValues,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        if (attackerFields.Count == 0 || ownerFields.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (KeyValuePair<string, HashSet<string>> kvp in attackerFields)
+        {
+            if (!ownerFields.TryGetValue(kvp.Key, out HashSet<string>? ownerVals))
+            {
+                continue;
+            }
+
+            foreach (string val in kvp.Value)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                    || constantValues.Contains(val))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (ownerVals.Contains(val))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasAnyNonConstantField(
+        Dictionary<string, HashSet<string>> fields,
+        HashSet<string> constantValues,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        foreach (HashSet<string> vals in fields.Values)
+        {
+            foreach (string val in vals)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase)
+                    || constantValues.Contains(val))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNonTrivialOwnerOnlyField(
+        Dictionary<string, HashSet<string>> ownerFields,
+        Dictionary<string, HashSet<string>> attackerFields,
+        string targetEntityId,
+        string? requestRoute,
+        string? requestBody)
+    {
+        foreach (KeyValuePair<string, HashSet<string>> kvp in ownerFields)
+        {
+            attackerFields.TryGetValue(kvp.Key, out HashSet<string>? attackerVals);
+            foreach (string val in kvp.Value)
+            {
+                if (string.IsNullOrWhiteSpace(val)
+                    || val.Length < 3
+                    || TrivialGenericStatusValues.Contains(val)
+                    || string.Equals(val, targetEntityId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if ((!string.IsNullOrWhiteSpace(requestRoute) && requestRoute.Contains(val, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(requestBody) && requestBody.Contains(val, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                if (attackerVals is null || !attackerVals.Contains(val))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static Dictionary<string, HashSet<string>> ExtractNonGenericLeafJsonFields(string json)
+    {
+        Dictionary<string, HashSet<string>> fields = new(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            CollectNonGenericLeafJsonFields(doc.RootElement, fields, depth: 0);
+        }
+        catch (JsonException)
+        {
+            // Non-JSON responses have no structured JSON entity fields to extract.
+        }
+
+        return fields;
+    }
+
+    private static void CollectNonGenericLeafJsonFields(
+        JsonElement element,
+        Dictionary<string, HashSet<string>> target,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        CollectNonGenericLeafJsonFields(prop.Value, target, depth + 1);
+                        continue;
+                    }
+
+                    if (GenericEnvelopeJsonPropertyNames.Contains(prop.Name))
+                    {
+                        continue;
+                    }
+
+                    string? val = prop.Value.ValueKind switch
+                    {
+                        JsonValueKind.String => prop.Value.GetString()?.Trim(),
+                        JsonValueKind.Number => prop.Value.GetRawText().Trim(),
+                        _ => null
+                    };
+                    if (!string.IsNullOrWhiteSpace(val))
+                    {
+                        if (!target.TryGetValue(prop.Name, out HashSet<string>? set))
+                        {
+                            set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            target[prop.Name] = set;
+                        }
+
+                        set.Add(val);
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                int count = 0;
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (count++ >= 16)
+                    {
+                        break;
+                    }
+
+                    CollectNonGenericLeafJsonFields(item, target, depth + 1);
+                }
+
+                break;
+        }
+    }
+
+    private IReadOnlyList<EntityTableSchemaInfo> GetOrCollectEntityTableSchemas(
+        IServiceProvider? hostServices,
+        RunTrackingState? runState = null)
+    {
+        if (runState?.CachedEntityTableSchemas is not null)
+        {
+            return runState.CachedEntityTableSchemas;
+        }
+
+        List<DbContext> collectedContexts = [];
+        List<IServiceScope> scopesToDispose = [];
+        try
+        {
+            if (hostServices is not null)
+            {
+                IServiceScope localScope = hostServices.CreateScope();
+                scopesToDispose.Add(localScope);
+                collectedContexts.AddRange(ResolveScopedDbContextsResilient(localScope.ServiceProvider, "Aspect1Schema:Local"));
+
+                SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+                if (meshHost is not null)
+                {
+                    foreach (KeyValuePair<string, IServiceProvider> peerEntry in meshHost.PeerServiceProviders)
+                    {
+                        try
+                        {
+                            IServiceScope peerScope = peerEntry.Value.CreateScope();
+                            scopesToDispose.Add(peerScope);
+                            collectedContexts.AddRange(ResolveScopedDbContextsResilient(
+                                peerScope.ServiceProvider,
+                                $"Aspect1Schema:Peer:{peerEntry.Key}"));
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.Debug(
+                                "[StatefulCrudAttackRunner] Could not inspect peer '{Peer}' DbContext IModel schema: {Message}",
+                                peerEntry.Key,
+                                ex.Message);
+                        }
+                    }
+                }
+            }
+
+            IReadOnlyList<EntityTableSchemaInfo> extracted = SqlStatementSqlParser.ExtractSchemaInfoFromDbContexts(collectedContexts);
+            if (extracted.Count > 0 && runState is not null)
+            {
+                runState.CachedEntityTableSchemas = extracted;
+            }
+
+            return extracted;
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug("[StatefulCrudAttackRunner] Could not collect EF Core IModel schema metadata: {Message}", ex.Message);
+            return [];
+        }
+        finally
+        {
+            foreach (IServiceScope s in scopesToDispose)
+            {
+                try
+                {
+                    s.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Debug("[StatefulCrudAttackRunner] Error disposing schema inspection scope: {Message}", ex.Message);
+                }
+            }
+        }
+    }
+
+    private IReadOnlyList<SqlStatementEvidenceRecord> CollectCombinedStatementsForProbe(
+        SecurityProbeCaptureScope? scope,
+        IServiceProvider? hostServices,
+        string? probeCorrelationId)
+    {
+        List<SqlStatementEvidenceRecord> combined = [];
+        if (scope is not null && scope.ExecutedSqlStatements.Count > 0)
+        {
+            combined.AddRange(scope.ExecutedSqlStatements);
+        }
+
+        if (hostServices is not null)
+        {
+            IReadOnlyList<MeshHttpCallRecord> realPeerCalls = InspectCorrelatedRealPeerMeshCalls(hostServices, probeCorrelationId);
+            foreach (MeshHttpCallRecord call in realPeerCalls)
+            {
+                if (call.IsVirtualized || call.PeerSqlStatements is not { Count: > 0 })
+                {
+                    continue;
+                }
+
+                combined.AddRange(call.PeerSqlStatements);
+            }
+        }
+
+        return combined;
+    }
+
+    private IReadOnlyList<DownstreamCallTracePoint> BuildProbeDownstreamTracePoints(
+        SecurityProbeCaptureScope? scope,
+        IServiceProvider? hostServices,
+        string? probeCorrelationId,
+        IReadOnlyList<CapturedGrpcCallRecord> probeVirtualGrpcCalls,
+        Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpSpy? ossHttpSpy,
+        int outboundHttpBefore,
+        string probeTraceId)
+    {
+        List<DownstreamCallTracePoint> points = [];
+
+        if (scope is not null && scope.DownstreamCalls.Count > 0)
+        {
+            points.AddRange(scope.DownstreamCalls);
+        }
+
+        foreach (CapturedGrpcCallRecord grpcCall in probeVirtualGrpcCalls)
+        {
+            string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(grpcCall.GrpcPath);
+            if (!string.IsNullOrWhiteSpace(normPath))
+            {
+                points.Add(new DownstreamCallTracePoint(
+                    normPath,
+                    grpcCall.TimestampUtc,
+                    IsVirtualized: true,
+                    SequenceNumber: grpcCall.SequenceNumber));
+            }
+        }
+
+        if (ossHttpSpy is not null)
+        {
+            IReadOnlyList<Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord> allHttp = ossHttpSpy.AttemptedRequests;
+            for (int i = outboundHttpBefore; i < allHttp.Count; i++)
+            {
+                Muonroi.SecurityTesting.Sandbox.SandboxOutboundHttpRequestRecord rec = allHttp[i];
+                if (!string.IsNullOrWhiteSpace(rec.TraceId)
+                    && !string.Equals(rec.TraceId.Trim(), probeTraceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(rec.RequestUri?.ToString());
+                if (!string.IsNullOrWhiteSpace(normPath))
+                {
+                    points.Add(new DownstreamCallTracePoint(
+                        normPath,
+                        rec.InterceptedAtUtc,
+                        IsVirtualized: !rec.WasBlocked,
+                        SequenceNumber: rec.SequenceNumber));
+                }
+            }
+        }
+
+        if (hostServices is not null)
+        {
+            IReadOnlyList<MeshHttpCallRecord> realPeerCalls = InspectCorrelatedRealPeerMeshCalls(hostServices, probeCorrelationId);
+            foreach (MeshHttpCallRecord peerCall in realPeerCalls)
+            {
+                if (IsAuthPlumbingPeerCall(peerCall.RequestUri))
+                {
+                    continue;
+                }
+
+                string normPath = SqlStatementProofOracle.NormalizeDownstreamCallPath(peerCall.RequestUri);
+                if (!string.IsNullOrWhiteSpace(normPath))
+                {
+                    long[]? containedSeqs = peerCall.PeerSqlStatements is { Count: > 0 }
+                        ? [.. peerCall.PeerSqlStatements.Where(static s => s.SequenceNumber > 0).Select(static s => s.SequenceNumber)]
+                        : null;
+                    points.Add(new DownstreamCallTracePoint(
+                        normPath,
+                        peerCall.TimestampUtc,
+                        IsVirtualized: peerCall.IsVirtualized,
+                        SequenceNumber: peerCall.SequenceNumber,
+                        ContainedStatementSequences: containedSeqs is { Length: > 0 } ? containedSeqs : null));
+                }
+            }
+        }
+
+        return points;
+    }
+
+    private static bool ContainsExactIdentifier(IReadOnlyCollection<string>? values, string targetEntityId)
+    {
+        if (values is null || values.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (string val in values)
+        {
+            if (string.Equals(val?.Trim(), targetEntityId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsTokenBoundedIdentifier(string? text, string targetEntityId)
+    {
+        if (string.IsNullOrWhiteSpace(text) || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return false;
+        }
+
+        int searchFrom = 0;
+        while (searchFrom < text.Length)
+        {
+            int idx = text.IndexOf(targetEntityId, searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(text[idx - 1]);
+            int afterIdx = idx + targetEntityId.Length;
+            bool rightOk = afterIdx >= text.Length || !char.IsLetterOrDigit(text[afterIdx]);
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+
+            searchFrom = idx + 1;
+        }
+
+        return false;
+    }
+
     private static string ExtractPeerCallLeafName(string? requestUri)
     {
         if (string.IsNullOrWhiteSpace(requestUri))
@@ -16527,12 +26243,698 @@ public sealed class StatefulCrudAttackRunner
         return $"; RealPeerCalls=[{callsSegment}]; VirtualDownstreamAfterRealRpc={hitVirtualGrpc}";
     }
 
+    private static bool HasVerifiedRealDbOrPeerEvidence(
+        ProbeExecutionOutcome outcome,
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        bool isReadMethod,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        if (outcome.Scope is not null)
+        {
+            if (outcome.Scope.ExecutedWriteSqlCommands.Count > 0)
+            {
+                return true;
+            }
+
+            if (outcome.Scope.HasObservedSqlCommand &&
+                (isReadMethod || ResponseExposesEntityData(outcome.ResponseBody, logger)))
+            {
+                return true;
+            }
+        }
+
+        foreach (MeshHttpCallRecord call in realMeshCalls)
+        {
+            if (call.IsVirtualized)
+            {
+                continue;
+            }
+
+            if (call.PeerSqlWriteCount > 0 ||
+                call.PeerSqlInsertCount > 0 ||
+                call.PeerSqlUpdateCount > 0 ||
+                call.PeerSqlDeleteCount > 0)
+            {
+                return true;
+            }
+
+            if (call.PeerSqlReadCount > 0 &&
+                (isReadMethod || ResponseExposesEntityData(outcome.ResponseBody, logger)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private const string UnconfirmedParentFkMessageSuffix =
+        " [ParentFkOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
+
+    private const string UnconfirmedIncomingLinkMessageSuffix =
+        " [IncomingLinkTableOwnershipUnconfirmed — needs ownership confirmation / cần xác nhận quan hệ sở hữu]";
+
+    private static IReadOnlySet<string>? ResolveDeclaredParentTenantOwnershipPaths(IServiceProvider hostServices)
+    {
+        HashSet<string> declared = new(StringComparer.OrdinalIgnoreCase);
+
+        MuonroiSecurityTestOptions? directOptions = hostServices.GetService<MuonroiSecurityTestOptions>();
+        if (directOptions?.DeclaredParentTenantOwnershipPaths is { Count: > 0 })
+        {
+            foreach (string entry in directOptions.DeclaredParentTenantOwnershipPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(entry))
+                {
+                    declared.Add(entry.Trim());
+                }
+            }
+        }
+
+        IOptions<MuonroiSecurityTestOptions>? wrappedOptions = hostServices.GetService<IOptions<MuonroiSecurityTestOptions>>();
+        if (wrappedOptions?.Value?.DeclaredParentTenantOwnershipPaths is { Count: > 0 })
+        {
+            foreach (string entry in wrappedOptions.Value.DeclaredParentTenantOwnershipPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(entry))
+                {
+                    declared.Add(entry.Trim());
+                }
+            }
+        }
+
+        return declared.Count > 0 ? declared : null;
+    }
+
+    private static IReadOnlySet<string>? ExtractScannerWrittenColumns(
+        string? rawJsonBody,
+        IReadOnlyDictionary<string, JsonNode?>? propertyOverrides,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        HashSet<string> cols = new(StringComparer.OrdinalIgnoreCase);
+
+        if (propertyOverrides is { Count: > 0 })
+        {
+            foreach (string key in propertyOverrides.Keys)
+            {
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    cols.Add(key.Trim());
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawJsonBody))
+        {
+            string trimmed = rawJsonBody.Trim();
+            if (trimmed.StartsWith('{'))
+            {
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(trimmed);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                        {
+                            if (!string.IsNullOrWhiteSpace(prop.Name))
+                            {
+                                cols.Add(prop.Name.Trim());
+                            }
+                        }
+                    }
+                }
+                catch (JsonException ex)
+                {
+                    logger?.Debug(
+                        "[StatefulCrudAttackRunner] Unable to parse JSON body when extracting scanner-written columns: {Message}",
+                        ex.Message);
+                }
+            }
+        }
+
+        return cols.Count > 0 ? cols : null;
+    }
+
+    private async Task<bool> TryRecordRouteIdPreDenialDbWriteAsync(
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string seededEntityId,
+        string seedSource,
+        string? crossTenantResourceHint,
+        FlowEntityRowSnapshot? beforeSnapshot,
+        ProbeExecutionOutcome crossTenantOutcome,
+        OwnerBaselineCapture? preGateCachedOwner,
+        string ownerTenant,
+        string ownerUser,
+        string attackerTenant,
+        string attackerUser,
+        int localDbWrites,
+        SecurityAuditProfile effectiveProfile,
+        IReadOnlySet<string>? scannerWrittenColumns,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths,
+        RunTrackingState runState,
+        List<MSecurityFinding> findings,
+        CancellationToken cancellationToken)
+    {
+        if (crossTenantOutcome.Response is null || crossTenantOutcome.Scope is null)
+        {
+            return false;
+        }
+
+        IReadOnlyList<MeshHttpCallRecord> allNonPlumbingCalls = InspectCorrelatedAllNonPlumbingRealPeerMeshCalls(
+            hostServices,
+            crossTenantOutcome.ProbeCorrelationId);
+        List<MeshHttpCallRecord> targetCorrelatedPeerWrites =
+        [
+            .. allNonPlumbingCalls.Where(c =>
+                IsSuccessfulPeerCall(c)
+                && c.PeerSqlWriteCount > 0
+                && IsTargetCorrelatedPreDenialWrite(c, seededEntityId))
+        ];
+
+        bool hasLocalDbWrite = localDbWrites > 0 || crossTenantOutcome.Scope.HasSideEffects;
+        FlowDataDelta? delta = null;
+        if (!hasLocalDbWrite && targetCorrelatedPeerWrites.Count == 0 && beforeSnapshot is { Found: true })
+        {
+            FlowEntityRowSnapshot afterSnapshot = await FlowDataStateOracle.CaptureEntityRowSnapshotAsync(
+                hostServices,
+                seededEntityId,
+                crossTenantResourceHint,
+                logger: null,
+                cancellationToken: cancellationToken,
+                includeTableUniqueness: false);
+            delta = FlowDataStateOracle.CompareSnapshots(
+                beforeSnapshot,
+                afterSnapshot,
+                targetCorrelatedPeerWrites,
+                seededEntityId);
+            hasLocalDbWrite = delta.RowChanged || delta.RowDeleted;
+        }
+
+        if (!hasLocalDbWrite && targetCorrelatedPeerWrites.Count == 0)
+        {
+            return false;
+        }
+
+        int status = (int)crossTenantOutcome.Response.StatusCode;
+        int? ownerStatusCode = preGateCachedOwner is not null ? (int)preGateCachedOwner.StatusCode : null;
+        string ownerDataState = ResolveOwnerDataState(preGateCachedOwner);
+        string ownerStatusSegment = ownerStatusCode.HasValue
+            ? $"; OwnerStatus={ownerStatusCode.Value.ToString(CultureInfo.InvariantCulture)}"
+            : string.Empty;
+        string dbObservation = ResolveDbObservationLabel(crossTenantOutcome.Scope, endpoint);
+        string auditSuffix = FormatProbeAuditSuffix(
+            crossTenantOutcome.ResolvedRoute,
+            crossTenantOutcome.ProbeCorrelationId,
+            preGateCachedOwner,
+            probedEndpoint: endpoint,
+            hydratedQueryParameters: crossTenantOutcome.HydratedQueryParameters);
+
+        CrossTenantGateDecision? gateDecision = beforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true }
+            ? CrossTenantVerdictGate.Evaluate(
+                CrossTenantOperationKind.WriteOrDelete,
+                beforeSnapshot,
+                hasOperationProof: true,
+                victimTenantId: ownerTenant,
+                attackerTenantId: attackerTenant,
+                isSingleTenantProfile: effectiveProfile == SecurityAuditProfile.SingleTenant,
+                isDeclaredSharedTenantResource: IsDeclaredSharedTenantResource(hostServices, runState, endpoint),
+                victimUserId: ownerUser,
+                targetEntityId: seededEntityId,
+                scannerWrittenColumns: scannerWrittenColumns,
+                declaredParentTenantOwnershipPaths: declaredParentTenantOwnershipPaths,
+                attackerUserId: attackerUser)
+            : null;
+
+        if (gateDecision is not null && !gateDecision.AllowFinding)
+        {
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "NotEvaluated",
+                StatusCode: status,
+                Reason: gateDecision.Reason,
+                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; {gateDecision.GateEvidence}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return true;
+        }
+
+        string gateSegment = gateDecision is not null ? $"; {gateDecision.GateEvidence}" : string.Empty;
+        bool isUnconfirmedParentFk = gateDecision is not null
+            && gateDecision.Ownership.ProofSource is RowOwnershipProofSource.ParentFkUnconfirmed
+                or RowOwnershipProofSource.IncomingLinkTableUnconfirmed;
+
+        if (targetCorrelatedPeerWrites.Count > 0)
+        {
+            int totalWrites = targetCorrelatedPeerWrites.Sum(static c => c.PeerSqlWriteCount);
+            List<string> tables =
+            [
+                .. targetCorrelatedPeerWrites
+                    .SelectMany(static c => c.PeerSqlWriteTables ?? [])
+                    .Where(static t => !string.IsNullOrWhiteSpace(t))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+            ];
+            string tablesLabel = tables.Count > 0 ? string.Join(", ", tables) : "unknown";
+            string rpcSummary = FormatRealPeerCallsShortSummary(targetCorrelatedPeerWrites);
+            string peerCallsEvidence = string.Join(", ", targetCorrelatedPeerWrites.Select(FormatSinglePeerCallEvidence));
+            string peerMsg = $"Partial Cross-Tenant BOLA (Pre-Denial Peer Write) on '{endpoint.EndpointId}': although the final response rejected '{attackerTenant}/{attackerUser}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}), an earlier real peer call [{rpcSummary}] succeeded and executed {totalWrites.ToString(CultureInfo.InvariantCulture)} SQL write(s) on [{tablesLabel}] for Tenant-A entity '{seededEntityId}' before authorization denied the request.";
+            if (isUnconfirmedParentFk)
+            {
+                peerMsg += UnconfirmedParentFkMessageSuffix;
+            }
+
+            findings.Add(new MSecurityFinding
+            {
+                RuleId = MSecurityRuleIds.MSEC103,
+                Severity = MSecuritySeverity.Medium,
+                OwaspApiCategory = "API1:2023",
+                OwaspTop10Category = "A01:2025",
+                CweId = "CWE-639",
+                EndpointId = endpoint.EndpointId,
+                LocationType = endpoint.Transport.ControllerTypeName,
+                LocationMember = endpoint.Transport.ActionMethodName,
+                Message = peerMsg,
+                Evidence = $"PreDenialPeerWrite=True; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}{ownerStatusSegment}{gateSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+                IsRuntimeFinding = true
+            });
+
+            runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+                RuleId: MSecurityRuleIds.MSEC103,
+                Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+                EndpointId: endpoint.EndpointId,
+                Outcome: "Fail",
+                StatusCode: status,
+                Reason: "PreDenialRealPeerWriteOccurred",
+                Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PreDenialPeerCalls=[{peerCallsEvidence}]; PeerSqlWriteCount={totalWrites.ToString(CultureInfo.InvariantCulture)}; PeerSqlWriteTables=[{tablesLabel}]{gateSegment}{auditSuffix}",
+                OwnerStatusCode: ownerStatusCode,
+                OwnerDataState: ownerDataState));
+            return true;
+        }
+
+        string changedColsSegment = delta is { ChangedColumns.Count: > 0 }
+            ? $"; ChangedColumns=[{string.Join(", ", delta.ChangedColumns)}]"
+            : string.Empty;
+        string localMsg = $"Partial Cross-Tenant BOLA (Pre-Denial DB Write) on '{endpoint.EndpointId}': although the final response rejected '{attackerTenant}/{attackerUser}' (HTTP {status.ToString(CultureInfo.InvariantCulture)}), a database write mutated Tenant-A entity '{seededEntityId}' owned by '{ownerTenant}/{ownerUser}' before authorization denied the request.";
+        if (isUnconfirmedParentFk)
+        {
+            localMsg += UnconfirmedParentFkMessageSuffix;
+        }
+
+        MSecurityFinding preDenialLocalFinding = new()
+        {
+            RuleId = MSecurityRuleIds.MSEC103,
+            Severity = MSecuritySeverity.Medium,
+            OwaspApiCategory = "API1:2023",
+            OwaspTop10Category = "A01:2025",
+            CweId = "CWE-639",
+            EndpointId = endpoint.EndpointId,
+            LocationType = endpoint.Transport.ControllerTypeName,
+            LocationMember = endpoint.Transport.ActionMethodName,
+            Message = localMsg,
+            Evidence = $"PreDenialDbWrite=True; LocalDbWrites={localDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}; FinalDenialStatus={status.ToString(CultureInfo.InvariantCulture)}; TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}{ownerStatusSegment}{gateSegment}; ResponseExcerpt={FormatRedactedResponseExcerpt(crossTenantOutcome.ResponseBody)}",
+            IsRuntimeFinding = true
+        };
+        findings.Add(preDenialLocalFinding);
+
+        int preDenialOracleIdx = runState.OracleVerifications.Count;
+        runState.OracleVerifications.Add(new SecurityOracleVerificationRecord(
+            RuleId: MSecurityRuleIds.MSEC103,
+            Persona: nameof(SecurityPersonaKind.CrossTenantAttacker),
+            EndpointId: endpoint.EndpointId,
+            Outcome: "Fail",
+            StatusCode: status,
+            Reason: "PreDenialDbWriteOccurred",
+            Details: $"TargetEntityId={seededEntityId}; EntitySeedSource={seedSource}; Status={status}{ownerStatusSegment}; OwnerDataState={ownerDataState}; DbObservation={dbObservation}; PreDenialDbWrite=True; LocalDbWrites={localDbWrites.ToString(CultureInfo.InvariantCulture)}{changedColsSegment}{gateSegment}{auditSuffix}",
+            OwnerStatusCode: ownerStatusCode,
+            OwnerDataState: ownerDataState));
+        if (crossTenantOutcome.Scope is not null && delta is not { RowChanged: true } and not { RowDeleted: true })
+        {
+            runState.SideEffectOnlyFindings.Add(new DeferredSideEffectOnlyFinding(
+                preDenialLocalFinding,
+                crossTenantOutcome.Scope,
+                preDenialOracleIdx));
+        }
+        return true;
+    }
+
+    private bool IsCrossTenantOwnershipBlockedByGate(
+        FlowEntityRowSnapshot? beforeSnapshot,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        string? ownerTenant,
+        string? attackerTenant,
+        SecurityAuditProfile effectiveProfile,
+        RunTrackingState runState,
+        out string blockedReason,
+        out string blockedEvidence,
+        string? ownerUser = null,
+        string? attackerUser = null,
+        IReadOnlySet<string>? scannerWrittenColumns = null,
+        IReadOnlySet<string>? declaredParentTenantOwnershipPaths = null,
+        FlowEntityRowSnapshot? attackerBaselineSnapshot = null,
+        string? attackerBaselineEntityId = null,
+        IReadOnlyList<ObservedParentTenantFilterProof>? appProvenParentTenantFilters = null)
+    {
+        blockedReason = string.Empty;
+        blockedEvidence = string.Empty;
+
+        bool isSingleTenant = effectiveProfile == SecurityAuditProfile.SingleTenant;
+        bool isDeclaredShared = IsDeclaredSharedTenantResource(hostServices, runState, endpoint);
+        IReadOnlySet<string>? effectiveDeclaredParentPaths = declaredParentTenantOwnershipPaths
+            ?? ResolveDeclaredParentTenantOwnershipPaths(hostServices);
+
+        if (isSingleTenant)
+        {
+            CrossTenantGateDecision declaredDecision = CrossTenantVerdictGate.Evaluate(
+                CrossTenantOperationKind.Read,
+                beforeSnapshot,
+                hasOperationProof: false,
+                victimTenantId: ownerTenant,
+                attackerTenantId: attackerTenant,
+                isSingleTenantProfile: true,
+                isDeclaredSharedTenantResource: isDeclaredShared,
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                victimUserId: ownerUser,
+                targetEntityId: targetEntityId,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenParentTenantFilters: appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths: effectiveDeclaredParentPaths,
+                attackerUserId: attackerUser,
+                attackerBaselineEntityId: attackerBaselineEntityId);
+            blockedReason = declaredDecision.Reason;
+            blockedEvidence = declaredDecision.GateEvidence;
+            return true;
+        }
+
+        if (beforeSnapshot is { Found: true, TenantScopeEvaluatedFromModel: true })
+        {
+            CrossTenantGateDecision ownershipDecision = CrossTenantVerdictGate.Evaluate(
+                CrossTenantOperationKind.Read,
+                beforeSnapshot,
+                hasOperationProof: true,
+                victimTenantId: ownerTenant,
+                attackerTenantId: attackerTenant,
+                isSingleTenantProfile: false,
+                isDeclaredSharedTenantResource: isDeclaredShared,
+                attackerBaselineSnapshot: attackerBaselineSnapshot,
+                victimUserId: ownerUser,
+                targetEntityId: targetEntityId,
+                scannerWrittenColumns: scannerWrittenColumns,
+                appProvenParentTenantFilters: appProvenParentTenantFilters,
+                declaredParentTenantOwnershipPaths: effectiveDeclaredParentPaths,
+                attackerUserId: attackerUser,
+                attackerBaselineEntityId: attackerBaselineEntityId);
+            if (!ownershipDecision.AllowFinding)
+            {
+                blockedReason = ownershipDecision.Reason;
+                blockedEvidence = ownershipDecision.GateEvidence;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (beforeSnapshot is { TenantScopeEvaluatedFromModel: true, HasDbTenantScopePath: false })
+        {
+            string tableLabel = beforeSnapshot.TableName ?? beforeSnapshot.EntityTypeName ?? "unknown";
+            blockedReason = "NoTenantDiscriminator";
+            blockedEvidence = $"CrossTenantGate=Blocked; Ownership=Unknown; OwnershipReason=NoTenantDiscriminator; OwnershipPath=ModelEvaluated:{tableLabel}:NoTenantPath";
+            return true;
+        }
+
+        if (EnterpriseSecuritySuitePlugin.IsSharedCatalogEntityWithoutTenantId(
+                hostServices,
+                endpoint.Transport.RouteTemplate,
+                targetEntityId,
+                _logger))
+        {
+            string routeLabel = endpoint.Transport.RouteTemplate ?? endpoint.EndpointId;
+            blockedReason = "NoTenantDiscriminator";
+            blockedEvidence = $"CrossTenantGate=Blocked; Ownership=Unknown; OwnershipReason=NoTenantDiscriminator; OwnershipPath=ModelEvaluated:{routeLabel}:NoTenantPath";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string? ExtractSnapshotResourceHint(
+        MApiSecurityEndpointNode endpoint,
+        string? targetEntityId,
+        RunTrackingState runState,
+        string? bodyFieldName = null)
+    {
+        if (!string.IsNullOrWhiteSpace(targetEntityId)
+            && runState.EntityResourceFamilies.TryGetValue(targetEntityId, out string? mappedFamily)
+            && !string.IsNullOrWhiteSpace(mappedFamily))
+        {
+            string[] familySegments = mappedFamily.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = familySegments.Length - 1; i >= 0; i--)
+            {
+                string seg = familySegments[i].Trim();
+                if (!string.IsNullOrWhiteSpace(seg) && !seg.StartsWith('{'))
+                {
+                    return seg;
+                }
+            }
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string? lastResourceSegment = null;
+        foreach (string rawSeg in segments)
+        {
+            string seg = rawSeg.Trim();
+            if (string.IsNullOrWhiteSpace(seg) || (seg.StartsWith('{') && seg.EndsWith('}')))
+            {
+                continue;
+            }
+
+            string lower = seg.ToLowerInvariant();
+            if (lower is "api" or "v1" or "v2" or "v3" or "v4" or "v5" or "administrator" or "admin")
+            {
+                continue;
+            }
+
+            if (lastResourceSegment is not null && IsLikelyActionRouteSegment(lower))
+            {
+                continue;
+            }
+
+            lastResourceSegment = seg;
+        }
+
+        if (!string.IsNullOrWhiteSpace(lastResourceSegment))
+        {
+            return lastResourceSegment;
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+        {
+            return endpoint.ValidationAndStorage.MappedEntityTypeName;
+        }
+
+        if (!string.IsNullOrWhiteSpace(bodyFieldName)
+            && bodyFieldName.Length > 2
+            && bodyFieldName.EndsWith("Id", StringComparison.OrdinalIgnoreCase))
+        {
+            return bodyFieldName[..^2];
+        }
+
+        return null;
+    }
+
+    private static bool IsLikelyActionRouteSegment(string lowerSegment)
+        => lowerSegment is "create" or "add" or "update" or "edit" or "patch" or "delete" or "remove"
+            or "get" or "list" or "search" or "find" or "detail" or "details" or "export" or "import"
+            or "approve" or "reject" or "cancel" or "archive" or "restore" or "enable" or "disable"
+            or "lock" or "unlock" or "activate" or "deactivate";
+
+    private static bool IsReadLikePostEndpoint(MApiSecurityEndpointNode endpoint)
+    {
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        string[] segments = route.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        string last = segments[^1].Trim().ToLowerInvariant();
+        return last is "search" or "query" or "filter" or "list" or "find" or "get" or "detail" or "details" or "lookup"
+            || last.StartsWith("get-", StringComparison.Ordinal)
+            || last.StartsWith("find-", StringComparison.Ordinal)
+            || last.StartsWith("search-", StringComparison.Ordinal);
+    }
+
+    private static bool IsDeclaredSharedTenantResource(
+        IServiceProvider hostServices,
+        RunTrackingState runState,
+        MApiSecurityEndpointNode endpoint)
+    {
+        HashSet<string> declared = new(StringComparer.OrdinalIgnoreCase);
+
+        MuonroiSecurityTestOptions? securityOptions = hostServices.GetService<MuonroiSecurityTestOptions>();
+        if (securityOptions?.SharedTenantResources is { Count: > 0 })
+        {
+            foreach (string entry in securityOptions.SharedTenantResources)
+            {
+                string norm = NormalizeSharedResourceToken(entry);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    declared.Add(norm);
+                }
+            }
+        }
+
+        if (runState.HostContext is not null
+            && runState.HostContext.Properties.TryGetValue(SimulationPropertyKeys.SharedTenantResources, out object? rawProp)
+            && rawProp is IEnumerable<string> propEntries)
+        {
+            foreach (string entry in propEntries)
+            {
+                string norm = NormalizeSharedResourceToken(entry);
+                if (!string.IsNullOrEmpty(norm))
+                {
+                    declared.Add(norm);
+                }
+            }
+        }
+
+        if (declared.Count == 0)
+        {
+            return false;
+        }
+
+        string route = (endpoint.Transport.RouteTemplate ?? string.Empty).Trim('/');
+        foreach (string rawSeg in route.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (rawSeg.StartsWith('{') && rawSeg.EndsWith('}'))
+            {
+                continue;
+            }
+
+            string norm = NormalizeSharedResourceToken(rawSeg);
+            if (!string.IsNullOrEmpty(norm))
+            {
+                if (declared.Contains(norm) || declared.Contains(SingularizeSharedResourceToken(norm)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpoint.ValidationAndStorage.MappedEntityTypeName))
+        {
+            string normEntity = NormalizeSharedResourceToken(endpoint.ValidationAndStorage.MappedEntityTypeName);
+            if (!string.IsNullOrEmpty(normEntity)
+                && (declared.Contains(normEntity) || declared.Contains(SingularizeSharedResourceToken(normEntity))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeSharedResourceToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        StringBuilder sb = new(raw.Length);
+        foreach (char c in raw)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string SingularizeSharedResourceToken(string token)
+    {
+        if (token.Length <= 3)
+        {
+            return token;
+        }
+
+        if (token.EndsWith("ies", StringComparison.OrdinalIgnoreCase) && token.Length > 4)
+        {
+            return token[..^3] + "y";
+        }
+
+        if (token.EndsWith("s", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("ss", StringComparison.OrdinalIgnoreCase)
+            && !token.EndsWith("us", StringComparison.OrdinalIgnoreCase))
+        {
+            return token[..^1];
+        }
+
+        return token;
+    }
+
+    private static bool HasCrossTenantReadProof(
+        string? responseBody,
+        string? targetEntityId,
+        FlowEntityRowSnapshot beforeSnapshot,
+        ProbeExecutionOutcome outcome,
+        IReadOnlyList<MeshHttpCallRecord> realMeshCalls,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        if (!string.IsNullOrWhiteSpace(responseBody))
+        {
+            if (!string.IsNullOrWhiteSpace(targetEntityId)
+                && responseBody.Contains(targetEntityId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            RequestEchoContext requestEchoContext = CreateRequestEchoContext(outcome, logger);
+            foreach ((string colName, string? colVal) in beforeSnapshot.ColumnValues)
+            {
+                if (string.IsNullOrWhiteSpace(colVal)
+                    || CrossTenantOwnershipResolver.IsAuditActorColumnName(colName)
+                    || CrossTenantOwnershipResolver.IsTenantColumnNameHint(colName))
+                {
+                    continue;
+                }
+
+                string trimmedVal = colVal.Trim();
+                if (trimmedVal.Length < 4
+                    || string.Equals(trimmedVal, "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedVal, "false", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(trimmedVal, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (AppearsInRequest(trimmedVal, requestEchoContext))
+                {
+                    continue;
+                }
+
+                if (responseBody.Contains(trimmedVal, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return HasVerifiedRealDbOrPeerEvidence(outcome, realMeshCalls, isReadMethod: true, logger);
+    }
+
     private static MSecuritySeverity CalibrateBolaFindingSeverity(
         MApiSecurityEndpointNode endpoint,
         ProbeExecutionOutcome outcome,
         IReadOnlyList<MeshHttpCallRecord> realBusinessMeshCalls,
-        IMLog<StatefulCrudAttackRunner>? logger,
-        out bool isActionOnlyPeerHit)
+        ILogger<StatefulCrudAttackRunner>? logger,
+        out bool isActionOnlyPeerHit,
+        bool hasVerifiedCrossTenantDbGate = false)
     {
         isActionOnlyPeerHit = false;
         if (realBusinessMeshCalls.Count == 0)
@@ -16541,13 +26943,15 @@ public sealed class StatefulCrudAttackRunner
         }
 
         bool hasExposedEntityData = ResponseExposesEntityData(outcome.ResponseBody, logger);
-        bool hasConfirmedPeerOrLocalWrite = (outcome.Scope?.HasSideEffects ?? false)
-            || realBusinessMeshCalls.Any(static c => c.PeerSqlWriteCount > 0);
+        bool hasConfirmedRealSqlWrite = (outcome.Scope?.HasSideEffects ?? false)
+            || realBusinessMeshCalls.Any(static c => !c.IsVirtualized && c.PeerSqlWriteCount > 0);
         bool isDestructiveOrMutating = IsDestructiveEndpoint(endpoint)
             || IsMutatingHttpMethod(endpoint.Transport.HttpMethod);
 
+        // Q1: When a real local or non-virtualized peer SQL write is confirmed AND CrossTenantVerdictGate
+        // already verified victim row ownership in DB (or no virtualized downstream was hit), keep Critical.
         if (hasExposedEntityData ||
-            (hasConfirmedPeerOrLocalWrite && !outcome.HitVirtualGrpcDownstream && isDestructiveOrMutating))
+            (hasConfirmedRealSqlWrite && isDestructiveOrMutating && (!outcome.HitVirtualGrpcDownstream || hasVerifiedCrossTenantDbGate)))
         {
             return MSecuritySeverity.Critical;
         }
@@ -16556,9 +26960,599 @@ public sealed class StatefulCrudAttackRunner
         return MSecuritySeverity.High;
     }
 
+    private sealed record NonDbOwnershipGateOutcome(
+        bool IsSharedResource,
+        bool AllowCritical,
+        string ProofSource,
+        string GateEvidence,
+        string? Reason = null);
+
+    private async Task<NonDbOwnershipGateOutcome> EvaluateNonDbBehavioralOwnershipGateAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode endpoint,
+        string targetEntityId,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        if (IsDeclaredSharedTenantResource(hostServices, runState, endpoint))
+        {
+            return new NonDbOwnershipGateOutcome(
+                IsSharedResource: true,
+                AllowCritical: false,
+                ProofSource: "DeclaredSharedTenantResource",
+                GateEvidence: "CrossTenantGate=Blocked; Ownership=Shared; ProofSource=DeclaredSharedTenantResource",
+                Reason: "DeclaredSharedTenantResource");
+        }
+
+        MApiSecurityGraph? graph = runState.Graph;
+        if (graph is null || string.IsNullOrWhiteSpace(targetEntityId))
+        {
+            return new NonDbOwnershipGateOutcome(
+                IsSharedResource: false,
+                AllowCritical: false,
+                ProofSource: "NoDbOrCollectionOwnershipProof",
+                GateEvidence: "CrossTenantGate=CappedHigh; Ownership=UnverifiedNonDb; ProofSource=NoDbOrCollectionOwnershipProof");
+        }
+
+        string basePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(endpoint.Transport.RouteTemplate);
+        List<string> candidateBasePaths = [basePath];
+        string[] baseSegments = basePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (baseSegments.Length >= 3)
+        {
+            string parentPath = "/" + string.Join('/', baseSegments[..^1]);
+            if (!candidateBasePaths.Contains(parentPath, StringComparer.OrdinalIgnoreCase))
+            {
+                candidateBasePaths.Add(parentPath);
+            }
+        }
+
+        List<MApiSecurityEndpointNode> siblingCollections = graph.Endpoints
+            .Where(ep =>
+                string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) &&
+                !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep) &&
+                !string.Equals(ep.EndpointId, endpoint.EndpointId, StringComparison.OrdinalIgnoreCase) &&
+                candidateBasePaths.Contains(
+                    EndpointPayloadSynthesizer.NormalizeResourceBasePath(ep.Transport.RouteTemplate),
+                    StringComparer.OrdinalIgnoreCase))
+            .OrderBy(ep =>
+                string.Equals(
+                    EndpointPayloadSynthesizer.NormalizeResourceBasePath(ep.Transport.RouteTemplate),
+                    basePath,
+                    StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToList();
+
+        foreach (MApiSecurityEndpointNode collectionEp in siblingCollections)
+        {
+            (bool ownerOk, string? ownerBody) = await FetchCachedNonDbCollectionResponseAsync(
+                client,
+                hostServices,
+                collectionEp,
+                SecurityPersonaKind.AuthorizedOwner,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+            if (!ownerOk || string.IsNullOrWhiteSpace(ownerBody))
+            {
+                continue;
+            }
+
+            (bool attackerOk, string? attackerBody) = await FetchCachedNonDbCollectionResponseAsync(
+                client,
+                hostServices,
+                collectionEp,
+                SecurityPersonaKind.CrossTenantAttacker,
+                authAdapter,
+                effectiveProfile,
+                cfg,
+                runState,
+                cancellationToken);
+            if (!attackerOk || string.IsNullOrWhiteSpace(attackerBody))
+            {
+                continue;
+            }
+
+            HashSet<string> routeParamHints = ExtractRoutePlaceholderNames(endpoint.Transport.RouteTemplate);
+            bool ownerSees = JsonResponseContainsExactToken(ownerBody, targetEntityId, routeParamHints, _logger);
+            bool attackerSees = JsonResponseContainsExactToken(attackerBody, targetEntityId, routeParamHints, _logger);
+
+            if (ownerSees && attackerSees)
+            {
+                return new NonDbOwnershipGateOutcome(
+                    IsSharedResource: true,
+                    AllowCritical: false,
+                    ProofSource: "CollectionParityShared",
+                    GateEvidence: $"CrossTenantGate=Blocked; Ownership=Shared; ProofSource=CollectionParityShared; CollectionEndpoint={collectionEp.EndpointId}",
+                    Reason: "SharedResourceConfirmedByCollectionParity");
+            }
+
+            if (ownerSees && !attackerSees)
+            {
+                return new NonDbOwnershipGateOutcome(
+                    IsSharedResource: false,
+                    AllowCritical: true,
+                    ProofSource: "CollectionDifferentialOwnerOnly",
+                    GateEvidence: $"CrossTenantGate=Approved; Ownership=Tenant; ProofSource=CollectionDifferentialOwnerOnly; CollectionEndpoint={collectionEp.EndpointId}");
+            }
+        }
+
+        return new NonDbOwnershipGateOutcome(
+            IsSharedResource: false,
+            AllowCritical: false,
+            ProofSource: "NoDbOrCollectionOwnershipProof",
+            GateEvidence: "CrossTenantGate=CappedHigh; Ownership=UnverifiedNonDb; ProofSource=NoDbOrCollectionOwnershipProof");
+    }
+
+    private async Task<(bool Success, string? Body)> FetchCachedNonDbCollectionResponseAsync(
+        HttpClient client,
+        IServiceProvider hostServices,
+        MApiSecurityEndpointNode collectionEndpoint,
+        SecurityPersonaKind persona,
+        ISecurityAuthAdapter authAdapter,
+        SecurityAuditProfile effectiveProfile,
+        EnterpriseSecurityAuditOptions cfg,
+        RunTrackingState runState,
+        CancellationToken cancellationToken)
+    {
+        string cacheKey = $"{collectionEndpoint.EndpointId}::{persona}";
+        if (runState.CachedNonDbCollectionResponses.TryGetValue(cacheKey, out (bool Success, string? Body) cached))
+        {
+            return cached;
+        }
+
+        string tenantOverride = persona == SecurityPersonaKind.CrossTenantAttacker ? cfg.TenantBId : cfg.TenantAId;
+        ProbeExecutionOutcome outcome = await SendProbeAsync(
+            client,
+            hostServices,
+            collectionEndpoint,
+            persona,
+            authAdapter,
+            effectiveProfile,
+            cfg,
+            runState,
+            targetEntityId: null,
+            tenantRouteOverride: tenantOverride,
+            parameterOverrides: null,
+            propertyOverrides: null,
+            cancellationToken: cancellationToken,
+            recordAsOwnerBaseline: false,
+            skipAutoOwnerBaselineCache: true);
+
+        bool ok = false;
+        string? body = outcome.ResponseBody;
+        if (!outcome.WasSkipped && outcome.Response is not null)
+        {
+            int status = (int)outcome.Response.StatusCode;
+            ok = status is >= 200 and < 300 && !TryDetectStructuredErrorEnvelope(body, out _, _logger);
+        }
+
+        outcome.Response?.Dispose();
+        (bool Success, string? Body) result = (ok, body);
+        runState.CachedNonDbCollectionResponses[cacheKey] = result;
+        return result;
+    }
+
+    private static readonly Regex SqlTableReferenceRegex = new(
+        @"(?:\b(?:FROM|JOIN|INTO|UPDATE)\s+)(?:\[?(?<schema>[A-Za-z0-9_]+)\]?\.)?[\[\""` ]?(?<table>[A-Za-z_][A-Za-z0-9_]*)[\]\""` ]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static readonly Regex SqlWriteTableReferenceRegex = new(
+        @"\b(?:INTO|UPDATE|DELETE\s+FROM)\s+(?:(?:\[[^\]]+\]|""[^""]+""|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\.)?(?:\[(?<table>[^\]]+)\]|""(?<table>[^""]+)""|`(?<table>[^`]+)`|(?<table>[A-Za-z_][A-Za-z0-9_]*))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled,
+        TimeSpan.FromSeconds(1));
+
+    private static void RecordObservedSqlTablesForEndpoint(
+        RunTrackingState runState,
+        string endpointId,
+        string? httpMethod,
+        SecurityProbeCaptureScope scope,
+        IServiceProvider hostServices,
+        string? probeCorrelationId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return;
+        }
+
+        bool isWriteEndpoint = string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PUT", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(httpMethod, "DELETE", StringComparison.OrdinalIgnoreCase);
+
+        HashSet<string>? collected = null;
+        HashSet<string> passiveWriteTables = new(StringComparer.OrdinalIgnoreCase);
+        foreach (PassiveWriteClassificationRecord p in scope.PassiveWriteClassifications)
+        {
+            if (!string.IsNullOrWhiteSpace(p.TableName))
+            {
+                foreach (string part in p.TableName.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string norm = part.Trim().Trim('[', ']', '"', '`');
+                    if (!string.IsNullOrWhiteSpace(norm))
+                    {
+                        passiveWriteTables.Add(norm);
+                    }
+                }
+            }
+        }
+
+        void AddTable(string? rawTable)
+        {
+            if (string.IsNullOrWhiteSpace(rawTable))
+            {
+                return;
+            }
+
+            string clean = rawTable.Trim().Trim('[', ']', '"', '`');
+            if (string.IsNullOrWhiteSpace(clean) || passiveWriteTables.Contains(clean))
+            {
+                return;
+            }
+
+            collected ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            collected.Add(clean);
+        }
+
+        Regex sqlRegex = isWriteEndpoint ? SqlWriteTableReferenceRegex : SqlTableReferenceRegex;
+        IEnumerable<string> commandsToInspect = isWriteEndpoint
+            ? scope.ExecutedWriteSqlCommands
+            : scope.ExecutedSqlCommands;
+        foreach (string sql in commandsToInspect)
+        {
+            if (string.IsNullOrWhiteSpace(sql))
+            {
+                continue;
+            }
+
+            foreach (Match m in sqlRegex.Matches(sql))
+            {
+                AddTable(m.Groups["table"].Value);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(probeCorrelationId))
+        {
+            SecurityMeshHost? meshHost = hostServices.GetService<SecurityMeshHost>();
+            if (meshHost is not null)
+            {
+                foreach (MeshHttpCallRecord call in meshHost.GetCallsByCorrelationId(probeCorrelationId))
+                {
+                    if (call.PeerSqlWriteTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlWriteTables)
+                        {
+                            AddTable(t);
+                        }
+                    }
+
+                    if (!isWriteEndpoint && call.PeerSqlReadTables is not null)
+                    {
+                        foreach (string t in call.PeerSqlReadTables)
+                        {
+                            AddTable(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (collected is { Count: > 0 })
+        {
+            if (!runState.ObservedSqlTablesByEndpoint.TryGetValue(endpointId, out HashSet<string>? existing))
+            {
+                existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                runState.ObservedSqlTablesByEndpoint[endpointId] = existing;
+            }
+
+            foreach (string table in collected)
+            {
+                existing.Add(table);
+            }
+        }
+    }
+
+    private static HashSet<string> ExtractRoutePlaceholderNames(string? routeTemplate)
+    {
+        HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return names;
+        }
+
+        foreach (Match match in Regex.Matches(routeTemplate, @"\{([^}:?=*]+)(?:[^}]*)\}"))
+        {
+            string raw = match.Groups[1].Value.Trim();
+            if (string.IsNullOrWhiteSpace(raw) ||
+                string.Equals(raw, "version", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw, "apiVersion", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            names.Add(raw);
+            string compact = raw.Replace("_", string.Empty, StringComparison.Ordinal).Replace("-", string.Empty, StringComparison.Ordinal);
+            if (!string.IsNullOrWhiteSpace(compact))
+            {
+                names.Add(compact);
+            }
+        }
+
+        return names;
+    }
+
+    private static readonly HashSet<string> NonIdentityCollectionPropertyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "page",
+        "pagenumber",
+        "pageindex",
+        "pagesize",
+        "total",
+        "totalcount",
+        "totalitems",
+        "totalpages",
+        "totalrecords",
+        "count",
+        "limit",
+        "offset",
+        "skip",
+        "take",
+        "currentpage",
+        "rowcount",
+        "itemcount",
+        "partitions",
+        "replicas",
+        "status",
+        "statuscode",
+        "errorcode",
+        "version",
+        "rowversion"
+    };
+
+    private static bool IsCollectionItemIdentityProperty(string propertyName, IReadOnlySet<string> routeParamHints)
+    {
+        if (string.IsNullOrWhiteSpace(propertyName))
+        {
+            return false;
+        }
+
+        string compact = propertyName
+            .Replace("_", string.Empty, StringComparison.Ordinal)
+            .Replace("-", string.Empty, StringComparison.Ordinal)
+            .Trim();
+
+        if (routeParamHints.Contains(propertyName) || routeParamHints.Contains(compact))
+        {
+            return true;
+        }
+
+        if (NonIdentityCollectionPropertyNames.Contains(compact))
+        {
+            return false;
+        }
+
+        return compact.Equals("id", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("key", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("code", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("name", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("slug", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("username", StringComparison.OrdinalIgnoreCase)
+            || compact.Equals("email", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("id", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("key", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("code", StringComparison.OrdinalIgnoreCase)
+            || compact.EndsWith("name", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool JsonResponseContainsExactToken(
+        string responseBody,
+        string targetToken,
+        IReadOnlySet<string> routeParamHints,
+        ILogger<StatefulCrudAttackRunner>? logger)
+    {
+        if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(targetToken))
+        {
+            return false;
+        }
+
+        string expected = targetToken.Trim();
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(responseBody);
+            return WalkJsonContainsExactToken(doc.RootElement, expected, routeParamHints, insideCollectionArray: false, depth: 0);
+        }
+        catch (JsonException ex)
+        {
+            logger?.Debug(
+                "[StatefulCrudAttackRunner] Could not parse collection JSON while checking non-DB ownership token: {Message}",
+                ex.Message);
+            return false;
+        }
+    }
+
+    private static bool WalkJsonContainsExactToken(
+        JsonElement element,
+        string expected,
+        IReadOnlySet<string> routeParamHints,
+        bool insideCollectionArray,
+        int depth)
+    {
+        if (depth > 8)
+        {
+            return false;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.String:
+                return insideCollectionArray
+                    && string.Equals(element.GetString()?.Trim(), expected, StringComparison.OrdinalIgnoreCase);
+            case JsonValueKind.Number:
+                return insideCollectionArray
+                    && string.Equals(element.GetRawText().Trim(), expected, StringComparison.OrdinalIgnoreCase);
+            case JsonValueKind.Array:
+                foreach (JsonElement item in element.EnumerateArray())
+                {
+                    if (WalkJsonContainsExactToken(item, expected, routeParamHints, insideCollectionArray: true, depth + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            case JsonValueKind.Object:
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind is JsonValueKind.Array or JsonValueKind.Object)
+                    {
+                        if (WalkJsonContainsExactToken(prop.Value, expected, routeParamHints, insideCollectionArray, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (insideCollectionArray && IsCollectionItemIdentityProperty(prop.Name, routeParamHints))
+                    {
+                        if (WalkJsonContainsExactToken(prop.Value, expected, routeParamHints, insideCollectionArray: true, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryMatchReadOnlyGetEndpointForEmptyTable(
+        IEntityType entityType,
+        string? entityFamily,
+        string? tableFamily,
+        MApiSecurityGraph graph,
+        out HashSet<string> routeParamHints)
+    {
+        routeParamHints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string clrName = entityType.ClrType.Name;
+        string ns = entityType.ClrType.Namespace ?? string.Empty;
+
+        // Never auto-seed bus/infrastructure/identity/audit tables.
+        if (ns.Contains("EventBus", StringComparison.OrdinalIgnoreCase) ||
+            ns.Contains("MassTransit", StringComparison.OrdinalIgnoreCase) ||
+            ns.Contains("Hangfire", StringComparison.OrdinalIgnoreCase) ||
+            ns.Contains("Quartz", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("User", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Role", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Tenant", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Token", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Audit", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Log", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Outbox", StringComparison.OrdinalIgnoreCase) ||
+            clrName.Contains("Inbox", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        HashSet<string> entityPropNames = new(
+            entityType.GetProperties().Select(static p => p.Name),
+            StringComparer.OrdinalIgnoreCase);
+
+        // Never auto-seed tenant-owned transactional tables (those are governed by tenant isolation / ExactEntityEmpty
+        // honesty rules). Only auto-seed truly read-only non-tenant reference/lookup EF tables with zero mutating APIs.
+        bool hasTenantColumn = entityType.GetProperties().Any(static p =>
+            CrossTenantOwnershipResolver.IsTenantColumnNameHint(p.Name));
+        if (hasTenantColumn)
+        {
+            return false;
+        }
+
+        HashSet<string> mutatingBasePaths = new(
+            graph.Endpoints
+                .Where(static ep => !string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                .Select(static ep => EndpointPayloadSynthesizer.NormalizeResourceBasePath(ep.Transport.RouteTemplate)),
+            StringComparer.OrdinalIgnoreCase);
+
+        bool matched = false;
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints)
+        {
+            if (!string.Equals(ep.Transport.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) ||
+                !EndpointPayloadSynthesizer.HasEntityRouteParameter(ep))
+            {
+                continue;
+            }
+
+            // Require a direct terminal lookup route (e.g. /code-lists/{listKey}, /ships/by-code/{vesCd}),
+            // not a child sub-resource route like /berths/{berthId}/bollards.
+            string[] segments = (ep.Transport.RouteTemplate ?? string.Empty)
+                .Split('?')[0]
+                .Trim('/')
+                .Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0 || !segments[^1].StartsWith('{'))
+            {
+                continue;
+            }
+
+            string epBasePath = EndpointPayloadSynthesizer.NormalizeResourceBasePath(ep.Transport.RouteTemplate ?? string.Empty);
+            if (mutatingBasePaths.Contains(epBasePath))
+            {
+                continue;
+            }
+
+            string? epFamily = EndpointPayloadSynthesizer.InferEndpointResourceFamily(ep.Transport.RouteTemplate);
+            bool familyMatches = FamiliesOverlapForReadOnlyLookup(entityFamily, epFamily)
+                || FamiliesOverlapForReadOnlyLookup(tableFamily, epFamily);
+
+            List<string> epRouteParams = ep.Transport.Parameters
+                .Where(static p =>
+                    string.Equals(p.Source, "Route", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(p.Name, "version", StringComparison.OrdinalIgnoreCase) &&
+                    !p.Name.Contains("tenant", StringComparison.OrdinalIgnoreCase))
+                .Select(static p => p.Name)
+                .ToList();
+
+            bool routeParamMatchesEntityProp = epRouteParams.Any(p =>
+                !string.Equals(p, "id", StringComparison.OrdinalIgnoreCase) &&
+                entityPropNames.Contains(p));
+
+            if (familyMatches || routeParamMatchesEntityProp)
+            {
+                matched = true;
+                foreach (string rp in epRouteParams)
+                {
+                    routeParamHints.Add(rp);
+                }
+            }
+        }
+
+        return matched;
+    }
+
+    private static bool FamiliesOverlapForReadOnlyLookup(string? entityFamily, string? endpointFamily)
+    {
+        if (string.IsNullOrWhiteSpace(entityFamily) || string.IsNullOrWhiteSpace(endpointFamily))
+        {
+            return false;
+        }
+
+        if (EndpointPayloadSynthesizer.AreResourceFamiliesCompatible(entityFamily, endpointFamily))
+        {
+            return true;
+        }
+
+        string normEntity = entityFamily.Trim();
+        string normEndpoint = endpointFamily.Trim();
+        return normEntity.StartsWith(normEndpoint + "-", StringComparison.OrdinalIgnoreCase) ||
+               normEndpoint.StartsWith(normEntity + "-", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool ResponseExposesEntityData(
         string? responseBody,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -16644,7 +27638,7 @@ public sealed class StatefulCrudAttackRunner
     private static bool HasEmptyOrOmittedPrimaryEntityIdProperty(
         MApiSecurityEndpointNode endpoint,
         string? requestBodyJson,
-        IMLog<StatefulCrudAttackRunner>? logger)
+        ILogger<StatefulCrudAttackRunner>? logger)
     {
         if (string.IsNullOrWhiteSpace(requestBodyJson))
         {
@@ -17035,7 +28029,7 @@ public sealed class StatefulCrudAttackRunner
             || responseBody.Contains("PredicateValidator", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitOwnershipDenialMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) ||
             IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
@@ -17095,7 +28089,7 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool ContainsNotFoundErrorMessage(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool ContainsNotFoundErrorMessage(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody))
         {
@@ -17143,7 +28137,7 @@ public sealed class StatefulCrudAttackRunner
         return false;
     }
 
-    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, IMLog<StatefulCrudAttackRunner>? logger = null)
+    internal static bool HasExplicitCrossTenantDenialCode(string? responseBody, ILogger<StatefulCrudAttackRunner>? logger = null)
     {
         if (IsDuplicateOrCollisionErrorEnvelope(responseBody, errorSummary: null, logger))
         {
@@ -17433,7 +28427,23 @@ public sealed class StatefulCrudAttackRunner
             envelope.ApplyTo(request);
             _ = EnsureProbeCorrelationIdHeader(request);
 
-            using HttpResponseMessage response = await client.SendAsync(request, cancellationToken);
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    client,
+                    request,
+                    runState.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC101,
+                    persona.ToString(),
+                    timeoutOverride: cfg.PerRequestTimeout,
+                    outerCancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            if (timedOut || maybeResponse is null)
+            {
+                return null;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
             return response.StatusCode;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -17499,7 +28509,7 @@ public sealed class StatefulCrudAttackRunner
     internal static string? TryDetectEndpointTestDouble(
         MApiSecurityEndpointNode endpoint,
         IServiceProvider? services,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (services is null || string.IsNullOrWhiteSpace(endpoint.Transport.ControllerTypeName))
         {
@@ -17655,7 +28665,7 @@ public sealed class StatefulCrudAttackRunner
         {
             Type genericDef = paramType.GetGenericTypeDefinition();
             if (genericDef == typeof(ILogger<>) ||
-                genericDef == typeof(IMLog<>) ||
+                genericDef == typeof(ILogger<>) ||
                 genericDef == typeof(IOptions<>) ||
                 genericDef == typeof(IOptionsSnapshot<>) ||
                 genericDef == typeof(IOptionsMonitor<>) ||
@@ -17665,7 +28675,8 @@ public sealed class StatefulCrudAttackRunner
             }
         }
 
-        return paramType == typeof(ILogger) || paramType == typeof(IMLog);
+        return paramType == typeof(ILogger)
+            || string.Equals(paramType.FullName, "Muonroi.Logging.Abstractions.IMLog", StringComparison.Ordinal);
     }
 
     private static bool IsHardSystemOrMicrosoftAssembly(string assemblyName) =>
@@ -17718,7 +28729,7 @@ public sealed class StatefulCrudAttackRunner
     internal static bool IsEchoedRequestOnlyEmptyCollectionResponse(
         string? responseBody,
         string? echoedValue,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(responseBody) || string.IsNullOrWhiteSpace(echoedValue))
         {
@@ -17824,7 +28835,7 @@ public sealed class StatefulCrudAttackRunner
         SecurityAuthEnvelope? ownerEnvelope,
         SecurityAuthEnvelope? fallbackOwnerEnvelope,
         EnterpriseSecurityAuditOptions cfg,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? primaryTenant, string? primaryUser) = TryExtractIdentityFromEnvelope(ownerEnvelope, logger);
         (string? fallbackTenant, string? fallbackUser) = TryExtractIdentityFromEnvelope(fallbackOwnerEnvelope, logger);
@@ -17838,7 +28849,7 @@ public sealed class StatefulCrudAttackRunner
         SecurityAuthEnvelope? envelope,
         string fallbackTenantId,
         string fallbackUserId,
-        IMLog? logger = null)
+        ILogger? logger = null)
     {
         (string? extractedTenant, string? extractedUser) = TryExtractIdentityFromEnvelope(envelope, logger);
         string resolvedTenant = FirstNonEmpty(extractedTenant, fallbackTenantId) ?? fallbackTenantId;
@@ -17848,7 +28859,7 @@ public sealed class StatefulCrudAttackRunner
 
     private static (string? TenantId, string? UserId) TryExtractIdentityFromEnvelope(
         SecurityAuthEnvelope? envelope,
-        IMLog? logger)
+        ILogger? logger)
     {
         if (envelope is null)
         {
@@ -17890,7 +28901,7 @@ public sealed class StatefulCrudAttackRunner
         return (tenantId, userId);
     }
 
-    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, IMLog? logger)
+    private static (string? TenantId, string? UserId) TryExtractJwtIdentityClaims(string bearerToken, ILogger? logger)
     {
         try
         {
@@ -17945,5 +28956,7 @@ public sealed class StatefulCrudAttackRunner
         string PrimaryKey,
         string? TenantId,
         bool IsDeleted,
-        string? CreatorUserId);
+        string? CreatorUserId,
+        bool IsAdmin,
+        string? Role);
 }

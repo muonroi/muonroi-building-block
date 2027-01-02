@@ -20,18 +20,22 @@ internal sealed class TableLayoutEngine
         out float usedWidth)
     {
         // CSS 2.1 §10.2: a percentage width resolves against the containing block.
-        float tableWidth = TryParsePercent(table.WidthRaw, out float tablePct)
+        // Grid width is the table content width; usedWidth is the border box.
+        float specifiedTableWidth = TryParsePercent(table.WidthRaw, out float tablePct)
             ? context.AvailableWidth * tablePct / 100f
-            : table.Width > 0f ? table.Width : context.AvailableWidth;
-        usedWidth = tableWidth;
+            : table.Width > 0f ? table.Width : -1f;
+        float tableWidth = specifiedTableWidth > 0f
+            ? table.SpecifiedWidthToContent(specifiedTableWidth)
+            : context.AvailableWidth;
+        usedWidth = tableWidth + table.HorizontalExtras;
         float borderSpacing = table.BorderSpacing;
         if (string.Equals(table.BorderCollapse, "collapse", StringComparison.OrdinalIgnoreCase))
             borderSpacing = 0f;
-        float startY = context.CurrentY;
+        float startY = context.CurrentY + table.BorderTop + table.PaddingTop;
         // A table nested in a cell (or any positioned block) starts at that container's content
         // edge, the same origin BlockLayoutEngine uses for the TableBox element itself.
         float tableX = (context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt)
-            + table.MarginLeft;
+            + table.MarginLeft + table.BorderLeft + table.PaddingLeft;
 
         var rows = CollectRows(table, out int headerRowCount, out var rowBoxes, out var absoluteCells);
         if (rows.Count == 0) return 0f;
@@ -52,7 +56,8 @@ internal sealed class TableLayoutEngine
             : ComputeAutoColumnWidths(rows, columnCount, tableWidth, borderSpacing, context.TextMetrics);
 
         if (!fixedLayout && columnCount > 0)
-            usedWidth = MathF.Max(tableWidth, colWidths.Sum() + borderSpacing * (columnCount + 1));
+            usedWidth = MathF.Max(tableWidth, colWidths.Sum() + borderSpacing * (columnCount + 1))
+                + table.HorizontalExtras;
 
         if (percentagePadding is not null)
         {
@@ -100,7 +105,8 @@ internal sealed class TableLayoutEngine
                 // A declared height is a floor for the whole span. Measure the
                 // content independently so an explicit height cannot hide lines.
                 float natural = MeasureCell(cell, cellWidth, context, naturalHeight: true);
-                float declared = cell.Height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
+                float declared = cell.Height > 0f
+                    ? cell.SpecifiedHeightToContent(cell.Height) + cell.VerticalExtras : 0f;
                 float needed = MathF.Max(natural, declared);
 
                 int lastRow = Math.Min(r + cell.Rowspan - 1, rows.Count - 1);
@@ -172,9 +178,9 @@ internal sealed class TableLayoutEngine
             float available = usedWidth - (float.IsNaN(left) ? 0f : left) - (float.IsNaN(right) ? 0f : right);
             float width;
             if (TryParsePercent(cell.WidthRaw, out float pct))
-                width = usedWidth * pct / 100f + HorizontalExtras(cell);
+                width = cell.SpecifiedWidthToContent(usedWidth * pct / 100f) + HorizontalExtras(cell);
             else if (cell.Width > 0f)
-                width = cell.Width + HorizontalExtras(cell);
+                width = cell.SpecifiedWidthToContent(cell.Width) + HorizontalExtras(cell);
             else if (!float.IsNaN(left) && !float.IsNaN(right))
                 width = MathF.Max(0f, available);
             else
@@ -209,8 +215,9 @@ internal sealed class TableLayoutEngine
         RecordRepeatRowBands(context, rowBoxes, rowY, rowHeights,
             repeatRowElements, tableEndY: startY + tableHeight);
 
-        context.CurrentY = startY + tableHeight;
-        return tableHeight;
+        float outerHeight = tableHeight + table.VerticalExtras;
+        context.CurrentY = context.CurrentY + outerHeight;
+        return outerHeight;
     }
 
     private static List<(TableCellBox Cell, float Left, float Right)>? CollectPercentagePadding(
@@ -357,9 +364,11 @@ internal sealed class TableLayoutEngine
         // Match AvailableWidthAtY even when a fractional origin changes rounding.
         float origin = x > 0f ? x : context.PageMarginLeftPt;
         float bandWidth = (origin + available) - origin;
-        return InlineLayoutEngine.TryPlainLine(run, context, bandWidth > 0f ? bandWidth : available,
-            cell.TextAlign ?? context.TextAlign, origin, y + cell.PaddingTop + cell.BorderTop,
-            output, pageIndex, out height);
+        float avail = bandWidth > 0f ? bandWidth : available;
+        string? align = cell.TextAlign ?? context.TextAlign;
+        float lineY = y + cell.PaddingTop + cell.BorderTop;
+        return InlineLayoutEngine.TryEllipsis(run, context, avail, align, origin, lineY, output, pageIndex, out height)
+            || InlineLayoutEngine.TryPlainText(run, context, avail, align, origin, lineY, output, pageIndex, out height);
     }
 
     // Measure cell content height without emitting output.
@@ -374,8 +383,9 @@ internal sealed class TableLayoutEngine
 
         // Match block layout rounding even at large continuous Y offsets.
         float y = ctx.CurrentY + cell.PaddingTop + cell.BorderTop;
-        float height = !naturalHeight && cell.Height > 0f ? cell.Height : (y + line) - y;
-        return height + cell.PaddingTop + cell.PaddingBottom + cell.BorderTop + cell.BorderBottom;
+        float height = !naturalHeight && cell.Height > 0f
+            ? cell.SpecifiedHeightToContent(cell.Height) : (y + line) - y;
+        return height + cell.VerticalExtras;
     }
 
     private float MeasureBlock(TableCellBox cell, float cellWidth, LayoutContext ctx, bool naturalHeight)
@@ -487,9 +497,12 @@ internal sealed class TableLayoutEngine
         absoluteCells = new List<(TableCellBox, int)>();
         foreach (var group in headers.Concat(bodies).Concat(footers))
         {
+            if (group.Visibility == "collapse") continue;
             foreach (var child in group.Children)
             {
                 if (child is not TableRowBox row) continue;
+                // visibility:collapse on a row removes its space entirely.
+                if (row.Visibility == "collapse") continue;
                 var cells = new List<TableCellBox>();
                 int absoluteStart = absoluteCells.Count;
                 foreach (var cell in row.Children.OfType<TableCellBox>())
@@ -562,14 +575,13 @@ internal sealed class TableLayoutEngine
                 {
                     if (cell.Width > 0f)
                     {
-                        widths[cell.ColumnIndex] = cell.Width;
+                        widths[cell.ColumnIndex] =
+                            cell.SpecifiedWidthToContent(cell.Width) + HorizontalExtras(cell);
                     }
                     else if (TryParsePercent(cell.WidthRaw, out float pct))
                     {
-                        // G20 fix (fixed-mode): resolve WidthRaw % against table width when
-                        // Width=-1f (the % sentinel). CSS 2.1 §17.5.1: in fixed table layout
-                        // percentage widths are resolved against the table's width.
-                        widths[cell.ColumnIndex] = tableWidth * pct / 100f;
+                        widths[cell.ColumnIndex] =
+                            cell.SpecifiedWidthToContent(tableWidth * pct / 100f) + HorizontalExtras(cell);
                     }
                 }
             }
@@ -627,7 +639,7 @@ internal sealed class TableLayoutEngine
             // still the floor and declared% acts as a preferred-width minimum.
             if (TryParsePercent(cell.WidthRaw, out float pct))
             {
-                float declared = tableWidth * pct / 100f;
+                float declared = cell.SpecifiedWidthToContent(tableWidth * pct / 100f) + HorizontalExtras(cell);
                 pf = MathF.Max(pf, declared);
                 pctCol[c] = true;
             }
@@ -742,14 +754,22 @@ internal sealed class TableLayoutEngine
             case ReplacedBox img:
             {
                 // An image is atomic: it neither wraps nor shrinks below its used width.
-                float w = img.Width > 0f ? img.Width
+                float w = img.Width > 0f ? img.SpecifiedWidthToContent(img.Width)
                     : img.NaturalWidth > 0f
                         ? (img.Height > 0f && img.NaturalHeight > 0f
-                            ? img.Height * img.NaturalWidth / img.NaturalHeight
+                            ? img.SpecifiedHeightToContent(img.Height) * img.NaturalWidth / img.NaturalHeight
                             : img.NaturalWidth)
                         : 0f;
-                if (img.MaxWidth >= 0f && w > img.MaxWidth) w = img.MaxWidth;
+                if (img.MaxWidth >= 0f) w = MathF.Min(w, img.SpecifiedWidthToContent(img.MaxWidth));
                 w += HorizontalExtras(img) + img.MarginLeft + img.MarginRight;
+                return (w, w);
+            }
+            case SvgBox svg:
+            {
+                // Atomic like an image: contributes its used/intrinsic width.
+                float w = svg.Width > 0f ? svg.SpecifiedWidthToContent(svg.Width) : svg.IntrinsicWidthPt;
+                if (svg.MaxWidth >= 0f) w = MathF.Min(w, svg.SpecifiedWidthToContent(svg.MaxWidth));
+                w += HorizontalExtras(svg) + svg.MarginLeft + svg.MarginRight;
                 return (w, w);
             }
             case TableRowBox row:
@@ -809,16 +829,18 @@ internal sealed class TableLayoutEngine
         // CSS 2.1 §10.4: min-width raises both contributions of a non-cell box.
         if (box is not TableCellBox && box.MinWidth > 0f)
         {
-            if (box.MinWidth > min) min = box.MinWidth;
-            if (box.MinWidth > pref) pref = box.MinWidth;
+            float minContent = box.SpecifiedWidthToContent(box.MinWidth);
+            if (minContent > min) min = minContent;
+            if (minContent > pref) pref = minContent;
         }
 
         // A cell's declared width guides the grid but can yield to other columns.
         // A fixed-size child inside it still contributes its full minimum.
         if (box.Width > 0f)
         {
-            if (box is not TableCellBox && box.Width > min) min = box.Width;
-            pref = box is TableCellBox ? MathF.Max(min, box.Width) : box.Width;
+            float specifiedContent = box.SpecifiedWidthToContent(box.Width);
+            if (box is not TableCellBox && specifiedContent > min) min = specifiedContent;
+            pref = box is TableCellBox ? MathF.Max(min, specifiedContent) : specifiedContent;
         }
 
         float extras = HorizontalExtras(box) + (box is TableCellBox ? 0f : box.MarginLeft + box.MarginRight);
@@ -836,8 +858,9 @@ internal sealed class TableLayoutEngine
         float min = 0f, wordW = 0f, lineW = 0f;
         bool prevSpace = true; // leading whitespace collapses away (CSS 2.1 §16.6.1)
         bool pendingSpace = false; // trailing whitespace collapses away too
-        foreach (char c in inline.Text)
+        foreach (Rune rune in inline.Text.EnumerateRunes())
         {
+            int c = rune.Value;
             if (c is ' ' or '\t' or '\n' or '\r')
             {
                 if (wordW > min) min = wordW;
@@ -858,7 +881,13 @@ internal sealed class TableLayoutEngine
                 pendingSpace = false;
             }
             prevSpace = false;
-            float cw = metrics.GetCharWidth(c, inline.FontFamily, inline.FontSize, inline.Bold, inline.Italic);
+            // Intrinsic widths must match inline layout: measure with the family the
+            // codepoint itemizes to, not always the stack head.
+            string family = metrics.TryResolveFontFamily(inline.FontFamilies, inline.FontStackKey,
+                    c, inline.Bold, inline.Italic, out string resolved)
+                ? resolved
+                : inline.FontFamily;
+            float cw = metrics.GetCodepointWidth(c, family, inline.FontSize, inline.Bold, inline.Italic);
             wordW += cw;
             lineW += cw;
         }

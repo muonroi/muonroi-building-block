@@ -1,52 +1,57 @@
+// Public only as a cross-package internal contract ([EditorBrowsable(Never)]); not consumer API.
+#pragma warning disable CS1591
 namespace Muonroi.Pdf.Governance.Dom;
 
 /// <summary>
 /// Base class for nodes in the pure-managed owned HTML DOM tree (zero third-party dependencies).
 /// </summary>
-internal abstract class OwnedNode
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public abstract class OwnedNode
 {
-    internal OwnedElement? ParentElement { get; set; }
-    internal OwnedDocument? OwnerDocument { get; set; }
-    internal abstract bool IsElement { get; }
-    internal abstract bool IsText { get; }
-    internal abstract string TextContent { get; }
+    public OwnedElement? ParentElement { get; set; }
+    public OwnedDocument? OwnerDocument { get; set; }
+    public abstract bool IsElement { get; }
+    public abstract bool IsText { get; }
+    public abstract string TextContent { get; }
 }
 
 /// <summary>Text node inside the owned HTML DOM.</summary>
-internal sealed class OwnedTextNode : OwnedNode
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class OwnedTextNode : OwnedNode
 {
     private readonly string _text;
 
-    internal OwnedTextNode(string text) => _text = text;
+    public OwnedTextNode(string text) => _text = text;
 
-    internal override bool IsElement => false;
-    internal override bool IsText => true;
-    internal override string TextContent => _text;
+    public override bool IsElement => false;
+    public override bool IsText => true;
+    public override string TextContent => _text;
 }
 
 /// <summary>Element node inside the owned HTML DOM.</summary>
-internal sealed class OwnedElement : OwnedNode
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class OwnedElement : OwnedNode
 {
     private Dictionary<string, string>? _attributes;
     private readonly List<OwnedNode> _childNodes = new();
     private string[]? _classList;
     private string? _cachedText;
 
-    internal OwnedElement(string localName)
+    public OwnedElement(string localName)
     {
         LocalName = localName.ToLowerInvariant();
     }
 
-    internal string LocalName { get; }
-    internal IReadOnlyList<OwnedNode> ChildNodes => _childNodes;
-    internal int AttributeCount => _attributes?.Count ?? 0;
+    public string LocalName { get; }
+    public IReadOnlyList<OwnedNode> ChildNodes => _childNodes;
+    public int AttributeCount => _attributes?.Count ?? 0;
 
-    internal override bool IsElement => true;
-    internal override bool IsText => false;
+    public override bool IsElement => true;
+    public override bool IsText => false;
 
-    internal string? Id => GetAttribute("id");
+    public string? Id => GetAttribute("id");
 
-    internal string[] ClassList
+    public string[] ClassList
     {
         get
         {
@@ -60,7 +65,7 @@ internal sealed class OwnedElement : OwnedNode
         }
     }
 
-    internal override string TextContent
+    public override string TextContent
     {
         get
         {
@@ -79,7 +84,7 @@ internal sealed class OwnedElement : OwnedNode
         }
     }
 
-    internal void SetAttribute(string name, string value)
+    public void SetAttribute(string name, string value)
     {
         _attributes ??= new(StringComparer.OrdinalIgnoreCase);
         _attributes[name] = value;
@@ -87,13 +92,16 @@ internal sealed class OwnedElement : OwnedNode
             _classList = null;
     }
 
-    internal string? GetAttribute(string name) =>
+    public string? GetAttribute(string name) =>
         _attributes?.GetValueOrDefault(name);
 
-    internal bool HasAttribute(string name) =>
+    public bool HasAttribute(string name) =>
         _attributes?.ContainsKey(name) == true;
 
-    internal void AppendChild(OwnedNode child)
+    public IEnumerable<string> AttributeNames =>
+        _attributes?.Keys ?? Enumerable.Empty<string>();
+
+    public void AppendChild(OwnedNode child)
     {
         child.ParentElement = this;
         child.OwnerDocument = OwnerDocument;
@@ -101,7 +109,7 @@ internal sealed class OwnedElement : OwnedNode
         InvalidateTextCache();
     }
 
-    internal IEnumerable<OwnedElement> ElementChildren
+    public IEnumerable<OwnedElement> ElementChildren
     {
         get
         {
@@ -113,10 +121,10 @@ internal sealed class OwnedElement : OwnedNode
         }
     }
 
-    internal bool Matches(string selector) =>
+    public bool Matches(string selector) =>
         OwnedSelectorMatcher.Matches(this, selector);
 
-    internal string GetSelector()
+    public string GetSelector()
     {
         if (!string.IsNullOrEmpty(Id))
             return $"{LocalName}#{Id}";
@@ -148,13 +156,14 @@ internal sealed class OwnedElement : OwnedNode
 }
 
 /// <summary>Root document produced by <see cref="OwnedHtmlDocumentParser"/>.</summary>
-internal sealed class OwnedDocument
+[System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+public sealed class OwnedDocument
 {
     private readonly List<OwnedElement> _allElements;
     private readonly List<OwnedStyleSheet> _styleSheets = new();
     private bool _styleSheetsParsed;
 
-    internal OwnedDocument(
+    public OwnedDocument(
         OwnedElement documentElement,
         OwnedElement head,
         OwnedElement body,
@@ -168,13 +177,13 @@ internal sealed class OwnedDocument
         MaxDepth = maxDepth;
     }
 
-    internal OwnedElement DocumentElement { get; }
-    internal OwnedElement Head { get; }
-    internal OwnedElement Body { get; }
-    internal IReadOnlyList<OwnedElement> AllElements => _allElements;
-    internal int MaxDepth { get; }
+    public OwnedElement DocumentElement { get; }
+    public OwnedElement Head { get; }
+    public OwnedElement Body { get; }
+    public IReadOnlyList<OwnedElement> AllElements => _allElements;
+    public int MaxDepth { get; }
 
-    internal IReadOnlyList<OwnedStyleSheet> StyleSheets
+    public IReadOnlyList<OwnedStyleSheet> StyleSheets
     {
         get
         {
@@ -195,7 +204,7 @@ internal sealed class OwnedDocument
         }
     }
 
-    internal void AppendUserStyleSheet(string css)
+    public void AppendUserStyleSheet(string css)
     {
         if (string.IsNullOrWhiteSpace(css))
             return;
@@ -210,7 +219,7 @@ internal sealed class OwnedDocument
         _styleSheets.Add(OwnedCssParser.Parse(css));
     }
 
-    internal IEnumerable<OwnedElement> GetElementsByTagName(string tagName)
+    public IEnumerable<OwnedElement> GetElementsByTagName(string tagName)
     {
         foreach (OwnedElement el in _allElements)
         {
@@ -219,7 +228,7 @@ internal sealed class OwnedDocument
         }
     }
 
-    internal OwnedElement? QuerySelector(string selector)
+    public OwnedElement? QuerySelector(string selector)
     {
         foreach (OwnedElement el in _allElements)
         {
@@ -229,7 +238,7 @@ internal sealed class OwnedDocument
         return null;
     }
 
-    internal List<OwnedElement> QuerySelectorAll(string selector)
+    public List<OwnedElement> QuerySelectorAll(string selector)
     {
         var matches = new List<OwnedElement>();
         foreach (OwnedElement el in _allElements)

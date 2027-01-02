@@ -25,6 +25,8 @@ namespace Muonroi.SecurityTesting.Simulation;
 /// <param name="TopAppFrame">Optional first non-framework stack frame extracted from the caught downstream exception.</param>
 /// <param name="RequestBodySnippet">Optional bounded UTF-8 request body snippet captured when the request stream is seekable and the final HTTP status code is <c>5xx</c>.</param>
 /// <param name="IsIntentionalFaultInjectionWindow">Whether this request executed inside an intentional chaos fault-injection scope (such as <c>MSEC306</c> downstream resilience probes).</param>
+/// <param name="TopThrowingFrame">Optional innermost normalized stack frame (including framework/middleware frames) where the caught downstream exception was thrown, used for root-cause deduplication when <paramref name="TopAppFrame"/> is absent.</param>
+/// <param name="SwallowSite">Optional middleware pipeline component identifier where the downstream exception stopped propagating (caught and swallowed without rethrowing), used as the primary grouping key for <c>MSEC302</c>.</param>
 public sealed record MiddlewareLifecycleObservation(
     string Method,
     string Path,
@@ -40,7 +42,9 @@ public sealed record MiddlewareLifecycleObservation(
     string? ResponseBodySnippet = null,
     string? TopAppFrame = null,
     string? RequestBodySnippet = null,
-    bool IsIntentionalFaultInjectionWindow = false);
+    bool IsIntentionalFaultInjectionWindow = false,
+    string? TopThrowingFrame = null,
+    string? SwallowSite = null);
 
 /// <summary>
 /// <see cref="IStartupFilter"/> registered when <c>MuonroiSecurityTestOptions.EnableDeepRuntimeSimulation</c> is enabled.
@@ -143,6 +147,7 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         if (handledError is not null)
                         {
                             tracker.RecordException(handledError);
+                            tracker.TryRecordSwallowSite("ExceptionHandlerFeature");
                         }
                     }
 
@@ -195,7 +200,9 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         responseBodySnippet,
                         tracker.TopAppFrame,
                         requestBodySnippet,
-                        isIntentionalFaultInjection));
+                        isIntentionalFaultInjection,
+                        tracker.TopThrowingFrame,
+                        tracker.SwallowSite));
                 }
             });
 
@@ -421,6 +428,10 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
 
         public string? TopAppFrame { get; private set; }
 
+        public string? TopThrowingFrame { get; private set; }
+
+        public string? SwallowSite { get; private set; }
+
         public bool ExceptionEscaped { get; set; }
 
         public void RecordException(Exception exception)
@@ -438,6 +449,31 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
             }
 
             TopAppFrame ??= TryExtractTopAppFrame(exception);
+            TopThrowingFrame ??= TryExtractTopThrowingFrame(exception);
+        }
+
+        public void TryRecordSwallowSite(string swallowSite)
+        {
+            if (string.IsNullOrEmpty(SwallowSite)
+                && !string.IsNullOrEmpty(DownstreamExceptionType)
+                && !string.IsNullOrWhiteSpace(swallowSite))
+            {
+                SwallowSite = swallowSite;
+            }
+        }
+
+        public static bool HasDownstreamException(HttpContext context)
+            => context.Items.TryGetValue(ItemKey, out object? raw)
+                && raw is MiddlewareRequestObservationTracker tracker
+                && !string.IsNullOrEmpty(tracker.DownstreamExceptionType);
+
+        public static void TryRecordSwallowSite(HttpContext context, string swallowSite)
+        {
+            if (context.Items.TryGetValue(ItemKey, out object? raw)
+                && raw is MiddlewareRequestObservationTracker tracker)
+            {
+                tracker.TryRecordSwallowSite(swallowSite);
+            }
         }
 
         public static void RecordDownstreamException(HttpContext context, Exception exception)
@@ -471,6 +507,71 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                     ex.Message);
                 return null;
             }
+        }
+
+        private static string? TryExtractTopThrowingFrame(Exception exception)
+        {
+            try
+            {
+                Exception root = GetRootException(exception);
+                string? frame = TryExtractFirstNormalizedFrameFromStackTrace(new StackTrace(root, fNeedFileInfo: true));
+                if (string.IsNullOrWhiteSpace(frame) && !ReferenceEquals(root, exception))
+                {
+                    frame = TryExtractFirstNormalizedFrameFromStackTrace(new StackTrace(exception, fNeedFileInfo: true));
+                }
+
+                return frame;
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to extract TopThrowingFrame from exception {ExceptionType}: {Message}",
+                    exception.GetType().Name,
+                    ex.Message);
+                return null;
+            }
+        }
+
+        private static string? TryExtractFirstNormalizedFrameFromStackTrace(StackTrace stackTrace)
+        {
+            StackFrame[]? frames = stackTrace.GetFrames();
+            if (frames is null || frames.Length == 0)
+            {
+                return null;
+            }
+
+            foreach (StackFrame frame in frames)
+            {
+                if (!TryNormalizeStackFrame(frame, out string typeFullName, out string displayMethodName))
+                {
+                    continue;
+                }
+
+                // Skip internal scanner observation wrappers while keeping framework/middleware frames.
+                if (typeFullName.StartsWith("Muonroi.SecurityTesting.", StringComparison.Ordinal)
+                    && !typeFullName.StartsWith("Muonroi.SecurityTesting.Tests.", StringComparison.Ordinal)
+                    && !typeFullName.StartsWith("Muonroi.SecurityTesting.Enterprise.Tests.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string formattedType = typeFullName.Replace('+', '.');
+                string? filePath = frame.GetFileName();
+                int lineNumber = frame.GetFileLineNumber();
+                if (!string.IsNullOrWhiteSpace(filePath) && lineNumber > 0)
+                {
+                    string fileName = Path.GetFileName(filePath);
+                    if (!string.IsNullOrWhiteSpace(fileName))
+                    {
+                        return $"{formattedType}.{displayMethodName} ({fileName}:{lineNumber})";
+                    }
+                }
+
+                return $"{formattedType}.{displayMethodName}";
+            }
+
+            return null;
         }
 
         private static Exception GetRootException(Exception exception)
@@ -614,31 +715,55 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
         }
     }
 
-    private sealed class ObservingApplicationBuilder(IApplicationBuilder inner) : IApplicationBuilder
+    private sealed class PipelineRegistrationCounter
     {
-        public IServiceProvider ApplicationServices
+        private int _nextId;
+        public int Next() => Interlocked.Increment(ref _nextId);
+    }
+
+    private sealed class ObservingApplicationBuilder : IApplicationBuilder
+    {
+        private readonly IApplicationBuilder _inner;
+        private readonly PipelineRegistrationCounter _counter;
+
+        public ObservingApplicationBuilder(IApplicationBuilder inner)
+            : this(inner, new PipelineRegistrationCounter())
         {
-            get => inner.ApplicationServices;
-            set => inner.ApplicationServices = value;
         }
 
-        public IFeatureCollection ServerFeatures => inner.ServerFeatures;
+        private ObservingApplicationBuilder(IApplicationBuilder inner, PipelineRegistrationCounter counter)
+        {
+            _inner = inner;
+            _counter = counter;
+        }
 
-        public IDictionary<string, object?> Properties => inner.Properties;
+        public IServiceProvider ApplicationServices
+        {
+            get => _inner.ApplicationServices;
+            set => _inner.ApplicationServices = value;
+        }
 
-        public RequestDelegate Build() => inner.Build();
+        public IFeatureCollection ServerFeatures => _inner.ServerFeatures;
 
-        public IApplicationBuilder New() => new ObservingApplicationBuilder(inner.New());
+        public IDictionary<string, object?> Properties => _inner.Properties;
+
+        public RequestDelegate Build() => _inner.Build();
+
+        public IApplicationBuilder New() => new ObservingApplicationBuilder(_inner.New(), _counter);
 
         public IApplicationBuilder Use(Func<RequestDelegate, RequestDelegate> middleware)
         {
             ArgumentNullException.ThrowIfNull(middleware);
 
-            return inner.Use(next =>
+            int registrationId = _counter.Next();
+            return _inner.Use(next =>
             {
                 RequestDelegate component = middleware(next);
+                string middlewareLabel = ResolveMiddlewareLabel(middleware, component, registrationId);
+
                 return async httpContext =>
                 {
+                    bool hadExceptionBefore = MiddlewareRequestObservationTracker.HasDownstreamException(httpContext);
                     try
                     {
                         await component(httpContext).ConfigureAwait(false);
@@ -648,8 +773,126 @@ internal sealed class MiddlewareLifecycleStartupFilter : IStartupFilter
                         MiddlewareRequestObservationTracker.RecordDownstreamException(httpContext, ex);
                         throw;
                     }
+
+                    // If component returned normally after an inner middleware/endpoint threw an exception,
+                    // THIS exact middleware component is the swallow site where the exception stopped propagating.
+                    if (!hadExceptionBefore && MiddlewareRequestObservationTracker.HasDownstreamException(httpContext))
+                    {
+                        MiddlewareRequestObservationTracker.TryRecordSwallowSite(httpContext, middlewareLabel);
+                    }
                 };
             });
+        }
+
+        private static string ResolveMiddlewareLabel(
+            Func<RequestDelegate, RequestDelegate> middleware,
+            RequestDelegate component,
+            int registrationId)
+        {
+            try
+            {
+                // 1. Inspect closure fields of UseMiddlewareExtensions / UseExtensions wrappers to surface the
+                //    actual middleware Type (e.g. GlobalExceptionMiddleware) or user inline delegate.
+                string? extracted = TryExtractMiddlewareIdentityFromDelegate(middleware)
+                    ?? TryExtractMiddlewareIdentityFromDelegate(component);
+                if (!string.IsNullOrWhiteSpace(extracted))
+                {
+                    return $"{extracted}#{registrationId}";
+                }
+            }
+            catch (Exception ex)
+            {
+                NullLogger.Instance.LogDebug(
+                    ex,
+                    "[MiddlewareLifecycleStartupFilter] Failed to resolve middleware label for registration #{RegistrationId}: {Message}",
+                    registrationId,
+                    ex.Message);
+            }
+
+            return $"Middleware#{registrationId}";
+        }
+
+        private static string? TryExtractMiddlewareIdentityFromDelegate(Delegate del)
+        {
+            object? target = del.Target;
+            if (target is not null)
+            {
+                Type targetType = target.GetType();
+                string targetFullName = targetType.FullName ?? targetType.Name;
+
+                // ASP.NET Core UseMiddlewareExtensions captures `Type middleware` in a display class;
+                // UseExtensions captures user `Func<HttpContext, RequestDelegate, Task>` or `Func<HttpContext, Func<Task>, Task>`.
+                if (IsAspNetCoreMiddlewareWrapperType(targetFullName))
+                {
+                    foreach (FieldInfo field in targetType.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                    {
+                        object? val = field.GetValue(target);
+                        if (val is Type capturedMiddlewareType
+                            && capturedMiddlewareType != typeof(RequestDelegate)
+                            && capturedMiddlewareType != typeof(HttpContext))
+                        {
+                            return (capturedMiddlewareType.FullName ?? capturedMiddlewareType.Name).Replace('+', '.');
+                        }
+
+                        if (val is Delegate innerDelegate && !ReferenceEquals(innerDelegate, del))
+                        {
+                            string? nested = TryExtractMiddlewareIdentityFromDelegate(innerDelegate);
+                            if (!string.IsNullOrWhiteSpace(nested))
+                            {
+                                return nested;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    return FormatDelegateSite(del.Method);
+                }
+            }
+
+            MethodInfo method = del.Method;
+            string declaringName = method.DeclaringType?.FullName ?? method.DeclaringType?.Name ?? string.Empty;
+            if (!IsAspNetCoreMiddlewareWrapperType(declaringName))
+            {
+                return FormatDelegateSite(method);
+            }
+
+            return null;
+        }
+
+        private static bool IsAspNetCoreMiddlewareWrapperType(string typeFullName)
+            => typeFullName.StartsWith("Microsoft.AspNetCore.Builder.UseMiddlewareExtensions", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Microsoft.AspNetCore.Builder.UseExtensions", StringComparison.Ordinal)
+                || typeFullName.StartsWith("Microsoft.AspNetCore.Builder.RunExtensions", StringComparison.Ordinal);
+
+        private static string FormatDelegateSite(MethodInfo method)
+        {
+            Type? declaringType = method.DeclaringType;
+            string methodName = method.Name;
+            if (declaringType is not null)
+            {
+                Type effectiveType = declaringType;
+                if (effectiveType.Name.StartsWith('<') && effectiveType.DeclaringType is { } outerType)
+                {
+                    int endAngle = effectiveType.Name.IndexOf('>');
+                    if (endAngle > 1)
+                    {
+                        methodName = effectiveType.Name[1..endAngle];
+                    }
+
+                    effectiveType = outerType;
+                }
+
+                while (effectiveType.Name.StartsWith("<>", StringComparison.Ordinal) && effectiveType.DeclaringType is { } parentType)
+                {
+                    effectiveType = parentType;
+                }
+
+                string typeName = (effectiveType.FullName ?? effectiveType.Name).Replace('+', '.');
+                return $"{typeName}.{methodName}";
+            }
+
+            return methodName;
         }
     }
 }
@@ -837,12 +1080,23 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId)
+                || (SecurityEndpointTimeoutGuard.TryGetRegistry(context.HostContext)?.GetTimeoutCount(endpoint.EndpointId) ?? 0) > 0)
+            {
+                continue;
+            }
+
             string probeUrl = BuildProbeUrl(endpoint);
             bool bleedDetectedForEndpoint = false;
 
             for (int round = 1; round <= ConcurrentBleedRoundsPerEndpoint && !bleedDetectedForEndpoint; round++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
 
                 try
                 {
@@ -866,13 +1120,18 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
 
                     TaskCompletionSource<bool> releaseGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                    Task<ResponseCapture> taskA = SendSynchronizedAsync(context.Client, requestA, releaseGate.Task, cancellationToken);
-                    Task<ResponseCapture> taskB = SendSynchronizedAsync(context.Client, requestB, releaseGate.Task, cancellationToken);
+                    Task<ResponseCapture> taskA = SendSynchronizedAsync(context.Client, context.HostContext, endpoint.EndpointId, "AuthorizedOwner", requestA, releaseGate.Task, effectiveLogger, cancellationToken);
+                    Task<ResponseCapture> taskB = SendSynchronizedAsync(context.Client, context.HostContext, endpoint.EndpointId, "CrossTenantAttacker", requestB, releaseGate.Task, effectiveLogger, cancellationToken);
 
                     releaseGate.SetResult(true);
 
                     ResponseCapture[] results = await Task.WhenAll(taskA, taskB).ConfigureAwait(false);
                     probesExecuted += 2;
+
+                    if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                    {
+                        break;
+                    }
 
                     if (!canDetectTenantBleed)
                     {
@@ -949,6 +1208,12 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId)
+                || (SecurityEndpointTimeoutGuard.TryGetRegistry(context.HostContext)?.GetTimeoutCount(endpoint.EndpointId) ?? 0) > 0)
+            {
+                continue;
+            }
+
             string probeUrl = BuildProbeUrl(endpoint);
             string pathOnly = probeUrl.Split('?', 2)[0];
             if (observedPaths.Contains(pathOnly))
@@ -967,9 +1232,25 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC302,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: effectiveLogger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 probesExecuted++;
                 observedPaths.Add(pathOnly);
@@ -1007,7 +1288,12 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         int inspected = 0;
-        Dictionary<string, (MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary)> selectedByEndpoint =
+        // Map concrete observed paths (e.g. GET /api/HtmlText/-1, GET /api/HtmlText/0) back to their matching
+        // route template from context.Graph.Endpoints so AffectedEndpointsCount counts distinct route templates
+        // rather than concrete URLs, and representative selection prefers a real API route over fallback paths like /404.
+        List<(string EndpointId, string Method, Regex TemplateRegex)> graphRouteMatchers = BuildGraphRouteMatchers(context.Graph);
+
+        Dictionary<string, (MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, bool IsMatchedGraphEndpoint)> selectedByEndpoint =
             new(StringComparer.OrdinalIgnoreCase);
 
         foreach (MiddlewareLifecycleObservation observation in observations.ToList())
@@ -1019,29 +1305,98 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                 continue;
             }
 
-            string endpointId = $"{observation.Method} {observation.Path}";
+            (string normalizedEndpointId, bool isMatchedGraphEndpoint) = ResolveNormalizedObservedEndpointId(
+                observation.Method,
+                observation.Path,
+                graphRouteMatchers);
             bool isEnvelope = TryDetectStructuredErrorEnvelope(observation.ResponseBodySnippet, out string? envelopeSummary);
 
-            if (!selectedByEndpoint.TryGetValue(endpointId, out var existing))
+            if (!selectedByEndpoint.TryGetValue(normalizedEndpointId, out var existing))
             {
-                selectedByEndpoint[endpointId] = (observation, isEnvelope, envelopeSummary);
+                selectedByEndpoint[normalizedEndpointId] = (observation, isEnvelope, envelopeSummary, isMatchedGraphEndpoint);
             }
             else if (existing.IsStructuredEnvelope && !isEnvelope)
             {
                 // Prefer reporting a true fail-open (High) over a structured error envelope (Low) if both occurred.
-                selectedByEndpoint[endpointId] = (observation, false, null);
+                selectedByEndpoint[normalizedEndpointId] = (observation, false, null, isMatchedGraphEndpoint || existing.IsMatchedGraphEndpoint);
             }
         }
 
-        foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary)) in selectedByEndpoint)
+        // Root-cause deduplication (GAP 110-1): group swallowed-exception observations by the SWALLOW SITE
+        // (the middleware component where the exception stopped propagating and turned into HTTP 200 OK),
+        // split only by structured-error-envelope (Low) vs true fail-open (High), so one catch-all exception
+        // middleware swallowing N different throwing actions produces ONE finding with AffectedEndpointsCount=N,
+        // while two separate swallow sites produce two findings.
+        Dictionary<(string SwallowSite, bool IsStructuredEnvelope), List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite, bool IsMatchedGraphEndpoint)>> groupedBySwallowSite =
+            new(SwallowSiteGroupKeyComparer.Instance);
+
+        foreach ((string endpointId, (MiddlewareLifecycleObservation observation, bool isStructuredEnvelope, string? envelopeSummary, bool isMatchedGraphEndpoint)) in selectedByEndpoint)
         {
+            string throwingFrame = ResolveRootCauseThrowingFrame(observation);
+            string swallowSite = ResolveSwallowSite(observation, throwingFrame);
+            (string, bool) groupKey = (swallowSite, isStructuredEnvelope);
+
+            if (!groupedBySwallowSite.TryGetValue(groupKey, out var groupEntries))
+            {
+                groupEntries = [];
+                groupedBySwallowSite[groupKey] = groupEntries;
+            }
+
+            groupEntries.Add((endpointId, observation, isStructuredEnvelope, envelopeSummary, throwingFrame, swallowSite, isMatchedGraphEndpoint));
+        }
+
+        foreach (((string swallowSite, bool isStructuredEnvelopeGroup), var groupEntries) in groupedBySwallowSite
+            .OrderBy(
+                static g => g.Value
+                    .Select(static e => e.EndpointId)
+                    .OrderBy(static id => id, StringComparer.OrdinalIgnoreCase)
+                    .First(),
+                StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static g => g.Key.SwallowSite, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static g => g.Key.IsStructuredEnvelope))
+        {
+            // Prefer real matched API endpoints (not synthetic/fallback routes like GET /404) as the representative
+            // endpoint and first in AffectedEndpoints.
+            List<(string EndpointId, MiddlewareLifecycleObservation Observation, bool IsStructuredEnvelope, string? EnvelopeSummary, string ThrowingFrame, string SwallowSite, bool IsMatchedGraphEndpoint)> sortedEntries =
+                groupEntries
+                    .OrderByDescending(static e => e.IsMatchedGraphEndpoint)
+                    .ThenBy(static e => IsSyntheticFallbackPath(e.Observation.Path) ? 1 : 0)
+                    .ThenBy(static e => e.EndpointId, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+            var representative = sortedEntries[0];
+            string endpointId = representative.EndpointId;
+            MiddlewareLifecycleObservation observation = representative.Observation;
+            bool isStructuredEnvelope = isStructuredEnvelopeGroup;
+            string? envelopeSummary = representative.EnvelopeSummary;
+            string throwingFrame = representative.ThrowingFrame;
+            int affectedCount = sortedEntries.Count;
+            string rootCauseKey = swallowSite;
+
             string bodySnippet = Truncate(observation.ResponseBodySnippet ?? string.Empty, 512);
             StringBuilder evidence = new();
             evidence.Append("Method=").Append(observation.Method)
                 .Append("; Path=").Append(observation.Path)
                 .Append("; FinalStatus=").Append(observation.StatusCode)
                 .Append("; DownstreamException=").Append(observation.DownstreamExceptionType)
-                .Append(": ").Append(observation.DownstreamExceptionMessage);
+                .Append(": ").Append(observation.DownstreamExceptionMessage)
+                .Append("; SwallowSite=").Append(swallowSite)
+                .Append("; ThrowingFrame=").Append(throwingFrame)
+                .Append("; RootCauseKey=").Append(rootCauseKey)
+                .Append("; AffectedEndpointsCount=").Append(affectedCount);
+
+            if (affectedCount > 1)
+            {
+                const int maxSampleEndpoints = 10;
+                List<string> sampleEndpoints = sortedEntries
+                    .Take(maxSampleEndpoints)
+                    .Select(static e => e.EndpointId)
+                    .ToList();
+                string suffix = affectedCount > maxSampleEndpoints
+                    ? $", ... (+{affectedCount - maxSampleEndpoints} more)"
+                    : string.Empty;
+                evidence.Append("; AffectedEndpoints=[").Append(string.Join(", ", sampleEndpoints)).Append(suffix).Append(']');
+            }
 
             if (isStructuredEnvelope)
             {
@@ -1059,6 +1414,10 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     evidence.Append("; TraceId=").Append(observation.TraceId);
                 }
 
+                string envelopeMessage = affectedCount == 1
+                    ? $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK instead of an error HTTP status code."
+                    : $"Middleware at '{swallowSite}' converted downstream exceptions (e.g., '{observation.DownstreamExceptionType}') into a structured error envelope ({envelopeSummary}) with HTTP 200 OK across {affectedCount} endpoints (e.g., '{endpointId}') instead of an error HTTP status code.";
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC302,
@@ -1069,7 +1428,7 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     EndpointId = endpointId,
                     LocationType = nameof(MiddlewareLifecycleProbe),
                     LocationMember = "StructuredErrorEnvelopeWithStatus200",
-                    Message = $"Middleware converted downstream exception '{observation.DownstreamExceptionType}' into a structured error envelope ({envelopeSummary}) with HTTP 200 OK instead of an error HTTP status code.",
+                    Message = envelopeMessage,
                     Evidence = evidence.ToString(),
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
@@ -1088,6 +1447,10 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     evidence.Append("; ProbeId=").Append(observation.ProbeId);
                 }
 
+                string swallowedMessage = affectedCount == 1
+                    ? $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code."
+                    : $"Middleware pipeline at '{swallowSite}' swallowed downstream exceptions (e.g., '{observation.DownstreamExceptionType}') and returned HTTP 200 OK across {affectedCount} endpoints (e.g., '{endpointId}'). Unhandled errors must fail closed with an error status code.";
+
                 findings.Add(new MSecurityFinding
                 {
                     RuleId = MSecurityRuleIds.MSEC302,
@@ -1098,7 +1461,7 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
                     EndpointId = endpointId,
                     LocationType = nameof(MiddlewareLifecycleProbe),
                     LocationMember = "SwallowedExceptionToOk",
-                    Message = $"Middleware pipeline swallowed downstream exception '{observation.DownstreamExceptionType}' and returned HTTP 200 OK for '{endpointId}'. Unhandled errors must fail closed with an error status code.",
+                    Message = swallowedMessage,
                     Evidence = evidence.ToString(),
                     IsRuntimeFinding = true,
                     IsSuppressedByBaseline = false
@@ -1107,6 +1470,165 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
         }
 
         return inspected > 0 ? 1 : 0;
+    }
+
+    private static List<(string EndpointId, string Method, Regex TemplateRegex)> BuildGraphRouteMatchers(MApiSecurityGraph? graph)
+    {
+        List<(string EndpointId, string Method, Regex TemplateRegex)> matchers = [];
+        if (graph?.Endpoints is null || graph.Endpoints.Count == 0)
+        {
+            return matchers;
+        }
+
+        // Order more specific templates first (more literal segments before catch-alls/wildcards).
+        foreach (MApiSecurityEndpointNode ep in graph.Endpoints
+            .OrderByDescending(static e => CountLiteralSegments(e.Transport.RouteTemplate))
+            .ThenBy(static e => e.Transport.RouteTemplate?.Length ?? 0))
+        {
+            if (string.IsNullOrWhiteSpace(ep.EndpointId)
+                || string.IsNullOrWhiteSpace(ep.Transport.HttpMethod)
+                || string.IsNullOrWhiteSpace(ep.Transport.RouteTemplate))
+            {
+                continue;
+            }
+
+            string normalizedTemplate = "/" + ep.Transport.RouteTemplate.Trim().Trim('/');
+            StringBuilder pattern = new("^");
+            int idx = 0;
+            while (idx < normalizedTemplate.Length)
+            {
+                int open = normalizedTemplate.IndexOf('{', idx);
+                if (open < 0)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[idx..]));
+                    break;
+                }
+
+                if (open > idx)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[idx..open]));
+                }
+
+                int close = normalizedTemplate.IndexOf('}', open + 1);
+                if (close < 0)
+                {
+                    pattern.Append(Regex.Escape(normalizedTemplate[open..]));
+                    break;
+                }
+
+                string token = normalizedTemplate[(open + 1)..close];
+                bool isCatchAll = token.StartsWith('*');
+                pattern.Append(isCatchAll ? ".+" : "[^/]+");
+                idx = close + 1;
+            }
+
+            pattern.Append("/?$");
+            matchers.Add((
+                ep.EndpointId,
+                ep.Transport.HttpMethod.Trim(),
+                new Regex(pattern.ToString(), RegexOptions.IgnoreCase | RegexOptions.Compiled)));
+        }
+
+        return matchers;
+    }
+
+    private static int CountLiteralSegments(string? routeTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(routeTemplate))
+        {
+            return 0;
+        }
+
+        int count = 0;
+        foreach (string seg in routeTemplate.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!seg.Contains('{', StringComparison.Ordinal))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static (string EndpointId, bool IsMatchedGraphEndpoint) ResolveNormalizedObservedEndpointId(
+        string method,
+        string path,
+        List<(string EndpointId, string Method, Regex TemplateRegex)> matchers)
+    {
+        string cleanMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
+        string cleanPath = string.IsNullOrWhiteSpace(path) ? "/" : path.Split('?', 2)[0];
+        if (!cleanPath.StartsWith('/'))
+        {
+            cleanPath = "/" + cleanPath;
+        }
+
+        foreach ((string endpointId, string candidateMethod, Regex regex) in matchers)
+        {
+            if (string.Equals(candidateMethod, cleanMethod, StringComparison.OrdinalIgnoreCase)
+                && regex.IsMatch(cleanPath))
+            {
+                return (endpointId, true);
+            }
+        }
+
+        return ($"{cleanMethod} {cleanPath}", false);
+    }
+
+    private static bool IsSyntheticFallbackPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return true;
+        }
+
+        string trimmed = path.Trim().TrimEnd('/');
+        return string.IsNullOrEmpty(trimmed)
+            || string.Equals(trimmed, "/404", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "/error", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("/__msec_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveSwallowSite(MiddlewareLifecycleObservation observation, string fallbackThrowingFrame)
+    {
+        if (!string.IsNullOrWhiteSpace(observation.SwallowSite))
+        {
+            return observation.SwallowSite.Trim();
+        }
+
+        string exceptionType = string.IsNullOrWhiteSpace(observation.DownstreamExceptionType)
+            ? "UnknownException"
+            : observation.DownstreamExceptionType.Trim();
+        return $"{exceptionType}@{fallbackThrowingFrame}";
+    }
+
+    private sealed class SwallowSiteGroupKeyComparer : IEqualityComparer<(string SwallowSite, bool IsStructuredEnvelope)>
+    {
+        public static readonly SwallowSiteGroupKeyComparer Instance = new();
+
+        public bool Equals((string SwallowSite, bool IsStructuredEnvelope) x, (string SwallowSite, bool IsStructuredEnvelope) y)
+            => x.IsStructuredEnvelope == y.IsStructuredEnvelope
+                && string.Equals(x.SwallowSite, y.SwallowSite, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string SwallowSite, bool IsStructuredEnvelope) obj)
+            => HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.SwallowSite ?? string.Empty),
+                obj.IsStructuredEnvelope);
+    }
+
+    private static string ResolveRootCauseThrowingFrame(MiddlewareLifecycleObservation observation)
+    {
+        if (!string.IsNullOrWhiteSpace(observation.TopAppFrame))
+        {
+            return observation.TopAppFrame.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(observation.TopThrowingFrame))
+        {
+            return observation.TopThrowingFrame.Trim();
+        }
+
+        return "<unknown>";
     }
 
     private static async Task<HttpRequestMessage> CreateTenantGetRequestAsync(
@@ -1140,14 +1662,34 @@ public sealed class MiddlewareLifecycleProbe(ILogger<MiddlewareLifecycleProbe>? 
 
     private static async Task<ResponseCapture> SendSynchronizedAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        string endpointId,
+        string persona,
         HttpRequestMessage request,
         Task gate,
+        ILogger logger,
         CancellationToken cancellationToken)
     {
         await gate.ConfigureAwait(false);
-        using HttpResponseMessage response = await client
-            .SendAsync(request, cancellationToken)
+        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+            .SendAsync(
+                client,
+                request,
+                hostContext,
+                endpointId,
+                MSecurityRuleIds.MSEC302,
+                persona,
+                timeoutOverride: null,
+                outerCancellationToken: cancellationToken,
+                logger: logger)
             .ConfigureAwait(false);
+
+        if (timedOut || maybeResponse is null)
+        {
+            return new ResponseCapture(StatusCodes.Status408RequestTimeout, string.Empty, []);
+        }
+
+        using HttpResponseMessage response = maybeResponse;
 
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         List<(string Name, string Value)> headers = [];

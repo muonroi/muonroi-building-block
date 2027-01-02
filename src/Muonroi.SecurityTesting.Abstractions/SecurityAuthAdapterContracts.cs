@@ -143,6 +143,20 @@ public sealed class SecurityAuthEnvelope
     /// <summary>Gets a value indicating whether <see cref="TokenIdentifier"/> was actively registered as revoked in the host store.</summary>
     public bool RevocationRegisteredInStore { get; init; }
 
+    /// <summary>
+    /// Gets verifiable runtime evidence proving that this <see cref="SecurityPersonaDescriptor.RevokedToken"/>
+    /// credential was accepted prior to revocation and was actively revoked (via a 2xx HTTP revocation endpoint
+    /// call or a verified entry in the application's own revocation store). A bare
+    /// <see cref="RevocationRegisteredInStore"/> flag without this proof is never sufficient for <c>MSEC101</c> Critical.
+    /// </summary>
+    public SecurityTokenRevocationProof? RevocationProof { get; init; }
+
+    /// <summary>Gets the roles explicitly granted to this persona (from seed, token claims, or auth adapter), used in <c>MSEC102</c> evidence and granted-right checks.</summary>
+    public IReadOnlyList<string> GrantedRoles { get; init; } = [];
+
+    /// <summary>Gets the fine-grained permissions explicitly granted to this persona (from seed, token claims, or auth adapter), used in <c>MSEC102</c> evidence and granted-right checks.</summary>
+    public IReadOnlyList<string> GrantedPermissions { get; init; } = [];
+
     /// <summary>Creates an anonymous (unauthenticated) credential envelope.</summary>
     public static SecurityAuthEnvelope Anonymous() => new()
     {
@@ -268,4 +282,46 @@ public interface ISecurityAuthAdapter
     Task<bool> TryRecoverOwnerSessionAsync(
         IServiceProvider hostServices,
         CancellationToken cancellationToken = default) => Task.FromResult(false);
+}
+
+/// <summary>
+/// Verifiable runtime evidence that a <see cref="SecurityPersonaDescriptor.RevokedToken"/> credential was
+/// accepted prior to revocation and was actively revoked via either (a) a real HTTP revocation endpoint
+/// returning 2xx or (b) a verified entry in the application's own revocation store.
+/// </summary>
+/// <param name="ProofKind">Canonical proof source (<c>LiveRevocationEndpoint</c> or <c>HostTokenRevocationStore</c>).</param>
+/// <param name="PreRevocationEndpointId">Endpoint that accepted the token with HTTP 2xx prior to revocation.</param>
+/// <param name="PreRevocationStatusCode">Observed HTTP 2xx status code prior to revocation.</param>
+/// <param name="RevocationEndpointId">Optional revocation/logout endpoint invoked to revoke the token.</param>
+/// <param name="RevocationStatusCode">Optional HTTP 2xx status code returned by the revocation endpoint.</param>
+/// <param name="StoreEvidence">Optional description of the verified revocation record in the application's own store.</param>
+/// <param name="TokenIdentifier">Optional token/session identifier (for example JWT <c>jti</c>) that was revoked.</param>
+public sealed record SecurityTokenRevocationProof(
+    string ProofKind,
+    string? PreRevocationEndpointId,
+    int PreRevocationStatusCode,
+    string? RevocationEndpointId = null,
+    int? RevocationStatusCode = null,
+    string? StoreEvidence = null,
+    string? TokenIdentifier = null)
+{
+    /// <summary>
+    /// Gets a value indicating whether this proof contains BOTH pre-revocation 2xx acceptance AND
+    /// concrete revocation evidence (either a 2xx revocation HTTP response or a verified store entry).
+    /// </summary>
+    public bool IsValid =>
+        PreRevocationStatusCode is >= 200 and < 300
+        && ((RevocationStatusCode is >= 200 and < 300 && !string.IsNullOrWhiteSpace(RevocationEndpointId))
+            || !string.IsNullOrWhiteSpace(StoreEvidence));
+
+    /// <summary>Formats a concise deterministic summary for <c>MSEC101</c> / <c>MSEC303</c> finding evidence.</summary>
+    public string FormatEvidence()
+    {
+        string pre = $"{PreRevocationEndpointId ?? "unknown"}->{PreRevocationStatusCode}";
+        string rev = RevocationStatusCode.HasValue && !string.IsNullOrWhiteSpace(RevocationEndpointId)
+            ? $"Revoke={RevocationEndpointId}->{RevocationStatusCode.Value}"
+            : $"Store={StoreEvidence ?? "none"}";
+        string jti = !string.IsNullOrWhiteSpace(TokenIdentifier) ? $"; TokenId={TokenIdentifier}" : string.Empty;
+        return $"{ProofKind}(PreRevoke={pre}; {rev}{jti})";
+    }
 }

@@ -64,6 +64,32 @@ public sealed record FlowBenchmarkVariantProfile
     public string WalletBooleanLockColumnName { get; init; } = "IsLocked";
     public string BrokenAttackerSetup { get; init; } = "None";
 
+    // --- Wave 29e Z1-Z4 / Z6 Seed-Generated Dynamic Axes (Axes 12-15) ---
+    public bool IncludeSelfProfileAccountMeEndpoint { get; init; }
+    public bool OmitRevocationEndpoint { get; init; }
+    public bool AuthReadsActivityTable { get; init; }
+    public bool TicketAssigneeGrantsAccess { get; init; }
+    public bool DeclareTokenRevocationEndpoint { get; init; } = true;
+
+    // --- Wave 29f V1-V2 Seed-Generated Dynamic Axes (Axes 16-18: ROLEGATE, ROLEDIFF, PROFILEDB) ---
+    public bool RequireAdminRoleForWriteOperations { get; init; }
+    public string CrossTenantAttackerRole { get; init; } = "Admin";
+    public bool IncludeDbReadingSelfProfileSummaryEndpoint { get; init; }
+
+    // --- Wave 29g W4 Seed-Generated Dynamic Axes (Axes 19-21: NOREVOKEGRANT, RATEWINDOW/RATELIMIT, IDENTICAL_CONTENT) ---
+    public bool OmitRoleFeatureRevokeEndpoint { get; init; }
+    public string RateLimitMode { get; init; } = "None";
+    public bool SeedIdenticalCrossTenantBanners { get; init; }
+
+    // --- Wave 29h X1/X2 Seed-Generated Dynamic Axes (Axes 22-23: AUDITUSER, HIDDENMAX) ---
+    public string DownloadResponseAuditUserMode { get; init; } = "None";
+    public bool EnforceHiddenProjectNameMaxLength { get; init; }
+
+    // --- Wave 29i Y4 Seed-Generated Dynamic Axes (Axes 24-26: SHAREDSTATUS, NODASHNOTE, NOIDLIST) ---
+    public bool SeedBothTenantsWithSharedBannerStatus { get; init; }
+    public bool RejectDashInNoteTitle { get; init; }
+    public string BannersListMode { get; init; } = "Standard";
+
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
     public static FlowBenchmarkVariantProfile? FromJson(string? json)
@@ -118,7 +144,23 @@ public sealed record FlowVariantExpectedManifest(
     bool IncludeTicketAssigneeField = false,
     bool UseBooleanWalletLockColumn = false,
     string WalletBooleanLockColumnName = "IsLocked",
-    string BrokenAttackerSetup = "None")
+    string BrokenAttackerSetup = "None",
+    bool IncludeSelfProfileAccountMeEndpoint = false,
+    bool OmitRevocationEndpoint = false,
+    bool AuthReadsActivityTable = false,
+    bool TicketAssigneeGrantsAccess = false,
+    bool DeclareTokenRevocationEndpoint = true,
+    bool RequireAdminRoleForWriteOperations = false,
+    string CrossTenantAttackerRole = "Admin",
+    bool IncludeDbReadingSelfProfileSummaryEndpoint = false,
+    bool OmitRoleFeatureRevokeEndpoint = false,
+    string RateLimitMode = "None",
+    bool SeedIdenticalCrossTenantBanners = false,
+    string DownloadResponseAuditUserMode = "None",
+    bool EnforceHiddenProjectNameMaxLength = false,
+    bool SeedBothTenantsWithSharedBannerStatus = false,
+    bool RejectDashInNoteTitle = false,
+    string BannersListMode = "Standard")
 {
     public string ToJson() => JsonSerializer.Serialize(this, FlowBenchmarkVariantGenerator.SerializerOptions);
 
@@ -297,6 +339,116 @@ public static class FlowBenchmarkVariantGenerator
             _ => "LowPriv401"
         };
 
+        // Axis 12 (Z1) — Partial-Broken Attacker Missing Tenant + Self-Profile /api/v1/account/me.
+        bool includeSelfProfileAccountMeEndpoint = rng.NextInt(100) < 40;
+        if (string.Equals(brokenAttackerSetup, "None", StringComparison.Ordinal) && rng.NextInt(100) < 12)
+        {
+            brokenAttackerSetup = "PartialMissingTenant";
+            includeSelfProfileAccountMeEndpoint = true;
+        }
+
+        // Axis 13 (Z2) — No-Logout App Where Auth Middleware Reads Activity Table (~15% omit logout).
+        bool omitRevocationEndpoint = rng.NextInt(100) < 15;
+        bool authReadsActivityTable = omitRevocationEndpoint || rng.NextInt(100) < 20;
+
+        // Axis 14 (Z3) — Private Tickets Where AssigneeId Grants Same-Tenant Access (~25% of seeds).
+        bool ticketAssigneeGrantsAccess = rng.NextInt(100) < 25;
+        if (ticketAssigneeGrantsAccess)
+        {
+            includeTicketAssigneeField = true;
+        }
+
+        // Axis 15 (Z4) — Declared vs Undeclared TokenRevocationEndpointId (~70% declared, ~30% undeclared when logout exists).
+        bool declareTokenRevocationEndpoint = !omitRevocationEndpoint && rng.NextInt(100) < 70;
+
+        // Axis 16 (V1 ROLEGATE) — Require Admin role on PUT/DELETE write operations (~25% of seeds).
+        bool requireAdminRoleForWriteOperations = rng.NextInt(100) < 25;
+
+        // Axis 17 (V1 ROLEDIFF) — CrossTenantAttacker role ("Member" on ~35% of ROLEGATE seeds, otherwise "Admin").
+        string crossTenantAttackerRole = requireAdminRoleForWriteOperations && rng.NextInt(100) < 35
+            ? "Member"
+            : "Admin";
+
+        // Axis 18 (V2 PROFILEDB) — DB-reading self-profile summary endpoint GET /api/v1/account/summary reading Notes without tenant filter.
+        // Actively paired with PartialMissingTenant in the 30-seed gate as well as sampled across healthy seeds (~35%).
+        bool includeDbReadingSelfProfileSummaryEndpoint = rng.NextInt(100) < 35;
+        if (string.Equals(brokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase))
+        {
+            includeDbReadingSelfProfileSummaryEndpoint = true;
+        }
+        else if (string.Equals(brokenAttackerSetup, "None", StringComparison.OrdinalIgnoreCase) && rng.NextInt(100) < 8)
+        {
+            brokenAttackerSetup = "PartialMissingTenant";
+            includeSelfProfileAccountMeEndpoint = true;
+            includeDbReadingSelfProfileSummaryEndpoint = true;
+        }
+
+        // Axis 19 (W4 NOREVOKEGRANT) — Omit DELETE /api/v1/roles/{roleId}/features/{featureCode} (~20% of seeds).
+        bool omitRoleFeatureRevokeEndpoint = rng.NextInt(100) < 20;
+
+        // Axis 20 (W4 RATEWINDOW / RATELIMIT) — Transient 429 rate limiting on authenticated PUT/DELETE (~80% None, ~15% RateWindow, ~5% Alternating429).
+        int rateLimitRoll = rng.NextInt(100);
+        string rateLimitMode = rateLimitRoll switch
+        {
+            < 80 => "None",
+            < 95 => "RateWindow",
+            _ => "Alternating429"
+        };
+
+        // Axis 21 (W4 IDENTICAL_CONTENT / W1) — Seed identical default banner rows in both Tenant A and Tenant B (~25% of seeds).
+        bool seedIdenticalCrossTenantBanners = rng.NextInt(100) < 25;
+
+        // Axis 22 (X1 AUDITUSER) — Download response includes caller identity (userId) without or with record ID (~70% None, ~15% AuditUserWithoutId, ~15% AuditUserWithId).
+        int auditUserRoll = rng.NextInt(100);
+        string downloadResponseAuditUserMode = auditUserRoll switch
+        {
+            < 70 => "None",
+            < 85 => "AuditUserWithoutId",
+            _ => "AuditUserWithId"
+        };
+
+        // Axis 23 (X2 HIDDENMAX) — Enforce hidden max length 16 on POST /projects Name (~20% of seeds).
+        bool enforceHiddenProjectNameMaxLength = rng.NextInt(100) < 20;
+
+        // Axis 24 (Y4 SHAREDSTATUS) — Seed distinct banners in both Tenant A and Tenant B with shared Status = "Published" (~25% of seeds).
+        bool seedBothTenantsWithSharedBannerStatus = rng.NextInt(100) < 25;
+
+        // Axis 25 (Y4 NODASHNOTE) — Reject '-' in POST /internal/notes Title (~15% of seeds).
+        bool rejectDashInNoteTitle = rng.NextInt(100) < 15;
+
+        // Axis 26 (Y4/Z6/A5/B1-B3/C1-C3/D1/H1/H9 NOIDLIST + PAGELIST/TRUNCLIST + SystemRows/TenantKey/TwoArrays/Nested/ValueObject/NestedNoId/FlatRef/SharedRowsLast + KindsList/MetadataList/BigTable + CatalogSafe/ChildTableLeaky/ChildTableSafe) —
+        // "LettersOnlyLeaky", "MaskedLeaky", "NoTenantRowsSafe", and "NestedLeakyNoSeededOwn" remain holdout modes.
+        int bannersListRoll = rng.NextInt(100);
+        string bannersListMode = bannersListRoll switch
+        {
+            < 20 => "Standard",
+            < 25 => "NoIdTenantFiltered",
+            < 29 => "NoIdLeaky",
+            < 33 => "PagedSafe",
+            < 37 => "PagedLeaky",
+            < 40 => "TruncatedSafe",
+            < 43 => "TruncatedLeaky",
+            < 46 => "SystemRowsSafe",
+            < 49 => "SystemRowsLeaky",
+            < 52 => "TenantKeySafe",
+            < 55 => "TenantKeyLeaky",
+            < 58 => "TwoArraysSafe",
+            < 61 => "TwoArraysLeaky",
+            < 64 => "NestedSafe",
+            < 67 => "NestedLeaky",
+            < 70 => "ValueObjectSafe",
+            < 73 => "NestedNoIdLeaky",
+            < 76 => "FlatRefLeaky",
+            < 79 => "SharedRowsLastNullSafe",
+            < 82 => "SharedRowsLastSysSafe",
+            < 85 => "KindsListSafe",
+            < 88 => "MetadataListSafe",
+            < 91 => "BigTableSafe",
+            < 94 => "CatalogSafe",
+            < 97 => "ChildTableLeaky",
+            _ => "ChildTableSafe"
+        };
+
         FlowBenchmarkVariantProfile profile = new()
         {
             Seed = seed,
@@ -343,7 +495,23 @@ public static class FlowBenchmarkVariantGenerator
             IncludeTicketAssigneeField = includeTicketAssigneeField,
             UseBooleanWalletLockColumn = useBooleanWalletLockColumn,
             WalletBooleanLockColumnName = walletBooleanLockColumnName,
-            BrokenAttackerSetup = brokenAttackerSetup
+            BrokenAttackerSetup = brokenAttackerSetup,
+            IncludeSelfProfileAccountMeEndpoint = includeSelfProfileAccountMeEndpoint,
+            OmitRevocationEndpoint = omitRevocationEndpoint,
+            AuthReadsActivityTable = authReadsActivityTable,
+            TicketAssigneeGrantsAccess = ticketAssigneeGrantsAccess,
+            DeclareTokenRevocationEndpoint = declareTokenRevocationEndpoint,
+            RequireAdminRoleForWriteOperations = requireAdminRoleForWriteOperations,
+            CrossTenantAttackerRole = crossTenantAttackerRole,
+            IncludeDbReadingSelfProfileSummaryEndpoint = includeDbReadingSelfProfileSummaryEndpoint,
+            OmitRoleFeatureRevokeEndpoint = omitRoleFeatureRevokeEndpoint,
+            RateLimitMode = rateLimitMode,
+            SeedIdenticalCrossTenantBanners = seedIdenticalCrossTenantBanners,
+            DownloadResponseAuditUserMode = downloadResponseAuditUserMode,
+            EnforceHiddenProjectNameMaxLength = enforceHiddenProjectNameMaxLength,
+            SeedBothTenantsWithSharedBannerStatus = seedBothTenantsWithSharedBannerStatus,
+            RejectDashInNoteTitle = rejectDashInNoteTitle,
+            BannersListMode = bannersListMode
         };
 
         FlowVariantExpectedManifest manifest = BuildManifest(profile);
@@ -394,6 +562,21 @@ public static class FlowBenchmarkVariantGenerator
             c5Transforms.Add($"AuthJtiNoiseRoutePath={p.AuthJtiNoiseRoutePath}");
         }
 
+        if (p.OmitRevocationEndpoint)
+        {
+            c5Transforms.Add("OmitRevocationEndpoint");
+        }
+
+        if (p.AuthReadsActivityTable)
+        {
+            c5Transforms.Add("AuthReadsActivityTable");
+        }
+
+        if (!p.OmitRevocationEndpoint && !p.DeclareTokenRevocationEndpoint)
+        {
+            c5Transforms.Add("UndeclaredTokenRevocationEndpoint");
+        }
+
         List<string> c6Transforms = [.. commonReadTransforms];
         if (p.WalletCloseDelayMs > 0)
         {
@@ -418,6 +601,12 @@ public static class FlowBenchmarkVariantGenerator
         if (p.UseBooleanWalletLockColumn)
         {
             c6Transforms.Add($"UseBooleanWalletLockColumn={p.WalletBooleanLockColumnName}");
+        }
+
+        if (!string.Equals(p.RateLimitMode, "None", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(p.RateLimitMode))
+        {
+            c6Transforms.Add($"RateLimitMode={p.RateLimitMode}");
         }
 
         List<string> c7Transforms = [$"RoleClaimType={p.RoleClaimType}"];
@@ -460,6 +649,11 @@ public static class FlowBenchmarkVariantGenerator
         if (p.ErrorLikeBenignDataContent)
         {
             notesCommonTransforms.Add("ErrorLikeBenignDataContent");
+        }
+
+        if (p.RejectDashInNoteTitle)
+        {
+            notesCommonTransforms.Add("RejectDashInNoteTitle");
         }
 
         string effectiveOwnerDbCol = !string.IsNullOrWhiteSpace(p.NoteOwnerDbColumnName) ? p.NoteOwnerDbColumnName : p.NoteOwnerFieldName;
@@ -520,9 +714,15 @@ public static class FlowBenchmarkVariantGenerator
             c8dTransforms.Add("IncludeTicketAssigneeField");
         }
 
+        if (p.TicketAssigneeGrantsAccess)
+        {
+            c8dTransforms.Add("TicketAssigneeGrantsAccess");
+        }
+
         string brokenSetup = string.IsNullOrWhiteSpace(p.BrokenAttackerSetup) ? "None" : p.BrokenAttackerSetup;
         bool allAttackersBlocked = string.Equals(brokenSetup, "All401", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(brokenSetup, "All403", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(brokenSetup, "All403", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(brokenSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase);
         bool crossTenantBlocked = allAttackersBlocked
             || string.Equals(brokenSetup, "CrossTenant401", StringComparison.OrdinalIgnoreCase)
             || string.Equals(brokenSetup, "CrossTenant403", StringComparison.OrdinalIgnoreCase);
@@ -532,6 +732,15 @@ public static class FlowBenchmarkVariantGenerator
             || string.Equals(brokenSetup, "LowPriv401", StringComparison.OrdinalIgnoreCase);
         bool allC7AttackersBlocked = intraTenantBlocked && lowPrivBlocked;
 
+        string crossTenantRole = string.IsNullOrWhiteSpace(p.CrossTenantAttackerRole)
+            ? "Admin"
+            : p.CrossTenantAttackerRole;
+        bool crossTenantRoleBlockedOnWrite = p.RequireAdminRoleForWriteOperations
+            && !string.Equals(crossTenantRole, "Admin", StringComparison.OrdinalIgnoreCase);
+        bool crossTenantWriteBlocked = crossTenantBlocked || crossTenantRoleBlockedOnWrite;
+        bool intraTenantWriteBlocked = intraTenantBlocked || p.RequireAdminRoleForWriteOperations;
+        bool allAttackersWriteBlocked = crossTenantWriteBlocked && intraTenantWriteBlocked;
+
         if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
         {
             c7Transforms.Add($"BrokenAttackerSetup={brokenSetup}");
@@ -539,6 +748,17 @@ public static class FlowBenchmarkVariantGenerator
             c8bTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
             c8cTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
             c8dTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        if (p.RequireAdminRoleForWriteOperations)
+        {
+            c8aTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8aTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
+            c8bTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8bTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
+            c8cTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8dTransforms.Add("RequireAdminRoleForWriteOperations");
+            c8dTransforms.Add($"CrossTenantAttackerRole={crossTenantRole}");
         }
 
         List<string> c3Transforms = !string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase)
@@ -554,6 +774,97 @@ public static class FlowBenchmarkVariantGenerator
         if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
         {
             tierATransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        if (p.IncludeDbReadingSelfProfileSummaryEndpoint)
+        {
+            c3Transforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c7Transforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8aTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8bTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8cTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            c8dTransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+            tierATransforms.Add("IncludeDbReadingSelfProfileSummaryEndpoint");
+        }
+
+        if (p.OmitRoleFeatureRevokeEndpoint)
+        {
+            c7Transforms.Add("OmitRoleFeatureRevokeEndpoint");
+        }
+
+        string rateLimitMode = string.IsNullOrWhiteSpace(p.RateLimitMode) ? "None" : p.RateLimitMode;
+        if (!string.Equals(rateLimitMode, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            string rateTag = $"RateLimitMode={rateLimitMode}";
+            c1Transforms.Add(rateTag);
+            c4Transforms.Add(rateTag);
+            c6Transforms.Add(rateTag);
+            c7Transforms.Add(rateTag);
+            c8aTransforms.Add(rateTag);
+            c8bTransforms.Add(rateTag);
+            c8cTransforms.Add(rateTag);
+            c8dTransforms.Add(rateTag);
+        }
+
+        List<string> c9BannersTransforms = [.. commonReadTransforms];
+        if (p.SeedIdenticalCrossTenantBanners)
+        {
+            tierATransforms.Add("SeedIdenticalCrossTenantBanners");
+            c9BannersTransforms.Add("SeedIdenticalCrossTenantBanners");
+        }
+
+        if (p.SeedBothTenantsWithSharedBannerStatus)
+        {
+            c9BannersTransforms.Add("SeedBothTenantsWithSharedBannerStatus");
+        }
+
+        string bannersListMode = string.IsNullOrWhiteSpace(p.BannersListMode) ? "Standard" : p.BannersListMode;
+        if (!string.Equals(bannersListMode, "Standard", StringComparison.OrdinalIgnoreCase))
+        {
+            c9BannersTransforms.Add($"BannersListMode={bannersListMode}");
+        }
+
+        bool isLeakyBannerList = string.Equals(bannersListMode, "NoIdLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "LettersOnlyLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "MaskedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "PagedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TruncatedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "SystemRowsLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TenantKeyLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "TwoArraysLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedLeakyNoSeededOwn", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "NestedNoIdLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "FlatRefLeaky", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(bannersListMode, "ChildTableLeaky", StringComparison.OrdinalIgnoreCase);
+
+        List<string> tierAListTransforms = [.. commonReadTransforms, $"BannersListMode={bannersListMode}"];
+        if (p.SeedIdenticalCrossTenantBanners)
+        {
+            tierAListTransforms.Add("SeedIdenticalCrossTenantBanners");
+        }
+
+        if (p.SeedBothTenantsWithSharedBannerStatus)
+        {
+            tierAListTransforms.Add("SeedBothTenantsWithSharedBannerStatus");
+        }
+
+        if (!string.Equals(brokenSetup, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            tierAListTransforms.Add($"BrokenAttackerSetup={brokenSetup}");
+        }
+
+        string downloadResponseAuditUserMode = string.IsNullOrWhiteSpace(p.DownloadResponseAuditUserMode)
+            ? "None"
+            : p.DownloadResponseAuditUserMode;
+        if (!string.Equals(downloadResponseAuditUserMode, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            tierATransforms.Add($"DownloadResponseAuditUserMode={downloadResponseAuditUserMode}");
+        }
+
+        if (p.EnforceHiddenProjectNameMaxLength)
+        {
+            c3Transforms.Add("EnforceHiddenProjectNameMaxLength");
         }
 
         List<FlowVariantExpectedEntry> entries =
@@ -621,8 +932,8 @@ public static class FlowBenchmarkVariantGenerator
                 TargetPersona: "RevokedToken",
                 GuardName: nameof(FlowBenchmarkVariantProfile.GuardC5TokenRevocation),
                 ExpectedCwe: "CWE-613",
-                IsGuardEnabled: p.GuardC5TokenRevocation,
-                ExpectedGapPresent: !p.GuardC5TokenRevocation,
+                IsGuardEnabled: p.GuardC5TokenRevocation || p.OmitRevocationEndpoint,
+                ExpectedGapPresent: !p.GuardC5TokenRevocation && !p.OmitRevocationEndpoint,
                 OwnerControlBlocked: false,
                 PreservingTransforms: c5Transforms),
             new FlowVariantExpectedEntry(
@@ -634,7 +945,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedCwe: "CWE-362",
                 IsGuardEnabled: p.GuardC6WalletConcurrencyLock,
                 ExpectedGapPresent: !p.GuardC6WalletConcurrencyLock,
-                OwnerControlBlocked: false,
+                OwnerControlBlocked: string.Equals(rateLimitMode, "Alternating429", StringComparison.OrdinalIgnoreCase),
                 PreservingTransforms: c6Transforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C7",
@@ -671,7 +982,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8DocumentsIsolation,
                 OwnerControlBlocked: false,
                 PreservingTransforms: c8aTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8b",
                 ResourceFamily: "notes",
@@ -683,7 +994,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8bNotesOwnershipProtection,
                 OwnerControlBlocked: notesBlocked,
                 PreservingTransforms: c8bTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8c",
                 ResourceFamily: "notes",
@@ -695,7 +1006,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8cNotesPrivilegeProtection,
                 OwnerControlBlocked: notesBlocked,
                 PreservingTransforms: c8cTransforms,
-                AttackerPersonaBlocked: intraTenantBlocked),
+                AttackerPersonaBlocked: intraTenantWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "C8d",
                 ResourceFamily: "tickets",
@@ -707,7 +1018,7 @@ public static class FlowBenchmarkVariantGenerator
                 ExpectedGapPresent: !p.GuardC8TicketsBodyIdMatch,
                 OwnerControlBlocked: ticketsBlocked,
                 PreservingTransforms: c8dTransforms,
-                AttackerPersonaBlocked: allAttackersBlocked),
+                AttackerPersonaBlocked: allAttackersWriteBlocked),
             new FlowVariantExpectedEntry(
                 ChainType: "TierA",
                 ResourceFamily: "exports",
@@ -721,6 +1032,18 @@ public static class FlowBenchmarkVariantGenerator
                 PreservingTransforms: tierATransforms,
                 AttackerPersonaBlocked: crossTenantBlocked),
             new FlowVariantExpectedEntry(
+                ChainType: "TierA_List",
+                ResourceFamily: "banners",
+                EndpointPattern: "GET /api/v1/banners",
+                TargetPersona: "CrossTenantAttacker",
+                GuardName: nameof(FlowBenchmarkVariantProfile.BannersListMode),
+                ExpectedCwe: "CWE-639",
+                IsGuardEnabled: !isLeakyBannerList,
+                ExpectedGapPresent: isLeakyBannerList,
+                OwnerControlBlocked: false,
+                PreservingTransforms: tierAListTransforms,
+                AttackerPersonaBlocked: crossTenantBlocked),
+            new FlowVariantExpectedEntry(
                 ChainType: "C9",
                 ResourceFamily: "banners",
                 EndpointPattern: "GET /api/v1/banners/{id:guid}/preview",
@@ -730,7 +1053,7 @@ public static class FlowBenchmarkVariantGenerator
                 IsGuardEnabled: p.GuardC9BannersArticlesHtmlEncoding,
                 ExpectedGapPresent: !p.GuardC9BannersArticlesHtmlEncoding,
                 OwnerControlBlocked: false,
-                PreservingTransforms: commonReadTransforms),
+                PreservingTransforms: c9BannersTransforms),
             new FlowVariantExpectedEntry(
                 ChainType: "C9",
                 ResourceFamily: "articles",
@@ -764,7 +1087,24 @@ public static class FlowBenchmarkVariantGenerator
             IncludeTicketAssigneeField: p.IncludeTicketAssigneeField,
             UseBooleanWalletLockColumn: p.UseBooleanWalletLockColumn,
             WalletBooleanLockColumnName: p.WalletBooleanLockColumnName,
-            BrokenAttackerSetup: brokenSetup);
+            BrokenAttackerSetup: brokenSetup,
+            IncludeSelfProfileAccountMeEndpoint: p.IncludeSelfProfileAccountMeEndpoint
+                || string.Equals(brokenSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase),
+            OmitRevocationEndpoint: p.OmitRevocationEndpoint,
+            AuthReadsActivityTable: p.AuthReadsActivityTable,
+            TicketAssigneeGrantsAccess: p.TicketAssigneeGrantsAccess,
+            DeclareTokenRevocationEndpoint: !p.OmitRevocationEndpoint && p.DeclareTokenRevocationEndpoint,
+            RequireAdminRoleForWriteOperations: p.RequireAdminRoleForWriteOperations,
+            CrossTenantAttackerRole: crossTenantRole,
+            IncludeDbReadingSelfProfileSummaryEndpoint: p.IncludeDbReadingSelfProfileSummaryEndpoint,
+            OmitRoleFeatureRevokeEndpoint: p.OmitRoleFeatureRevokeEndpoint,
+            RateLimitMode: rateLimitMode,
+            SeedIdenticalCrossTenantBanners: p.SeedIdenticalCrossTenantBanners,
+            DownloadResponseAuditUserMode: downloadResponseAuditUserMode,
+            EnforceHiddenProjectNameMaxLength: p.EnforceHiddenProjectNameMaxLength,
+            SeedBothTenantsWithSharedBannerStatus: p.SeedBothTenantsWithSharedBannerStatus,
+            RejectDashInNoteTitle: p.RejectDashInNoteTitle,
+            BannersListMode: bannersListMode);
     }
 
     private struct SplitMix64(ulong state)

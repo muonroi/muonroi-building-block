@@ -9,6 +9,16 @@ public sealed class LicenseFeatureGateTests
 {
     // ─── hand-written fakes (no mocking lib needed) ───────────────────────────
 
+    private sealed class StubPdfService : IMPdfService
+    {
+        public Task<PdfRenderResult> RenderAsync(string html, System.IO.Stream destination, PdfRenderOptions options, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+        public Task<PdfRenderResult> RenderMultiPageAsync(IReadOnlyList<string> htmlPages, System.IO.Stream destination, PdfRenderOptions options, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+        public Task<(byte[] Bytes, PdfRenderResult Metadata)> RenderToBytesAsync(string html, PdfRenderOptions options, CancellationToken cancellationToken = default)
+            => throw new NotImplementedException();
+    }
+
     private sealed class FakeLicenseGuard : ILicenseGuard
     {
         private readonly HashSet<string> _allowedFeatures;
@@ -67,6 +77,7 @@ public sealed class LicenseFeatureGateTests
     {
         var services = new ServiceCollection();
         services.AddSingleton<ILicenseGuard>(new FakeLicenseGuard());
+        services.AddSingleton<IMPdfService, StubPdfService>();
         services.AddPdfEnterprise();
 
         using ServiceProvider sp = services.BuildServiceProvider();

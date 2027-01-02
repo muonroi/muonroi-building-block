@@ -20,7 +20,8 @@ internal sealed class MPdfService(
     IOptions<PdfConfigs> configs,
     ILogger<MPdfService>? log = null,
     IFontResolver? fontResolver = null,
-    IPdfTenantResolver? tenantResolver = null) : IMPdfService
+    IPdfTenantResolver? tenantResolver = null,
+    IEnumerable<IFontFallbackProvider>? fontFallbackProviders = null) : IMPdfService
 {
     private readonly IHtmlParser _htmlParser = htmlParser ?? throw new ArgumentNullException(nameof(htmlParser));
     private readonly ICssCascadeEngine _cascadeEngine = cascadeEngine ?? throw new ArgumentNullException(nameof(cascadeEngine));
@@ -30,6 +31,10 @@ internal sealed class MPdfService(
     private readonly IResourceResolver _resourceResolver = resourceResolver ?? throw new ArgumentNullException(nameof(resourceResolver));
     private readonly ILogger<MPdfService> _log = log ?? NullLogger<MPdfService>.Instance;
     private readonly IFontResolver? _fontResolver = fontResolver;
+    // DI-registered fallback providers, merged in registration order after any per-call
+    // PdfRenderOptions.FontFallbackProvider.
+    private readonly IReadOnlyList<IFontFallbackProvider> _fontFallbackProviders =
+        fontFallbackProviders?.ToArray() ?? Array.Empty<IFontFallbackProvider>();
     private readonly IPdfTenantResolver _tenantResolver = tenantResolver ?? NullPdfTenantResolver.Instance;
     private readonly PdfConfigs _configs = (configs ?? throw new ArgumentNullException(nameof(configs))).Value;
 
@@ -44,7 +49,9 @@ internal sealed class MPdfService(
         ArgumentNullException.ThrowIfNull(options);
 
         // T-06-04: size-gate untrusted HTML before parsing — early exit.
-        int htmlBytes = Encoding.UTF8.GetByteCount(html);
+        // DefaultEncoding declares the source encoding: validate it and use
+        // it for the byte-size gate (the string itself is already decoded).
+        int htmlBytes = ResolveEncoding(options).GetByteCount(html);
         if (htmlBytes > _configs.Limits.MaxHtmlBytes)
         {
             throw new PdfInputLimitException(
@@ -52,13 +59,16 @@ internal sealed class MPdfService(
         }
 
         // T-06-03 / PIPE-08: linked CTS + timeout. Threaded through every downstream await.
+        IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs));
+        cts.CancelAfter(EffectiveTimeout(effectivePolicy, fragments: 1));
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render", ActivityKind.Internal);
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
+        if (!string.IsNullOrWhiteSpace(options.CorrelationId))
+            activity?.SetTag("pdf.correlation_id", options.CorrelationId);
 
         var sw = Stopwatch.StartNew();
         try
@@ -72,7 +82,7 @@ internal sealed class MPdfService(
                     "Styled document must implement IPdfDocumentContext for policy validation.");
             }
 
-            PolicyValidationResult policy = await _cssPolicy
+            PolicyValidationResult policy = await effectivePolicy
                 .ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
             {
@@ -85,7 +95,7 @@ internal sealed class MPdfService(
             (IPositionedPageList pages, _) = await LayoutToFitAsync(options, fitted => new LayoutEngine().LayoutAsync(
                 styled, fitted, _configs.Limits, _configs.Policy.AllowModernLayout,
                 fitted.FontResolver ?? _fontResolver, fitted.ResourceResolver ?? _resourceResolver, _imageDecoder, cts.Token, running,
-                formFieldCodepoints)).ConfigureAwait(false);
+                formFieldCodepoints, fontFallbackProviders: FallbackProvidersFor(fitted))).ConfigureAwait(false);
 
             // Placeholder-anchored form fields resolve against the final
             // pagination; absolute fields pass through unchanged.
@@ -104,8 +114,16 @@ internal sealed class MPdfService(
                 pageCount, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId } });
             activity?.SetStatus(ActivityStatusCode.Ok);
 
+            // Always-on layout diagnostics (font.missing-glyph) merge with policy violations;
+            // opt-in print diagnostics append on top without re-reporting missing glyphs.
+            var diagnostics = new List<PolicyViolation>(policy.Violations);
+            if (pages is PositionedPageList positionedPages)
+                diagnostics.AddRange(positionedPages.Diagnostics);
+            if (options.EnablePrintDiagnostics)
+                diagnostics.AddRange(UnsupportedCssDiagnostics.Collect(styled, options.UserStyleSheet));
+
             return new PdfRenderResult(
-                pageCount, byteCount, sw.Elapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, pages, policy.Violations));
+                pageCount, byteCount, sw.Elapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, pages, diagnostics));
         }
         catch (OperationCanceledException)
         {
@@ -118,8 +136,38 @@ internal sealed class MPdfService(
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             PdfMetrics.OperationCounter.Add(
                 1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "error" } });
-            _log.LogError(ex, "PDF render failed for template {TemplateId}", options.TemplateId ?? string.Empty);
+            _log.LogError(ex, "PDF render failed for template {TemplateId} correlation {CorrelationId}",
+                options.TemplateId ?? string.Empty, options.CorrelationId ?? string.Empty);
             throw;
+        }
+    }
+
+    // Render deadline: the tighter of the host config cap and the effective
+    // policy RenderTimeout (per fragment for multi-page renders). A
+    // non-positive policy timeout means the policy sets no deadline.
+    private TimeSpan EffectiveTimeout(IPdfCssPolicy policy, int fragments)
+    {
+        int count = Math.Max(1, fragments);
+        TimeSpan configCap = TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs * count);
+        TimeSpan policyCap = policy.Limits?.RenderTimeout ?? TimeSpan.Zero;
+        if (policyCap <= TimeSpan.Zero)
+            return configCap;
+        policyCap = TimeSpan.FromTicks(policyCap.Ticks * count);
+        return policyCap < configCap ? policyCap : configCap;
+    }
+
+    private static Encoding ResolveEncoding(PdfRenderOptions options)
+    {
+        if (string.IsNullOrWhiteSpace(options.DefaultEncoding))
+            return Encoding.UTF8;
+        try
+        {
+            return Encoding.GetEncoding(options.DefaultEncoding.Trim());
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException(
+                $"Unknown DefaultEncoding '{options.DefaultEncoding}'.", nameof(options), ex);
         }
     }
 
@@ -205,6 +253,19 @@ internal sealed class MPdfService(
     // Glyphs needed by AcroForm appearance streams (default values + drop-down
     // options), threaded into font subsetting so Vietnamese defaults render with
     // an embedded font instead of the Helvetica/WinAnsi fallback.
+    // Per-call provider first (it is the most specific), then DI providers in order.
+    private IReadOnlyList<IFontFallbackProvider>? FallbackProvidersFor(PdfRenderOptions options)
+    {
+        if (options.FontFallbackProvider is null)
+            return _fontFallbackProviders.Count > 0 ? _fontFallbackProviders : null;
+        var merged = new List<IFontFallbackProvider>(_fontFallbackProviders.Count + 1)
+        {
+            options.FontFallbackProvider
+        };
+        merged.AddRange(_fontFallbackProviders);
+        return merged;
+    }
+
     private static IReadOnlySet<int>? FormFieldCodepoints(PdfRenderOptions options)
     {
         if (options.FormFields is not { Count: > 0 } fields) return null;
@@ -212,9 +273,9 @@ internal sealed class MPdfService(
         foreach (PdfFormField field in fields)
         {
             if (field.DefaultValue is { } value)
-                foreach (char c in value) codepoints.Add(c);
+                foreach (int cp in FontTextShaping.Codepoints(value)) codepoints.Add(cp);
             foreach (string option in field.Options)
-                foreach (char c in option) codepoints.Add(c);
+                foreach (int cp in FontTextShaping.Codepoints(option)) codepoints.Add(cp);
         }
         return codepoints.Count > 0 ? codepoints : null;
     }
@@ -245,10 +306,11 @@ internal sealed class MPdfService(
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentNullException.ThrowIfNull(options);
 
+        IPdfCssPolicy effectivePolicy = options.Policy ?? _cssPolicy;
         if (htmlPages.Count == 0)
         {
             return new PdfRenderResult(
-                0, 0, TimeSpan.Zero, string.Empty, _cssPolicy.Id, Array.Empty<PolicyViolation>());
+                0, 0, TimeSpan.Zero, string.Empty, effectivePolicy.Id, Array.Empty<PolicyViolation>());
         }
 
         // Layout-level merge: collect each fragment's PositionedPageList, concatenate into a
@@ -262,7 +324,7 @@ internal sealed class MPdfService(
         TimeSpan totalElapsed = TimeSpan.Zero;
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(_configs.Limits.MaxRenderDurationMs * htmlPages.Count));
+        cts.CancelAfter(EffectiveTimeout(effectivePolicy, htmlPages.Count));
 
         var sw = Stopwatch.StartNew();
 
@@ -271,7 +333,7 @@ internal sealed class MPdfService(
         var prepared = new List<(IStyledDocument Styled, RunningContentSpec? Running)>(htmlPages.Count);
         foreach (string fragmentHtml in htmlPages)
         {
-            int htmlBytes = Encoding.UTF8.GetByteCount(fragmentHtml);
+            int htmlBytes = ResolveEncoding(options).GetByteCount(fragmentHtml);
             if (htmlBytes > _configs.Limits.MaxHtmlBytes)
                 throw new PdfInputLimitException("HTML-MAX-BYTES", "MaxHtmlBytes", htmlBytes, _configs.Limits.MaxHtmlBytes);
 
@@ -281,12 +343,14 @@ internal sealed class MPdfService(
             if (styled is not IPdfDocumentContext documentContext)
                 throw new InvalidOperationException("Styled document must implement IPdfDocumentContext for policy validation.");
 
-            PolicyValidationResult policy = await _cssPolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
+            PolicyValidationResult policy = await effectivePolicy.ValidateAsync(documentContext, cts.Token).ConfigureAwait(false);
             if (!policy.Accepted)
                 throw new PdfPolicyException(policy.Violations);
 
             if (policy.Violations.Count > 0)
                 diagnostics.AddRange(policy.Violations);
+            if (options.EnablePrintDiagnostics)
+                diagnostics.AddRange(UnsupportedCssDiagnostics.Collect(styled, options.UserStyleSheet));
 
             RunningContentSpec? running = await BuildRunningContentAsync(options, styled.PageRule, cts.Token).ConfigureAwait(false);
             prepared.Add((styled, running));
@@ -340,6 +404,7 @@ internal sealed class MPdfService(
         }
 
         // Phase C: layout-level merge into one page list.
+        var fragmentMissingGlyphs = new List<IReadOnlyList<MissingGlyph>>();
         foreach (IPositionedPageList fragmentPages in layouts)
         {
             if (fragmentPages is PositionedPageList pageList)
@@ -351,6 +416,9 @@ internal sealed class MPdfService(
                     {
                         Source = e.Source,
                         RenderedText = e.RenderedText,
+                        FontFamily = e.FontFamily,
+                        Bold = e.Bold,
+                        Italic = e.Italic,
                         Position = e.Position,
                         PageIndex = reindexed.PageIndex
                     }));
@@ -367,22 +435,29 @@ internal sealed class MPdfService(
                 {
                     allImages.TryAdd(kv.Key, kv.Value);
                 }
+
+                fragmentMissingGlyphs.Add(pageList.MissingGlyphs);
             }
         }
 
         allPages.EmbeddedFonts = allFonts.Values.ToList();
         allPages.Images = allImages;
-
-        sw.Stop();
-        totalElapsed = sw.Elapsed;
+        // Deduped union across fragments (counts summed), capped like a single render.
+        allPages.MissingGlyphs = MissingGlyphDiagnostics.Merge(fragmentMissingGlyphs);
+        allPages.Diagnostics = MissingGlyphDiagnostics.ToViolations(allPages.MissingGlyphs);
+        diagnostics.AddRange(allPages.Diagnostics);
 
         using Activity? activity = PdfMetrics.Source.StartActivity("pdf.render.multi", ActivityKind.Internal);
         string tenantId = _tenantResolver.GetTenantId() ?? "unknown";
         activity?.SetTag(PdfTelemetryNames.TemplateIdTag, options.TemplateId ?? string.Empty);
         activity?.SetTag(PdfTelemetryNames.TenantIdTag, tenantId);
+        if (!string.IsNullOrWhiteSpace(options.CorrelationId))
+            activity?.SetTag("pdf.correlation_id", options.CorrelationId);
 
         PdfRenderOptions effectiveOptions = FormFieldAnchorResolver.Resolve(options, allPages);
-        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cancellationToken).ConfigureAwait(false);
+        long byteCount = await _writer.WriteAsync(allPages, effectiveOptions, destination, cts.Token).ConfigureAwait(false);
+        sw.Stop();
+        totalElapsed = sw.Elapsed;
 
         PdfMetrics.OperationCounter.Add(
             1, new TagList { { PdfTelemetryNames.TenantIdTag, tenantId }, { "pdf.status", "ok" } });
@@ -391,7 +466,7 @@ internal sealed class MPdfService(
         activity?.SetStatus(ActivityStatusCode.Ok);
 
         return new PdfRenderResult(
-            allPages.PageCount, byteCount, totalElapsed, string.Empty, _cssPolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
+            allPages.PageCount, byteCount, totalElapsed, string.Empty, effectivePolicy.Id, PrintDiagnostics.Collect(options, allPages, diagnostics));
     }
 
     // PdfRenderOptions.ShrinkToFit, after wkhtmltopdf EnableIntelligentShrinking: content wider than
@@ -451,7 +526,7 @@ internal sealed class MPdfService(
         new LayoutEngine().LayoutAsync(
             styled, options, _configs.Limits, _configs.Policy.AllowModernLayout,
             options.FontResolver ?? _fontResolver, options.ResourceResolver ?? _resourceResolver, _imageDecoder, ct, running,
-            additionalCodepoints, pageNumberOffset, totalPagesOverride);
+            additionalCodepoints, pageNumberOffset, totalPagesOverride, FallbackProvidersFor(options));
 
     private static HashSet<int> UnionCodepoints(IEnumerable<IPositionedPageList> layouts)
     {

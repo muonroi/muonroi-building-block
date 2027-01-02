@@ -16,8 +16,8 @@
     <EnforceExtendedAnalyzerRules Condition="'$(MSBuildProjectName)' == 'Muonroi.RuleEngine.SourceGenerators'">true</EnforceExtendedAnalyzerRules>
     <!-- OSS default - commercial packages override this in their .csproj -->
     <PackageLicenseFile>LICENSE-APACHE</PackageLicenseFile>
-    <PackageProjectUrl>https://github.com/muonroi/MuonroiBuildingBlock</PackageProjectUrl>
-    <RepositoryUrl>https://github.com/muonroi/MuonroiBuildingBlock</RepositoryUrl>
+    <PackageProjectUrl>https://github.com/muonroi/muonroi-building-block</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/muonroi/muonroi-building-block</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <Authors>Le Anh Phi</Authors>
     <Company>Muonroi Framework</Company>
@@ -104,10 +104,22 @@
           Condition="Exists('$(MSBuildThisFileDirectory)icon.png')" />
   </ItemGroup>
 
-  <!-- Package version: single source of truth — bump here to release all packages -->
+  <!-- Per-package versioning: build/PackageVersions.props is the single source of truth.
+       AssemblyVersion stays fixed per MAJOR (1.0.0.0 for all 1.x) so mixed-version
+       consumers never hit binding breaks; File/Package version follow SemVer. -->
+  <Import Project="build/PackageVersions.props" />
   <PropertyGroup>
-    <VersionPrefix>1.0.0</VersionPrefix>
-    <VersionSuffix>alpha.18</VersionSuffix>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion Condition="'$(VersionPrefix)' != ''">$(VersionPrefix).0</FileVersion>
+    <InformationalVersion Condition="'$(VersionPrefix)' != ''">$(VersionPrefix)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <EnablePackageValidation Condition="'$(IsPackable)' != 'false'">true</EnablePackageValidation>
+    <!-- CP0003 (assembly version lower than baseline) is expected exactly once per
+         package: 1.0.1 assemblies carry AssemblyVersion 1.0.1.0 (old lockstep
+         default), while per-package policy fixes AssemblyVersion at 1.0.0.0 for
+         all 1.x. API compatibility checks (CP0001/CP0002) stay enforced. -->
+    <NoWarn>$(NoWarn);CP0003</NoWarn>
   </PropertyGroup>
 
   <!-- Version governance: TFM-conditional versions for framework-coupled packages -->

@@ -42,12 +42,12 @@ public sealed class EnterpriseSecurityAuditOptions
 
     /// <summary>
     /// Gets or sets the fallback symmetric signing key (minimum 32 ASCII bytes for HS256) used only when the target host
-    /// exposes neither an <see cref="IRsaKeyStore"/> nor a configured <see cref="JwtBearerOptions"/> signing key.
+    /// exposes neither an <c>IRsaKeyStore</c> nor a configured <see cref="JwtBearerOptions"/> signing key.
     /// </summary>
     public string FallbackSymmetricKey { get; set; } = "MuonroiEnterpriseSecurityAuditFallbackSigningKey_2026!";
 
     /// <summary>
-    /// Gets or sets the deterministic canary value injected into <see cref="MTraceSensitiveAttribute"/> properties
+    /// Gets or sets the deterministic canary value injected into <c>[MTraceSensitive]</c> properties
     /// to detect <c>MSEC107</c> sensitive data leaks across HTTP responses, logs, traces, and message sinks.
     /// </summary>
     public string SensitiveCanaryValue { get; set; } = "__MUONROI_SENSITIVE_SECRET_991__";
@@ -60,7 +60,7 @@ public sealed class EnterpriseSecurityAuditOptions
 
     /// <summary>
     /// Gets or sets an optional explicit directory path for writing security compliance evidence packs.
-    /// When <see langword="null"/>, defaults to the directory configured in <see cref="LicenseConfigs.Compliance"/>.
+    /// When <see langword="null"/>, defaults to the directory configured in <c>LicenseConfigs.Compliance</c>.
     /// </summary>
     public string? EvidenceOutputDirectory { get; set; }
 
@@ -131,6 +131,21 @@ public sealed class EnterpriseSecurityAuditOptions
     public int RaceConditionBurstSize { get; set; } = 8;
 
     /// <summary>
+    /// Gets or sets a value indicating whether the <c>MSEC206</c> authentication/OTP brute-force rate-limit pack
+    /// (<see cref="Muonroi.SecurityTesting.Enterprise.Scenarios.AuthBruteForceRateLimitPack"/>) executes during
+    /// an Enterprise audit run to verify HTTP 429 rate-limiting or lockout on login/OTP endpoints (OWASP API2:2023).
+    /// Defaults to <see langword="false"/> for opt-in compatibility with test hosts without rate-limiter middleware.
+    /// </summary>
+    public bool EnableAuthBruteForcePack { get; set; }
+
+    /// <summary>
+    /// Gets or sets the number of consecutive invalid credential/OTP requests sent per auth endpoint
+    /// during <c>MSEC206</c> brute-force verification. Values below <c>5</c> are clamped to <c>5</c>.
+    /// Defaults to <c>12</c>.
+    /// </summary>
+    public int AuthBruteForceBurstSize { get; set; } = 12;
+
+    /// <summary>
     /// Gets or sets a value indicating whether the extended Enterprise IAST sink probes
     /// (<c>MSEC108</c> expression/template injection, <c>MSEC109</c> file upload path traversal and dangerous file acceptance,
     /// and <c>MSEC110</c> PDF/HTML rendering SSRF and local file inclusion) execute during an Enterprise audit run.
@@ -172,4 +187,34 @@ public sealed class EnterpriseSecurityAuditOptions
     /// substituting unrelated resource IDs.
     /// </summary>
     public Dictionary<string, IReadOnlyList<string>> SeededResourceIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Gets or sets a value indicating whether <c>StatefulCrudAttackRunner</c> may insert a single synthetic reference row
+    /// into an empty non-tenant read-only EF Core lookup table during baseline catalog harvesting so read-only lookup
+    /// endpoints (<c>GET /.../{key}</c>) can be evaluated. Set to <see langword="false"/> to forbid any synthetic DB inserts
+    /// during catalog harvesting. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableAutoSyntheticEmptyReadOnlyTableSeeding { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the Runtime Role Matrix (<c>MSEC102</c> sibling-outlier oracle)
+    /// executes during an Enterprise audit run to detect policy-gated and custom-authorization privilege outliers
+    /// across lower-privileged personas without hardcoded policy or route names. Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool EnableRuntimeRoleMatrix { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum number of non-public endpoints evaluated by the Runtime Role Matrix per run.
+    /// Endpoints beyond this cap are explicitly recorded as <c>NotEvaluated</c> (<c>RoleMatrixEndpointCapExceeded</c>).
+    /// Defaults to <c>600</c>.
+    /// </summary>
+    public int MaxRoleMatrixEndpoints { get; set; } = 600;
+
+    /// <summary>
+    /// Gets or sets an optional per-request HTTP timeout override for Enterprise attack runners, business-logic packs,
+    /// and extended IAST probes. When <see langword="null"/>, inherits <c>MuonroiSecurityTestOptions.PerRequestTimeout</c>
+    /// from the active host context (defaulting to 15 seconds). Set to <see cref="TimeSpan.Zero"/> or
+    /// <see cref="Timeout.InfiniteTimeSpan"/> to disable per-request timeouts.
+    /// </summary>
+    public TimeSpan? PerRequestTimeout { get; set; }
 }

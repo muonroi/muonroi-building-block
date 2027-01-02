@@ -511,6 +511,28 @@ public static class ResponseEnvelopeInspector
             }
         }
 
+        // Some frameworks (e.g. Umbraco Management API 201 Created with empty body) return the created
+        // resource identifier in a dedicated response header such as Umb-Generated-Resource or X-Resource-Id.
+        if (response is not null)
+        {
+            foreach (KeyValuePair<string, IEnumerable<string>> header in response.Headers)
+            {
+                if (!header.Key.EndsWith("-Resource", StringComparison.OrdinalIgnoreCase)
+                    && !header.Key.EndsWith("-Resource-Id", StringComparison.OrdinalIgnoreCase)
+                    && !header.Key.EndsWith("-Entity-Id", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(header.Key, "Resource-Id", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string? val = header.Value.FirstOrDefault(static v => !string.IsNullOrWhiteSpace(v))?.Trim();
+                if (!string.IsNullOrWhiteSpace(val) && val.Length <= 128)
+                {
+                    return val;
+                }
+            }
+        }
+
         return null;
     }
 

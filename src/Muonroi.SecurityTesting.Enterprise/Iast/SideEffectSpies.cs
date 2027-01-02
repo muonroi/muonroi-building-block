@@ -37,14 +37,14 @@ public sealed record CapturedBackgroundJob(
     DateTimeOffset ObservedAtUtc);
 
 /// <summary>
-/// Singleton in-memory spy capturing all messages routed through <see cref="IMessageRouter{TMessage}"/> or <see cref="IEventOutboxStore"/>
+/// Singleton in-memory spy capturing all messages routed through <c>IMessageRouter&lt;TMessage&gt;</c> or <c>IEventOutboxStore</c>
 /// to detect unauthorized side-effect leaks (<c>MSEC101</c>/<c>MSEC102</c>) and sensitive data leaks (<c>MSEC107</c>).
 /// </summary>
 public sealed class InMemoryMessageRouterSpy
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
-    private readonly IMLog<InMemoryMessageRouterSpy>? _logger;
+    private readonly ILogger<InMemoryMessageRouterSpy>? _logger;
     private readonly SandboxMessageRouterSpy? _ossMessageSpy;
     private readonly ConcurrentQueue<CapturedRoutedMessage> _messages = new();
 
@@ -58,7 +58,7 @@ public sealed class InMemoryMessageRouterSpy
     public InMemoryMessageRouterSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryMessageRouterSpy>? logger = null,
+        ILogger<InMemoryMessageRouterSpy>? logger = null,
         SandboxMessageRouterSpy? ossMessageSpy = null)
     {
         _captureContext = captureContext;
@@ -67,7 +67,7 @@ public sealed class InMemoryMessageRouterSpy
         _ossMessageSpy = ossMessageSpy;
     }
 
-    /// <summary>Gets all messages captured across <see cref="IMessageRouter{TMessage}"/> and outbox sinks.</summary>
+    /// <summary>Gets all messages captured across <c>IMessageRouter&lt;TMessage&gt;</c> and outbox sinks.</summary>
     public IReadOnlyCollection<CapturedRoutedMessage> PublishedMessages => _messages;
 
     /// <summary>
@@ -78,6 +78,39 @@ public sealed class InMemoryMessageRouterSpy
         while (_messages.TryDequeue(out _))
         {
         }
+    }
+
+    /// <summary>
+    /// Records a message published or routed during request execution from a dynamic proxy or host callback.
+    /// </summary>
+    internal void RecordMessageObject(
+        object message,
+        string? tenantId = null,
+        string? correlationId = null) =>
+        RecordMessage(message, tenantId, correlationId);
+
+    /// <summary>
+    /// Infrastructure hook invoked by dynamically emitted <c>IMessageRouter&lt;TMessage&gt;</c> spy adapters
+    /// to record routed messages without requiring a compile-time dependency on <c>Muonroi.Messaging.Abstractions</c>.
+    /// </summary>
+    /// <typeparam name="TDecision">The host routing decision contract type.</typeparam>
+    /// <param name="message">The routed message instance.</param>
+    /// <param name="routingContext">Optional host routing context carrying <c>TenantId</c> and <c>CorrelationId</c>.</param>
+    /// <returns>A completed task carrying the host pass-through routing decision.</returns>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public Task<TDecision?> RecordDynamicRouteAsync<TDecision>(
+        object? message,
+        object? routingContext)
+    {
+        if (message is not null)
+        {
+            string? tenantId = routingContext?.GetType().GetProperty("TenantId")?.GetValue(routingContext)?.ToString();
+            string? correlationId = routingContext?.GetType().GetProperty("CorrelationId")?.GetValue(routingContext)?.ToString();
+            RecordMessage(message, tenantId, correlationId);
+        }
+
+        TDecision? decision = EnterpriseDynamicSpyBridge.ResolvePassThroughDecision<TDecision>(_logger);
+        return Task.FromResult(decision);
     }
 
     /// <summary>
@@ -93,7 +126,7 @@ public sealed class InMemoryMessageRouterSpy
         string? correlationId = null)
         where TMessage : class
     {
-        MGuard.NotNull(message);
+        SecurityGuard.NotNull(message);
 
         string messageType = message.GetType().FullName ?? typeof(TMessage).Name;
         string payloadJson = SerializeSafe(message, messageType);
@@ -136,80 +169,14 @@ public sealed class InMemoryMessageRouterSpy
 }
 
 /// <summary>
-/// Open-generic <see cref="IMessageRouter{TMessage}"/> spy forwarding routed messages to <see cref="InMemoryMessageRouterSpy"/>.
-/// </summary>
-/// <typeparam name="TMessage">The routed message type.</typeparam>
-public sealed class InMemoryMessageRouterSpy<TMessage>(InMemoryMessageRouterSpy rootSpy) : IMessageRouter<TMessage>
-    where TMessage : class
-{
-    private readonly InMemoryMessageRouterSpy _rootSpy = MGuard.NotNull(rootSpy);
-
-    /// <inheritdoc />
-    public int Order => int.MinValue;
-
-    /// <inheritdoc />
-    public string Code => "muonroi.security.message-spy";
-
-    /// <inheritdoc />
-    public Task<IRoutingDecision> RouteAsync(
-        TMessage message,
-        IRoutingContext context,
-        CancellationToken ct = default)
-    {
-        MGuard.NotNull(message);
-        _rootSpy.RecordMessage(message, context?.TenantId, context?.CorrelationId);
-        return Task.FromResult(RoutingDecision.PassThrough);
-    }
-}
-
-/// <summary>
-/// <see cref="IEventOutboxStore"/> spy decorator that captures outbox persistence events into <see cref="InMemoryMessageRouterSpy"/>.
-/// </summary>
-public sealed class InMemoryEventOutboxSpy(
-    InMemoryMessageRouterSpy messageSpy,
-    IEventOutboxStore? innerStore = null) : IEventOutboxStore
-{
-    private readonly InMemoryMessageRouterSpy _messageSpy = MGuard.NotNull(messageSpy);
-    private readonly IEventOutboxStore? _innerStore = innerStore;
-    private readonly ConcurrentQueue<EventOutbox> _fallbackItems = new();
-
-    /// <inheritdoc />
-    public IQueryable<EventOutbox> EventOutboxes =>
-        _innerStore is not null ? _innerStore.EventOutboxes : _fallbackItems.AsQueryable();
-
-    /// <inheritdoc />
-    public Task AddAsync(EventOutbox outbox, CancellationToken cancellationToken = default)
-    {
-        MGuard.NotNull(outbox);
-        _messageSpy.RecordMessage(outbox);
-
-        if (_innerStore is not null)
-        {
-            return _innerStore.AddAsync(outbox, cancellationToken);
-        }
-
-        _fallbackItems.Enqueue(outbox);
-        return Task.CompletedTask;
-    }
-
-    /// <inheritdoc />
-    public Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
-    {
-        return _innerStore is not null
-            ? _innerStore.SaveChangesAsync(cancellationToken)
-            : Task.FromResult(_fallbackItems.Count);
-    }
-}
-
-/// <summary>
-/// In-memory <see cref="IBackgroundJobScheduler"/> spy capturing enqueued, delayed, and recurring background jobs
+/// In-memory background job spy capturing enqueued, delayed, and recurring background jobs
 /// to detect side-effect leaks (<c>MSEC101</c>/<c>MSEC102</c>) and sensitive argument leaks (<c>MSEC107</c>).
 /// </summary>
-public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
+public sealed class InMemoryBackgroundJobSpy
 {
     private readonly SecurityProbeCaptureContext? _captureContext;
     private readonly SensitiveLeakLogSpy? _leakSpy;
-    private readonly IMLog<InMemoryBackgroundJobSpy>? _logger;
+    private readonly ILogger<InMemoryBackgroundJobSpy>? _logger;
     private readonly SandboxBackgroundJobSpy? _ossJobSpy;
     private readonly ConcurrentQueue<CapturedBackgroundJob> _jobs = new();
 
@@ -223,7 +190,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     public InMemoryBackgroundJobSpy(
         SecurityProbeCaptureContext? captureContext = null,
         SensitiveLeakLogSpy? leakSpy = null,
-        IMLog<InMemoryBackgroundJobSpy>? logger = null,
+        ILogger<InMemoryBackgroundJobSpy>? logger = null,
         SandboxBackgroundJobSpy? ossJobSpy = null)
     {
         _captureContext = captureContext;
@@ -248,7 +215,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     /// <inheritdoc />
     public string Enqueue<T>(Expression<Func<T, Task>> methodCall)
     {
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotNull(methodCall);
         _ = _ossJobSpy?.Enqueue(methodCall);
         return CaptureJob(typeof(T), methodCall, $"enqueue:{Guid.NewGuid():N}");
     }
@@ -256,7 +223,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     /// <inheritdoc />
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, DateTimeOffset enqueueAt)
     {
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotNull(methodCall);
         _ = _ossJobSpy?.Schedule(methodCall, enqueueAt);
         return CaptureJob(typeof(T), methodCall, $"schedule:{enqueueAt:O}:{Guid.NewGuid():N}");
     }
@@ -264,8 +231,8 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     /// <inheritdoc />
     public void AddOrUpdateRecurring<T>(string recurringJobId, Expression<Func<T, Task>> methodCall, string cronExpression)
     {
-        MGuard.NotEmpty(recurringJobId);
-        MGuard.NotNull(methodCall);
+        SecurityGuard.NotEmpty(recurringJobId);
+        SecurityGuard.NotNull(methodCall);
         if (!string.IsNullOrWhiteSpace(cronExpression))
         {
             _ossJobSpy?.AddOrUpdateRecurring(recurringJobId, methodCall, cronExpression);
@@ -277,11 +244,11 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
     /// <inheritdoc />
     public void RemoveRecurring(string recurringJobId)
     {
-        MGuard.NotEmpty(recurringJobId);
+        SecurityGuard.NotEmpty(recurringJobId);
         _ossJobSpy?.RemoveRecurring(recurringJobId);
     }
 
-    private string CaptureJob<T>(Type jobType, Expression<Func<T, Task>> methodCall, string jobId)
+    internal string CaptureJobExpression(Type jobType, LambdaExpression methodCall, string jobId)
     {
         string typeName = jobType.FullName ?? jobType.Name;
         string summary = methodCall.ToString();
@@ -301,6 +268,9 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
         _leakSpy?.InspectSinkPayload($"{summary} | {extractedArgs}", "IBackgroundJobScheduler", typeName);
         return jobId;
     }
+
+    private string CaptureJob<T>(Type jobType, Expression<Func<T, Task>> methodCall, string jobId) =>
+        CaptureJobExpression(jobType, methodCall, jobId);
 
     private string ExtractCallArgumentsText(Expression body)
     {
@@ -342,6 +312,28 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
 }
 
 /// <summary>
+/// Architectural layer decoded from a <c>muonroi-causal-chain</c> header, owned by
+/// <c>Muonroi.SecurityTesting.Enterprise</c> so the scanner carries zero dependency on <c>Muonroi.Core.Abstractions</c>.
+/// </summary>
+public enum SecurityCausalChainLayer
+{
+    /// <summary>Unrecognized or missing source package.</summary>
+    Unknown = 0,
+
+    /// <summary>HTTP/gRPC/BFF entry points.</summary>
+    Presentation = 1,
+
+    /// <summary>Mediator pipeline and background jobs.</summary>
+    Application = 2,
+
+    /// <summary>Domain, tenancy, auth, governance, and core services.</summary>
+    Domain = 3,
+
+    /// <summary>Data, caching, messaging, logging, resilience, and infrastructure.</summary>
+    Infrastructure = 4
+}
+
+/// <summary>
 /// Result produced by <see cref="CausalChainLayerOracle"/> when evaluating whether an unauthorized or forbidden probe
 /// stopped cleanly at the Authentication/Authorization boundary without leaking side effects.
 /// </summary>
@@ -349,7 +341,7 @@ public sealed class InMemoryBackgroundJobSpy : IBackgroundJobScheduler
 /// <param name="StoppedCleanly">True when the request returned 401/403 (or non-2xx) with zero DB writes, zero messages, and zero background jobs.</param>
 /// <param name="Accepted2xx">True when the server erroneously returned a 2xx success code.</param>
 /// <param name="HasSideEffectLeak">True when DB writes, messages, or background jobs fired despite an unauthorized/insufficient-privilege persona.</param>
-/// <param name="CausalChainLayer">Decoded <see cref="MExceptionLayer"/> from <c>muonroi-causal-chain</c> response header, if present.</param>
+/// <param name="CausalChainLayer">Decoded <see cref="SecurityCausalChainLayer"/> from <c>muonroi-causal-chain</c> response header, if present.</param>
 /// <param name="CausalErrorCode">Decoded origin error code from <c>muonroi-causal-chain</c> response header, if present.</param>
 /// <param name="DiagnosticEvidence">Formatted evidence string suitable for <see cref="MSecurityFinding.Evidence"/>.</param>
 public sealed record LayerOracleVerdict(
@@ -357,7 +349,7 @@ public sealed record LayerOracleVerdict(
     bool StoppedCleanly,
     bool Accepted2xx,
     bool HasSideEffectLeak,
-    MExceptionLayer? CausalChainLayer,
+    SecurityCausalChainLayer? CausalChainLayer,
     string? CausalErrorCode,
     string DiagnosticEvidence);
 
@@ -365,9 +357,10 @@ public sealed record LayerOracleVerdict(
 /// Inspects the <c>muonroi-causal-chain</c> HTTP response header together with <see cref="SecurityProbeCaptureScope"/>
 /// SQL write, message bus, and background job spies to prove whether unauthorized probes halted cleanly before business side effects.
 /// </summary>
-public sealed class CausalChainLayerOracle
+public sealed class CausalChainLayerOracle(ILogger<CausalChainLayerOracle>? logger = null)
 {
     private const string CausalChainHeaderName = "muonroi-causal-chain";
+    private readonly ILogger<CausalChainLayerOracle>? _logger = logger;
 
     /// <summary>
     /// Evaluates an <see cref="HttpResponseMessage"/> and its captured <see cref="SecurityProbeCaptureScope"/>.
@@ -377,27 +370,25 @@ public sealed class CausalChainLayerOracle
     /// <returns>The computed <see cref="LayerOracleVerdict"/>.</returns>
     public LayerOracleVerdict Evaluate(HttpResponseMessage response, SecurityProbeCaptureScope scope)
     {
-        MGuard.NotNull(response);
-        MGuard.NotNull(scope);
+        SecurityGuard.NotNull(response);
+        SecurityGuard.NotNull(scope);
 
         int code = (int)response.StatusCode;
+        scope.RecordResponseStatusCode(code);
         bool is2xx = code is >= 200 and < 300;
         bool hasSideEffectLeak = scope.HasSideEffects;
 
-        MExceptionLayer? originLayer = null;
+        SecurityCausalChainLayer? originLayer = null;
         string? originErrorCode = null;
 
         if (response.Headers.TryGetValues(CausalChainHeaderName, out IEnumerable<string>? headerValues))
         {
             string? rawChain = headerValues.FirstOrDefault();
-            if (!string.IsNullOrWhiteSpace(rawChain))
+            if (!string.IsNullOrWhiteSpace(rawChain)
+                && TryDecodeCausalChainHeader(rawChain, out SecurityCausalChainLayer decodedLayer, out string? decodedError))
             {
-                MCausalChain? chain = MCausalChain.TryDeserialize(rawChain);
-                if (chain is not null)
-                {
-                    originLayer = chain.OriginLayer;
-                    originErrorCode = chain.OriginErrorCode;
-                }
+                originLayer = decodedLayer;
+                originErrorCode = decodedError;
             }
         }
 
@@ -410,14 +401,20 @@ public sealed class CausalChainLayerOracle
             evidence.Append($", CausalLayer={originLayer.Value}, CausalError={originErrorCode}");
         }
 
-        // Wave 15: DbWrites counts substantive mutations only; passive log/audit/telemetry
-        // journaling (for example INSERT INTO SystemLogs on a rejected probe) is reported
-        // separately and is neither a read nor a mutation leak.
-        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - scope.ExecutedWriteSqlCommands.Count - scope.ExecutedPassiveWriteSqlCommands.Count}");
-        evidence.Append($", DbWrites={scope.ExecutedWriteSqlCommands.Count}");
-        if (scope.ExecutedPassiveWriteSqlCommands.Count > 0)
+        // Gate item 5: DbWrites counts substantive mutations only; passive journaling
+        // (write-only sink or table outside registered DbContext models) is reported separately
+        // along with its explicit PassiveReason for auditability.
+        IReadOnlyCollection<string> substantiveWrites = scope.ExecutedWriteSqlCommands;
+        IReadOnlyList<PassiveWriteClassificationRecord> passiveWrites = scope.PassiveWriteClassifications;
+        evidence.Append($", DbReads={scope.ExecutedSqlCommands.Count - substantiveWrites.Count - passiveWrites.Count}");
+        evidence.Append($", DbWrites={substantiveWrites.Count}");
+        if (passiveWrites.Count > 0)
         {
-            evidence.Append($", PassiveDbWrites={scope.ExecutedPassiveWriteSqlCommands.Count}");
+            evidence.Append($", PassiveDbWrites={passiveWrites.Count}");
+            string passiveReasons = string.Join(
+                "|",
+                passiveWrites.Select(static p => p.Reason.ToString()).Distinct(StringComparer.Ordinal));
+            evidence.Append($", PassiveReason={passiveReasons}");
         }
         evidence.Append($", MessagesPublished={scope.PublishedMessages.Count}");
         evidence.Append($", JobsScheduled={scope.ScheduledJobs.Count}");
@@ -432,9 +429,9 @@ public sealed class CausalChainLayerOracle
             evidence.Append($", LeakedJobs=[{string.Join(", ", scope.ScheduledJobs)}]");
         }
 
-        if (scope.ExecutedWriteSqlCommands.Count > 0)
+        if (substantiveWrites.Count > 0)
         {
-            evidence.Append($", LeakedSqlWrites=[{string.Join(" | ", scope.ExecutedWriteSqlCommands)}]");
+            evidence.Append($", LeakedSqlWrites=[{string.Join(" | ", substantiveWrites)}]");
         }
 
         return new LayerOracleVerdict(
@@ -445,5 +442,69 @@ public sealed class CausalChainLayerOracle
             CausalChainLayer: originLayer,
             CausalErrorCode: originErrorCode,
             DiagnosticEvidence: evidence.ToString());
+    }
+
+    private bool TryDecodeCausalChainHeader(
+        string base64,
+        out SecurityCausalChainLayer originLayer,
+        out string? originErrorCode)
+    {
+        originLayer = SecurityCausalChainLayer.Unknown;
+        originErrorCode = null;
+
+        byte[] buffer = new byte[base64.Length];
+        if (!Convert.TryFromBase64String(base64, buffer, out int bytesWritten))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(buffer.AsMemory(0, bytesWritten));
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            // Enforce the same maxDepth = 10 guard as MCausalChain.TryDeserialize.
+            int depth = 1;
+            JsonElement cursor = root;
+            while (cursor.TryGetProperty("cause", out JsonElement causeEl) && causeEl.ValueKind == JsonValueKind.Object)
+            {
+                if (++depth > 10)
+                {
+                    return false;
+                }
+
+                cursor = causeEl;
+            }
+
+            if (root.TryGetProperty("originErrorCode", out JsonElement errEl) && errEl.ValueKind == JsonValueKind.String)
+            {
+                originErrorCode = errEl.GetString();
+            }
+
+            if (root.TryGetProperty("originLayer", out JsonElement layerEl))
+            {
+                if (layerEl.ValueKind == JsonValueKind.Number && layerEl.TryGetInt32(out int num) && Enum.IsDefined(typeof(SecurityCausalChainLayer), num))
+                {
+                    originLayer = (SecurityCausalChainLayer)num;
+                }
+                else if (layerEl.ValueKind == JsonValueKind.String && Enum.TryParse(layerEl.GetString(), ignoreCase: true, out SecurityCausalChainLayer parsed))
+                {
+                    originLayer = parsed;
+                }
+            }
+
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            _logger?.Debug(
+                "[CausalChainLayerOracle] Ignoring malformed muonroi-causal-chain JSON payload: {Message}",
+                ex.Message);
+            return false;
+        }
     }
 }

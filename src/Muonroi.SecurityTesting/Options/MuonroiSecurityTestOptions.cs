@@ -77,6 +77,14 @@ public sealed class MuonroiSecurityTestOptions
     public string? HtmlReportOutputPath { get; set; }
 
     /// <summary>
+    /// Gets or sets the optional file path where the canonical developer-ready <c>summary.json</c> report will be written
+    /// (including <c>category</c>, <c>isDevViewIncluded</c>, <c>devViewExclusionReason</c>, <c>affectedEndpoints</c>,
+    /// <c>coverage.disclosure</c>, and <c>devViewFindings</c>). When omitted but <see cref="SarifOutputPath"/> or
+    /// <see cref="HtmlReportOutputPath"/> is configured, a sibling <c>*.summary.json</c> file is automatically exported.
+    /// </summary>
+    public string? SummaryOutputPath { get; set; }
+
+    /// <summary>
     /// Gets or sets the optional directory path where auto-generated finding reproducer artifacts
     /// (<c>reproduce.http</c>, <c>reproduce.sh</c>, and <c>SecurityRegressionReproducerTests.cs</c>)
     /// will be written when blocking failures exist.
@@ -504,6 +512,16 @@ public sealed class MuonroiSecurityTestOptions
         new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Gets the set of explicitly declared child-to-parent tenant ownership paths (case-insensitive) confirming
+    /// that a required foreign key represents genuine tenant ownership rather than a non-ownership business reference
+    /// (for example <c>"TableName.FkColumn-&gt;ParentTable"</c>, <c>"TableName.FkColumn"</c>, or <c>"EntityType.FkProperty"</c>).
+    /// Matching paths are promoted from <c>ParentFkUnconfirmed</c> (<see cref="MSecuritySeverity.High"/>) to
+    /// <c>ParentFkConfirmedByAppOrUser</c> (<see cref="MSecuritySeverity.Critical"/>).
+    /// </summary>
+    public ISet<string> DeclaredParentTenantOwnershipPaths { get; } =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets or sets explicit role identifiers associated with each <see cref="SecurityPersonaDescriptor"/>
     /// so privilege-escalation and RBAC probes can verify concrete role assignments without guessing.
     /// </summary>
@@ -531,6 +549,42 @@ public sealed class MuonroiSecurityTestOptions
     /// </summary>
     public IDictionary<SecurityPersonaDescriptor, string> PersonaOperationalCheckEndpoints { get; set; } =
         new Dictionary<SecurityPersonaDescriptor, string>();
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the scanner installs a process-wide loopback HTTP/CONNECT block proxy
+    /// on <see cref="HttpClient.DefaultProxy"/> and <see cref="System.Net.WebRequest.DefaultWebProxy"/> for the
+    /// duration of the audit so external outbound calls that bypass <c>IHttpClientFactory</c> (such as raw
+    /// <see cref="HttpClient"/>, raw <see cref="SocketsHttpHandler"/>, or third-party HTTP libraries) never leave
+    /// the machine and are recorded with a named reason. Loopback addresses (<c>localhost</c>, <c>127.0.0.1</c>,
+    /// <c>[::1]</c>) are bypassed so local test hosts, mesh peers, and Testcontainers continue functioning normally.
+    /// Defaults to <see langword="true"/>.
+    /// </summary>
+    public bool BlockProcessOutboundHttp { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets the maximum duration allowed for a single security probe HTTP request before it is aborted.
+    /// Once an endpoint accumulates <see cref="MaxTimeoutsPerEndpoint"/> timeouts in total across the audit, it is
+    /// recorded as <c>NotEvaluated</c> with reason <c>RequestTimedOut</c> and skipped across all subsequent rules,
+    /// packs, and simulation modules. Set to <see cref="TimeSpan.Zero"/> or <see cref="Timeout.InfiniteTimeSpan"/>
+    /// to disable per-request timeouts. Defaults to 15 seconds.
+    /// </summary>
+    public TimeSpan PerRequestTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// Gets or sets the maximum total number of per-request timeouts tolerated on a single endpoint across the
+    /// entire audit before that endpoint is permanently skipped across all remaining rules, packs, and simulation
+    /// modules. Timeout counts are never cleared by intermediate successful responses; earlier findings and verdicts
+    /// remain valid. Defaults to <c>2</c> (allowing one cold-start retry).
+    /// </summary>
+    public int MaxTimeoutsPerEndpoint { get; set; } = 2;
+
+    /// <summary>
+    /// Gets or sets an optional absolute path to the target repository or project source tree root.
+    /// When specified, <c>MSEC004</c> checked-in config secret scanning only inspects files inside this tree.
+    /// When omitted, <c>ApiAnatomyScanner</c> restricts scanning to files inside a verified source tree
+    /// (excluding <c>bin</c>/<c>obj</c>, temp/harness directories without a project/git anchor, and git-untracked files).
+    /// </summary>
+    public string? TargetSourceRootPath { get; set; }
 }
 
 /// <summary>

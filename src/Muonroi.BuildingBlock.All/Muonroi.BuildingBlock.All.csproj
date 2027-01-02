@@ -3,11 +3,8 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <Description>Metapackage for Muonroi Building Block - Includes all sub-packages for a complete infrastructure setup.</Description>
     <PackageId>Muonroi.BuildingBlock.All</PackageId>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
     <IsCommercialPackage>true</IsCommercialPackage>
     <PackageLicenseFile>LICENSE-COMMERCIAL</PackageLicenseFile>
     <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
@@ -18,6 +15,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.SqlServer\Muonroi.Data.EntityFrameworkCore.SqlServer.csproj" />
+    <ProjectReference Include="..\Muonroi.Auth.Abstractions\Muonroi.Auth.Abstractions.csproj" />
+    <ProjectReference Include="..\Muonroi.AspNetCore.Abstractions\Muonroi.AspNetCore.Abstractions.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.MySql\Muonroi.Data.EntityFrameworkCore.MySql.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.PostgreSQL\Muonroi.Data.EntityFrameworkCore.PostgreSQL.csproj" />
     <ProjectReference Include="..\Muonroi.Data.EntityFrameworkCore.Sqlite\Muonroi.Data.EntityFrameworkCore.Sqlite.csproj" />

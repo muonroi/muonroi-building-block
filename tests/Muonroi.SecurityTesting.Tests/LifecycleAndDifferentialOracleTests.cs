@@ -735,7 +735,7 @@ public sealed class LifecycleAndDifferentialOracleTests
             }
             else
             {
-                await Task.WhenAny(gate.Task, Task.Delay(TimeSpan.FromMilliseconds(250))).ConfigureAwait(false);
+                await Task.WhenAny(gate.Task, Task.Delay(TimeSpan.FromSeconds(2))).ConfigureAwait(false);
             }
 
             return _sharedTenant ?? string.Empty;

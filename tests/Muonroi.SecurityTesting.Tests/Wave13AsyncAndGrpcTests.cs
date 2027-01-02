@@ -34,7 +34,6 @@ public sealed class Wave13AsyncAndGrpcTests
     public async Task VirtualGrpcDownstreamHandler_SynthesizesSchemaValidProtobufPayload_AndIncrementsCounters()
     {
         VirtualGrpcDownstreamHandler handler = new();
-        long globalBefore = VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount;
         Assert.Equal(0, handler.TotalInterceptedCalls);
         Assert.Empty(handler.ObservedRequests);
 
@@ -54,7 +53,6 @@ public sealed class Wave13AsyncAndGrpcTests
         Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         Assert.Equal(1, handler.TotalInterceptedCalls);
         Assert.Single(handler.ObservedRequests);
-        Assert.True(VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount >= globalBefore + 1);
         Assert.True(res.TrailingHeaders.TryGetValues("grpc-status", out IEnumerable<string>? statuses));
         Assert.Equal("0", statuses!.Single());
 
@@ -175,7 +173,7 @@ public sealed class Wave13AsyncAndGrpcTests
     [Fact]
     public async Task ScopedEfSqlAuditListener_CapturesSqlClientReads_WhenFiredOnThreadWithoutAsyncLocalFlow()
     {
-        using ScopedEfSqlAuditListener listener = new();
+        using ScopedEfSqlAuditListener listener = new((cmd, _) => cmd is FakeDbCommand);
         using DiagnosticListener sqlDiagnostic = new("SqlClientDiagnosticListener");
 
         List<ObservedSqlCommand> captured;

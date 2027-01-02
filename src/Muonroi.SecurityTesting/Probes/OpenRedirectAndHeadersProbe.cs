@@ -1,3 +1,5 @@
+using Muonroi.SecurityTesting.Simulation;
+
 namespace Muonroi.SecurityTesting.Probes;
 
 /// <summary>
@@ -114,6 +116,11 @@ public sealed class OpenRedirectAndHeadersProbe : ISecurityIastProbe
                 continue;
             }
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             List<MApiParameterDescriptor> redirectParams = endpoint.Transport.Parameters
                 .Where(static p =>
                     string.Equals(p.Source, "Query", StringComparison.OrdinalIgnoreCase)
@@ -146,9 +153,25 @@ public sealed class OpenRedirectAndHeadersProbe : ISecurityIastProbe
                                 cancellationToken)
                             .ConfigureAwait(false);
 
-                        using HttpResponseMessage response = await context.Client
-                            .SendAsync(request, cancellationToken)
+                        (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                            .SendAsync(
+                                context.Client,
+                                request,
+                                context.HostContext,
+                                endpoint.EndpointId,
+                                MSecurityRuleIds.MSEC113,
+                                "Anonymous",
+                                timeoutOverride: null,
+                                outerCancellationToken: cancellationToken,
+                                logger: logger)
                             .ConfigureAwait(false);
+
+                        if (timedOut || maybeResponse is null)
+                        {
+                            break;
+                        }
+
+                        using HttpResponseMessage response = maybeResponse;
 
                         if (TryDetectExternalRedirect(response, out string redirectTarget))
                         {
@@ -209,6 +232,11 @@ public sealed class OpenRedirectAndHeadersProbe : ISecurityIastProbe
                 continue;
             }
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             string probeUrl = BuildProbeUrl(endpoint);
             probesExecuted++;
 
@@ -221,9 +249,25 @@ public sealed class OpenRedirectAndHeadersProbe : ISecurityIastProbe
                         cancellationToken)
                     .ConfigureAwait(false);
 
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC113,
+                        "Anonymous",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
+
+                if (timedOut || maybeResponse is null)
+                {
+                    continue;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {

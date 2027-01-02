@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Mesh;
 
@@ -40,13 +42,19 @@ public enum VirtualGrpcFaultMode
 /// <param name="Headers">Snapshot of outbound HTTP/gRPC metadata headers sent to the downstream service.</param>
 /// <param name="TimestampUtc">UTC timestamp when the gRPC call was intercepted.</param>
 /// <param name="RequestBodyBytes">Optional captured request body bytes (capped at 65,536 bytes) for Protobuf payload inspection.</param>
+/// <param name="TraceId">Optional W3C <see cref="Activity.TraceId"/> active when the outbound gRPC call was intercepted.</param>
+/// <param name="SequenceNumber">Monotonic process-wide sequence number shared with <see cref="SqlStatementEvidenceRecord.SequenceNumber"/> for deterministic post-read ordering.</param>
+/// <param name="AttributedCorrelationId">Probe correlation ID positively attributed from outgoing request headers or the originating probe's async flow; <see langword="null"/> when unattributed (belongs to no probe).</param>
 public sealed record CapturedGrpcCallRecord(
     Uri RequestUri,
     string GrpcPath,
     string? ContentType,
     IReadOnlyDictionary<string, string> Headers,
     DateTimeOffset TimestampUtc,
-    byte[]? RequestBodyBytes = null);
+    byte[]? RequestBodyBytes = null,
+    string? TraceId = null,
+    long SequenceNumber = 0,
+    string? AttributedCorrelationId = null);
 
 /// <summary>
 /// Zero-dependency HTTP/2 <see cref="DelegatingHandler"/> that intercepts outbound <c>application/grpc</c> calls
@@ -63,7 +71,6 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
     private static readonly byte[] EmptyGrpcProtobufFrame = [0x00, 0x00, 0x00, 0x00, 0x00];
     private static readonly byte[] CorruptedGrpcFrame = [0x00, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFE];
     private static readonly ConcurrentDictionary<string, Type?> ResponseTypeCache = new(StringComparer.OrdinalIgnoreCase);
-    private static long _globalVirtualGrpcInterceptCount;
     private static int _cachedAssemblyCount;
 
     private readonly object _sync = new();
@@ -104,11 +111,109 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
     /// </summary>
     public Func<CapturedGrpcCallRecord, byte[]?>? CustomProtobufResponder { get; set; }
 
-    /// <summary>Gets the process-wide monotonic count of outbound gRPC calls intercepted by any <see cref="VirtualGrpcDownstreamHandler"/>.</summary>
-    public static long GlobalVirtualGrpcInterceptCount => Volatile.Read(ref _globalVirtualGrpcInterceptCount);
-
     /// <summary>Gets the thread-safe total number of outbound gRPC calls intercepted by this handler instance.</summary>
     public long TotalInterceptedCalls => Volatile.Read(ref _totalInterceptedCalls);
+
+    /// <summary>
+    /// Returns captured outbound gRPC calls on this host-scoped handler recorded since <paramref name="interceptCountBefore"/>
+    /// that belong to the active probe (excluding calls explicitly tagged with a different correlation ID or W3C trace ID
+    /// from concurrent requests or background hosted services).
+    /// </summary>
+    public IReadOnlyList<CapturedGrpcCallRecord> GetCallsForProbe(
+        long interceptCountBefore,
+        string? probeCorrelationId = null,
+        string? probeTraceId = null)
+    {
+        long countAfter = Volatile.Read(ref _totalInterceptedCalls);
+        if (countAfter <= interceptCountBefore)
+        {
+            return [];
+        }
+
+        IReadOnlyList<CapturedGrpcCallRecord> snapshot = CapturedCalls;
+        if (snapshot.Count == 0)
+        {
+            return [];
+        }
+
+        long rawDelta = countAfter - interceptCountBefore;
+        int takeCount = (int)Math.Min(rawDelta, snapshot.Count);
+        int startIndex = snapshot.Count - takeCount;
+
+        string? expectedCorr = string.IsNullOrWhiteSpace(probeCorrelationId) ? null : probeCorrelationId.Trim();
+        string? expectedTrace = string.IsNullOrWhiteSpace(probeTraceId) ? null : probeTraceId.Trim();
+
+        List<CapturedGrpcCallRecord> matched = new(takeCount);
+        for (int i = startIndex; i < snapshot.Count; i++)
+        {
+            CapturedGrpcCallRecord call = snapshot[i];
+            if (!CallBelongsToProbe(call, expectedCorr, expectedTrace))
+            {
+                continue;
+            }
+
+            matched.Add(call);
+        }
+
+        return matched;
+    }
+
+    private static bool CallBelongsToProbe(
+        CapturedGrpcCallRecord call,
+        string? expectedCorrelationId,
+        string? expectedTraceId)
+    {
+        // Aspect 1 strict positive attribution: a virtual gRPC hit belongs to a probe ONLY when
+        // its correlation ID (header or originating probe async flow) matches expectedCorrelationId,
+        // or (when no correlation ID was present) its W3C TraceId positively matches expectedTraceId.
+        // An unattributed hit (e.g. background OwnHostPoller or ForeignHost) belongs to NO probe.
+        if (expectedCorrelationId is null && expectedTraceId is null)
+        {
+            return true;
+        }
+
+        string? callCorr = !string.IsNullOrWhiteSpace(call.AttributedCorrelationId)
+            ? call.AttributedCorrelationId.Trim()
+            : (TryGetHeaderValue(call.Headers, "X-Correlation-Id")
+                ?? TryGetHeaderValue(call.Headers, "X-Request-Id"));
+
+        if (!string.IsNullOrWhiteSpace(callCorr))
+        {
+            return expectedCorrelationId is not null
+                && string.Equals(callCorr, expectedCorrelationId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (expectedTraceId is not null)
+        {
+            string? callTrace = !string.IsNullOrWhiteSpace(call.TraceId)
+                ? call.TraceId.Trim()
+                : ExtractTraceIdFromTraceparent(TryGetHeaderValue(call.Headers, "traceparent"));
+            if (!string.IsNullOrWhiteSpace(callTrace))
+            {
+                return string.Equals(callTrace, expectedTraceId, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return false;
+    }
+
+    private static string? TryGetHeaderValue(IReadOnlyDictionary<string, string> headers, string key)
+    {
+        return headers.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim()
+            : null;
+    }
+
+    private static string? ExtractTraceIdFromTraceparent(string? traceparent)
+    {
+        if (string.IsNullOrWhiteSpace(traceparent))
+        {
+            return null;
+        }
+
+        string[] parts = traceparent.Trim().Split('-');
+        return parts.Length >= 2 && parts[1].Length == 32 ? parts[1] : null;
+    }
 
     /// <summary>Gets a chronological snapshot of every intercepted outbound gRPC call and its metadata headers.</summary>
     public IReadOnlyList<CapturedGrpcCallRecord> CapturedCalls
@@ -231,7 +336,6 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
         }
 
         Interlocked.Increment(ref _totalInterceptedCalls);
-        Interlocked.Increment(ref _globalVirtualGrpcInterceptCount);
 
         return Mode switch
         {
@@ -1091,13 +1195,27 @@ public sealed class VirtualGrpcDownstreamHandler : DelegatingHandler
         }
 
         Uri uri = request.RequestUri ?? new Uri("http://localhost/");
+        string? headerCorr = TryGetHeaderValue(headers, "X-Correlation-Id")
+            ?? TryGetHeaderValue(headers, "X-Request-Id");
+        string? attributedCorr = !string.IsNullOrWhiteSpace(headerCorr)
+            ? headerCorr
+            : (!string.IsNullOrWhiteSpace(SecurityProbeCorrelationContext.CurrentProbeCorrelationId)
+                ? SecurityProbeCorrelationContext.CurrentProbeCorrelationId
+                : null);
+        string? traceId = Activity.Current is { TraceId: var tid } && tid != default
+            ? tid.ToString()
+            : (ExtractTraceIdFromTraceparent(TryGetHeaderValue(headers, "traceparent"))
+                ?? SecurityProbeCorrelationContext.CurrentProbeTraceId);
         return new CapturedGrpcCallRecord(
             uri,
             uri.AbsolutePath,
             request.Content?.Headers.ContentType?.MediaType,
             headers,
             DateTimeOffset.UtcNow,
-            requestBodyBytes);
+            requestBodyBytes,
+            TraceId: traceId,
+            SequenceNumber: SqlStatementSqlParser.NextSequenceNumber(),
+            AttributedCorrelationId: attributedCorr);
     }
 
     private sealed class CappedCaptureStream(int maxBytes) : Stream

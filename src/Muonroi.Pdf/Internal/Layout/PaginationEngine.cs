@@ -129,6 +129,9 @@ internal sealed class PaginationEngine
                                 Position = new Rect(he.Position.X, hLocalY, he.Position.Width, he.Position.Height),
                                 Source = he.Source,
                                 RenderedText = he.RenderedText,
+                                FontFamily = he.FontFamily,
+                                Bold = he.Bold,
+                                Italic = he.Italic,
                                 PageIndex = pageIndex
                             });
                         }
@@ -158,6 +161,9 @@ internal sealed class PaginationEngine
                             Position = new Rect(be.Position.X, bLocalY, be.Position.Width, be.Position.Height),
                             Source = be.Source,
                             RenderedText = be.RenderedText,
+                            FontFamily = be.FontFamily,
+                            Bold = be.Bold,
+                            Italic = be.Italic,
                             PageIndex = pageIndex
                         });
                     }
@@ -169,11 +175,54 @@ internal sealed class PaginationEngine
 
         // OrderBy buffers its keys before yielding. Preserve stable ties without
         // materializing an additional list of the entire document.
-        foreach (var el in elements.OrderBy(e => e.Position.Y).ThenBy(e => e.Position.X))
+        // Explicit orphans/widows: line Ys per paragraph run (same InlineBox source).
+        Dictionary<BoxNode, List<float>>? paragraphLines = null;
+        foreach (var e in elements)
+        {
+            if (e.Source is InlineBox ib && (ib.Orphans > 0 || ib.Widows > 0) && e.RenderedText != null)
+            {
+                paragraphLines ??= new Dictionary<BoxNode, List<float>>();
+                if (!paragraphLines.TryGetValue(ib, out List<float>? ys))
+                    paragraphLines[ib] = ys = new List<float>();
+                if (ys.Count == 0 || Math.Abs(ys[^1] - e.Position.Y) > 0.5f)
+                    ys.Add(e.Position.Y);
+            }
+        }
+        foreach (List<float> ys in paragraphLines?.Values ?? Enumerable.Empty<List<float>>())
+            ys.Sort();
+
+        float pendingBreakAfterY = float.NaN;
+        float pendingBreakAfterBottom = float.NaN;
+        float lastForcedBreakY = float.NaN;
+        // Text runs sort by their shared line baseline: fallback faces give
+        // same-line runs different tops, and sorting by top scrambled
+        // mixed-script lines out of reading order in the content stream.
+        // No X tiebreak: OrderBy is stable, so same-line runs keep layout
+        // (logical) order — an X sort would reverse RTL word order.
+        foreach (var el in elements
+                     .OrderBy(e => float.IsNaN(e.BaselineY) ? e.Position.Y : e.BaselineY))
         {
             var src = el.Source;
 
-            bool forceBreak = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
+            bool breakBefore = string.Equals(src.PageBreakBefore, "always", StringComparison.OrdinalIgnoreCase);
+            // A pending break-after fires at the first element below the leaf that
+            // declared it, but not at a same-line sibling whose top is merely
+            // offset within the line box (baseline-aligned text next to a taller
+            // inline-block): that sibling still belongs to the broken-after line.
+            bool forceBreak = breakBefore
+                || (!float.IsNaN(pendingBreakAfterY) && el.Position.Y > pendingBreakAfterY + 0.5f
+                    && el.Position.Y >= pendingBreakAfterBottom - 0.5f);
+            // Container + leaf elements of the same forced break share ~the same Y:
+            // honor it once.
+            if (forceBreak && !float.IsNaN(lastForcedBreakY)
+                && Math.Abs(el.Position.Y - lastForcedBreakY) <= 0.5f)
+                forceBreak = false;
+            if (forceBreak)
+            {
+                pendingBreakAfterY = float.NaN;
+                pendingBreakAfterBottom = float.NaN;
+                lastForcedBreakY = el.Position.Y;
+            }
 
             float elBottom = el.Position.Y + el.Position.Height;
             // An element taller than a whole page is a container (table/block whose
@@ -182,6 +231,11 @@ internal sealed class PaginationEngine
             // on a fresh page leaving the heading orphaned.
             bool naturalBreak = el.Position.Height <= pageBodyHeight &&
                 (elBottom - pageBodyStart + activeHeaderShiftY) > pageBodyHeight;
+            // A paragraph container with explicit orphans/widows must not break as a
+            // unit: its lines paginate individually and the orphan/widow walk-back
+            // below decides where the break lands.
+            if (naturalBreak && src is not InlineBox && (src.Orphans > 0 || src.Widows > 0))
+                naturalBreak = false;
 
             // A natural break is futile when this element starts no lower than the content already
             // on the page: the new page would begin at the same offset and the element would
@@ -199,6 +253,35 @@ internal sealed class PaginationEngine
                     (bandBreakAfterAvoid ||
                      string.Equals(src.PageBreakBefore, "avoid", StringComparison.OrdinalIgnoreCase));
 
+                // Orphans/widows walk-back for an explicit paragraph run: move the
+                // paragraph lines that would strand at this page bottom (orphans) or
+                // leave too few lines for the next page top (widows) with the break.
+                float orphanWidowMoveY = float.NaN;
+                if (!forceBreak && paragraphLines != null && src is InlineBox para
+                    && paragraphLines.TryGetValue(para, out List<float>? lineYs)
+                    && lineYs.Count > 1)
+                {
+                    int breakLine = lineYs.FindIndex(ly => Math.Abs(ly - el.Position.Y) <= 0.5f);
+                    if (breakLine > 0)
+                    {
+                        int linesBefore = lineYs.Count(ly => ly >= pageBodyStart - 0.5f && ly < el.Position.Y - 0.5f);
+                        int linesAfter = lineYs.Count - breakLine;
+                        bool startsHere = lineYs[0] >= pageBodyStart - 0.5f;
+                        int moveLines = 0;
+                        if (para.Orphans > 0 && startsHere && linesBefore > 0 && linesBefore < para.Orphans)
+                            moveLines = linesBefore;
+                        else if (para.Widows > 0 && linesAfter < para.Widows && linesBefore > para.Widows - linesAfter)
+                            moveLines = para.Widows - linesAfter;
+                        if (moveLines > 0 && moveLines <= linesBefore)
+                        {
+                            float candidateY = lineYs[breakLine - moveLines];
+                            bool remains = placed.Any(pe => pe.ContY < candidateY - 0.5f);
+                            if (remains && elBottom - candidateY <= pageBodyHeight)
+                                orphanWidowMoveY = candidateY;
+                        }
+                    }
+                }
+
                 // Orphan walk-back: the move starts at the earliest band of the
                 // keep-together chain — consecutive break-after:avoid bands
                 // (nested group headers + first detail row), extended through
@@ -207,7 +290,45 @@ internal sealed class PaginationEngine
                 // If the full chain cannot fit on one page, fall back to
                 // moving just the last band; if that cannot move either, break
                 // plainly (the repeated group headers still identify the row).
-                float moveStartY = float.NaN;
+                float moveStartY = orphanWidowMoveY;
+                bool suppressBreak = false;
+                if (forceBreak && breakBefore)
+                {
+                    // The break was propagated to the container's first leaf, but
+                    // same-line siblings can sort before that leaf: a taller
+                    // inline-block/replaced box starts higher in the line box than
+                    // baseline-aligned text, and the container's own box starts at
+                    // the line top. Those elements overlap the leaf's band and
+                    // belong on the new page with it; walk them back instead of
+                    // stranding them (e.g. a form-field placeholder) on this page.
+                    bool Overlaps(float contY, float height) =>
+                        contY < elBottom - 0.5f && contY + height > el.Position.Y + 0.5f;
+                    // Same-line siblings end within the line band; containers
+                    // (table/wrapper boxes) extend far below it and must not be
+                    // walked back with the leaf.
+                    var stranded = placed
+                        .Where(pe => pe.Element.Position.Height <= pageBodyHeight
+                                     && Overlaps(pe.ContY, pe.Element.Position.Height)
+                                     && pe.ContY + pe.Element.Position.Height
+                                        <= elBottom + el.Position.Height)
+                        .ToList();
+                    if (stranded.Count > 0)
+                    {
+                        float candidateY = stranded.Min(pe => pe.ContY);
+                        bool remains = placed.Any(pe => pe.ContY < candidateY - 0.5f
+                            && !Overlaps(pe.ContY, pe.Element.Position.Height));
+                        if (!remains)
+                        {
+                            // Everything on this page is part of the broken-before
+                            // line: breaking would leave a blank page behind.
+                            suppressBreak = true;
+                        }
+                        else if (elBottom - candidateY <= pageBodyHeight)
+                        {
+                            moveStartY = candidateY;
+                        }
+                    }
+                }
                 if (keepWithPrevious && bands.Count > 0)
                 {
                     int startBand = bands.Count - 1;
@@ -252,7 +373,7 @@ internal sealed class PaginationEngine
                         TrackBand(bandElement.Source, contY, ref bandStartY, ref bandBreakAfterAvoid, bands);
                     }
                 }
-                else
+                else if (!suppressBreak)
                 {
                     StartNewPage(el.Position.Y);
                 }
@@ -263,12 +384,21 @@ internal sealed class PaginationEngine
 
             float continuousY = el.Position.Y;
             bool reuse = ownsElements && retained?.Contains(el) != true;
-            var placedElement = reuse ? el : new PositionedElement { Source = src, RenderedText = el.RenderedText };
+            var placedElement = reuse ? el : new PositionedElement
+            {
+                Source = src, RenderedText = el.RenderedText,
+                FontFamily = el.FontFamily, Bold = el.Bold, Italic = el.Italic
+            };
             placedElement.Position = new Rect(el.Position.X, localY, el.Position.Width, el.Position.Height);
             placedElement.PageIndex = pageIndex;
             currentPage.Elements.Add(placedElement);
             placed.Add((placedElement, continuousY));
             TrackBand(src, continuousY, ref bandStartY, ref bandBreakAfterAvoid, bands);
+            if (string.Equals(src.PageBreakAfter, "always", StringComparison.OrdinalIgnoreCase))
+            {
+                pendingBreakAfterY = continuousY;
+                pendingBreakAfterBottom = continuousY + el.Position.Height;
+            }
         }
     }
 
@@ -432,7 +562,7 @@ internal sealed class PaginationEngine
             source = new InlineBox
             {
                 Text = SubstituteCounters(t, oneBased, totalPages),
-                FontFamily = ib.FontFamily,
+                FontFamilies = ib.FontFamilies,
                 FontSize = ib.FontSize,
                 Italic = ib.Italic,
                 Color = ib.Color,
@@ -454,6 +584,9 @@ internal sealed class PaginationEngine
             // RenderedText carries the substituted page numbers, which the writer prefers.
             Source = source,
             RenderedText = SubstituteCounters(el.RenderedText, oneBased, totalPages),
+            FontFamily = el.FontFamily,
+            Bold = el.Bold,
+            Italic = el.Italic,
             Position = new Rect(el.Position.X, newY, el.Position.Width, el.Position.Height),
             PageIndex = pageIndex
         };

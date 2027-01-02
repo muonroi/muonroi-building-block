@@ -4,8 +4,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Description>Entity Framework Core persistence provider for Muonroi RuleEngine.</Description>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Muonroi.RuleEngine.EntityFrameworkCore.Tests" />

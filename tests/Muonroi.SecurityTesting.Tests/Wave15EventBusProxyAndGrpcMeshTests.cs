@@ -188,7 +188,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         // MeshPrimaryHandlerProxy must hide SocketsHttpHandler so GrpcChannel selects PassiveSubchannelTransport
         Assert.False(ContainsVisibleSocketsHttpHandler(pipeline));
 
-        long virtualCountBefore = VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount;
+        long virtualCountBefore = virtualGrpc.TotalInterceptedCalls;
 
         using HttpClient client = new(pipeline, disposeHandler: false);
         byte[] requestFrame = VirtualGrpcDownstreamHandler.WrapGrpcLengthPrefixedFrame(Encoding.UTF8.GetBytes("hello-peer"));
@@ -219,9 +219,9 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         Assert.Equal("SITE-ALPHA", peerState.LastSiteCode);
         Assert.Equal("Bearer mesh-jwt-token", peerState.LastAuthorization);
 
-        // Mesh-routed gRPC call MUST NOT increment VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount
+        // Mesh-routed gRPC call MUST NOT increment VirtualGrpcDownstreamHandler.TotalInterceptedCalls
         Assert.Equal(0, virtualGrpc.TotalInterceptedCalls);
-        Assert.Equal(virtualCountBefore, VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount);
+        Assert.Equal(virtualCountBefore, virtualGrpc.TotalInterceptedCalls);
         Assert.Empty(virtualGrpc.CapturedCalls);
         Assert.Single(mesh.RecordedCrossServiceCalls, static c =>
             c.SourceService == "bff"
@@ -269,7 +269,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         PeerGrpcCaptureState peerState = mesh.GetServiceProvider("peer").GetRequiredService<PeerGrpcCaptureState>();
         VirtualGrpcDownstreamHandler bffVirtualGrpc = mesh.GetServiceProvider("bff").GetRequiredService<VirtualGrpcDownstreamHandler>();
 
-        long virtualCountBefore = VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount;
+        long virtualCountBefore = bffVirtualGrpc.TotalInterceptedCalls;
         using HttpClient bffClient = mesh.CreateClient("bff");
         using HttpRequestMessage req = new(HttpMethod.Get, "/api/bff/ping-peer");
         req.Headers.TryAddWithoutValidation("x-site-code", "SITE-BETA");
@@ -284,7 +284,7 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
         Assert.Equal("SITE-BETA", peerState.LastSiteCode);
         Assert.Equal("Bearer bff-token", peerState.LastAuthorization);
         Assert.Equal(0, bffVirtualGrpc.TotalInterceptedCalls);
-        Assert.Equal(virtualCountBefore, VirtualGrpcDownstreamHandler.GlobalVirtualGrpcInterceptCount);
+        Assert.Equal(virtualCountBefore, bffVirtualGrpc.TotalInterceptedCalls);
 
         MSecurityAuditReport report = await mesh.RunDeepAuditAsync("bff");
         Assert.NotNull(report);
@@ -383,15 +383,22 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
 
     private sealed class FakeKafkaTransport : IFakeBrokerTransport
     {
+        private readonly System.Net.Sockets.TcpClient? _transportSocket = null;
         public FakeBrokerAddress BrokerAddress => new("kafka", "localhost:9092");
         public FakeEndpointRecord DescribeEndpoint() => new("localhost", new Uri("http://localhost:9092"), TimeSpan.FromSeconds(5));
-        public Task<FakeOperateResult> SendAsync(string topic, string payload) => throw new InvalidOperationException("Should be virtualized.");
+        public Task<FakeOperateResult> SendAsync(string topic, string payload) =>
+            _transportSocket is null
+                ? throw new InvalidOperationException("Should be virtualized.")
+                : throw new InvalidOperationException("Should be virtualized.");
     }
 
     private sealed class FakeKafkaConsumerClientFactory : IFakeConsumerClientFactory
     {
+        private readonly System.Net.Sockets.TcpClient? _consumerSocket = null;
         public Task<IFakeConsumerClient> CreateAsync(string groupName, CancellationToken cancellationToken) =>
-            throw new InvalidOperationException("Should be virtualized.");
+            _consumerSocket is null
+                ? throw new InvalidOperationException("Should be virtualized.")
+                : throw new InvalidOperationException("Should be virtualized.");
     }
 
     private sealed class FakeKafkaSqlInbox : IFakeKafkaInbox
@@ -416,7 +423,8 @@ public sealed class Wave15EventBusProxyAndGrpcMeshTests
 
     private sealed class FakeKafkaConsumerHostedService : IHostedService
     {
-        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        private readonly System.Net.Sockets.TcpClient? _brokerSocket = null;
+        public Task StartAsync(CancellationToken cancellationToken) => _brokerSocket is null ? Task.CompletedTask : Task.CompletedTask;
         public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 

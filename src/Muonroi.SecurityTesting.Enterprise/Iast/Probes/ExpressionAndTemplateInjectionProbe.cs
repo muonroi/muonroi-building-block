@@ -1,6 +1,7 @@
 using Muonroi.SecurityTesting.Enterprise.Execution;
 using Muonroi.SecurityTesting.Enterprise.Options;
 using Muonroi.SecurityTesting.Enterprise.Scenarios;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Enterprise.Iast.Probes;
 
@@ -51,7 +52,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
     ];
 
     private readonly IOptions<EnterpriseSecurityAuditOptions> _options;
-    private readonly IMLog<ExpressionAndTemplateInjectionProbe>? _logger;
+    private readonly ILogger<ExpressionAndTemplateInjectionProbe>? _logger;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ExpressionAndTemplateInjectionProbe"/> class.
@@ -60,7 +61,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
     /// <param name="logger">Optional structured Muonroi logger.</param>
     public ExpressionAndTemplateInjectionProbe(
         IOptions<EnterpriseSecurityAuditOptions>? options = null,
-        IMLog<ExpressionAndTemplateInjectionProbe>? logger = null)
+        ILogger<ExpressionAndTemplateInjectionProbe>? logger = null)
     {
         _options = options ?? Microsoft.Extensions.Options.Options.Create(new EnterpriseSecurityAuditOptions());
         _logger = logger;
@@ -77,7 +78,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
         SecurityScenarioContext context,
         CancellationToken cancellationToken = default)
     {
-        MGuard.NotNull(context);
+        SecurityGuard.NotNull(context);
 
         EnterpriseSecurityAuditOptions cfg = _options.Value;
         List<MSecurityFinding> findings = [];
@@ -86,6 +87,11 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
         foreach (MApiSecurityEndpointNode endpoint in context.Graph.Endpoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
 
             if (!IsSupportedMethod(endpoint.Transport.HttpMethod))
             {
@@ -125,7 +131,7 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
                     payload);
 
                 string? jsonBody = EndpointPayloadSynthesizer.MethodSupportsBody(endpoint.Transport.HttpMethod)
-                    ? BuildProbeJsonBody(endpoint, cfg, matchingBodyProps, allStringBodyProps, payload)
+                    ? BuildProbeJsonBody(endpoint, context, cfg, matchingBodyProps, allStringBodyProps, payload)
                     : null;
 
                 HttpRequestMessage? request = await context.CreateAuthenticatedRequestAsync(
@@ -144,10 +150,18 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
                 probesExecuted++;
                 (int? statusCode, string responseBody) = await SendAndReadBodyAsync(
                     context.Client,
+                    context.HostContext,
+                    cfg,
                     request,
                     endpoint.EndpointId,
+                    persona.ToString(),
                     payload,
                     cancellationToken).ConfigureAwait(false);
+
+                if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+                {
+                    break;
+                }
 
                 if (responseBody.Contains(ExpectedEvaluatedCanary, StringComparison.Ordinal))
                 {
@@ -180,16 +194,35 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
 
     private async Task<(int? StatusCode, string Body)> SendAndReadBodyAsync(
         HttpClient client,
+        ISecurityTestHostContext hostContext,
+        EnterpriseSecurityAuditOptions cfg,
         HttpRequestMessage request,
         string endpointId,
+        string persona,
         string payload,
         CancellationToken cancellationToken)
     {
         try
         {
             using (request)
-            using (HttpResponseMessage response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false))
             {
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        client,
+                        request,
+                        hostContext,
+                        endpointId,
+                        MSecurityRuleIds.MSEC108,
+                        persona,
+                        timeoutOverride: cfg.PerRequestTimeout,
+                        outerCancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                if (timedOut || maybeResponse is null)
+                {
+                    return (null, string.Empty);
+                }
+
+                using HttpResponseMessage response = maybeResponse;
                 string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 return ((int)response.StatusCode, body);
             }
@@ -243,19 +276,17 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
             }
         }
 
-        string? seededId = BusinessLogicScenarioHelper.ResolveSeededEntityId(endpoint, context.SeededEntityIds);
-        string effectiveId = !string.IsNullOrWhiteSpace(seededId) ? seededId : "1";
-
-        return EndpointPayloadSynthesizer.BuildRequestUri(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedRequestUri(
             endpoint,
+            context,
             cfg,
-            targetEntityId: effectiveId,
-            tenantRouteOverride: context.TenantAId,
-            parameterOverrides: overrides.Count > 0 ? overrides : null);
+            parameterOverrides: overrides.Count > 0 ? overrides : null,
+            fallbackEntityId: "1");
     }
 
     private static string BuildProbeJsonBody(
         MApiSecurityEndpointNode endpoint,
+        SecurityScenarioContext context,
         EnterpriseSecurityAuditOptions cfg,
         IReadOnlyList<string> matchingBodyProps,
         IReadOnlyList<string> allStringBodyProps,
@@ -281,8 +312,9 @@ public sealed class ExpressionAndTemplateInjectionProbe : ISecurityIastProbe
             fallbackObj[field] = payload;
         }
 
-        return BusinessLogicScenarioHelper.BuildDefaultMutatingPayload(
+        return BusinessLogicScenarioHelper.BuildReusedOrSynthesizedJsonBody(
             endpoint,
+            context,
             cfg,
             overrides.Count > 0 ? overrides : null,
             fallbackObj.ToJsonString());

@@ -130,9 +130,15 @@ public sealed class Wave6DeepSimulationTests
 
         report.Coverage.SimulationFlowChainsExecuted.Should().BeGreaterThanOrEqualTo(5);
         report.Findings.Should().Contain(
-            f => f.RuleId == MSecurityRuleIds.MSEC303
+            f => f.RuleId == MSecurityRuleIds.MSEC307
+                && f.Severity == MSecuritySeverity.Medium
                 && f.LocationMember == "TierA_AdaptiveRandomWalk"
                 && f.EndpointId == "POST /api/v1/rpc/trigger");
+        report.Findings.Should().NotContain(
+            f => f.RuleId == MSecurityRuleIds.MSEC303
+                && f.LocationMember == "TierA_AdaptiveRandomWalk"
+                && f.EndpointId == "POST /api/v1/rpc/trigger",
+            "HTTP 5xx in adaptive random walk must be reported under MSEC307 Medium, never MSEC303 High");
     }
 
     [Fact]
@@ -382,7 +388,7 @@ public sealed class Wave6DeepSimulationTests
 
         report.Coverage.SimulationFlowChainsExecuted.Should().BeGreaterThanOrEqualTo(1);
         report.Findings.Should().Contain(
-            f => f.RuleId == MSecurityRuleIds.MSEC303
+            f => f.RuleId == MSecurityRuleIds.MSEC307
                 && f.EndpointId == "POST /api/v1/keys/{licenseKey}/renew",
             "warmed-up producer should generate a valid key using IL-parsed PromoTier enum and chain it into the renew endpoint");
     }
@@ -414,7 +420,7 @@ public sealed class Wave6DeepSimulationTests
 
             report.FlowTranscripts.Should().NotBeEmpty();
             report.FlowTranscripts.Should().Contain(t =>
-                t.RuleId == MSecurityRuleIds.MSEC303
+                t.RuleId == MSecurityRuleIds.MSEC307
                 && t.EndpointId == "POST /api/v1/rpc/trigger"
                 && t.MinimalShrunkSteps.Count >= 1);
 
@@ -422,11 +428,11 @@ public sealed class Wave6DeepSimulationTests
             string curlContent = await File.ReadAllTextAsync(Path.Combine(tempDir, "reproduce.sh"));
             string xunitContent = await File.ReadAllTextAsync(Path.Combine(tempDir, "SecurityRegressionReproducerTests.cs"));
 
-            httpContent.Should().Contain("Multi-Step Flow Reproducer [MSEC303]");
+            httpContent.Should().Contain("Multi-Step Flow Reproducer [MSEC307]");
             httpContent.Should().Contain("Seed: 0x123456789ABCDEF0");
             httpContent.Should().Contain("Step 1/");
 
-            curlContent.Should().Contain("# Multi-Step Flow [MSEC303]");
+            curlContent.Should().Contain("# Multi-Step Flow [MSEC307]");
             curlContent.Should().Contain("Seed: 0x123456789ABCDEF0");
             curlContent.Should().Contain("# Step 1/");
             curlContent.Should().Contain("curl -i -X ");

@@ -131,7 +131,8 @@ public sealed class Wave29cX5X6X7Tests
                     && (v.Details ?? string.Empty).Contains("InferenceSource=DeclaredRequirement", StringComparison.Ordinal));
         }
 
-        // (b) Without declaration when auth middleware queries SessionRevocations (auth-read-back proof) -> catches CWE-613 (EfModelAndSql).
+        // (b) Z2: Without TokenRevocationEndpointId declaration, SQL read+write on the same table is ONLY a hint —
+        // MUST emit 0 Critical CWE-613 findings and record NotEvaluated: RevocationNotProven with hint metadata.
         {
             X5TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
             await using MuonroiSecurityWebAppFactory<X5AppStartup> factory = CreateX5Factory(
@@ -161,17 +162,16 @@ public sealed class Wave29cX5X6X7Tests
                 Profile = SecurityAuditProfile.StandardAspNetCore
             });
 
-            result.Findings.Should().Contain(
-                static f => f.RuleId == MSecurityRuleIds.MSEC303
-                    && f.CweId == "CWE-613"
-                    && f.Severity == MSecuritySeverity.Critical
-                    && (f.Evidence ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal),
-                "Unhardened app writing jti to SessionRevocations while auth middleware queries SessionRevocations must be caught as CWE-613 with InferenceSource=EfModelAndSql");
+            result.Findings.Should().NotContain(
+                static f => f.Severity == MSecuritySeverity.Critical || string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+                "Z2: Undeclared SQL read+write table match must NEVER emit Critical CWE-613 without TokenRevocationEndpointId declaration");
 
             result.OracleVerifications.Should().Contain(
-                static v => v.Outcome == "Fail"
-                    && v.Reason == "LiveMidFlowTokenRevocationBypass"
-                    && (v.Details ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal));
+                static v => v.Outcome == "NotEvaluated"
+                    && v.Reason == "RevocationNotProven"
+                    && (v.Details ?? string.Empty).Contains("DeclaredTokenRevocationEndpoint=False", StringComparison.Ordinal)
+                    && (v.Details ?? string.Empty).Contains("SessionRevocations", StringComparison.OrdinalIgnoreCase),
+                "Z2: Undeclared SQL read+write match must emit NotEvaluated: RevocationNotProven with CandidateHintReadWriteTables metadata");
         }
 
         // (c) Without declaration AND without auth-read-back proof -> 0 false Criticals and NotEvaluated: RevocationNotProven.

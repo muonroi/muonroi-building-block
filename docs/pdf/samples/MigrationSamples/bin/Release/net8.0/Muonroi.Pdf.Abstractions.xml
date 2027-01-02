@@ -1,0 +1,2880 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>Muonroi.Pdf.Abstractions</name>
+    </assembly>
+    <members>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.DecodedImage">
+            <summary>
+            Decoded raster image data returned by <see cref="T:Muonroi.Pdf.Abstractions.Engine.IImageDecoder"/>, carrying raw pixel bytes
+            alongside dimensional and MIME-type metadata needed by the layout engine.
+            </summary>
+            <param name="Width">Image width in pixels.</param>
+            <param name="Height">Image height in pixels.</param>
+            <param name="Data">Raw decoded pixel bytes (format depends on the decoder implementation).</param>
+            <param name="ContentType">MIME type of the original encoded image (e.g. <c>image/png</c>, <c>image/jpeg</c>).</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.DecodedImage.#ctor(System.Int32,System.Int32,System.ReadOnlyMemory{System.Byte},System.String)">
+            <summary>
+            Decoded raster image data returned by <see cref="T:Muonroi.Pdf.Abstractions.Engine.IImageDecoder"/>, carrying raw pixel bytes
+            alongside dimensional and MIME-type metadata needed by the layout engine.
+            </summary>
+            <param name="Width">Image width in pixels.</param>
+            <param name="Height">Image height in pixels.</param>
+            <param name="Data">Raw decoded pixel bytes (format depends on the decoder implementation).</param>
+            <param name="ContentType">MIME type of the original encoded image (e.g. <c>image/png</c>, <c>image/jpeg</c>).</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.DecodedImage.Width">
+            <summary>Image width in pixels.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.DecodedImage.Height">
+            <summary>Image height in pixels.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.DecodedImage.Data">
+            <summary>Raw decoded pixel bytes (format depends on the decoder implementation).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.DecodedImage.ContentType">
+            <summary>MIME type of the original encoded image (e.g. <c>image/png</c>, <c>image/jpeg</c>).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration">
+            <summary>
+            Represents a resolved CSS <c>@font-face</c> declaration extracted from the styled document,
+            used by the font resolver to locate and load the matching font file.
+            </summary>
+            <param name="Family">CSS font-family name as declared in the <c>@font-face</c> rule (e.g. <c>"Arial"</c>).</param>
+            <param name="Weight">Numeric font weight (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Bold"/>).</param>
+            <param name="Style">Font style variant (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Italic"/>).</param>
+            <param name="UnicodeRanges">Parsed <c>unicode-range</c> descriptor, or null when the rule
+            declares none (the face is then a candidate for every codepoint its cmap covers). When
+            present, the family is only selected for codepoints inside one of these ranges during
+            font fallback itemization. Several declarations may share one family with disjoint ranges
+            (font slicing); see the font pipeline for how slices resolve to font bytes.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration.#ctor(System.String,Muonroi.Pdf.Abstractions.FontWeight,Muonroi.Pdf.Abstractions.FontStyle,System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Abstractions.UnicodeRange})">
+            <summary>
+            Represents a resolved CSS <c>@font-face</c> declaration extracted from the styled document,
+            used by the font resolver to locate and load the matching font file.
+            </summary>
+            <param name="Family">CSS font-family name as declared in the <c>@font-face</c> rule (e.g. <c>"Arial"</c>).</param>
+            <param name="Weight">Numeric font weight (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Bold"/>).</param>
+            <param name="Style">Font style variant (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Italic"/>).</param>
+            <param name="UnicodeRanges">Parsed <c>unicode-range</c> descriptor, or null when the rule
+            declares none (the face is then a candidate for every codepoint its cmap covers). When
+            present, the family is only selected for codepoints inside one of these ranges during
+            font fallback itemization. Several declarations may share one family with disjoint ranges
+            (font slicing); see the font pipeline for how slices resolve to font bytes.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration.Family">
+            <summary>CSS font-family name as declared in the <c>@font-face</c> rule (e.g. <c>"Arial"</c>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration.Weight">
+            <summary>Numeric font weight (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontWeight.Bold"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration.Style">
+            <summary>Font style variant (e.g. <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Normal"/> or <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Italic"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.FontFaceDeclaration.UnicodeRanges">
+            <summary>Parsed <c>unicode-range</c> descriptor, or null when the rule
+            declares none (the face is then a candidate for every codepoint its cmap covers). When
+            present, the family is only selected for codepoints inside one of these ranges during
+            font fallback itemization. Several declarations may share one family with disjoint ranges
+            (font slicing); see the font pipeline for how slices resolve to font bytes.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IComputedStyle">
+            <summary>Read-only accessor for CSS computed property values on a styled node.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IComputedStyle.GetValue(System.String)">
+            <summary>
+            Returns the computed value of the given CSS property, or <see langword="null"/>
+            if the property was not set or does not apply to this node.
+            </summary>
+            <param name="property">CSS property name in lowercase kebab-case (e.g. <c>"font-size"</c>).</param>
+            <returns>The computed value string, or <see langword="null"/> if absent.</returns>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IComputedStyle.HasProperty(System.String)">
+            <summary>
+            Determines whether a computed value exists for the given CSS property on this node.
+            </summary>
+            <param name="property">CSS property name in lowercase kebab-case (e.g. <c>"display"</c>).</param>
+            <returns><see langword="true"/> if the property has a computed value; otherwise <see langword="false"/>.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.ICssCascadeEngine">
+            <summary>
+            Applies CSS cascade rules to a parsed HTML document and produces a styled document
+            whose nodes carry fully-resolved computed style values.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.ICssCascadeEngine.CascadeAsync(Muonroi.Pdf.Abstractions.Engine.IParsedDocument,System.String,System.Threading.CancellationToken)">
+            <summary>
+            Cascades all stylesheets (embedded, linked, and optional user stylesheet) against
+            <paramref name="doc"/> and returns an <see cref="T:Muonroi.Pdf.Abstractions.Engine.IStyledDocument"/> whose nodes expose
+            computed CSS property values via <see cref="T:Muonroi.Pdf.Abstractions.Engine.IComputedStyle"/>.
+            </summary>
+            <param name="doc">The parsed HTML document to style.</param>
+            <param name="userStyleSheet">
+            Optional CSS text injected as a user-agent stylesheet at the lowest cascade origin.
+            Pass <see langword="null"/> to skip.
+            </param>
+            <param name="ct">Cancellation token.</param>
+            <returns>A styled document ready for layout and rendering.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IHtmlParser">
+            <summary>
+            Parses raw HTML text into a DOM representation that the CSS cascade engine can process.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IHtmlParser.ParseAsync(System.String,System.Threading.CancellationToken)">
+            <summary>
+            Parses the given HTML string and returns an opaque parsed-document handle.
+            </summary>
+            <param name="html">Full HTML document text to parse.</param>
+            <param name="ct">Cancellation token.</param>
+            <returns>A parsed document ready to be passed to <see cref="M:Muonroi.Pdf.Abstractions.Engine.ICssCascadeEngine.CascadeAsync(Muonroi.Pdf.Abstractions.Engine.IParsedDocument,System.String,System.Threading.CancellationToken)"/>.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IImageDecoder">
+            <summary>
+            Decodes encoded image bytes (PNG, JPEG, etc.) into raw pixel data and dimensional metadata
+            consumed by the PDF layout and rendering pipeline.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IImageDecoder.Decode(System.ReadOnlySpan{System.Byte},System.String)">
+            <summary>
+            Decodes the encoded image bytes into a <see cref="T:Muonroi.Pdf.Abstractions.Engine.DecodedImage"/> containing raw pixel data,
+            dimensions, and the original MIME type.
+            </summary>
+            <param name="data">Encoded image bytes (e.g. the raw bytes of a PNG or JPEG file).</param>
+            <param name="contentType">MIME type of the encoded data (e.g. <c>image/png</c>), used to select the correct codec.</param>
+            <returns>A <see cref="T:Muonroi.Pdf.Abstractions.Engine.DecodedImage"/> with decoded pixel bytes and image dimensions.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IPageRule">
+            <summary>
+            Resolved <c>@page</c> rule: margins, page-size descriptor, and the six margin-box slots
+            (<c>@top-left/@top-center/@top-right</c> and <c>@bottom-left/@bottom-center/@bottom-right</c>).
+            Each slot is a plain-text fragment with <c>counter(page)</c>/<c>counter(pages)</c> left verbatim
+            for downstream page-number substitution; <see langword="null"/> when the box was not declared.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.Margins">
+            <summary>Physical page margins derived from the CSS <c>@page</c> margin properties.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.TopLeftHtml">
+            <summary>Content fragment for the <c>@top-left</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.TopCenterHtml">
+            <summary>Content fragment for the <c>@top-center</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.TopRightHtml">
+            <summary>Content fragment for the <c>@top-right</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.BottomLeftHtml">
+            <summary>Content fragment for the <c>@bottom-left</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.BottomCenterHtml">
+            <summary>Content fragment for the <c>@bottom-center</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.BottomRightHtml">
+            <summary>Content fragment for the <c>@bottom-right</c> margin box, or <see langword="null"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.HasTopMarginBoxes">
+            <summary>True when any of the three top margin boxes declared content.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.HasBottomMarginBoxes">
+            <summary>True when any of the three bottom margin boxes declared content.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IPageRule.Size">
+            <summary>
+            Raw CSS <c>size</c> descriptor value (e.g. <c>"A4"</c>, <c>"letter landscape"</c>),
+            or <see langword="null"/> if the property was not set (engine uses its configured default).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IParsedDocument">
+            <summary>Opaque handle to a parsed HTML document. Implementation holds the AngleSharp DOM internally.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IPdfWriter">
+            <summary>
+            Serializes a positioned page list into a PDF byte stream written to an output <see cref="T:System.IO.Stream"/>.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IPdfWriter.WriteAsync(Muonroi.Pdf.Abstractions.Engine.IPositionedPageList,Muonroi.Pdf.Abstractions.PdfRenderOptions,System.IO.Stream,System.Threading.CancellationToken)">
+            <summary>
+            Writes all pages in <paramref name="pages"/> as a valid PDF document to <paramref name="destination"/>.
+            </summary>
+            <param name="pages">Laid-out, positioned pages produced by the layout engine.</param>
+            <param name="options">Render options controlling metadata, compression, and output behaviour.</param>
+            <param name="destination">Writable stream that receives the raw PDF bytes.</param>
+            <param name="ct">Cancellation token.</param>
+            <returns>Total number of bytes written to <paramref name="destination"/>.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IPositionedPageList">
+            <summary>Opaque handle to the layout engine output. Implementation holds positioned page boxes internally.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IStyledDocument">
+            <summary>Opaque handle to a CSS-cascaded document. Implementation holds computed styles internally.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledDocument.Root">
+            <summary>Root node of the styled DOM tree (typically the <c>&lt;html&gt;</c> element).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledDocument.PageRule">
+            <summary>
+            Resolved <c>@page</c> rule for the document, or <see langword="null"/> if no
+            <c>@page</c> rule was declared in any stylesheet.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledDocument.FontFaces">
+            <summary>All <c>@font-face</c> declarations collected during cascade, in source order.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Engine.IStyledNode">
+            <summary>AngleSharp-free DOM node carrying computed CSS styles. Layout engine traverses only this interface.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.LocalName">
+            <summary>
+            Tag name of an element node in lowercase (e.g. <c>"div"</c>, <c>"p"</c>),
+            or an empty string for text nodes.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.TextContent">
+            <summary>
+            Text content of the node. For text nodes this is the literal character data;
+            for element nodes it is the concatenated text of all descendant text nodes.
+            Returns <see langword="null"/> when there is no text content.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.Style">
+            <summary>Computed CSS style values for this node, resolved after cascade.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.Children">
+            <summary>Direct child nodes of this node, in document order.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Engine.IStyledNode.GetAttribute(System.String)">
+            <summary>
+            Returns the value of the named HTML attribute, or <see langword="null"/> if the
+            attribute is not present on this node.
+            </summary>
+            <param name="name">Attribute name in lowercase (e.g. <c>"src"</c>, <c>"class"</c>).</param>
+            <returns>The attribute value string, or <see langword="null"/> if absent.</returns>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.IsElement">
+            <summary><see langword="true"/> if this node represents an HTML element; <see langword="false"/> for text and other node types.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Engine.IStyledNode.IsText">
+            <summary><see langword="true"/> if this node represents a text node; <see langword="false"/> for elements and other node types.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Exceptions.PdfException">
+            <summary>
+            Base class for all PDF pipeline exceptions. Carries a structured rule identifier
+            and a human-readable detail message in addition to the standard exception message.
+            </summary>
+            <param name="ruleId">Policy or validation rule identifier that triggered this exception (e.g. <c>"G02"</c>).</param>
+            <param name="detail">Human-readable description of what specifically violated the rule.</param>
+            <param name="message">Exception message surfaced by <see cref="P:System.Exception.Message"/>.</param>
+            <param name="inner">Optional inner exception that caused this failure.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Exceptions.PdfException.#ctor(System.String,System.String,System.String,System.Exception)">
+            <summary>
+            Base class for all PDF pipeline exceptions. Carries a structured rule identifier
+            and a human-readable detail message in addition to the standard exception message.
+            </summary>
+            <param name="ruleId">Policy or validation rule identifier that triggered this exception (e.g. <c>"G02"</c>).</param>
+            <param name="detail">Human-readable description of what specifically violated the rule.</param>
+            <param name="message">Exception message surfaced by <see cref="P:System.Exception.Message"/>.</param>
+            <param name="inner">Optional inner exception that caused this failure.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfException.RuleId">
+            <summary>Structured rule identifier that classifies the violation (e.g. <c>"G02"</c>, <c>"SEC-01"</c>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfException.Detail">
+            <summary>Human-readable detail describing the specific condition that triggered this exception.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException">
+            <summary>
+            Thrown when the HTML or CSS input is structurally malformed or contains constructs
+            that cannot be processed by the PDF rendering pipeline.
+            </summary>
+            <param name="ruleId">Policy or validation rule identifier that detected the format violation.</param>
+            <param name="message">Human-readable description of the format problem.</param>
+            <param name="inner">Optional inner exception from the underlying parser or decoder.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException.#ctor(System.String,System.String,System.Exception)">
+            <summary>
+            Thrown when the HTML or CSS input is structurally malformed or contains constructs
+            that cannot be processed by the PDF rendering pipeline.
+            </summary>
+            <param name="ruleId">Policy or validation rule identifier that detected the format violation.</param>
+            <param name="message">Human-readable description of the format problem.</param>
+            <param name="inner">Optional inner exception from the underlying parser or decoder.</param>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException">
+            <summary>
+            Thrown when an input resource exceeds a configured safety limit enforced by
+            <c>TokenBudgetEnforcer</c> (e.g. HTML byte size, DOM depth, element count, image pixels).
+            </summary>
+            <param name="ruleId">Policy rule identifier that defines the exceeded limit.</param>
+            <param name="limitName">Human-readable name of the limit that was breached (e.g. <c>"MaxHtmlBytes"</c>).</param>
+            <param name="actualValue">The actual measured value that exceeded the limit.</param>
+            <param name="limitValue">The configured maximum value that was exceeded.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException.#ctor(System.String,System.String,System.Int64,System.Int64)">
+            <summary>
+            Thrown when an input resource exceeds a configured safety limit enforced by
+            <c>TokenBudgetEnforcer</c> (e.g. HTML byte size, DOM depth, element count, image pixels).
+            </summary>
+            <param name="ruleId">Policy rule identifier that defines the exceeded limit.</param>
+            <param name="limitName">Human-readable name of the limit that was breached (e.g. <c>"MaxHtmlBytes"</c>).</param>
+            <param name="actualValue">The actual measured value that exceeded the limit.</param>
+            <param name="limitValue">The configured maximum value that was exceeded.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException.LimitName">
+            <summary>Human-readable name of the limit that was breached (e.g. <c>"MaxHtmlBytes"</c>, <c>"MaxDomDepth"</c>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException.ActualValue">
+            <summary>The actual measured value that caused the limit to be exceeded.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException.LimitValue">
+            <summary>The configured upper bound that the actual value exceeded.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException">
+            <summary>
+            Thrown when PDF policy validation rejects the document. Carries the full
+            <see cref="P:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException.Violations"/> list. An empty/null list from a custom policy is
+            tolerated (reported as a generic rejection) instead of masking the
+            rejection with an indexing exception.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException.#ctor(System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Abstractions.Policy.PolicyViolation})">
+            <summary>Creates the exception from the policy violations.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException.Violations">
+            <summary>All policy violations detected during the policy gate check, in evaluation order.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Exceptions.PdfSecurityException">
+            <summary>
+            Thrown when a security constraint is violated during PDF generation, such as an attempt
+            to load an external resource from a disallowed origin or access a restricted file path.
+            </summary>
+            <param name="ruleId">Security rule identifier that was violated (e.g. <c>"SEC-01"</c>).</param>
+            <param name="detail">Human-readable description of the specific security violation.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Exceptions.PdfSecurityException.#ctor(System.String,System.String)">
+            <summary>
+            Thrown when a security constraint is violated during PDF generation, such as an attempt
+            to load an external resource from a disallowed origin or access a restricted file path.
+            </summary>
+            <param name="ruleId">Security rule identifier that was violated (e.g. <c>"SEC-01"</c>).</param>
+            <param name="detail">Human-readable description of the specific security violation.</param>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.UnicodeRange">
+            <summary>
+            An inclusive Unicode codepoint range, as in a CSS <c>unicode-range</c> descriptor
+            (e.g. <c>U+0600-06FF</c> for Arabic, <c>U+4E2D</c> for a single codepoint,
+            <c>U+4??</c> for the wildcard form U+0400–U+04FF).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.UnicodeRange.#ctor(System.Int32,System.Int32)">
+            <summary>Creates a range; both bounds must be Unicode scalar values and start ≤ end.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.UnicodeRange.Start">
+            <summary>First codepoint in the range (inclusive).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.UnicodeRange.End">
+            <summary>Last codepoint in the range (inclusive).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.UnicodeRange.Contains(System.Int32)">
+            <summary>True when <paramref name="codepoint"/> lies inside this range.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.UnicodeRange.TryParse(System.String,Muonroi.Pdf.Abstractions.UnicodeRange@)">
+            <summary>
+            Parses one CSS <c>unicode-range</c> item: <c>U+XXXX</c>, <c>U+XXXX-YYYY</c>, or the
+            trailing-wildcard form <c>U+XX??</c> (each <c>?</c> wildcards one hex digit).
+            The <c>U+</c> prefix is case-insensitive and optional.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.UnicodeRange.ToString">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.FontFallbackFace">
+            <summary>
+            One font face offered as a fallback for codepoints the document's own
+            <c>font-family</c> stack does not cover (e.g. a CJK or Arabic face supplied by an
+            optional font package). Bytes-only, like <see cref="T:Muonroi.Pdf.Abstractions.IFontResolver"/>: the engine never
+            receives a file path.
+            </summary>
+            <param name="Family">Family name the face is registered under; also the name reported in
+            missing-glyph diagnostics when this face is selected but still lacks a glyph.</param>
+            <param name="Weight">Weight variant this face provides.</param>
+            <param name="Style">Style variant this face provides.</param>
+            <param name="Bytes">Valid TTF/OTF blob. Only subset and embedded when text actually
+            resolves to this family; an unused fallback face costs nothing in the output.</param>
+            <param name="Ranges">Optional <c>unicode-range</c> restriction: when non-null, the face is
+            only a candidate for codepoints inside one of these ranges, even if its cmap covers more.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.FontFallbackFace.#ctor(System.String,Muonroi.Pdf.Abstractions.FontWeight,Muonroi.Pdf.Abstractions.FontStyle,System.ReadOnlyMemory{System.Byte},System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Abstractions.UnicodeRange})">
+            <summary>
+            One font face offered as a fallback for codepoints the document's own
+            <c>font-family</c> stack does not cover (e.g. a CJK or Arabic face supplied by an
+            optional font package). Bytes-only, like <see cref="T:Muonroi.Pdf.Abstractions.IFontResolver"/>: the engine never
+            receives a file path.
+            </summary>
+            <param name="Family">Family name the face is registered under; also the name reported in
+            missing-glyph diagnostics when this face is selected but still lacks a glyph.</param>
+            <param name="Weight">Weight variant this face provides.</param>
+            <param name="Style">Style variant this face provides.</param>
+            <param name="Bytes">Valid TTF/OTF blob. Only subset and embedded when text actually
+            resolves to this family; an unused fallback face costs nothing in the output.</param>
+            <param name="Ranges">Optional <c>unicode-range</c> restriction: when non-null, the face is
+            only a candidate for codepoints inside one of these ranges, even if its cmap covers more.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.FontFallbackFace.Family">
+            <summary>Family name the face is registered under; also the name reported in
+            missing-glyph diagnostics when this face is selected but still lacks a glyph.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.FontFallbackFace.Weight">
+            <summary>Weight variant this face provides.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.FontFallbackFace.Style">
+            <summary>Style variant this face provides.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.FontFallbackFace.Bytes">
+            <summary>Valid TTF/OTF blob. Only subset and embedded when text actually
+            resolves to this family; an unused fallback face costs nothing in the output.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.FontFallbackFace.Ranges">
+            <summary>Optional <c>unicode-range</c> restriction: when non-null, the face is
+            only a candidate for codepoints inside one of these ranges, even if its cmap covers more.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IFontFallbackProvider">
+            <summary>
+            Supplies fallback font faces consulted, in provider order, after every family in an
+            element's CSS <c>font-family</c> stack when itemizing text by glyph coverage.
+            Register implementations in DI (multiple providers merge in registration order) or set
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FontFallbackProvider"/> for a single render.
+            </summary>
+            <remarks>
+            This is the extension point for optional script font packages (CJK, Arabic, Hebrew,
+            Devanagari, emoji, …): the core engine stays small and JS-free, and applications opt in
+            to exactly the scripts they render. Faces are parsed eagerly per render, so providers
+            should return cached byte arrays rather than reading files on every call.
+            </remarks>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IFontFallbackProvider.GetFallbackFaces">
+            <summary>Fallback faces in candidate order (earlier faces win for a codepoint).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IFontResolver">
+            <summary>
+            Resolves <c>@font-face</c> declarations to font bytes.
+            </summary>
+            <remarks>
+            Bytes-only contract — the engine never receives a file path from the resolver.
+            This prevents path-traversal escapes through <c>@font-face src: url(file://...)</c>.
+            Implementations are responsible for any caching, tenant scoping, and access control.
+            </remarks>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IFontResolver.ResolveAsync(Muonroi.Pdf.Abstractions.FontRequest,System.Threading.CancellationToken)">
+            <summary>
+            Attempts to resolve a font family + style to font file bytes.
+            </summary>
+            <param name="request">Font request (family, weight, style).</param>
+            <param name="cancellationToken">Cancellation token.</param>
+            <returns>Font bytes, or null if no match. Bytes must be a valid TTF/OTF blob.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.FontRequest">
+            <summary>
+            Font selection request.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.FontRequest.#ctor(System.String,Muonroi.Pdf.Abstractions.FontWeight,Muonroi.Pdf.Abstractions.FontStyle)">
+            <summary>
+            Font selection request.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.FontWeight">
+            <summary>Standard CSS font-weight values supported by the engine.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Thin">
+            <summary>weight: 100</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Light">
+            <summary>weight: 300</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Normal">
+            <summary>weight: 400</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Medium">
+            <summary>weight: 500</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.SemiBold">
+            <summary>weight: 600</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Bold">
+            <summary>weight: 700</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontWeight.Black">
+            <summary>weight: 900</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.FontStyle">
+            <summary>CSS font-style values.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontStyle.Normal">
+            <summary>style: normal</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontStyle.Italic">
+            <summary>style: italic</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.FontStyle.Oblique">
+            <summary>style: oblique</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IMPdfRenderer`1">
+            <summary>
+            Strongly-typed per-template renderer. Implementations are emitted by the source generator
+            (v0.2+) from a compile-time template, or hand-written for hot paths.
+            </summary>
+            <typeparam name="TModel">Template model type.</typeparam>
+            <remarks>
+            In v0.1, factory returns a runtime-backed wrapper that performs Scriban (or equivalent)
+            substitution + delegates to <see cref="T:Muonroi.Pdf.Abstractions.IMPdfService"/>. The interface ships in v0.1 so the
+            v0.2 source generator can populate it without breaking changes.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.IMPdfRenderer`1.TemplateId">
+            <summary>Template identifier — matches the key used when registering this renderer.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfRenderer`1.RenderAsync(`0,System.IO.Stream,Muonroi.Pdf.Abstractions.PdfRenderOptions,System.Threading.CancellationToken)">
+            <summary>Renders the model to PDF, writing to the destination stream.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IMPdfRendererFactory">
+            <summary>
+            Factory for resolving renderers by template id. Allows hybrid compile-time and runtime
+            renderers to coexist behind a single contract.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfRendererFactory.Get``1(System.String)">
+            <summary>
+            Resolves a renderer for the given template id. Throws when the template is unknown.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfRendererFactory.TryGet``1(System.String,Muonroi.Pdf.Abstractions.IMPdfRenderer{``0}@)">
+            <summary>
+            Attempts to resolve a renderer. Returns false when the template id is not registered.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IMPdfService">
+            <summary>
+            Primary HTML/CSS to PDF rendering service.
+            </summary>
+            <remarks>
+            Implementations are singleton-safe but resolve tenant context per call via <c>ITenantContext</c>.
+            All internal caches are tenant-scoped to prevent cross-tenant data leakage.
+            </remarks>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfService.RenderAsync(System.String,System.IO.Stream,Muonroi.Pdf.Abstractions.PdfRenderOptions,System.Threading.CancellationToken)">
+            <summary>
+            Renders HTML to PDF, writing directly to <paramref name="destination"/>.
+            Recommended overload — avoids materialising the full document in memory.
+            </summary>
+            <param name="html">Source HTML.</param>
+            <param name="destination">Caller-owned writable stream. The engine writes the PDF here.</param>
+            <param name="options">Per-call options.</param>
+            <param name="cancellationToken">Cancellation token.</param>
+            <returns>Render metadata (page count, byte count, timing, template hash, policy id).</returns>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfService.RenderMultiPageAsync(System.Collections.Generic.IReadOnlyList{System.String},System.IO.Stream,Muonroi.Pdf.Abstractions.PdfRenderOptions,System.Threading.CancellationToken)">
+            <summary>
+            Renders multiple HTML fragments as a single PDF document, in order.
+            Each fragment starts on a new page.
+            </summary>
+            <param name="htmlPages">HTML fragments. Empty collection yields a 0-page result.</param>
+            <param name="destination">Caller-owned writable stream.</param>
+            <param name="options">Per-call options.</param>
+            <param name="cancellationToken">Cancellation token.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IMPdfService.RenderToBytesAsync(System.String,Muonroi.Pdf.Abstractions.PdfRenderOptions,System.Threading.CancellationToken)">
+            <summary>
+            Convenience overload that buffers the output and returns the bytes.
+            Prefer the <see cref="T:System.IO.Stream"/> overload for production paths.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IPdfTenantResolver">
+            <summary>
+            Optional ambient tenant identifier seam for telemetry tagging during PDF rendering.
+            Standalone consumers default to <see cref="T:Muonroi.Pdf.Abstractions.NullPdfTenantResolver"/>; Muonroi ecosystem
+            hosts wire <c>Muonroi.Pdf.Extensions.Muonroi</c> to bridge <c>ITenantContext</c>.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IPdfTenantResolver.GetTenantId">
+            <summary>Returns the active tenant identifier, or <see langword="null"/> when unscoped.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.NullPdfTenantResolver">
+            <summary>Default no-op <see cref="T:Muonroi.Pdf.Abstractions.IPdfTenantResolver"/> returning <see langword="null"/>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.NullPdfTenantResolver.Instance">
+            <summary>Shared singleton instance.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.NullPdfTenantResolver.GetTenantId">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IResourceResolver">
+            <summary>
+            Resolves external resource references (<c>&lt;img src&gt;</c>, <c>background-image: url(...)</c>) to bytes.
+            </summary>
+            <remarks>
+            Bytes-only contract — the engine never receives a path. This blocks
+            <c>url(file:///etc/passwd)</c> style escapes.
+            Built-in implementations refuse non-data: schemes by default; opt in to file:// or other
+            schemes via the policy.
+            </remarks>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IResourceResolver.ResolveAsync(System.Uri,System.String,System.Threading.CancellationToken)">
+            <summary>
+            Attempts to fetch an external resource. Implementations MUST honor the policy's
+            <c>AllowedSchemes</c>, <c>MaxEmbeddedResourceBytes</c>, and <c>AllowedFileRoots</c>.
+            </summary>
+            <param name="uri">Resource URI (data:, file:, or scheme allowed by policy).</param>
+            <param name="contentTypeHint">Optional MIME hint (e.g. <c>image/png</c>).</param>
+            <param name="cancellationToken">Cancellation token.</param>
+            <returns>Bytes and resolved content type, or null if forbidden / not found.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.ResourceResult">
+            <summary>
+            Bytes and content metadata returned by an <see cref="T:Muonroi.Pdf.Abstractions.IResourceResolver"/>.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.ResourceResult.#ctor(System.ReadOnlyMemory{System.Byte},System.String)">
+            <summary>
+            Bytes and content metadata returned by an <see cref="T:Muonroi.Pdf.Abstractions.IResourceResolver"/>.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Manipulation.PdfManipulationLimits">
+            <summary>Safety limits for parsing existing (untrusted) PDF files.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Manipulation.PdfPageRange">
+            <summary>1-based inclusive page range, e.g. pages 2-4.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Manipulation.PdfPageRange.#ctor(System.Int32,System.Int32)">
+            <summary>1-based inclusive page range, e.g. pages 2-4.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Manipulation.PdfRect">
+            <summary>Rectangle in PDF points, origin at top-left of the page (unrotated).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Manipulation.PdfRect.#ctor(System.Double,System.Double,System.Double,System.Double)">
+            <summary>Rectangle in PDF points, origin at top-left of the page (unrotated).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Manipulation.PdfOverlayOptions.TargetPageIndexes">
+            <summary>0-based target page indexes; null = all pages.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Manipulation.PdfOverlayOptions.Scale">
+            <summary>Scale factor applied to overlay page size.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFontEntry">
+            <summary>
+            A single font file entry registered via <c>PdfConfigs:FontResolver:Fonts</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontEntry.Family">
+            <summary>CSS font-family name (e.g. "Arial", "Times New Roman").</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontEntry.Path">
+            <summary>
+            Path to the TTF/OTF file. Relative paths are resolved against the application
+            <c>ContentRootPath</c>; absolute paths are used as-is.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontEntry.Weight">
+            <summary>CSS numeric font-weight (e.g. 400, 700). Default 400.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontEntry.Style">
+            <summary>CSS font-style. Default <see cref="F:Muonroi.Pdf.Abstractions.FontStyle.Normal"/>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFontResolverConfig">
+            <summary>
+            Configuration for <c>DefaultFontResolver</c>, bound from
+            <c>PdfConfigs:FontResolver</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontResolverConfig.Fonts">
+            <summary>Ordered list of font registrations.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontResolverConfig.GenericFamilyMap">
+            <summary>
+            Maps CSS generic family names to registered family names.
+            Looked up when an exact <see cref="P:Muonroi.Pdf.Abstractions.PdfFontEntry.Family"/> match is not found.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFontResolverConfig.FallbackToFirstRegistered">
+            <summary>
+            When <see langword="true"/> (default), a request that has no family match at all
+            returns the first registered font as a last-resort fallback (with a warning logged).
+            Set to <see langword="false"/> to return <see langword="null"/> on no match.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfPolicySettings">
+            <summary>
+            Tunables that control how <c>LegacyPrintPolicy</c> handles layout features that
+            are not supported by the engine's block-stack renderer (flex, grid).
+            Bound from <c>PdfConfigs:Policy</c>. Default values preserve the existing strict
+            (fail-loud) charter behavior.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPolicySettings.UseConfiguredDocumentLimits">
+            <summary>
+            Use the application's MaxHtmlBytes and MaxElementCount for the built-in parser and
+            LegacyPrintPolicy. Enable only for trusted inputs. Defaults to false, preserving
+            the separate parser and strict policy ceilings. Does not change CSS or depth rules.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPolicySettings.SoftDegradeUnknownDisplay">
+            <summary>
+            When <c>false</c> (default): <c>display:flex/grid</c> and related flex/grid CSS
+            properties are treated as hard errors that abort rendering — fail-loud per charter.
+            <para>
+            When <c>true</c> (opt-in soft-degrade window): <c>display:flex/inline-flex/grid/inline-grid</c>
+            emits a <see cref="F:Muonroi.Pdf.Abstractions.Policy.PolicySeverity.Warning"/> violation
+            instead of an <see cref="F:Muonroi.Pdf.Abstractions.Policy.PolicySeverity.Error"/> and
+            the engine treats the element as <c>display:block</c>. Flex/grid sub-properties
+            (<c>flex-grow</c>, <c>justify-content</c>, <c>gap</c>, etc.) are silently dropped with
+            at most one aggregate warning per page. Rendering is <em>not</em> aborted.
+            </para>
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPolicySettings.AllowModernLayout">
+            <summary>
+            When <c>true</c>, <c>LegacyPrintPolicy</c> ACCEPTS <c>display:flex/inline-flex</c>,
+            <c>display:grid/inline-grid</c>, and their sub-properties (the engine renders real
+            Flexbox via <c>FlexLayoutEngine</c> and real CSS Grid via <c>GridLayoutEngine</c>).
+            <c>DefaultStrictPolicy</c> ignores this flag and always blocks flex/grid.
+            Default <c>false</c> preserves the strict (fail-loud) / soft-degrade-to-block charter
+            with zero breaking change.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfConfigs">
+            <summary>
+            IConfiguration-bound options class for the PDF rendering pipeline.
+            Bind with <c>services.Configure&lt;PdfConfigs&gt;(config.GetSection(PdfConfigs.SectionName))</c>.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfConfigs.SectionName">
+            <summary>Configuration section name used to bind this class from <c>IConfiguration</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.Limits">
+            <summary>
+            Resource limits applied to input validation and rendering. Bindable from the
+            <c>"PdfConfigs:Limits"</c> section. Defaults to <see cref="F:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.Defaults"/>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature">
+            <summary>
+            When <see langword="true"/>, the policy gate requires a valid policy signature header
+            before rendering proceeds. Set to <see langword="false"/> (default) to skip signature enforcement.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.FontResolver">
+            <summary>
+            Font resolver configuration. Optional — an empty <see cref="P:Muonroi.Pdf.Abstractions.PdfFontResolverConfig.Fonts"/>
+            list is valid; the engine falls back to its bundled Liberation fonts in that case.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.Policy">
+            <summary>
+            Policy-level tunables for the CSS policy gate.
+            Bindable from the <c>"PdfConfigs:Policy"</c> configuration section.
+            Default values preserve the existing strict (fail-loud) behavior.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits">
+            <summary>
+            Resource limits enforced before and during rendering. Bindable from the
+            <c>"PdfConfigs:Limits"</c> configuration section and validated at startup. The page limit applies to the
+            complete output PDF. The parser and policy have separate input limits by default.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.Defaults">
+            <summary>Fallback limits for engine components without application configuration.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxHtmlBytes">
+            <summary>Maximum allowed size of the raw HTML input in bytes. Default: 8 MiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxDomDepth">
+            <summary>Maximum nesting depth of the DOM tree. Prevents stack overflows during recursive traversal. Default: 256.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxElementCount">
+            <summary>Maximum total number of DOM elements in the parsed document. Default: 100 000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxImagePixels">
+            <summary>Maximum total pixel count (width × height) for any single decoded image. Default: 25 000 000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxPages">
+            <summary>Maximum physical pages per PDF across all fragments. Can be raised or lowered. Default: 1 000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxRenderDurationMs">
+            <summary>Maximum wall-clock duration in milliseconds allowed for the full render pipeline. Default: 15 000 ms.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfConfigs.PdfLimits.MaxFontFiles">
+            <summary>Maximum number of font files that may be loaded during a single render. Default: 32.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship">
+            <summary>
+            ISO 32000-2 §7.11.3 <c>/AFRelationship</c> value describing how an embedded
+            file (associated file) relates to the PDF document that carries it.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Source">
+            <summary>The embedded file is the original source from which the PDF was produced (<c>/Source</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Data">
+            <summary>The embedded file contains data that is displayed or summarized by the PDF (<c>/Data</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Alternative">
+            <summary>The embedded file is an alternative representation of the PDF content (<c>/Alternative</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Supplement">
+            <summary>The embedded file supplements the PDF content (<c>/Supplement</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Unspecified">
+            <summary>The relationship is not specified (<c>/Unspecified</c>).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfAttachment">
+            <summary>
+            A caller-supplied file embedded in the PDF as an associated file
+            (<c>/Type /Filespec</c> + <c>/EmbeddedFile</c> stream, catalog <c>/AF</c> array and
+            <c>/Names /EmbeddedFiles</c> name tree). Embedding arbitrary files requires
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/>/<see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3u"/> (ISO 19005-3)
+            or no PDF/A conformance claim; <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/> rejects attachments
+            because ISO 19005-2 only permits embedded files that are themselves PDF/A-2 conformant.
+            </summary>
+            <remarks>
+            Limits enforced by the writer (typed <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException"/> /
+            <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfInputLimitException"/> on violation): at most 32 attachments,
+            at most 32 MiB per file and 64 MiB in total. <see cref="P:Muonroi.Pdf.Abstractions.PdfAttachment.FileName"/> is sanitized to its
+            final path component (directory parts and control characters are stripped) and must be
+            unique within the document (case-insensitive).
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfAttachment.FileName">
+            <summary>File name shown to readers (e.g. <c>"invoice.xml"</c>). Directory parts are stripped.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfAttachment.MimeType">
+            <summary>
+            MIME type written as the embedded-file stream <c>/Subtype</c> (e.g. <c>"text/xml"</c>).
+            Null/empty defaults to <c>"application/octet-stream"</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfAttachment.Description">
+            <summary>Optional human-readable description (<c>/Desc</c> in the file specification).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfAttachment.Relationship">
+            <summary>Relationship of this file to the document. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfAttachmentRelationship.Supplement"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfAttachment.Data">
+            <summary>Raw file bytes. Stored FlateDecode-compressed; readers recover them byte-for-byte.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFacturXProfile">
+            <summary>
+            Factur-X 1.0 / ZUGFeRD 2.x invoice profile, written to XMP as
+            <c>fx:ConformanceLevel</c> using the exact profile names mandated by the specification.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.Minimum">
+            <summary>Header-only profile; XMP value <c>MINIMUM</c>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.BasicWl">
+            <summary>Header + VAT breakdown, no invoice lines; XMP value <c>BASIC WL</c>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.Basic">
+            <summary>EN 16931 subset with invoice lines; XMP value <c>BASIC</c>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.En16931">
+            <summary>Full EN 16931 semantic model; XMP value <c>EN 16931</c>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.Extended">
+            <summary>EN 16931 superset with Factur-X extensions; XMP value <c>EXTENDED</c>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFacturXOptions">
+            <summary>
+            Factur-X 1.0 / ZUGFeRD 2.x hybrid e-invoice packaging: the caller-supplied UN/CEFACT
+            Cross Industry Invoice XML is embedded as <c>factur-x.xml</c>
+            (<c>/AFRelationship /Alternative</c>, MIME <c>text/xml</c>) in a PDF/A-3 document whose
+            XMP metadata declares the <c>fx:</c> extension schema
+            (<c>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</c>) including the
+            <c>pdfaExtension:schemas</c> description required by ISO 19005-3.
+            </summary>
+            <remarks>
+            Contract: the caller generates the invoice XML (this library does not generate or
+            schematron-validate EN 16931 content); the writer only checks that <see cref="P:Muonroi.Pdf.Abstractions.PdfFacturXOptions.Xml"/>
+            is non-empty, at most 32 MiB, and well-formed XML. The declared <see cref="P:Muonroi.Pdf.Abstractions.PdfFacturXOptions.Profile"/>
+            must match the profile URN inside the XML
+            (<c>GuidelineSpecifiedDocumentContextParameter/ram:ID</c>) — receivers cross-check them.
+            Setting this option implies PDF/A-3: when <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Conformance"/>
+            is <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.None"/> it is upgraded to
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/>; <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/> and
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3u"/> are kept as-is;
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/> is rejected with a typed exception.
+            Encryption is likewise rejected, as for every PDF/A level.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFacturXOptions.Xml">
+            <summary>UTF-8 encoded Cross Industry Invoice XML supplied by the caller.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFacturXOptions.Profile">
+            <summary>Declared Factur-X profile. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfFacturXProfile.En16931"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFacturXOptions.Version">
+            <summary>Factur-X specification version written as <c>fx:Version</c>. Default <c>"1.0"</c>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFormFieldType">
+            <summary>
+            Kind of interactive AcroForm field (ISO 32000-1 §12.7) emitted by the writer.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.Text">
+            <summary>Free-text field (<c>/FT /Tx</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.CheckBox">
+            <summary>Single check box (<c>/FT /Btn</c> without the radio flag).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.RadioButton">
+            <summary>
+            One choice of a radio-button group (<c>/FT /Btn</c> with the radio flag).
+            All fields sharing the same <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.Name"/> form one group;
+            each carries a distinct <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.ExportValue"/>.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.DropDown">
+            <summary>Drop-down choice field (<c>/FT /Ch</c> with the combo flag, non-editable).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor">
+            <summary>
+            Anchors a <see cref="T:Muonroi.Pdf.Abstractions.PdfFormField"/> to a placeholder in the HTML template
+            instead of absolute page coordinates. After layout + pagination the engine
+            finds the placeholder and computes the widget's page and rectangle from
+            where it actually landed — so the field follows the template when content
+            above it grows, wraps, or pushes it to another page.
+            </summary>
+            <remarks>
+            Two placeholder forms are recognised (use either, or both):
+            <list type="bullet">
+            <item>an element carrying <c>data-mr-field="key"</c>, typically an empty
+            inline placeholder sized like the field:
+            <c>&lt;span data-mr-field="customer_name" style="display:inline-block;width:220pt;height:20pt"&gt;&lt;/span&gt;</c>
+            (block elements and table cells work too — the field takes the element's
+            position, and its size when <see cref="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.MatchPlaceholderSize"/> is set);</item>
+            <item>a text token <c>{{key}}</c> written as its own word in the template:
+            the field is placed at the token's position and the token text is hidden
+            in the rendered PDF.</item>
+            </list>
+            A placeholder that cannot be found fails the render with
+            <c>FORM-ANCHOR-NOT-FOUND</c> instead of silently misplacing the field.
+            When the same text token repeats (e.g. inside a repeating table header)
+            the first occurrence in document order wins; duplicate
+            <c>data-mr-field</c> elements are an error (<c>FORM-ANCHOR-DUPLICATE</c>).
+            Radio choices each anchor to their own placeholder key
+            (e.g. <c>payment_cash</c>, <c>payment_card</c>).
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.Placeholder">
+            <summary>
+            Placeholder key: matches <c>data-mr-field="key"</c> or the text token
+            <c>{{key}}</c>. Braces are optional — <c>"customer_name"</c> and
+            <c>"{{customer_name}}"</c> are equivalent.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.OffsetX">
+            <summary>Horizontal offset in points from the placeholder's left edge. Default 0.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.OffsetY">
+            <summary>Vertical offset in points from the placeholder's top edge. Default 0.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.MatchPlaceholderSize">
+            <summary>
+            Take the widget width/height from the placeholder element's laid-out
+            size instead of <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.Width"/>/<see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.Height"/>.
+            Only meaningful for <c>data-mr-field</c> element placeholders (a text
+            token's width is the token text width). Default false.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.Key">
+            <summary>The placeholder key with any surrounding <c>{{ }}</c> removed.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFormField">
+            <summary>
+            One fillable AcroForm field placed at an absolute position on a page.
+            Attach fields to a render via <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FormFields"/>; they are
+            emitted as real widget annotations plus entries in the catalog <c>/AcroForm</c>
+            dictionary, alongside (not instead of) the optional signature field.
+            </summary>
+            <remarks>
+            Coordinates are PDF points with the origin at the <b>top-left</b> of the page,
+            matching <see cref="T:Muonroi.Pdf.Abstractions.PdfSignatureAppearance"/> and the layout engine.
+            Prefer the factory methods (<see cref="M:Muonroi.Pdf.Abstractions.PdfFormField.Text(System.String,System.Int32,System.Single,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.Boolean,System.Nullable{System.Int32},System.Single,System.String)"/>, <see cref="M:Muonroi.Pdf.Abstractions.PdfFormField.CheckBox(System.String,System.Int32,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.Boolean,System.String,System.String)"/>,
+            <see cref="M:Muonroi.Pdf.Abstractions.PdfFormField.Radio(System.String,System.String,System.Int32,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.String)"/>, <see cref="M:Muonroi.Pdf.Abstractions.PdfFormField.DropDown(System.String,System.Collections.Generic.IReadOnlyList{System.String},System.Int32,System.Single,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.Single,System.String)"/>) over setting properties by hand —
+            they fill in the type-specific invariants.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Name">
+            <summary>
+            Fully-qualified field name (<c>/T</c>). Must be non-empty, unique within the
+            document (except radio choices, which share a name to form a group), and must
+            not contain <c>.</c> (the hierarchy separator) — use e.g. <c>customer_name</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Type">
+            <summary>Field kind. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.Text"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.PageIndex">
+            <summary>Zero-based page index the widget is placed on. Must exist in the rendered document.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.X">
+            <summary>Left offset in points from the page left edge.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Y">
+            <summary>Top offset in points from the page top edge.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Width">
+            <summary>Widget width in points. Must be positive.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Height">
+            <summary>Widget height in points. Must be positive.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.DefaultValue">
+            <summary>
+            Default/current value (<c>/V</c> and <c>/DV</c>).
+            Text/drop-down: the literal value (drop-down must be one of <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.Options"/>).
+            Check box: <c>"true"</c>/<c>"false"</c> (or the <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.ExportValue"/>).
+            Radio group: set on any one choice to the <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.ExportValue"/> that starts selected.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Options">
+            <summary>Choice list for <see cref="F:Muonroi.Pdf.Abstractions.PdfFormFieldType.DropDown"/> (<c>/Opt</c>). Required, non-empty, distinct.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.ExportValue">
+            <summary>
+            On-state name for check box / radio choice (the value submitted when selected).
+            Defaults to <c>"Yes"</c> for a check box; required and distinct per radio choice.
+            Must be a valid PDF name token (letters, digits, <c>_</c>, <c>-</c>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.ReadOnly">
+            <summary>Read-only flag (<c>/Ff</c> bit 1): viewer must not allow editing.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Required">
+            <summary>Required flag (<c>/Ff</c> bit 2): viewer should demand a value before submit.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Multiline">
+            <summary>Multi-line text field (<c>/Ff</c> bit 13). Text fields only.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.MaxLength">
+            <summary>Maximum input length (<c>/MaxLen</c>). Text fields only; null = unlimited.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.FontSize">
+            <summary>Font size in points for the field appearance (<c>/DA</c>). 0 = auto-size.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Tooltip">
+            <summary>Alternate field name / tooltip (<c>/TU</c>), shown by viewers and screen readers.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfFormField.Anchor">
+            <summary>
+            Placeholder anchor. When set, <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.PageIndex"/>, <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.X"/>
+            and <see cref="P:Muonroi.Pdf.Abstractions.PdfFormField.Y"/> are ignored — the engine resolves them from the
+            placeholder's laid-out position (and the size too, when
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfFormFieldAnchor.MatchPlaceholderSize"/> is set).
+            Null (default) keeps the historic absolute-coordinate placement.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfFormField.AnchoredTo(System.String,System.Single,System.Single,System.Boolean)">
+            <summary>
+            Returns a copy of this field anchored to the template placeholder
+            <paramref name="placeholder"/> (<c>data-mr-field="key"</c> element or
+            <c>{{key}}</c> text token; braces optional). The page/coordinate
+            arguments of the factory that created the field become irrelevant —
+            pass 0s. Example:
+            <code>
+            PdfFormField.Text("customer_name", 0, 0, 0, width: 220, height: 20, required: true)
+                .AnchoredTo("customer_name")
+            </code>
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfFormField.Text(System.String,System.Int32,System.Single,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.Boolean,System.Nullable{System.Int32},System.Single,System.String)">
+            <summary>Creates a free-text field.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfFormField.CheckBox(System.String,System.Int32,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.Boolean,System.String,System.String)">
+            <summary>Creates a check box. <paramref name="isChecked"/> sets the initial on/off state.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfFormField.Radio(System.String,System.String,System.Int32,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.String)">
+            <summary>
+            Creates one radio choice. Repeat with the same <paramref name="groupName"/> and a
+            distinct <paramref name="exportValue"/> per choice; pass
+            <paramref name="selectedExportValue"/> (on any one choice) to pre-select a choice.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfFormField.DropDown(System.String,System.Collections.Generic.IReadOnlyList{System.String},System.Int32,System.Single,System.Single,System.Single,System.Single,System.String,System.Boolean,System.Boolean,System.Single,System.String)">
+            <summary>Creates a non-editable drop-down choice field.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfHeaderFooter">
+            <summary>
+            Header or footer content rendered into the page margin box.
+            </summary>
+            <remarks>
+            Supports CSS spec page counters via <c>counter(page)</c> and <c>counter(pages)</c> only.
+            wkhtmltopdf-style tokens such as <c>[page]</c>, <c>[topage]</c>, <c>[date]</c> are not supported —
+            migrate templates to CSS counters or the <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.LeftHtml"/> / <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.CenterHtml"/> / <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.RightHtml"/> fragments.
+            </remarks>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfHeaderFooter.#ctor(System.String,System.String,System.String,System.Double,System.Boolean)">
+            <summary>
+            Header or footer content rendered into the page margin box.
+            </summary>
+            <remarks>
+            Supports CSS spec page counters via <c>counter(page)</c> and <c>counter(pages)</c> only.
+            wkhtmltopdf-style tokens such as <c>[page]</c>, <c>[topage]</c>, <c>[date]</c> are not supported —
+            migrate templates to CSS counters or the <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.LeftHtml"/> / <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.CenterHtml"/> / <see cref="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.RightHtml"/> fragments.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.FullWidthHtml">
+            <summary>One HTML fragment across the printable width, mutually exclusive with the three columns.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfHeaderFooter.SpacingMm">
+            <summary>
+            Gap in millimetres between the band and the body, like wkhtmltopdf/DinkToPdf
+            <c>HeaderSettings.Spacing</c> / <c>FooterSettings.Spacing</c>. When set, a header sits in the top
+            margin with its bottom this far above the body, and a footer in the bottom margin with its top
+            this far below the body; the margin grows only when the band and the gap do not fit. Null
+            (default) keeps the band anchored to the page edge.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfMargins">
+            <summary>
+            Page margins in millimetres. All values clamped to [0, 100] by the engine.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfMargins.#ctor(System.Double,System.Double,System.Double,System.Double)">
+            <summary>
+            Page margins in millimetres. All values clamped to [0, 100] by the engine.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfMargins.Default10mm">
+            <summary>10 mm uniform margins — the default for reports.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfMargins.Default20mm">
+            <summary>20 mm uniform margins — typical for letters and contracts.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfMargins.Zero">
+            <summary>Zero margins — caller takes responsibility for safe bleed area.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfMargins.Uniform(System.Double)">
+            <summary>Creates uniform margins from a single millimetre value.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfOrientation">
+            <summary>
+            Page orientation for the rendered PDF.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfOrientation.Portrait">
+            <summary>Taller than wide.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfOrientation.Landscape">
+            <summary>Wider than tall.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfPageSize">
+            <summary>
+            Standard PDF page sizes supported by the rendering engine.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPageSize.A4">
+            <summary>A4 paper (210 x 297 mm).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPageSize.A5">
+            <summary>A5 paper (148 x 210 mm).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPageSize.A3">
+            <summary>A3 paper (297 x 420 mm).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPageSize.Letter">
+            <summary>US Letter (8.5 x 11 in).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPageSize.Legal">
+            <summary>US Legal (8.5 x 14 in).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfRenderOptions">
+            <summary>
+            Per-call rendering options. Independent of any singleton configuration; safe to vary per request.
+            </summary>
+            <remarks>
+            Tenant context flows ambiently via <c>ITenantContext</c> resolved from DI — do not
+            thread a tenant identifier through this options record.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.PageSize">
+            <summary>Target page size. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfPageSize.A4"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Orientation">
+            <summary>Page orientation. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfOrientation.Portrait"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Margins">
+            <summary>Page margins in millimetres. Default 10 mm uniform.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Zoom">
+            <summary>
+            Uniform content scale. The document (body and running header/footer) is laid out on a
+            virtual page of <c>page size / Zoom</c> and painted onto the real page scaled by
+            <c>Zoom</c>; the physical page size and margins do not change. Default <c>1</c>
+            (1 CSS px = 0.75 pt). Use about <c>0.8</c> to reproduce wkhtmltopdf/DinkToPdf output,
+            whose page stream applies a 0.8 scale (1 CSS px ≈ 0.6 pt). Valid range: (0, 10].
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.ShrinkToFit">
+            <summary>
+            Shrink a document whose laid-out content is wider than the printable width, like
+            wkhtmltopdf/DinkToPdf <c>EnableIntelligentShrinking</c>. The document is laid out again on a
+            wider virtual page and painted with a smaller scale than <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Zoom"/>, never below
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.MinZoom"/>. Each document of a multi-page render shrinks on its own. Default
+            <c>false</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.MinZoom">
+            <summary>
+            Smallest scale <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.ShrinkToFit"/> may apply. Default <c>0.5</c>, the limit of
+            wkhtmltopdf's intelligent shrinking. Valid range: (0, 10].
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Header">
+            <summary>Optional running header.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Footer">
+            <summary>Optional running footer.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Watermark">
+            <summary>Optional plain-text watermark behind the content on every printed page.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.ImageWatermark">
+            <summary>Optional centered image behind the content, resolved through the normal image pipeline.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.EnablePrintDiagnostics">
+            <summary>Include page and element warnings in the render result. No field values are recorded.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.ThrowOnMissingGlyphs">
+            <summary>
+            When <see langword="true"/>, abort rendering with a <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException"/>
+            (rule <c>FONT-MISSING-GLYPH</c>) if any shaped codepoint has no glyph in its resolved font,
+            instead of rendering it as <c>.notdef</c>. Missing glyphs are always reported as
+            <c>font.missing-glyph</c> warnings in <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderResult.Diagnostics"/> regardless of
+            this option and of <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.EnablePrintDiagnostics"/>. Default <see langword="false"/>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.PreferNativeFontStyles">
+            <summary>Embed distinct available font variants before falling back to synthetic styling.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.DefaultEncoding">
+            <summary>Source HTML encoding. Default UTF-8.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.UserStyleSheet">
+            <summary>
+            User stylesheet appended after document stylesheets. Cascade order matches CSS spec
+            (author origin), unlike wkhtmltopdf which placed it last regardless of specificity.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Policy">
+            <summary>
+            CSS subset policy. When null, the engine uses the policy registered via DI;
+            in absence of a registered policy, <c>DefaultStrictPolicy</c> applies.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FontResolver">
+            <summary>
+            Per-call font resolver override. When null, the engine uses the resolver registered via DI.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FontFallbackProvider">
+            <summary>
+            Per-call font fallback provider: faces consulted after the CSS <c>font-family</c> stack
+            for codepoints no stack family covers (CJK, Arabic, …). Merged ahead of any
+            <see cref="T:Muonroi.Pdf.Abstractions.IFontFallbackProvider"/> registrations from DI. Only faces that text actually
+            resolves to are subset and embedded.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.ResourceResolver">
+            <summary>
+            Per-call resource resolver override. When null, the engine uses the resolver registered via DI.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.CorrelationId">
+            <summary>
+            Correlation identifier emitted in telemetry tags. Not used for tenant scoping (use <c>ITenantContext</c>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.TemplateId">
+            <summary>
+            Template identifier emitted in telemetry tags (hashed, no content). Optional but recommended.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Encryption">
+            <summary>Optional ISO 32000 AES-128/AES-256 password encryption and permission settings.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Conformance">
+            <summary>Optional archival PDF/A conformance level (e.g. <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Attachments">
+            <summary>
+            Optional files embedded as associated files (catalog <c>/AF</c> +
+            <c>/Names /EmbeddedFiles</c>). Arbitrary files require
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/>/<see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3u"/>,
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4f"/> or no PDF/A claim;
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/> rejects attachments and base
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4"/>/<see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4e"/>
+            only accept attachments that are themselves PDF/A conforming
+            (part 1, 2 or 4 identification). Empty/null = none.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FacturX">
+            <summary>
+            Optional Factur-X 1.0 / ZUGFeRD 2.x hybrid e-invoice packaging: embeds the
+            caller-supplied invoice XML as <c>factur-x.xml</c> in a PDF/A-3 document.
+            Implies PDF/A-3 (upgrades <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.None"/> to
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/>; rejects <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.EnableTaggedPdf">
+            <summary>
+            When <see langword="true"/>, emits PDF/UA-1 tagged structure (<c>/StructTreeRoot</c>, <c>/MarkInfo</c>,
+            <c>/ParentTree</c>, <c>BDC</c>/<c>EMC</c> marked content, and <c>pdfuaid:part=1</c> XMP metadata).
+            Kept for backward compatibility; prefer <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.UaConformance"/>. When both are set,
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.UaConformance"/> wins.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.UaConformance">
+            <summary>
+            Accessible tagged-PDF level (<see cref="F:Muonroi.Pdf.Abstractions.PdfUaConformance.PdfUa1"/> /
+            <see cref="F:Muonroi.Pdf.Abstractions.PdfUaConformance.PdfUa2"/>). Setting this implies tagged output
+            regardless of <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.EnableTaggedPdf"/>. PDF/UA-2 requires an explicit
+            document language and title in <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Metadata"/>, alternative text on
+            images, and header cells in data tables — violations abort with a typed
+            <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException"/> instead of fabricating values.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.XConformance">
+            <summary>
+            Print-exchange level. <see cref="F:Muonroi.Pdf.Abstractions.PdfXConformance.PdfX4"/> emits the basic
+            ISO 15930-7 envelope (PDF 1.6, <c>pdfxid:GTS_PDFXVersion</c> XMP + Info,
+            <c>/GTS_PDFX</c> output intent with embedded ICC, TrimBox/BleedBox on every
+            page, no encryption). Cannot combine with PDF/A, PDF/UA-2, attachments,
+            Factur-X, signatures or form fields.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.WriterMode">
+            <summary>Output writer buffering/compression mode. Default: <see cref="F:Muonroi.Pdf.Abstractions.PdfWriterMode.Buffered"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Metadata">
+            <summary>Optional document metadata (<c>/Info</c> and XMP metadata stream).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Signature">
+            <summary>Optional PAdES-B/T/LT or PKCS#7 digital signature settings.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.FormFields">
+            <summary>
+            Optional fillable AcroForm fields (text / check box / radio group / drop-down),
+            placed at absolute page positions or anchored to HTML placeholders
+            (<see cref="M:Muonroi.Pdf.Abstractions.PdfFormField.AnchoredTo(System.String,System.Single,System.Single,System.Boolean)"/>). Emitted as widget annotations plus a catalog
+            <c>/AcroForm</c> dictionary; composes with <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Signature"/> (the signature
+            field joins the same <c>/Fields</c> array). Empty/null = no form fields and the
+            output is byte-identical to renders without this option.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfWatermark">
+            <summary>A single centered line of plain text on every page, scaled down to fit.</summary>
+            <param name="Text">The watermark label.</param>
+            <param name="FontSizePt">Maximum physical type size in points.</param>
+            <param name="AngleDegrees">Clockwise rotation in degrees.</param>
+            <param name="Color">CSS color for the watermark text.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfWatermark.#ctor(System.String,System.Single,System.Single,System.String)">
+            <summary>A single centered line of plain text on every page, scaled down to fit.</summary>
+            <param name="Text">The watermark label.</param>
+            <param name="FontSizePt">Maximum physical type size in points.</param>
+            <param name="AngleDegrees">Clockwise rotation in degrees.</param>
+            <param name="Color">CSS color for the watermark text.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfWatermark.Text">
+            <summary>The watermark label.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfWatermark.FontSizePt">
+            <summary>Maximum physical type size in points.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfWatermark.AngleDegrees">
+            <summary>Clockwise rotation in degrees.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfWatermark.Color">
+            <summary>CSS color for the watermark text.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfImageWatermark">
+            <summary>A centered image with preserved aspect ratio on each page.</summary>
+            <param name="Source">Image data URI or a resource URI accepted by the configured resolver.</param>
+            <param name="WidthMm">Maximum printed width in millimetres.</param>
+            <param name="Opacity">Opacity from zero (transparent) to one (opaque).</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfImageWatermark.#ctor(System.String,System.Single,System.Single)">
+            <summary>A centered image with preserved aspect ratio on each page.</summary>
+            <param name="Source">Image data URI or a resource URI accepted by the configured resolver.</param>
+            <param name="WidthMm">Maximum printed width in millimetres.</param>
+            <param name="Opacity">Opacity from zero (transparent) to one (opaque).</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfImageWatermark.Source">
+            <summary>Image data URI or a resource URI accepted by the configured resolver.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfImageWatermark.WidthMm">
+            <summary>Maximum printed width in millimetres.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfImageWatermark.Opacity">
+            <summary>Opacity from zero (transparent) to one (opaque).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfRenderResult">
+            <summary>
+            Result of a successful render. The <see cref="T:System.IO.Stream"/> overload of
+            <see cref="T:Muonroi.Pdf.Abstractions.IMPdfService"/> writes directly to a caller-owned stream and returns this
+            metadata without buffering the full document.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfRenderResult.#ctor(System.Int32,System.Int64,System.TimeSpan,System.String,System.String,System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Abstractions.Policy.PolicyViolation})">
+            <summary>
+            Result of a successful render. The <see cref="T:System.IO.Stream"/> overload of
+            <see cref="T:Muonroi.Pdf.Abstractions.IMPdfService"/> writes directly to a caller-owned stream and returns this
+            metadata without buffering the full document.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportAlign">
+            <summary>Horizontal alignment of a report column.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfReportAlign.Left">
+            <summary>Left aligned (default for text).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfReportAlign.Center">
+            <summary>Center aligned.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfReportAlign.Right">
+            <summary>Right aligned (typical for numbers).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfAggregateFunction">
+            <summary>
+            Aggregate computed over a column for each group subtotal and the grand total.
+            Aggregates are computed in the core model (not by the HTML layer) from the raw
+            cell values; only numeric cell values (int/long/decimal/double/float/…) take
+            part — nulls and non-numeric values are skipped, except <see cref="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Count"/>
+            which counts rows.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.None">
+            <summary>No aggregate; the subtotal/grand-total cell stays empty.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Sum">
+            <summary>Sum of numeric values.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Count">
+            <summary>Number of detail rows.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Average">
+            <summary>Mean of numeric values.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Minimum">
+            <summary>Smallest numeric value.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.Maximum">
+            <summary>Largest numeric value.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportColumn">
+            <summary>One detail column of a master-detail report.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportColumn.Header">
+            <summary>Column header text (repeated at the top of every page the table spans).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportColumn.Align">
+            <summary>Cell alignment. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfReportAlign.Left"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportColumn.Aggregate">
+            <summary>Aggregate for subtotal/grand-total rows. Default <see cref="F:Muonroi.Pdf.Abstractions.PdfAggregateFunction.None"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportColumn.Format">
+            <summary>
+            .NET format string applied to cell values and aggregates when they are
+            <see cref="T:System.IFormattable"/> (e.g. <c>"N0"</c>, <c>"#,##0"</c>, <c>"dd/MM/yyyy"</c>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportColumn.WidthPercent">
+            <summary>Optional column width as a percentage of the table width (1–100).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportMasterField">
+            <summary>One label/value pair of the master (header) section, e.g. customer, date, invoice no.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportMasterField.#ctor(System.String,System.String)">
+            <summary>One label/value pair of the master (header) section, e.g. customer, date, invoice no.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportRow">
+            <summary>One detail row: raw cell values, one per column, in column order.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportRow.#ctor(System.Collections.Generic.IReadOnlyList{System.Object})">
+            <summary>One detail row: raw cell values, one per column, in column order.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportGroup">
+            <summary>
+            One group of detail rows sharing a group key, with its computed subtotals
+            (one entry per column; null where the column has no aggregate or no numeric data).
+            An ungrouped report has a single group with a null <see cref="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Key"/>.
+            Groups nest: a group with <see cref="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Children"/> is an intermediate level
+            (its <see cref="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Rows"/> is empty and its subtotals aggregate every descendant
+            detail row); a leaf group carries the detail <see cref="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Rows"/> directly.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Key">
+            <summary>Group key text; null for an ungrouped report.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Label">
+            <summary>Group header label shown above the group's rows; null hides the header row.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Level">
+            <summary>Zero-based nesting level (0 = outermost group; ungrouped = 0).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Rows">
+            <summary>
+            Detail rows in input order. Only leaf groups carry rows; intermediate
+            groups aggregate through <see cref="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Children"/> instead.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Children">
+            <summary>Nested sub-groups (next grouping level), in first-appearance order.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Subtotals">
+            <summary>
+            Computed subtotal per column over every descendant detail row
+            (see <see cref="T:Muonroi.Pdf.Abstractions.PdfAggregateFunction"/>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.IsIntermediate">
+            <summary>True when this group has nested sub-groups instead of direct rows.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.RowCount">
+            <summary>Total detail rows in this group including all descendants.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportGroup.Depth">
+            <summary>Depth of this subtree: 1 for a leaf group, +1 per nesting level below.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportDocument">
+            <summary>
+            Built master-detail report model: a master header section (title + label/value
+            fields), grouped detail rows with per-group subtotals, and a grand-total row.
+            Build it with <see cref="T:Muonroi.Pdf.Abstractions.PdfReportBuilder`1"/> and render it through the normal
+            pipeline via <c>IMPdfService.RenderReportAsync</c> / <c>MPdf.RenderReportAsync</c>
+            (in Muonroi.Pdf), which compile the model to HTML — a repeating <c>&lt;thead&gt;</c>,
+            keep-together group/subtotal rows, optional page break per group — and run the
+            existing parse → layout → paginate → write pipeline, so running page
+            header/footer, encryption, signing and AcroForm fields all compose as usual.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.Title">
+            <summary>Report title (master heading). Null/empty hides it.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.Subtitle">
+            <summary>Optional subtitle under the title.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.MasterFields">
+            <summary>Master-section label/value pairs shown above the detail table.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.Columns">
+            <summary>Detail columns, in display order. At least one is required.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.Groups">
+            <summary>Groups of detail rows, in first-appearance order of their key.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.GrandTotals">
+            <summary>Computed grand total per column (null where not applicable).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.RowCount">
+            <summary>Total number of detail rows across all groups.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.PageHeader">
+            <summary>Running page header repeated on every page (explicit render options win over this).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.PageFooter">
+            <summary>Running page footer repeated on every page (explicit render options win over this).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.ShowSubtotals">
+            <summary>Show a subtotal row after each group. Default true (grouped reports only).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.ShowGrandTotal">
+            <summary>Show the grand-total row at the end of the table. Default true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.SubtotalLabel">
+            <summary>Label of each subtotal row. Default "Tổng phụ".</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.GrandTotalLabel">
+            <summary>Label of the grand-total row. Default "Tổng cộng".</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.GroupPageBreakBefore">
+            <summary>
+            Start each outermost group (except the first) on a new page. Default false.
+            Nested sub-groups never force a page break by themselves.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.RepeatGroupHeaders">
+            <summary>
+            Repeat the active group header rows (every nesting level) under the column
+            header at the top of continuation pages, so a group spanning pages stays
+            identified. Default true. The header row itself is never duplicated when
+            the page break lands exactly on it.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.GroupDepth">
+            <summary>
+            Number of grouping levels (0 = ungrouped, 1 = single-level grouping,
+            2–3 = nested groups).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.RepeatColumnHeader">
+            <summary>Repeat the column header row at the top of continuation pages. Default true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.EmptyText">
+            <summary>Text shown instead of detail rows when the report has no data.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfReportDocument.CultureName">
+            <summary>
+            Culture name used for cell/aggregate formatting (e.g. <c>"vi-VN"</c>).
+            Null = invariant culture.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportDocument.ToHtml">
+            <summary>
+            Compiles the model to the HTML fed into the rendering pipeline.
+            All model text is HTML-escaped — data values can never inject markup.
+            Exposed for inspection/testing; rendering normally goes through
+            <c>RenderReportAsync</c> so header/footer merging is handled for you.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfReportBuilder`1">
+            <summary>
+            Friendly builder for a master-detail report over detail rows of type
+            <typeparamref name="T"/>: master header fields, repeating detail rows,
+            optional grouping with subtotals, and a grand total. Aggregates are computed
+            here, in the core model — the HTML layer only formats them.
+            </summary>
+            <example>
+            <code>
+            PdfReportDocument report = new PdfReportBuilder&lt;OrderLine&gt;("Báo cáo bán hàng")
+                .MasterField("Khách hàng", order.CustomerName)
+                .Column("Sản phẩm", x =&gt; x.Name)
+                .Column("SL", x =&gt; x.Quantity, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
+                .Column("Thành tiền", x =&gt; x.Amount, PdfReportAlign.Right, PdfAggregateFunction.Sum, "N0")
+                .GroupBy(x =&gt; x.Category)
+                .Culture("vi-VN")
+                .Rows(lines)
+                .Build();
+            (byte[] pdf, _) = await MPdf.RenderReportToBytesAsync(report);
+            </code>
+            </example>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.#ctor(System.String)">
+            <summary>Creates a builder, optionally with the report title.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Title(System.String)">
+            <summary>Sets the report title (master heading).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Subtitle(System.String)">
+            <summary>Sets the subtitle under the title.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.MasterField(System.String,System.Object,System.String)">
+            <summary>Adds a master-section label/value pair (formatted at Build with the report culture).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Column(System.String,System.Func{`0,System.Object},Muonroi.Pdf.Abstractions.PdfReportAlign,Muonroi.Pdf.Abstractions.PdfAggregateFunction,System.String,System.Nullable{System.Double})">
+            <summary>
+            Adds a detail column. <paramref name="selector"/> extracts the raw cell value;
+            numeric values feed <paramref name="aggregate"/> subtotals/grand total.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.MaxGroupLevels">
+            <summary>Maximum supported grouping depth (outermost → innermost).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.GroupBy(System.Func{`0,System.Object},System.Func{System.Object,System.String})">
+            <summary>
+            Adds one grouping level. Call repeatedly for nested groups, outermost
+            first — e.g. <c>.GroupBy(x =&gt; x.Region).GroupBy(x =&gt; x.Category)
+            .GroupBy(x =&gt; x.Brand)</c> builds a 3-level report where every level
+            gets its own header row and subtotal (aggregated over all descendant
+            rows), plus the grand total. Groups keep first-appearance order at
+            every level and rows keep input order within a leaf group (sort the
+            input first if you want sorted groups). <paramref name="labelSelector"/>
+            customises this level's group header text; default is the key's text.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Rows(System.Collections.Generic.IEnumerable{`0})">
+            <summary>Appends detail rows.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.AddRow(`0)">
+            <summary>Appends one detail row.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.PageHeader(Muonroi.Pdf.Abstractions.PdfHeaderFooter)">
+            <summary>Running page header repeated on every page (explicit render options win).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.PageFooter(Muonroi.Pdf.Abstractions.PdfHeaderFooter)">
+            <summary>Running page footer repeated on every page (explicit render options win).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.ShowSubtotals(System.Boolean)">
+            <summary>Shows/hides per-group subtotal rows (default shown).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.ShowGrandTotal(System.Boolean)">
+            <summary>Shows/hides the grand-total row (default shown).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.SubtotalLabel(System.String)">
+            <summary>Sets the subtotal row label (default "Tổng phụ").</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.GrandTotalLabel(System.String)">
+            <summary>Sets the grand-total row label (default "Tổng cộng").</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.GroupPageBreakBefore(System.Boolean)">
+            <summary>Starts each outermost group except the first on a new page.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.RepeatColumnHeader(System.Boolean)">
+            <summary>Repeats the column header on continuation pages (default true).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.RepeatGroupHeaders(System.Boolean)">
+            <summary>
+            Repeats the active group headers (all levels) under the column header on
+            continuation pages (default true).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.EmptyText(System.String)">
+            <summary>Text shown when there are no detail rows.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Culture(System.String)">
+            <summary>Culture for number/date formatting, e.g. <c>"vi-VN"</c> (default invariant).</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfReportBuilder`1.Build">
+            <summary>Computes groups/subtotals/grand totals and returns the immutable model.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfPermissions">
+            <summary>
+            ISO 32000-1 Table 22 user access permission flags for encrypted PDF documents.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.None">
+            <summary>No optional permissions granted.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.Print">
+            <summary>Bit 3: Print the document (possibly degraded).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.ModifyContents">
+            <summary>Bit 4: Modify document contents.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.CopyContents">
+            <summary>Bit 5: Copy or extract text and graphics.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.ModifyAnnotations">
+            <summary>Bit 6: Add or modify text annotations and form fields.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.FillForms">
+            <summary>Bit 9: Fill in existing interactive form fields.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.ExtractAccessibility">
+            <summary>Bit 10: Extract text/graphics for accessibility.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.Assemble">
+            <summary>Bit 11: Assemble document (insert, rotate, delete pages).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.PrintHighQuality">
+            <summary>Bit 12: Print at full high resolution.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfPermissions.AllowAll">
+            <summary>All standard user permissions granted.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfEncryptionAlgorithm">
+            <summary>
+            Supported ISO 32000 PDF encryption algorithms.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfEncryptionAlgorithm.Aes128">
+            <summary>ISO 32000-1 V=4 R=4 AES-128-CBC (<c>/CFM /AESV2</c>).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfEncryptionAlgorithm.Aes256">
+            <summary>ISO 32000-2 V=5 R=6 AES-256-CBC (<c>/CFM /AESV3</c>) with SHA-256/384/512 Algorithm 2.B key derivation.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfEncryptionOptions">
+            <summary>
+            Password protection and permission settings for ISO 32000-1 AES-128 (V=4 R=4) or ISO 32000-2 AES-256 (V=5 R=6) PDF encryption.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfEncryptionOptions.Algorithm">
+            <summary>Encryption cipher and revision. Default: <see cref="F:Muonroi.Pdf.Abstractions.PdfEncryptionAlgorithm.Aes128"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfEncryptionOptions.UserPassword">
+            <summary>Optional user password required to open the PDF. Empty/null allows opening with restricted permissions.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfEncryptionOptions.OwnerPassword">
+            <summary>Optional owner password granting full permissions. Defaults to <see cref="P:Muonroi.Pdf.Abstractions.PdfEncryptionOptions.UserPassword"/> when omitted.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfEncryptionOptions.Permissions">
+            <summary>User access permissions enforced when opened with the user password.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfAConformance">
+            <summary>
+            Archival PDF/A conformance level.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.None">
+            <summary>Standard PDF 1.7 output (default).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b">
+            <summary>ISO 19005-2 (PDF/A-2b): XMP metadata, sRGB OutputIntent ICC profile, embedded subset fonts, no encryption.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b">
+            <summary>
+            ISO 19005-3 (PDF/A-3b): like <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA2b"/> plus arbitrary embedded associated
+            files (<see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Attachments"/> / Factur-X). XMP declares
+            <c>pdfaid:part=3</c>, <c>pdfaid:conformance=B</c>.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3u">
+            <summary>
+            ISO 19005-3 (PDF/A-3u): like <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA3b"/> with Unicode mapping
+            (<c>/ToUnicode</c> CMaps, always emitted by this writer) for all text.
+            XMP declares <c>pdfaid:part=3</c>, <c>pdfaid:conformance=U</c>.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4">
+            <summary>
+            ISO 19005-4:2020 (PDF/A-4): PDF 2.0 header, XMP <c>pdfaid:part=4</c> +
+            <c>pdfaid:rev=2020</c> and <b>no</b> <c>pdfaid:conformance</c> entry (the base
+            profile has no letter), sRGB OutputIntent, embedded subset fonts, no
+            encryption, and no <c>/Info</c> dictionary at all
+            (ISO 19005-4 §6.1.3 forbids the trailer <c>/Info</c> key without
+            <c>/PieceInfo</c> — title/author travel in XMP only). Embedded files are
+            only permitted when they are themselves PDF/A conforming (part 1, 2 or 4
+            identification in their XMP); use <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4f"/> for arbitrary files.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4e">
+            <summary>
+            ISO 19005-4:2020 Annex B (PDF/A-4e, engineering): like <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4"/>
+            with XMP <c>pdfaid:conformance=E</c>. The engineering extensions (3D /
+            RichMedia annotations) are permitted by the profile but are not generated
+            by this HTML/CSS writer; embedded files follow the base PDF/A-4 rule
+            (PDF/A-conforming documents only).
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4f">
+            <summary>
+            ISO 19005-4:2020 Annex A (PDF/A-4f): like <see cref="F:Muonroi.Pdf.Abstractions.PdfAConformance.PdfA4"/> with XMP
+            <c>pdfaid:conformance=F</c> plus arbitrary embedded associated files
+            (<see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.Attachments"/>), each with <c>/F</c>, <c>/UF</c>,
+            <c>/Desc</c> and <c>/AFRelationship</c>, registered in the catalog <c>/AF</c>
+            array and the <c>/EmbeddedFiles</c> name tree.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfUaConformance">
+            <summary>
+            Accessible tagged-PDF conformance level (ISO 14289). Orthogonal to
+            <see cref="T:Muonroi.Pdf.Abstractions.PdfAConformance"/>: a file may claim PDF/A and PDF/UA together
+            (e.g. PDF/A-4 + PDF/UA-2, both PDF 2.0 based).
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfUaConformance.None">
+            <summary>No PDF/UA claim. Legacy behaviour: <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.EnableTaggedPdf"/> still selects <see cref="F:Muonroi.Pdf.Abstractions.PdfUaConformance.PdfUa1"/>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfUaConformance.PdfUa1">
+            <summary>
+            ISO 14289-1 (PDF/UA-1): tagged structure tree, <c>/MarkInfo /Marked true</c>,
+            <c>/ViewerPreferences /DisplayDocTitle true</c>, catalog <c>/Lang</c> and XMP
+            <c>pdfuaid:part=1</c>. Missing language/title default to <c>en-US</c> /
+            <c>Document</c> for backward compatibility.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfUaConformance.PdfUa2">
+            <summary>
+            ISO 14289-2:2024 (PDF/UA-2): PDF 2.0 header, XMP <c>pdfuaid:part=2</c> +
+            <c>pdfuaid:rev=2024</c>, structure elements in the PDF 2.0 standard
+            structure namespace (<c>http://iso.org/pdf2/ssn</c>, declared via
+            <c>/StructTreeRoot /Namespaces</c> and per-element <c>/NS</c>), table header
+            cells carrying <c>/Scope /Column</c>. Unlike PDF/UA-1 nothing is fabricated:
+            a missing document language (<see cref="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Language"/>),
+            title (<see cref="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Title"/>), image alternative text or
+            table header cell aborts the render with a typed
+            <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfFormatException"/> (<c>PDFUA2-*</c> rule ids).
+            Cannot be combined with PDF/A-2/-3 or PDF/X-4 (PDF 1.x based profiles).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfXConformance">
+            <summary>
+            Print-exchange conformance level (ISO 15930). Basic PDF/X-4 support: see
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfRenderOptions.XConformance"/> for exactly what is emitted and
+            the documented limits (sRGB output intent, DeviceRGB content colours).
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfXConformance.None">
+            <summary>No PDF/X claim (default).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfXConformance.PdfX4">
+            <summary>
+            ISO 15930-7 (PDF/X-4:2010), basic profile: PDF 1.6 header, XMP
+            <c>pdfxid:GTS_PDFXVersion</c> = <c>PDF/X-4:2010</c> (with the pdfaExtension
+            schema declaration) mirrored in the <c>/Info</c> dictionary together with
+            <c>/Trapped /False</c>, a single <c>/OutputIntents</c> entry with
+            <c>/S /GTS_PDFX</c> and an embedded ICC profile, <c>/TrimBox</c> and
+            <c>/BleedBox</c> equal to the <c>/MediaBox</c> on every page, embedded
+            subset fonts, and no encryption. Attachments, Factur-X, signatures, form
+            fields and combination with PDF/A or PDF/UA-2 are rejected with typed
+            exceptions. Limit: the output intent carries the bundled sRGB profile and
+            page content keeps DeviceRGB colours — suitable as a structural PDF/X-4
+            envelope, not a CMYK press-ready workflow.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfDocumentMetadata">
+            <summary>
+            Document-level metadata written to both the PDF <c>/Info</c> dictionary and XMP metadata stream (when PDF/A is enabled).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Title">
+            <summary>Document title.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Author">
+            <summary>Document author / creator person or organization.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Subject">
+            <summary>Document subject or description.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Keywords">
+            <summary>Comma-separated keywords.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Creator">
+            <summary>Originating application / creator tool name.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocumentMetadata.Language">
+            <summary>BCP-47 document language tag (e.g. "vi-VN", "en-US").</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IPdfTsaTokenProvider">
+            <summary>
+            Pluggable RFC 3161 Time-Stamp Authority (TSA) token provider for PAdES-T signatures.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IPdfTsaTokenProvider.GetTimeStampToken(System.Byte[])">
+            <summary>
+            Requests a DER-encoded RFC 3161 <c>TimeStampToken</c> (<c>ContentInfo</c> wrapping <c>SignedData</c>)
+            for the supplied SHA-256 signature digest.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfTimestampOptions">
+            <summary>
+            RFC 3161 timestamping configuration for PAdES-T (<c>id-aa-signatureTimeStampToken</c>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.TsaUrl">
+            <summary>HTTP/HTTPS URL of an RFC 3161 Time-Stamp Authority (TSA) endpoint.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.Username">
+            <summary>Optional HTTP Basic Auth username for the TSA endpoint.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.Password">
+            <summary>Optional HTTP Basic Auth password for the TSA endpoint.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.TimeoutMilliseconds">
+            <summary>HTTP request timeout in milliseconds. Default: 10,000 ms.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.CustomProvider">
+            <summary>Optional custom/offline TSA token provider (takes precedence over <see cref="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.TsaUrl"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.AsyncCustomProvider">
+            <summary>Optional async TSA token provider (takes precedence over <see cref="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.CustomProvider"/> and <see cref="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.TsaUrl"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTimestampOptions.HttpClient">
+            <summary>Optional caller-supplied HTTP client for the TSA request (custom handler/proxy).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfLtvValidationData">
+            <summary>
+            Long-Term Validation (LTV / PAdES-LT) revocation and chain artifacts embedded in the PDF Document Security Store (<c>/DSS</c>).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfLtvValidationData.ExtraCertificates">
+            <summary>Additional DER-encoded X.509 certificates (intermediate / root / TSA chain) to embed in <c>/DSS /Certs</c> and CMS.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfLtvValidationData.OcspResponses">
+            <summary>DER-encoded RFC 6960 OCSP responses to embed in <c>/DSS /OCSPs</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfLtvValidationData.Crls">
+            <summary>DER-encoded X.509 CRLs to embed in <c>/DSS /CRLs</c>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureAppearance">
+            <summary>
+            Visual appearance stamp rectangle and display options for a visible PDF digital signature widget.
+            Coordinates are in PDF points (origin top-left of page, matching layout coordinates).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.PageIndex">
+            <summary>Zero-based page index where the signature box is placed. Default: 0 (first page).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.X">
+            <summary>Left offset in points from page left edge.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Y">
+            <summary>Top offset in points from page top edge.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Width">
+            <summary>Stamp box width in points. Default: 210 pt.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Height">
+            <summary>Stamp box height in points. Default: 64 pt.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Title">
+            <summary>Optional header title printed at the top of the signature stamp (e.g. "Digitally Signed").</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.AccentColor">
+            <summary>Optional hex accent color for the stamp border/header (e.g. "#0c6b6b").</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ShowSignerName">
+            <summary>Show signer subject CN extracted from the certificate. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ShowReason">
+            <summary>Show signing reason when provided. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ShowLocation">
+            <summary>Show signing location when provided. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ShowDate">
+            <summary>Show UTC signing timestamp. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Preset">
+            <summary>Appearance preset. <see cref="F:Muonroi.Pdf.Abstractions.PdfSignatureAppearancePreset.Vietnamese"/> renders red text with a green tick and Vietnamese labels.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.TextLines">
+            <summary>
+            Custom text lines replacing the generated title/detail lines when non-empty.
+            Rendered with an embedded subset TrueType font (Identity-H): full Unicode.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.TextColor">
+            <summary>Hex color for detail text (e.g. "#c00000"). Null uses the preset/default color.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.BackgroundColor">
+            <summary>Hex background color. Null uses the preset/default tint; "transparent" disables the fill.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.BorderColor">
+            <summary>Hex border color. Null uses <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.AccentColor"/>; "transparent" disables the border.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ShowTick">
+            <summary>Show the check-mark tick badge. Null uses the preset default (shown).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.TickColor">
+            <summary>Hex tick/badge color. Null uses the preset/default (accent, or green for the Vietnamese preset).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.TickOpacity">
+            <summary>Tick/badge opacity 0..1. Default: 1.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ImageBytes">
+            <summary>Optional stamp image (PNG or JPEG bytes) drawn inside the stamp box.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.ImageOpacity">
+            <summary>Stamp image opacity 0..1. Default: 1.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.FontBytes">
+            <summary>
+            Optional custom TrueType font bytes (.ttf) for appearance text, subset and
+            embedded as Identity-H. Null uses the bundled Liberation Sans.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.Vietnamese(System.Int32,System.Single,System.Single,System.Single,System.Single)">
+            <summary>Creates the Vietnamese CA-style preset appearance (red text, green tick).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfWriterMode">
+            <summary>
+            Output buffering and compression strategy for the owned PDF writer.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfWriterMode.Buffered">
+            <summary>Standard buffered PDF 1.7 writer with classic xref table (default; deterministic golden compatibility).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfWriterMode.Streaming">
+            <summary>Low-memory streaming writer that flushes page content and large XObjects directly to the destination stream.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfWriterMode.CompressedObjectStreams">
+            <summary>PDF 1.5+ compressed object streams (<c>/ObjStm</c>) and cross-reference stream (<c>/XRef</c>) for minimal file size.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureOptions">
+            <summary>
+            Cryptographic signing options for PAdES-B/T/LT (<c>ETSI.CAdES.detached</c>) or PKCS#7 (<c>adbe.pkcs7.detached</c>) PDF signatures.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.CertificatePfxBytes">
+            <summary>PKCS#12 / PFX certificate bytes containing the signing certificate and private key (RSA or ECDSA).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.CertificatePassword">
+            <summary>Optional password protecting <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.CertificatePfxBytes"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.FieldName">
+            <summary>Signature form field name. Default: <c>"Signature1"</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.Reason">
+            <summary>Optional reason for signing (e.g. "Approved invoice").</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.Location">
+            <summary>Optional signing location (e.g. "Ho Chi Minh City, VN").</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.ContactInfo">
+            <summary>Optional signer contact information.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.UseCadesDetached">
+            <summary>
+            When <see langword="true"/> (default), emits <c>/SubFilter /ETSI.CAdES.detached</c> with PAdES-B
+            ESS <c>signing-certificate-v2</c> attribute. When <see langword="false"/>, emits <c>/adbe.pkcs7.detached</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.Appearance">
+            <summary>Optional visual stamp appearance on a page (when null, emits an invisible signature widget).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.Timestamp">
+            <summary>Optional RFC 3161 TSA timestamping settings to upgrade signature from PAdES-B to PAdES-T.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.LtvValidationData">
+            <summary>Optional LTV revocation &amp; chain data (<c>/DSS</c>) to upgrade signature to PAdES-LT.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.ExternalSignature">
+            <summary>
+            External signer (HSM / cloud CA). When set, <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.CertificatePfxBytes"/> is not
+            required; the chain comes from <see cref="P:Muonroi.Pdf.Abstractions.IExternalSignature.CertificateChainDer"/>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.ExternalCertificateChainDer">
+            <summary>
+            DER certificate chain (signing certificate first) for the two-phase deferred flow
+            (<c>PdfSigner.PrepareExternalSignatureAsync</c>) when no <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.ExternalSignature"/> is set.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.AdditionalChainCertificatesDer">
+            <summary>Additional DER chain certificates merged with the PFX chain (deduplicated).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.HashAlgorithm">
+            <summary>Digest algorithm for byte-range hash and CMS. Default: SHA-256.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.RsaPadding">
+            <summary>RSA padding (RSA keys only). Default: PKCS#1 v1.5.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.ContentsPlaceholderBytes">
+            <summary>Reserved <c>/Contents</c> placeholder size in bytes (1024..1048576). Default: 16384.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.CertificationLevel">
+            <summary>DocMDP certification level; only valid on the first signature. Default: none.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.FieldLockAction">
+            <summary>Field-lock action applied after signing. Default: none (no lock) when <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.LockedFieldNames"/> is empty.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.LockedFieldNames">
+            <summary>Field names for the signature field lock (see <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.FieldLockAction"/>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.FetchRevocationOnline">
+            <summary>
+            Opt-in: fetch OCSP (AIA) / CRL (CDP) / issuer certificates online and embed them
+            in the <c>/DSS</c> (PAdES-LT). Default: false — no network access.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.RevocationFetch">
+            <summary>Online revocation fetch settings (caps, timeout, HTTP client).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.SigningTimeUtc">
+            <summary>Explicit signing time (UTC) embedded in CMS/appearance; null uses the current time.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm">
+            <summary>Digest algorithm used for the PDF byte-range hash and CMS signed attributes.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm.Sha256">
+            <summary>SHA-256 (default).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm.Sha384">
+            <summary>SHA-384.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm.Sha512">
+            <summary>SHA-512.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfRsaSignaturePadding">
+            <summary>RSA signature padding for CMS SignerInfo (RSA keys only; ECDSA ignores this).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfRsaSignaturePadding.Pkcs1">
+            <summary>RSASSA-PKCS1-v1_5 (default).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfRsaSignaturePadding.Pss">
+            <summary>RSASSA-PSS (RFC 4055 <c>id-RSASSA-PSS</c>, MGF1 with the same hash, salt length = hash length).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfCertificationLevel">
+            <summary>
+            DocMDP certification permission level (ISO 32000-1 §12.8.2.2). Certification is only
+            permitted on the first signature of a document.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfCertificationLevel.None">
+            <summary>Ordinary approval signature (default).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfCertificationLevel.NoChanges">
+            <summary>P=1: no changes to the document are permitted.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfCertificationLevel.FormFillAndSign">
+            <summary>P=2: form filling and signing are permitted.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfCertificationLevel.FormFillSignAndAnnotate">
+            <summary>P=3: form filling, signing and annotation are permitted.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfFieldLockAction">
+            <summary>How a signature field lock applies to <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.LockedFieldNames"/>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFieldLockAction.All">
+            <summary>Lock all fields in the document.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFieldLockAction.Include">
+            <summary>Lock only the named fields.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfFieldLockAction.Exclude">
+            <summary>Lock all fields except the named fields.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureAppearancePreset">
+            <summary>Built-in visible-signature appearance presets.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureAppearancePreset.Default">
+            <summary>Default card: accent border/bar, check badge, dark text.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureAppearancePreset.Vietnamese">
+            <summary>
+            Vietnamese CA-style stamp: red text, green tick, no card border
+            (mirrors common VN e-signature stamps, e.g. "Ký bởi: … / Ngày ký: …").
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureTextAlignment">
+            <summary>Horizontal alignment of a custom signature appearance text line.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureTextAlignment.Left">
+            <summary>Left aligned.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureTextAlignment.Center">
+            <summary>Centered in the stamp box.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureTextAlignment.Right">
+            <summary>Right aligned.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureTextLine">
+            <summary>
+            One custom text line in a visible signature appearance. When
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureAppearance.TextLines"/> is non-empty it replaces the
+            generated title/detail lines entirely. Text is rendered with an embedded
+            subset TrueType font (Identity-H), so full Unicode (Vietnamese) is preserved.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureTextLine.Text">
+            <summary>Line text (Unicode).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureTextLine.FontSize">
+            <summary>Font size in points. Default: 8.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureTextLine.Color">
+            <summary>Hex text color (e.g. "#c00000"). Null uses the appearance text/accent color.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureTextLine.Bold">
+            <summary>Render with the bold font face. Default: false.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureTextLine.Alignment">
+            <summary>Line alignment. Default: left.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IExternalSignature">
+            <summary>
+            External signing provider (HSM, smart card, cloud CA / remote signing service).
+            The library builds the CMS signed attributes; the provider returns the raw
+            signature value over them. This keeps the private key outside the process.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.IExternalSignature.CertificateChainDer">
+            <summary>
+            DER-encoded X.509 certificate chain, signing certificate first, then
+            intermediates/root. The signing certificate must carry the public key
+            matching the external private key (RSA or ECDSA).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IExternalSignature.SignAsync(System.ReadOnlyMemory{System.Byte},Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm,Muonroi.Pdf.Abstractions.PdfRsaSignaturePadding,System.Threading.CancellationToken)">
+            <summary>
+            Signs <paramref name="dataToSign"/> — the DER encoding of the CMS
+            <c>SignedAttributes</c> SET — with <paramref name="hashAlgorithm"/> and
+            <paramref name="rsaPadding"/> (RSA only), returning the raw signature
+            value: RSASSA-PKCS1-v1_5 / RSASSA-PSS bytes for RSA, or an ASN.1 DER
+            <c>ECDSA-Sig-Value</c> sequence for ECDSA. Providers whose API signs a
+            pre-computed digest should hash <paramref name="dataToSign"/> with
+            <paramref name="hashAlgorithm"/> first (see the two-phase
+            <c>PdfSigner.PrepareExternalSignatureAsync</c> flow, which exposes that digest).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.IPdfAsyncTsaTokenProvider">
+            <summary>
+            Async RFC 3161 TSA token provider (preferred over the synchronous
+            <see cref="T:Muonroi.Pdf.Abstractions.IPdfTsaTokenProvider"/>; no thread is blocked waiting on the TSA).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.IPdfAsyncTsaTokenProvider.GetTimeStampTokenAsync(System.ReadOnlyMemory{System.Byte},Muonroi.Pdf.Abstractions.PdfSignatureHashAlgorithm,System.Threading.CancellationToken)">
+            <summary>
+            Requests a DER-encoded RFC 3161 <c>TimeStampToken</c> for the supplied
+            message-imprint digest, hashed with <paramref name="hashAlgorithm"/>.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions">
+            <summary>
+            Opt-in online revocation fetching (OCSP via AIA, CRL via CDP, issuer
+            certificates via AIA caIssuers) for PAdES-LT. Nothing is fetched unless
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfSignatureOptions.FetchRevocationOnline"/> is true.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.Timeout">
+            <summary>Per-request HTTP timeout. Default: 10 seconds.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.MaxResponseBytes">
+            <summary>Maximum accepted response size per fetch. Default: 2 MiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.MaxFetches">
+            <summary>Maximum number of HTTP fetches per signing operation. Default: 16.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.FetchOcsp">
+            <summary>Fetch OCSP responses from AIA responders. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.FetchCrl">
+            <summary>Fetch CRLs from CDP distribution points. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.FetchIssuerCertificates">
+            <summary>Fetch missing issuer certificates from AIA caIssuers. Default: true.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.FailOnError">
+            <summary>
+            When true, a failed fetch aborts signing; when false (default) signing
+            proceeds with whatever validation data could be collected.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.HttpClient">
+            <summary>Optional caller-supplied <see cref="P:Muonroi.Pdf.Abstractions.PdfRevocationFetchOptions.HttpClient"/> (e.g. with a custom handler/proxy).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions">
+            <summary>Options for appending a document timestamp (PAdES-LTA <c>/DocTimeStamp</c>, ETSI.RFC3161).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions.FieldName">
+            <summary>Signature field name. Default: <c>"DocTimeStamp1"</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions.Timestamp">
+            <summary>RFC 3161 TSA configuration (URL or custom provider). Required.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions.HashAlgorithm">
+            <summary>Message-imprint digest algorithm. Default: SHA-256.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions.Appearance">
+            <summary>Optional visible stamp appearance; null emits an invisible widget.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfDocTimeStampOptions.ContentsPlaceholderBytes">
+            <summary>Reserved <c>/Contents</c> placeholder size in bytes. Default: 16384.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfPreparedSignature">
+            <summary>
+            A prepared (deferred) external signature: the PDF already carries the
+            signature dictionary with a reserved <c>/Contents</c> placeholder and a
+            patched <c>/ByteRange</c>; only the raw signature value is missing.
+            Send <see cref="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DigestToSign"/> (or <see cref="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DataToSign"/>) to the
+            HSM/cloud CA, then complete with
+            <c>PdfSigner.CompleteExternalSignatureAsync</c>. The prepared state is
+            self-contained (placeholder PDF + chain + signing time), so it can be
+            persisted between the two phases.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.PdfWithPlaceholder">
+            <summary>PDF bytes with the signature placeholder already appended (incremental update).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.FieldName">
+            <summary>Signature field name.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DocumentDigest">
+            <summary>Digest of the PDF byte ranges (the CMS <c>messageDigest</c> attribute value).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DataToSign">
+            <summary>DER encoding of the CMS <c>SignedAttributes</c> SET — the exact bytes to sign.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DigestToSign">
+            <summary>
+            Hash of <see cref="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.DataToSign"/> with <see cref="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.HashAlgorithm"/>, for
+            HSM/remote APIs that sign a pre-computed digest.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.HashAlgorithm">
+            <summary>Digest algorithm for this signature.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.RsaPadding">
+            <summary>RSA padding expected from the external signer (RSA keys only).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.CertificateChainDer">
+            <summary>DER certificate chain, signing certificate first.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.SigningTimeUtc">
+            <summary>Signing time embedded in the CMS signed attributes.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfPreparedSignature.UseCadesDetached">
+            <summary>Whether the signature uses <c>ETSI.CAdES.detached</c> (true) or <c>adbe.pkcs7.detached</c>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus">
+            <summary>Trust outcome of X.509 chain building for a signature (offline, revocation not checked).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.Trusted">
+            <summary>Chain builds to a trusted root.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.UntrustedRoot">
+            <summary>Chain is structurally complete but the root is not trusted by this machine.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.Incomplete">
+            <summary>Chain could not be completed from the embedded certificates.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.TimeInvalid">
+            <summary>A certificate in the chain is expired / not yet valid at signing time.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.Invalid">
+            <summary>Chain building failed for another reason (see errors).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfSignatureChainStatus.NotChecked">
+            <summary>No certificate was embedded (e.g. document timestamp without signer cert parsing).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureInfo">
+            <summary>Verification details for one signature (or document timestamp) in a PDF.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.FieldName">
+            <summary>Signature field name (<c>/T</c>), when present.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.SignerSubject">
+            <summary>Signer certificate subject (or TSA subject for document timestamps).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.Issuer">
+            <summary>Signer certificate issuer.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.SerialNumber">
+            <summary>Signer certificate serial number (hex).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.SubFilter">
+            <summary><c>/SubFilter</c> value, e.g. <c>ETSI.CAdES.detached</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.IsDocTimeStamp">
+            <summary>True for a <c>/DocTimeStamp</c> (PAdES-LTA) instead of a signer signature.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.CertificationLevel">
+            <summary>DocMDP certification level, when this is a certification signature.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.SigningTimeUtc">
+            <summary>CMS <c>signingTime</c> attribute (UTC), when present.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.TimestampTimeUtc">
+            <summary>Signature timestamp (PAdES-T) / document timestamp generation time (UTC), when present.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.TimestampImprintValid">
+            <summary>True when the timestamp token's message imprint matches the signed data.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.ByteRange">
+            <summary>The four <c>/ByteRange</c> integers.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.RevisionLength">
+            <summary>File length covered by this signature's revision (end of the second byte range).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.CoversWholeDocument">
+            <summary>True when the byte range covers the whole current file (no later incremental updates).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.DocumentDigestValid">
+            <summary>True when the CMS <c>messageDigest</c> matches the recomputed byte-range digest.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.SignatureValid">
+            <summary>True when the CMS signature value verifies against the signer certificate.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.IntegrityValid">
+            <summary>Overall cryptographic integrity: digest + signature (and timestamp imprint when present).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.CertificateChainSubjects">
+            <summary>Subjects of the embedded certificate chain, signer first.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.ChainStatus">
+            <summary>Offline chain-building outcome.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.HasDocumentSecurityStore">
+            <summary>True when the catalog carries a <c>/DSS</c> (PAdES-LT validation data).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureInfo.Errors">
+            <summary>Human-readable problems found while verifying this signature.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfSignatureVerificationResult">
+            <summary>Result of verifying every signature in a PDF.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureVerificationResult.Signatures">
+            <summary>All signatures/document timestamps found, in document order.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfSignatureVerificationResult.AllIntegrityValid">
+            <summary>True when at least one signature exists and every signature is integrity-valid.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfTemplateAttribute">
+            <summary>
+            Marks a model class for compile-time IMPdfRenderer&lt;TModel&gt; generation.
+            The source generator discovers classes decorated with this attribute and emits
+            a sealed renderer implementation with the template HTML inlined as C# string interpolation.
+            </summary>
+            <remarks>
+            <para>
+            <c>templateId</c> is the stable identifier returned by the generated renderer's
+            <c>IMPdfRenderer.TemplateId</c> property, and the key used when resolving the renderer via DI.
+            </para>
+            <para>
+            <c>templateResourceName</c> is the path (relative to the consuming project root)
+            of the HTML template file declared as an <c>AdditionalFiles</c> item in the consumer's csproj.
+            When null, the generator emits a stub renderer with an empty HTML string — useful for
+            defining the DI registration skeleton before the template is ready.
+            </para>
+            </remarks>
+            <remarks>
+            Initialises a new <see cref="T:Muonroi.Pdf.Abstractions.PdfTemplateAttribute"/>.
+            </remarks>
+            <param name="templateId">
+            Stable identifier for this template. Must be non-empty. Matches <c>IMPdfRenderer.TemplateId</c>.
+            </param>
+            <param name="templateResourceName">
+            Path of the HTML template relative to the consuming project root, declared as
+            <c>AdditionalFiles</c> in the csproj. Null emits a stub renderer with empty HTML.
+            </param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfTemplateAttribute.#ctor(System.String,System.String)">
+            <summary>
+            Marks a model class for compile-time IMPdfRenderer&lt;TModel&gt; generation.
+            The source generator discovers classes decorated with this attribute and emits
+            a sealed renderer implementation with the template HTML inlined as C# string interpolation.
+            </summary>
+            <remarks>
+            <para>
+            <c>templateId</c> is the stable identifier returned by the generated renderer's
+            <c>IMPdfRenderer.TemplateId</c> property, and the key used when resolving the renderer via DI.
+            </para>
+            <para>
+            <c>templateResourceName</c> is the path (relative to the consuming project root)
+            of the HTML template file declared as an <c>AdditionalFiles</c> item in the consumer's csproj.
+            When null, the generator emits a stub renderer with an empty HTML string — useful for
+            defining the DI registration skeleton before the template is ready.
+            </para>
+            </remarks>
+            <remarks>
+            Initialises a new <see cref="T:Muonroi.Pdf.Abstractions.PdfTemplateAttribute"/>.
+            </remarks>
+            <param name="templateId">
+            Stable identifier for this template. Must be non-empty. Matches <c>IMPdfRenderer.TemplateId</c>.
+            </param>
+            <param name="templateResourceName">
+            Path of the HTML template relative to the consuming project root, declared as
+            <c>AdditionalFiles</c> in the csproj. Null emits a stub renderer with empty HTML.
+            </param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTemplateAttribute.TemplateId">
+            <summary>Stable template identifier. Matches <c>IMPdfRenderer.TemplateId</c>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfTemplateAttribute.TemplateResourceName">
+            <summary>
+            AdditionalFiles path (relative to project root) of the HTML template file.
+            Null means the generator emits a stub renderer with an empty HTML string.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfValidationProfile">
+            <summary>
+            Conformance profile a PDF file is structurally validated against by
+            <c>Muonroi.Pdf.PdfValidator</c>. The validator performs structural checks
+            (header version, XMP identification, output intent, encryption, embedded
+            files, tagged structure, page boxes, embedded fonts) — it is a fast
+            in-process gate, <b>not</b> a replacement for a full ISO validator such as
+            veraPDF, which also checks content-stream, colour and font-program rules.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA2b">
+            <summary>ISO 19005-2 PDF/A-2b.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA3b">
+            <summary>ISO 19005-3 PDF/A-3b.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA3u">
+            <summary>ISO 19005-3 PDF/A-3u.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA4">
+            <summary>ISO 19005-4:2020 PDF/A-4 (base profile, no conformance letter).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA4e">
+            <summary>ISO 19005-4:2020 PDF/A-4e (engineering).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfA4f">
+            <summary>ISO 19005-4:2020 PDF/A-4f (arbitrary embedded files).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfUa1">
+            <summary>ISO 14289-1 PDF/UA-1.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfUa2">
+            <summary>ISO 14289-2:2024 PDF/UA-2.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationProfile.PdfX4">
+            <summary>ISO 15930-7 PDF/X-4:2010 (basic structural profile).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfValidationSeverity">
+            <summary>Severity of a <see cref="T:Muonroi.Pdf.Abstractions.PdfValidationIssue"/>.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationSeverity.Info">
+            <summary>Informational observation; does not affect validity.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationSeverity.Warning">
+            <summary>Recommended practice not followed; does not affect validity.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.PdfValidationSeverity.Error">
+            <summary>Profile requirement violated; the report is invalid.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfValidationIssue">
+            <summary>
+            One structural validation finding. <see cref="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Code"/> is a stable,
+            machine-readable rule id (e.g. <c>PDFA4-XMP-REV</c>,
+            <c>PDFUA2-FIGURE-ALT</c>, <c>PDFX4-TRIMBOX</c>) suitable for CI gating and
+            allow-listing; <see cref="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Message"/> is the human-readable explanation.
+            </summary>
+            <param name="Code">Stable rule id.</param>
+            <param name="Severity">Finding severity.</param>
+            <param name="Message">Human-readable explanation, including the offending value where relevant.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.PdfValidationIssue.#ctor(System.String,Muonroi.Pdf.Abstractions.PdfValidationSeverity,System.String)">
+            <summary>
+            One structural validation finding. <see cref="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Code"/> is a stable,
+            machine-readable rule id (e.g. <c>PDFA4-XMP-REV</c>,
+            <c>PDFUA2-FIGURE-ALT</c>, <c>PDFX4-TRIMBOX</c>) suitable for CI gating and
+            allow-listing; <see cref="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Message"/> is the human-readable explanation.
+            </summary>
+            <param name="Code">Stable rule id.</param>
+            <param name="Severity">Finding severity.</param>
+            <param name="Message">Human-readable explanation, including the offending value where relevant.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Code">
+            <summary>Stable rule id.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Severity">
+            <summary>Finding severity.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationIssue.Message">
+            <summary>Human-readable explanation, including the offending value where relevant.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.PdfValidationReport">
+            <summary>
+            Result of <c>Muonroi.Pdf.PdfValidator.Validate</c>: the profile checked,
+            every structural issue found, and basic document facts. A document is
+            <see cref="P:Muonroi.Pdf.Abstractions.PdfValidationReport.IsValid"/> when no <see cref="F:Muonroi.Pdf.Abstractions.PdfValidationSeverity.Error"/>
+            issue was reported (warnings and info do not invalidate).
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.Profile">
+            <summary>Profile the document was validated against.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.Issues">
+            <summary>All findings, in check order. Empty for a clean document.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.PdfVersion">
+            <summary>Header version string (e.g. <c>2.0</c>), or null when no <c>%PDF-</c> header was found.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.PageCount">
+            <summary>Number of pages found in the page tree (0 when unparseable).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.IsValid">
+            <summary>True when no error-severity issue was reported.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.ErrorCount">
+            <summary>Number of error-severity issues.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.PdfValidationReport.WarningCount">
+            <summary>Number of warning-severity issues.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy">
+            <summary>
+            Defines the HTML/CSS subset accepted by the rendering pipeline.
+            Enforced after parsing and cascade resolution, before layout begins.
+            </summary>
+            <remarks>
+            A policy implementation MUST be side-effect free and thread-safe.
+            The default policy <c>DefaultStrictPolicy</c> ships in <c>Muonroi.Pdf.Governance</c>.
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy.Id">
+            <summary>
+            Policy identifier (stable across versions). Used in telemetry and audit logs.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy.Limits">
+            <summary>
+            Hard limits enforced before parsing begins.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy.ValidateAsync(Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext,System.Threading.CancellationToken)">
+            <summary>
+            Validates a parsed-and-cascaded document against the policy.
+            </summary>
+            <param name="documentContext">Opaque document context produced by the parser/cascade stage.</param>
+            <param name="cancellationToken">Cancellation token.</param>
+            <returns>A result describing accepted, rejected, or warning conditions.</returns>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext">
+            <summary>
+            Opaque context handed to policies. Engine implementations expose the parsed DOM and computed styles here.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext.ElementCount">
+            <summary>Total element count after parsing.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext.MaxDepth">
+            <summary>Maximum DOM nesting depth.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext.TotalStylesheetBytes">
+            <summary>Resolved stylesheet byte size (sum of all stylesheets).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext.SourceHtmlBytes">
+            <summary>Source HTML byte size.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits">
+            <summary>
+            Numerical limits enforced by an <see cref="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy"/>. Limits chosen to prevent
+            resource exhaustion attacks (XML bombs, decompression bombs, ReDoS) on untrusted templates.
+            </summary>
+            <remarks>
+            Default values match the security report defaults for <c>DefaultStrictPolicy</c>.
+            Override individual limits via C# <c>with</c> expressions (the record is immutable).
+            </remarks>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxHtmlBytes">
+            <summary>Maximum HTML source size (bytes). Default 2 MiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxStylesheetBytes">
+            <summary>Maximum combined stylesheet size (bytes). Default 512 KiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxDomDepth">
+            <summary>Maximum DOM nesting depth. Default 256.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxElementCount">
+            <summary>Maximum element count after parsing. Default 50,000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxAttributesPerElement">
+            <summary>Maximum attributes per element. Default 64.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxAttributeValueLength">
+            <summary>Maximum attribute value length (chars). Default 8 KiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxSelectorsPerSheet">
+            <summary>Maximum selectors per stylesheet. Default 10,000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxEmbeddedResourceBytes">
+            <summary>Maximum bytes per embedded resource (data: URI or file://). Default 8 MiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxImagePixels">
+            <summary>Maximum image pixel count after decode. Default 25 megapixels.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxFontFileBytes">
+            <summary>Maximum font file size (bytes). Default 4 MiB.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxPages">
+            <summary>Maximum output page count. Default 1,000.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MinFontPt">
+            <summary>Minimum computed font-size in points. Default 0.1.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.MaxFontPt">
+            <summary>Maximum computed font-size in points. Default 1024.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.RenderTimeout">
+            <summary>Render timeout (total parse + layout + write). Default 15 seconds.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.AllowFileScheme">
+            <summary>Whether file:// scheme is allowed for <c>url()</c> values. Default false.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.Strict">
+            <summary>Strict-mode defaults — recommended for untrusted templates.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.Relaxed">
+            <summary>Relaxed defaults for trusted internal templates. Still bounded.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.PolicyValidationResult">
+            <summary>
+            Outcome of an <see cref="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy"/> validation pass.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Policy.PolicyValidationResult.#ctor(System.Boolean,System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Abstractions.Policy.PolicyViolation})">
+            <summary>
+            Outcome of an <see cref="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy"/> validation pass.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Policy.PolicyValidationResult.Ok">
+            <summary>Shared empty result for a successful validation.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Policy.PolicyValidationResult.Fail(Muonroi.Pdf.Abstractions.Policy.PolicyViolation)">
+            <summary>Creates a hard-fail result with one violation.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.PolicyViolation">
+            <summary>
+            A single policy violation. Hard-fail by default; soft-degrade behavior is policy-specific.
+            </summary>
+            <param name="RuleId">Stable identifier (e.g. <c>limit.max-dom-depth</c>, <c>forbidden.tag.script</c>).</param>
+            <param name="Message">Human-readable description suitable for log lines (no template content).</param>
+            <param name="Severity">Violation severity.</param>
+            <param name="PropertyName">CSS property name that triggered the violation, if applicable.</param>
+            <param name="RejectedValue">The value that was rejected, if applicable.</param>
+            <param name="CssSelector">CSS selector context where the violation occurred, if applicable.</param>
+            <param name="SuggestedAlternative">Replacement value or approach the caller may use instead, if applicable.</param>
+        </member>
+        <member name="M:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.#ctor(System.String,System.String,Muonroi.Pdf.Abstractions.Policy.PolicySeverity,System.String,System.String,System.String,System.String)">
+            <summary>
+            A single policy violation. Hard-fail by default; soft-degrade behavior is policy-specific.
+            </summary>
+            <param name="RuleId">Stable identifier (e.g. <c>limit.max-dom-depth</c>, <c>forbidden.tag.script</c>).</param>
+            <param name="Message">Human-readable description suitable for log lines (no template content).</param>
+            <param name="Severity">Violation severity.</param>
+            <param name="PropertyName">CSS property name that triggered the violation, if applicable.</param>
+            <param name="RejectedValue">The value that was rejected, if applicable.</param>
+            <param name="CssSelector">CSS selector context where the violation occurred, if applicable.</param>
+            <param name="SuggestedAlternative">Replacement value or approach the caller may use instead, if applicable.</param>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.RuleId">
+            <summary>Stable identifier (e.g. <c>limit.max-dom-depth</c>, <c>forbidden.tag.script</c>).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.Message">
+            <summary>Human-readable description suitable for log lines (no template content).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.Severity">
+            <summary>Violation severity.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.PropertyName">
+            <summary>CSS property name that triggered the violation, if applicable.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.RejectedValue">
+            <summary>The value that was rejected, if applicable.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.CssSelector">
+            <summary>CSS selector context where the violation occurred, if applicable.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Abstractions.Policy.PolicyViolation.SuggestedAlternative">
+            <summary>Replacement value or approach the caller may use instead, if applicable.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Policy.PolicySeverity">
+            <summary>
+            Severity classification for a policy violation.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Policy.PolicySeverity.Error">
+            <summary>Hard-fail: rendering aborts.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Policy.PolicySeverity.Warning">
+            <summary>Reported but rendering continues (e.g. soft-degrade behaviors).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames">
+            <summary>
+            String constants for PDF pipeline telemetry — activity source name, metric names, and tag keys.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.ActivitySourceName">
+            <summary>Activity source name for all PDF render spans.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.OperationMetric">
+            <summary>Counter metric name for PDF render operations.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.PageCountMetric">
+            <summary>Histogram metric name for PDF page count per render.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.TemplateIdTag">
+            <summary>Tag key for the template identifier (snake_case).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.TenantIdTag">
+            <summary>Tag key for the tenant identifier (snake_case).</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Abstractions.Telemetry.PdfTelemetryNames.PolicySoftDegradeMetric">
+            <summary>
+            Counter metric name incremented once per page when <c>LegacyPrintPolicy</c>
+            soft-degrade substitutes a flex or grid element as <c>display:block</c>.
+            Tag key <c>"kind"</c> carries <c>"flex"</c> or <c>"grid"</c>.
+            </summary>
+        </member>
+    </members>
+</doc>

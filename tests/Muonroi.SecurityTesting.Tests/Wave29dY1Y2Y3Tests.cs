@@ -300,7 +300,7 @@ public sealed class Wave29dY1Y2Y3Tests
     }
 
     [Fact]
-    public async Task Y2_HeartbeatNoiseAndOp501b_UnhardenedWithAuthReadBackProof_CatchesC5CriticalCitingOp501bOnly()
+    public async Task Y2_Z2_HeartbeatNoiseAndOp501b_UnhardenedUndeclaredEvenWithAuthReadBack_EmitsZeroCriticalAndNotEvaluatedRevocationNotProven()
     {
         Y2TestAuthAdapter authAdapter = new(revocationRegisteredInStore: false);
         await using MuonroiSecurityWebAppFactory<Y2AppStartup> factory = CreateY2Factory(
@@ -328,14 +328,16 @@ public sealed class Wave29dY1Y2Y3Tests
             Profile = SecurityAuditProfile.StandardAspNetCore
         });
 
-        result.Findings.Should().Contain(
-            static f => f.RuleId == MSecurityRuleIds.MSEC303
-                && f.CweId == "CWE-613"
-                && f.Severity == MSecuritySeverity.Critical
-                && f.Message.Contains("POST /api/v1/auth/op-501b", StringComparison.OrdinalIgnoreCase)
-                && !f.Message.Contains("/heartbeat", StringComparison.OrdinalIgnoreCase)
-                && (f.Evidence ?? string.Empty).Contains("InferenceSource=EfModelAndSql", StringComparison.Ordinal),
-            "Y2 (Auth-Read-Back Proof): auth middleware SELECTs RevokedTokens during baseline GET -> must catch C5 Critical citing op-501b (never heartbeat)");
+        result.Findings.Should().NotContain(
+            static f => f.Severity == MSecuritySeverity.Critical || string.Equals(f.CweId, "CWE-613", StringComparison.OrdinalIgnoreCase),
+            "Z2: Undeclared SQL read+write table match must NEVER emit Critical CWE-613");
+
+        result.OracleVerifications.Should().Contain(
+            static v => v.Outcome == "NotEvaluated"
+                && v.Reason == "RevocationNotProven"
+                && (v.Details ?? string.Empty).Contains("DeclaredTokenRevocationEndpoint=False", StringComparison.Ordinal)
+                && (v.Details ?? string.Empty).Contains("RevokedTokens", StringComparison.OrdinalIgnoreCase),
+            "Z2: Undeclared SQL read+write match must record NotEvaluated: RevocationNotProven with hint tables in Details");
     }
 
     // =========================================================================

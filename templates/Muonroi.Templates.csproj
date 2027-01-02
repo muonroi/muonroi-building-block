@@ -5,7 +5,7 @@
     <PackageId>Host.Tenant.Templates</PackageId>
     <Title>Host Tenant Multi-Site Service Templates</Title>
     <Description>dotnet new templates for scaffolding multi-site tenant service projects with per-site DI, shared proto, and site-resolved services.</Description>
-    <PackageVersion>1.0.0-alpha.8</PackageVersion>
+    <PackageVersion>1.0.1</PackageVersion>
     <Authors>Le Anh Phi</Authors>
     <TargetFramework>net8.0</TargetFramework>
     <IncludeContentInPack>true</IncludeContentInPack>

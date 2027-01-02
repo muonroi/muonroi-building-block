@@ -7,5 +7,6 @@
   </PropertyGroup>
 <ItemGroup>
     <ProjectReference Include="..\..\src\Muonroi.Core.Abstractions\Muonroi.Core.Abstractions.csproj" />
+    <ProjectReference Include="..\..\src\Muonroi.AspNetCore.Abstractions\Muonroi.AspNetCore.Abstractions.csproj" />
   </ItemGroup>
 </Project>

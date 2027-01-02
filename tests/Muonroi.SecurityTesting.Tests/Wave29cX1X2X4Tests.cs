@@ -1034,15 +1034,19 @@ public sealed class Wave29cX2PhaseController(Wave29cX2PhaseDbContext db, Wave29c
 
         row.Phase = "Ratified";
         await db.SaveChangesAsync();
+        RatifiedSignals.GetOrAdd(id, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
         return Ok(new { isSuccess = true, data = true });
     }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, TaskCompletionSource> RatifiedSignals = new();
 
     [HttpPut("{id:guid}")]
     [MPublicEndpoint("X2 Phase mutator")]
     public async Task<IActionResult> Update(Guid id, [FromBody] Wave29cX2PhaseDto dto)
     {
-        // Deterministic stagger so the concurrent Ratify write lands first while Update lags behind without locking.
-        await Task.Delay(25);
+        // Deterministic ordering so a concurrent Ratify write always commits before Update runs.
+        TaskCompletionSource signal = RatifiedSignals.GetOrAdd(id, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        await Task.WhenAny(signal.Task, Task.Delay(TimeSpan.FromMilliseconds(500)));
         Wave29cX2PhaseLedger? row = await db.Ledgers.FindAsync(id);
         if (row is null)
         {
@@ -1143,14 +1147,18 @@ public sealed class Wave29cX2VaultsController(Wave29cX2BoolDbContext db) : Contr
 
         row.IsLocked = true;
         await db.SaveChangesAsync();
+        SealedSignals.GetOrAdd(id, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
         return Ok(new { isSuccess = true, data = true });
     }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, TaskCompletionSource> SealedSignals = new();
 
     [HttpPut("{id:guid}")]
     [MPublicEndpoint("X2 Bool unguarded mutator")]
     public async Task<IActionResult> Update(Guid id, [FromBody] Wave29cX2VaultDto dto)
     {
-        await Task.Delay(25);
+        TaskCompletionSource signal = SealedSignals.GetOrAdd(id, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        await Task.WhenAny(signal.Task, Task.Delay(TimeSpan.FromMilliseconds(500)));
         Wave29cX2Vault? row = await db.Vaults.FindAsync(id);
         if (row is null)
         {

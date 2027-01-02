@@ -6,7 +6,7 @@
   "version": "2.1.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/muonroi/MuonroiBuildingBlock.git"
+    "url": "https://github.com/muonroi/muonroi-building-block.git"
   },
   "engines": {
     "vscode": "^1.80.0"

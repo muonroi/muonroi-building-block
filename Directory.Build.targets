@@ -53,4 +53,40 @@
       <GlobalAnalyzerConfigFiles Include="@(_UniqueGlobalAnalyzerConfigFiles)" />
     </ItemGroup>
   </Target>
+  <!-- Per-package versioning guards (MUON1001/1003/1004/1005), src/ only. -->
+  <PropertyGroup>
+    <_MuonroiIsSrcProject Condition="$([System.String]::Copy('$(MSBuildProjectDirectory)').Contains('/src/')) or $([System.String]::Copy('$(MSBuildProjectDirectory)').Contains('\src\'))">true</_MuonroiIsSrcProject>
+  </PropertyGroup>
+  <Target Name="MuonroiVersioningGuards" BeforeTargets="CoreCompile" Condition="'$(_MuonroiIsSrcProject)' == 'true'">
+    <Error Code="MUON1001" Condition="'$(IsPackable)' != 'false' and '$(VersionPrefix)' == ''"
+           Text="Packable project $(MSBuildProjectName) has no VersionPrefix entry in build/PackageVersions.props." />
+    <ItemGroup>
+      <_MuonroiPkgRef Include="@(PackageReference)" Condition="$([System.String]::Copy('%(PackageReference.Identity)').StartsWith('Muonroi.'))" />
+      <_MuonroiIvt Include="@(InternalsVisibleTo)" />
+      <_MuonroiIvtAttr Include="@(AssemblyAttribute)" Condition="'%(AssemblyAttribute.Identity)' == 'System.Runtime.CompilerServices.InternalsVisibleTo'" />
+    </ItemGroup>
+    <Error Code="MUON1003" Condition="'@(_MuonroiPkgRef)' != ''"
+           Text="src/ projects must use ProjectReference for Muonroi.* dependencies, not PackageReference: @(_MuonroiPkgRef)." />
+    <Error Code="MUON1004" Condition="'%(_MuonroiIvt.Identity)' != '' and !$([System.String]::Copy('%(_MuonroiIvt.Identity)').Contains('.Test'))"
+           Text="InternalsVisibleTo to library '%(_MuonroiIvt.Identity)' is forbidden (mixed-version unsafe). Make shared types public + [EditorBrowsable(Never)]; IVT only for *.Tests." />
+    <Error Code="MUON1004" Condition="'%(_MuonroiIvtAttr._Parameter1)' != '' and !$([System.String]::Copy('%(_MuonroiIvtAttr._Parameter1)').Contains('.Test'))"
+           Text="InternalsVisibleTo to library '%(_MuonroiIvtAttr._Parameter1)' is forbidden; IVT only for *.Tests." />
+    <ItemGroup>
+      <_MuonroiAsmInfo Include="$(MSBuildProjectDirectory)/AssemblyInfo.cs" Condition="Exists('$(MSBuildProjectDirectory)/AssemblyInfo.cs')" />
+    </ItemGroup>
+    <ReadLinesFromFile File="@(_MuonroiAsmInfo)" Condition="'@(_MuonroiAsmInfo)' != ''">
+      <Output TaskParameter="Lines" ItemName="_MuonroiAsmLines" />
+    </ReadLinesFromFile>
+    <Error Code="MUON1004" Condition="$([System.String]::Copy('%(_MuonroiAsmLines.Identity)').Contains('InternalsVisibleTo')) and !$([System.String]::Copy('%(_MuonroiAsmLines.Identity)').Contains('.Test'))"
+           Text="InternalsVisibleTo to a library package in AssemblyInfo.cs is forbidden; IVT only for *.Tests." />
+  </Target>
+  <!-- MUON1005: nuspec must not pin [x] or cap Muonroi.* dependencies. -->
+  <Target Name="MuonroiNuspecGuard" AfterTargets="GenerateNuspec" Condition="'$(_MuonroiIsSrcProject)' == 'true' and '$(IsPackable)' != 'false'">
+    <ReadLinesFromFile File="$(NuspecOutputPath)" Condition="Exists('$(NuspecOutputPath)')">
+      <Output TaskParameter="Lines" ItemName="_MuonroiNuspecLines" />
+    </ReadLinesFromFile>
+    <Error Code="MUON1005" Condition="$([System.String]::Copy('@(_MuonroiNuspecLines)').Contains('id=&quot;Muonroi.')) and ($([System.String]::Copy('@(_MuonroiNuspecLines)').Contains('version=&quot;[')) or $([System.String]::Copy('@(_MuonroiNuspecLines)').Contains(',')))"
+           Text="Nuspec pins or caps a Muonroi.* dependency (exact [x] or upper bound). Internal dependencies must be plain minimum-version ranges." />
+  </Target>
 </Project>
+

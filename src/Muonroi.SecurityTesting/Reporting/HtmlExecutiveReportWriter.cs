@@ -24,13 +24,24 @@ public sealed class HtmlExecutiveReportWriter
     /// </summary>
     /// <param name="report">The consolidated security audit report.</param>
     /// <returns>Complete HTML5 document text with inline CSS, interactive filtering, and HTML-encoded data.</returns>
-    public string BuildHtml(MSecurityAuditReport report)
+    public string BuildHtml(MSecurityAuditReport report) =>
+        BuildHtml(report, userNameOverride: null, machineNameOverride: null, userProfileOverride: null);
+
+    internal string BuildHtml(
+        MSecurityAuditReport report,
+        string? userNameOverride,
+        string? machineNameOverride,
+        string? userProfileOverride = null)
     {
         ArgumentNullException.ThrowIfNull(report);
 
         MApiSecurityGraph graph = report.Graph ?? new MApiSecurityGraph();
         MSecurityCoverageAxisReport coverage = report.Coverage ?? new MSecurityCoverageAxisReport();
         IReadOnlyList<MSecurityFinding> findings = report.Findings ?? [];
+        if (coverage.Disclosure is null)
+        {
+            DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(coverage, graph, findings);
+        }
         IReadOnlyList<MApiSecurityEndpointNode> endpoints = graph.Endpoints ?? [];
         IReadOnlyList<SecurityFlowTranscript> flowTranscripts = report.FlowTranscripts ?? [];
 
@@ -95,20 +106,29 @@ public sealed class HtmlExecutiveReportWriter
             .ToList();
 
         var ruleGroups = orderedFindings
-            .GroupBy(static f => string.IsNullOrWhiteSpace(f.RuleId) ? "UNKNOWN" : f.RuleId, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(
+                static f => (RuleId: string.IsNullOrWhiteSpace(f.RuleId) ? "UNKNOWN" : f.RuleId, f.Category, f.IsDevViewIncluded),
+                EqualityComparer<(string RuleId, MSecurityFindingCategory Category, bool IsDevViewIncluded)>.Default)
             .Select(g => new
             {
-                RuleId = g.Key,
+                RuleId = g.Key.RuleId,
+                Category = g.Key.Category,
+                IsDevViewIncluded = g.Key.IsDevViewIncluded,
                 MaxSeverity = g.Max(static f => f.Severity),
                 BlockingCount = g.Count(f => !f.IsSuppressedByBaseline && !f.IsBehavioralVerified && f.Severity >= report.MinimumBlockingSeverity),
                 Items = g.ToList(),
                 Taxonomy = FormatTaxonomy(g.First())
             })
-            .OrderByDescending(static g => g.BlockingCount > 0 ? 1 : 0)
+            .OrderByDescending(static g => g.IsDevViewIncluded ? 1 : 0)
+            .ThenBy(static g => (int)g.Category)
+            .ThenByDescending(static g => g.BlockingCount > 0 ? 1 : 0)
             .ThenByDescending(static g => (int)g.MaxSeverity)
             .ThenByDescending(static g => g.Items.Count)
             .ThenBy(static g => g.RuleId, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        var securityRuleGroups = ruleGroups.Where(static g => g.IsDevViewIncluded).ToList();
+        var nonSecurityRuleGroups = ruleGroups.Where(static g => !g.IsDevViewIncluded).ToList();
 
         Dictionary<string, MApiSecurityEndpointNode> endpointsById = endpoints
             .Where(static e => !string.IsNullOrWhiteSpace(e.EndpointId))
@@ -237,6 +257,56 @@ public sealed class HtmlExecutiveReportWriter
         sb.AppendLine("      </div>");
         sb.AppendLine("    </header>");
 
+        // First-page Outbound Network Isolation Banner (shows escapes prominently; claims "nothing left the machine" ONLY when verified).
+        IReadOnlyList<SecurityOutboundEscapeRecord> escapedCalls = report.OutboundEscapedCalls ?? [];
+        IReadOnlyList<SecurityBlockedOutboundCallRecord> blockedCalls = report.BlockedOutboundExternalCalls ?? [];
+        if (escapedCalls.Count > 0)
+        {
+            sb.AppendLine("    <section class=\"outbound-escape-banner\" role=\"alert\" data-outbound-isolation=\"Escaped\" style=\"margin:16px 0;padding:16px 18px;border-radius:10px;border:2px solid #dc2626;background:#fef2f2;color:#991b1b;\">");
+            sb.Append("      <strong>&#9888; OutboundEscaped &mdash; ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .Append("</strong> (Blocked by proxy/sandbox: ")
+                .Append(blockedCalls.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine("). Escaping endpoints were skipped in subsequent passes.");
+            sb.AppendLine("      <table style=\"width:100%;margin-top:10px;border-collapse:collapse;font-size:13px;\">");
+            sb.AppendLine("        <thead><tr><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Source</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Address</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Transport</th><th style=\"text-align:left;padding:6px 8px;border-bottom:1px solid #fecaca;\">Observed (UTC)</th></tr></thead>");
+            sb.AppendLine("        <tbody>");
+            foreach (SecurityOutboundEscapeRecord esc in escapedCalls)
+            {
+                sb.Append("          <tr><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\"><code>")
+                    .Append(Encode(esc.Source))
+                    .Append("</code></td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\"><code>")
+                    .Append(Encode(esc.Address))
+                    .Append("</code></td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\">")
+                    .Append(Encode(esc.Transport))
+                    .Append("</td><td style=\"padding:6px 8px;border-bottom:1px solid #fee2e2;\">")
+                    .Append(Encode(esc.ObservedAtUtc.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture)))
+                    .AppendLine("</td></tr>");
+            }
+
+            sb.AppendLine("        </tbody>");
+            sb.AppendLine("      </table>");
+            sb.AppendLine("    </section>");
+        }
+        else if (report.OutboundIsolationVerified)
+        {
+            sb.AppendLine("    <div class=\"outbound-isolation-banner\" data-outbound-isolation=\"Verified\" style=\"margin:16px 0;padding:12px 18px;border-radius:10px;border:1px solid #16a34a;background:#f0fdf4;color:#166534;\">");
+            sb.Append("      <strong>&#10003; Outbound Network Isolation:</strong> ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .Append(" &middot; Blocked external calls: <strong>")
+                .Append(blockedCalls.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine("</strong>.");
+            sb.AppendLine("    </div>");
+        }
+        else
+        {
+            sb.AppendLine("    <div class=\"outbound-isolation-banner\" data-outbound-isolation=\"Unverified\" style=\"margin:16px 0;padding:12px 18px;border-radius:10px;border:1px solid #d97706;background:#fffbeb;color:#92400e;\">");
+            sb.Append("      <strong>&#9432; Outbound Network Isolation:</strong> ")
+                .Append(Encode(report.OutboundIsolationStatus))
+                .AppendLine(".");
+            sb.AppendLine("    </div>");
+        }
+
         if (string.Equals(coverage.FlowCoverageStatus, "InsufficientOwnerCoverage", StringComparison.OrdinalIgnoreCase))
         {
             string reachPct = string.Format(
@@ -268,6 +338,75 @@ public sealed class HtmlExecutiveReportWriter
                 .AppendLine("):</strong> ")
                 .Append(Encode(notMeasuredReason))
                 .AppendLine("    </div>");
+        }
+
+        if (!string.IsNullOrWhiteSpace(coverage.TokenRevocationCoverageWarning))
+        {
+            sb.AppendLine("    <div class=\"coverage-warning-banner\" role=\"alert\" data-token-revocation-warning=\"true\" style=\"margin:16px 0;padding:14px 18px;border-radius:10px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;\">");
+            sb.Append("      <strong>&#9888; Token Revocation Coverage Warning (C5):</strong> ")
+                .Append(Encode(coverage.TokenRevocationCoverageWarning))
+                .AppendLine("    </div>");
+        }
+
+        // DR-4: Developer Coverage Disclosure Header (OwnerReach denominators, unreached by sub-reason,
+        // unsupported personas, fidelity violations, and plain-language safety disclaimer).
+        if (coverage.Disclosure is { } disclosure)
+        {
+            string evalReachPct = string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", disclosure.OwnerReach * 100.0);
+            string probedReachPct = string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", disclosure.PhaseProbedOwnerReach * 100.0);
+            string graphReachPct = string.Format(CultureInfo.InvariantCulture, "{0:0.0}%", disclosure.GraphOwnerReach * 100.0);
+
+            sb.AppendLine("    <section class=\"coverage-disclosure-banner\" id=\"sec-coverage-disclosure\" data-coverage-disclosure=\"true\" style=\"margin:16px 0;padding:16px 18px;border-radius:10px;border:1px solid #3b82f6;background:#eff6ff;color:#1e3a8a;\">");
+            sb.AppendLine("      <div style=\"font-weight:700;margin-bottom:6px;\">&#128202; Scan Coverage Disclosure</div>");
+            sb.Append("      <p style=\"margin:0 0 8px 0;font-weight:600;\" data-coverage-plain-summary=\"true\">")
+                .Append(Encode(disclosure.PlainSummary))
+                .AppendLine("</p>");
+            sb.Append("      <div style=\"font-size:13px;line-height:1.6;\">")
+                .Append("<strong>OwnerReach:</strong> ")
+                .Append(Encode(evalReachPct))
+                .Append(" (")
+                .Append(disclosure.OwnerEndpointsReached.ToString(CultureInfo.InvariantCulture))
+                .Append('/')
+                .Append(disclosure.OwnerEndpointsEvaluatedTotal.ToString(CultureInfo.InvariantCulture))
+                .Append(" evaluated) &middot; Phase-probed: ")
+                .Append(Encode(probedReachPct))
+                .Append(" (")
+                .Append(disclosure.PhaseProbedEndpointsTotal.ToString(CultureInfo.InvariantCulture))
+                .Append(") &middot; Graph non-public: ")
+                .Append(Encode(graphReachPct))
+                .Append(" (")
+                .Append(disclosure.GraphNonPublicEndpointsTotal.ToString(CultureInfo.InvariantCulture))
+                .Append(")<br />");
+
+            if (disclosure.UnreachedEndpointsByReason.Count > 0)
+            {
+                string reasonsText = string.Join(
+                    ", ",
+                    disclosure.UnreachedEndpointsByReason
+                        .OrderByDescending(static kvp => kvp.Value)
+                        .Select(static kvp => $"{kvp.Key}={kvp.Value}"));
+                sb.Append("<strong>Unreached by reason:</strong> ").Append(Encode(reasonsText)).Append("<br />");
+            }
+
+            if (disclosure.UnsupportedPersonas.Count > 0)
+            {
+                sb.Append("<strong>Unsupported personas:</strong> ")
+                    .Append(Encode(string.Join(", ", disclosure.UnsupportedPersonas)))
+                    .Append("<br />");
+            }
+
+            sb.Append("<strong>Fidelity violations:</strong> ")
+                .Append(disclosure.FidelityViolations.Count.ToString(CultureInfo.InvariantCulture));
+            if (disclosure.FidelityViolations.Count > 0)
+            {
+                string violList = string.Join(
+                    "; ",
+                    disclosure.FidelityViolations.Take(10).Select(static v => $"{v.PackageOrAssembly} ({v.AppPinnedVersion}->{v.LoadedVersion})"));
+                sb.Append(" [").Append(Encode(violList)).Append(']');
+            }
+
+            sb.AppendLine("</div>");
+            sb.AppendLine("    </section>");
         }
 
         // Developer Quick-Start Guide (Collapsible)
@@ -307,6 +446,17 @@ public sealed class HtmlExecutiveReportWriter
             coverage.SimulationFlowChainsAttempted,
             coverage.SimulationFlowChainsCompleted,
             coverage.SimulationFlowChainsEvaluated);
+        if (coverage.SimulationMaxRequests > 0 || coverage.BudgetExhaustedChainsCount > 0)
+        {
+            flowChainSubtitle = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} · Requests used: {1} / {2} · Budget-exhausted chains: {3}",
+                flowChainSubtitle,
+                coverage.SimulationRequestsUsed,
+                coverage.SimulationMaxRequests,
+                coverage.BudgetExhaustedChainsCount);
+        }
+
         AppendKpiCard(sb, "Combinatorial Flow Chains", coverage.SimulationFlowChainsExecuted, "kpi-accent-teal", flowChainSubtitle);
         AppendKpiCard(
             sb,
@@ -453,6 +603,128 @@ public sealed class HtmlExecutiveReportWriter
             sb.AppendLine("    </section>");
         }
 
+        // Persona × Endpoint Capability Matrix (Scoped per-(Persona, EndpointId) own-record self-control verification)
+        IReadOnlyList<SecurityPersonaResourceCapabilityRecord>? endpointCapabilities =
+            coverage.PersonaEndpointCapabilities is { Count: > 0 }
+                ? coverage.PersonaEndpointCapabilities
+                : coverage.PersonaResourceCapabilities;
+        if (endpointCapabilities is { Count: > 0 })
+        {
+            int capableCount = endpointCapabilities.Count(static c => c.IsCapable);
+            int unprovenCount = endpointCapabilities.Count - capableCount;
+
+            sb.AppendLine("    <section class=\"section\" id=\"sec-persona-capabilities\" aria-label=\"Persona Endpoint Capability Matrix\">");
+            sb.AppendLine("      <div class=\"section-head\">");
+            sb.AppendLine("        <h2>Persona &times; Endpoint Capability Matrix</h2>");
+            sb.Append("        <span class=\"section-sub\">")
+                .Append(capableCount.ToString(CultureInfo.InvariantCulture))
+                .Append(" capable &middot; ")
+                .Append(unprovenCount.ToString(CultureInfo.InvariantCulture))
+                .AppendLine(" unproven</span>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("      <div class=\"table-wrap\">");
+            sb.AppendLine("        <table id=\"persona-resource-capability-table\">");
+            sb.AppendLine("          <thead>");
+            sb.AppendLine("            <tr>");
+            sb.AppendLine("              <th>Persona</th>");
+            sb.AppendLine("              <th>Endpoint</th>");
+            sb.AppendLine("              <th>Resource Family</th>");
+            sb.AppendLine("              <th>Capability</th>");
+            sb.AppendLine("              <th>Scope</th>");
+            sb.AppendLine("              <th>Probe Endpoint</th>");
+            sb.AppendLine("              <th>HTTP Status</th>");
+            sb.AppendLine("              <th>Tenant Scope Proof</th>");
+            sb.AppendLine("              <th>Reason</th>");
+            sb.AppendLine("            </tr>");
+            sb.AppendLine("          </thead>");
+            sb.AppendLine("          <tbody>");
+            foreach (SecurityPersonaResourceCapabilityRecord cap in endpointCapabilities)
+            {
+                string capBadgeCss = cap.IsCapable ? "pill-pass" : "sev-critical";
+                string capBadgeText = cap.IsCapable ? "Capable" : "UNPROVEN";
+                string endpointText = !string.IsNullOrWhiteSpace(cap.EndpointId)
+                    ? cap.EndpointId
+                    : (!string.IsNullOrWhiteSpace(cap.ProbeEndpoint) ? cap.ProbeEndpoint : "-");
+                string probeEndpointText = !string.IsNullOrWhiteSpace(cap.ProbeEndpoint)
+                    ? cap.ProbeEndpoint
+                    : "-";
+                string httpStatusText = cap.ObservedStatusCode > 0
+                    ? cap.ObservedStatusCode.ToString(CultureInfo.InvariantCulture)
+                    : "-";
+                string tenantProofText = !string.IsNullOrWhiteSpace(cap.TenantScopeProof)
+                    ? cap.TenantScopeProof
+                    : "None";
+                string reasonText = !string.IsNullOrWhiteSpace(cap.Reason)
+                    ? (!string.IsNullOrWhiteSpace(cap.SelfControlRejection)
+                        ? $"{cap.Reason} ({cap.SelfControlRejection})"
+                        : cap.Reason)
+                    : "-";
+
+                sb.Append("            <tr data-persona=\"")
+                    .Append(Encode(cap.Persona))
+                    .Append("\" data-endpoint-id=\"")
+                    .Append(Encode(cap.EndpointId))
+                    .Append("\" data-resource-family=\"")
+                    .Append(Encode(cap.ResourceFamily))
+                    .Append("\" data-capable=\"")
+                    .Append(cap.IsCapable ? "true" : "false")
+                    .AppendLine("\">");
+                sb.Append("              <td><strong>").Append(Encode(cap.Persona)).AppendLine("</strong></td>");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(endpointText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(cap.ResourceFamily)).AppendLine("</code></td>");
+                sb.Append("              <td><span class=\"pill ").Append(capBadgeCss).Append("\">")
+                    .Append(Encode(capBadgeText)).AppendLine("</span></td>");
+                sb.Append("              <td>").Append(Encode(cap.Scope)).AppendLine("</td>");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(probeEndpointText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(httpStatusText)).AppendLine("</code></td>");
+                sb.Append("              <td><code>").Append(Encode(tenantProofText)).AppendLine("</code></td>");
+                sb.Append("              <td>").Append(Encode(reasonText)).AppendLine("</td>");
+                sb.AppendLine("            </tr>");
+            }
+
+            sb.AppendLine("          </tbody>");
+            sb.AppendLine("        </table>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("    </section>");
+        }
+
+        // Endpoints Not Verified for Ownership (Rule 7: all attempted attacker personas failed self-control or were non-operational)
+        if (coverage.OwnershipUnverifiedEndpoints is { Count: > 0 })
+        {
+            sb.AppendLine("    <section class=\"section\" id=\"sec-ownership-unverified\" aria-label=\"Endpoints Not Verified for Ownership\">");
+            sb.AppendLine("      <div class=\"section-head\">");
+            sb.AppendLine("        <h2>Endpoints Not Verified for Ownership</h2>");
+            sb.Append("        <span class=\"section-sub\">")
+                .Append(coverage.OwnershipUnverifiedEndpoints.Count.ToString(CultureInfo.InvariantCulture))
+                .AppendLine(" endpoint(s) had zero attacker personas prove capability on the endpoint</span>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("      <div class=\"table-wrap\">");
+            sb.AppendLine("        <table id=\"ownership-unverified-endpoints-table\">");
+            sb.AppendLine("          <thead>");
+            sb.AppendLine("            <tr>");
+            sb.AppendLine("              <th>Endpoint</th>");
+            sb.AppendLine("              <th>Status</th>");
+            sb.AppendLine("              <th>Detail</th>");
+            sb.AppendLine("            </tr>");
+            sb.AppendLine("          </thead>");
+            sb.AppendLine("          <tbody>");
+            foreach (string unverifiedEndpoint in coverage.OwnershipUnverifiedEndpoints)
+            {
+                sb.Append("            <tr data-ownership-unverified-endpoint=\"")
+                    .Append(Encode(unverifiedEndpoint))
+                    .AppendLine("\">");
+                sb.Append("              <td><code class=\"route-code\">").Append(Encode(unverifiedEndpoint)).AppendLine("</code></td>");
+                sb.AppendLine("              <td><span class=\"pill sev-high\">NOT VERIFIED</span></td>");
+                sb.AppendLine("              <td>No attacker persona proved same-endpoint own-record capability or triggered a confirmed violation; ownership enforcement remains unverified.</td>");
+                sb.AppendLine("            </tr>");
+            }
+
+            sb.AppendLine("          </tbody>");
+            sb.AppendLine("        </table>");
+            sb.AppendLine("      </div>");
+            sb.AppendLine("    </section>");
+        }
+
         // Severity Distribution Summary (interactive quick filters + stacked bar)
         sb.AppendLine("    <section class=\"section\" aria-label=\"Severity Distribution\">");
         sb.AppendLine("      <div class=\"section-head\">");
@@ -539,42 +811,52 @@ public sealed class HtmlExecutiveReportWriter
         }
         else
         {
-            sb.AppendLine("      <div class=\"rule-groups\" id=\"rule-groups-container\">");
-            int groupIndex = 0;
-            foreach (var group in ruleGroups)
+            void RenderRuleGroup(
+                string groupRuleId,
+                MSecurityFindingCategory groupCategory,
+                MSecuritySeverity groupMaxSeverity,
+                int groupBlockingCount,
+                string groupTaxonomy,
+                List<MSecurityFinding> groupItems,
+                bool openByDefault)
             {
-                bool openByDefault = groupIndex < 3 || group.MaxSeverity is MSecuritySeverity.Critical or MSecuritySeverity.High;
-                groupIndex++;
-                string sevCss = GetSeverityCssClass(group.MaxSeverity);
+                string sevCss = GetSeverityCssClass(groupMaxSeverity);
 
                 sb.Append("        <details class=\"rule-group\" data-rule-group=\"")
-                    .Append(Encode(group.RuleId))
+                    .Append(Encode(groupRuleId))
+                    .Append("\" data-category=\"")
+                    .Append(Encode(groupCategory.ToString()))
                     .Append(openByDefault ? "\" open>" : "\">")
                     .AppendLine();
                 sb.AppendLine("          <summary class=\"rule-group-summary\">");
                 sb.AppendLine("            <div class=\"rule-group-left\">");
                 sb.Append("              <span class=\"pill ").Append(sevCss).Append("\">")
-                    .Append(Encode(group.MaxSeverity.ToString())).AppendLine("</span>");
-                sb.Append("              <code class=\"rule-code\">").Append(Encode(group.RuleId)).AppendLine("</code>");
-                sb.Append("              <span class=\"taxonomy-chip\">").Append(Encode(group.Taxonomy)).AppendLine("</span>");
+                    .Append(Encode(groupMaxSeverity.ToString())).AppendLine("</span>");
+                sb.Append("              <span class=\"taxonomy-chip\" data-category-badge=\"")
+                    .Append(Encode(groupCategory.ToString()))
+                    .Append("\">")
+                    .Append(Encode(groupCategory.ToString()))
+                    .AppendLine("</span>");
+                sb.Append("              <code class=\"rule-code\">").Append(Encode(groupRuleId)).AppendLine("</code>");
+                sb.Append("              <span class=\"taxonomy-chip\">").Append(Encode(groupTaxonomy)).AppendLine("</span>");
                 sb.AppendLine("            </div>");
                 sb.AppendLine("            <div class=\"rule-group-right\">");
-                if (group.BlockingCount > 0)
+                if (groupBlockingCount > 0)
                 {
                     sb.Append("              <span class=\"pill status-blocking\">")
-                        .Append(group.BlockingCount.ToString(CultureInfo.InvariantCulture))
+                        .Append(groupBlockingCount.ToString(CultureInfo.InvariantCulture))
                         .AppendLine(" blocking</span>");
                 }
 
                 sb.Append("              <span class=\"group-count\" data-group-count>")
-                    .Append(group.Items.Count.ToString(CultureInfo.InvariantCulture))
+                    .Append(groupItems.Count.ToString(CultureInfo.InvariantCulture))
                     .AppendLine(" findings</span>");
                 sb.AppendLine("              <span class=\"chevron\" aria-hidden=\"true\">&#9662;</span>");
                 sb.AppendLine("            </div>");
                 sb.AppendLine("          </summary>");
                 sb.AppendLine("          <div class=\"finding-list\">");
 
-                foreach (MSecurityFinding finding in group.Items)
+                foreach (MSecurityFinding finding in groupItems)
                 {
                     string taxonomy = FormatTaxonomy(finding);
                     string location = FormatLocation(finding);
@@ -584,10 +866,17 @@ public sealed class HtmlExecutiveReportWriter
                     string severityCss = GetSeverityCssClass(finding.Severity);
                     (string verb, string routePart) = SplitEndpointVerb(finding.EndpointId);
                     string methodCss = GetMethodCssClass(verb);
-                    string searchBlob = $"{finding.RuleId} {finding.Severity} {taxonomy} {finding.EndpointId} {location} {finding.Message} {evidence} {statusLabel}";
+                    string searchBlob = $"{finding.RuleId} {finding.Category} {finding.Severity} {taxonomy} {finding.EndpointId} {location} {finding.Message} {evidence} {statusLabel}";
 
                     sb.Append("            <article class=\"finding-card\" data-severity=\"")
                         .Append(Encode(finding.Severity.ToString()))
+                        .Append("\" data-category=\"")
+                        .Append(Encode(finding.Category.ToString()))
+                        .Append("\" data-dev-view-included=\"")
+                        .Append(finding.IsDevViewIncluded ? "true" : "false")
+                        .Append(string.IsNullOrWhiteSpace(finding.DevViewExclusionReason)
+                            ? string.Empty
+                            : $"\" data-dev-view-exclusion-reason=\"{Encode(finding.DevViewExclusionReason)}")
                         .Append("\" data-rule=\"")
                         .Append(Encode(finding.RuleId))
                         .Append("\" data-status=\"")
@@ -617,6 +906,15 @@ public sealed class HtmlExecutiveReportWriter
                     sb.Append("                  <span class=\"taxonomy\">").Append(Encode(taxonomy)).AppendLine("</span>");
                     sb.Append("                  <span class=\"pill ").Append(statusCss).Append("\">")
                         .Append(Encode(statusLabel)).AppendLine("</span>");
+                    if (!string.IsNullOrWhiteSpace(finding.DevViewExclusionReason))
+                    {
+                        sb.Append("                  <span class=\"taxonomy-chip\" data-exclusion-reason=\"")
+                            .Append(Encode(finding.DevViewExclusionReason))
+                            .Append("\">Excluded: ")
+                            .Append(Encode(finding.DevViewExclusionReason))
+                            .AppendLine("</span>");
+                    }
+
                     sb.AppendLine("                </div>");
                     sb.AppendLine("              </div>");
 
@@ -676,7 +974,51 @@ public sealed class HtmlExecutiveReportWriter
                 sb.AppendLine("        </details>");
             }
 
+            // DR-5 Default Developer View: Actionable Security Findings first.
+            sb.AppendLine("      <div class=\"rule-groups\" id=\"rule-groups-container\" data-dev-view=\"security\">");
+            if (securityRuleGroups.Count == 0)
+            {
+                sb.AppendLine("        <div class=\"empty-state\" style=\"padding:18px;\">");
+                sb.AppendLine("          <h3>No actionable Security findings in the default developer view.</h3>");
+                sb.AppendLine("        </div>");
+            }
+            else
+            {
+                int secIdx = 0;
+                foreach (var group in securityRuleGroups)
+                {
+                    bool openByDefault = secIdx < 3 || group.MaxSeverity is MSecuritySeverity.Critical or MSecuritySeverity.High;
+                    secIdx++;
+                    RenderRuleGroup(group.RuleId, group.Category, group.MaxSeverity, group.BlockingCount, group.Taxonomy, group.Items, openByDefault);
+                }
+            }
+
             sb.AppendLine("      </div>");
+
+            // DR-5 & DR-10 Secondary Section: Resilience, Hygiene, and auditable excluded findings collapsed separately.
+            if (nonSecurityRuleGroups.Count > 0)
+            {
+                int resCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Resilience).Sum(static g => g.Items.Count);
+                int hygCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Hygiene).Sum(static g => g.Items.Count);
+                int exclSecCount = nonSecurityRuleGroups.Where(static g => g.Category == MSecurityFindingCategory.Security).Sum(static g => g.Items.Count);
+                sb.AppendLine("      <details class=\"resilience-hygiene-section\" id=\"sec-resilience-hygiene\" data-dev-view=\"resilience-hygiene\" style=\"margin-top:20px;border:1px solid #cbd5e1;border-radius:10px;padding:12px 16px;\">");
+                sb.Append("        <summary style=\"cursor:pointer;font-weight:700;\">&#128295; Resilience, Hygiene &amp; Excluded Findings (")
+                    .Append(resCount.ToString(CultureInfo.InvariantCulture))
+                    .Append(" resilience, ")
+                    .Append(hygCount.ToString(CultureInfo.InvariantCulture))
+                    .Append(" hygiene, ")
+                    .Append(exclSecCount.ToString(CultureInfo.InvariantCulture))
+                    .AppendLine(" auditable exclusions &mdash; separated from default Security dev view)</summary>");
+                sb.AppendLine("        <div class=\"rule-groups\" style=\"margin-top:12px;\">");
+                foreach (var group in nonSecurityRuleGroups)
+                {
+                    RenderRuleGroup(group.RuleId, group.Category, group.MaxSeverity, group.BlockingCount, group.Taxonomy, group.Items, openByDefault: false);
+                }
+
+                sb.AppendLine("        </div>");
+                sb.AppendLine("      </details>");
+            }
+
             sb.AppendLine("      <div class=\"empty-state hidden\" id=\"findings-no-match\">");
             sb.AppendLine("        <h3>No findings match the current filters.</h3>");
             sb.AppendLine("        <p>Try clearing the search query or selecting All Severities / All Rules.</p>");
@@ -853,7 +1195,7 @@ public sealed class HtmlExecutiveReportWriter
         sb.AppendLine("</body>");
         sb.AppendLine("</html>");
 
-        return sb.ToString();
+        return ArtifactPrivacyRedactor.Redact(sb.ToString(), userNameOverride, machineNameOverride, userProfileOverride, _logger);
     }
 
     /// <summary>

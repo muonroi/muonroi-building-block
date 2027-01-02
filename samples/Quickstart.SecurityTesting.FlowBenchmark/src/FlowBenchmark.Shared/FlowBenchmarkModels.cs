@@ -126,7 +126,30 @@ public sealed class FlowBenchmarkOptions
         ? VariantProfile.AuthJtiNoiseRoutePath.TrimStart('/')
         : "api/v1/auth/heartbeat";
 
-    public bool EffectiveIncludeTicketAssigneeField => VariantProfile?.IncludeTicketAssigneeField ?? false;
+    public bool EffectiveIncludeTicketAssigneeField =>
+        (VariantProfile?.IncludeTicketAssigneeField ?? false)
+        || EffectiveTicketAssigneeGrantsAccess;
+
+    public bool EffectiveIncludeSelfProfileAccountMeEndpoint =>
+        (VariantProfile?.IncludeSelfProfileAccountMeEndpoint ?? false)
+        || (string.Equals(VariantProfile?.BrokenAttackerSetup, "PartialMissingTenant", StringComparison.OrdinalIgnoreCase)
+            && !(VariantProfile?.IncludeDbReadingSelfProfileSummaryEndpoint ?? false));
+
+    public bool EffectiveIncludeDbReadingSelfProfileSummaryEndpoint =>
+        VariantProfile?.IncludeDbReadingSelfProfileSummaryEndpoint ?? false;
+
+    public bool EffectiveRequireAdminRoleForWriteOperations =>
+        VariantProfile?.RequireAdminRoleForWriteOperations ?? false;
+
+    public string EffectiveCrossTenantAttackerRole => !string.IsNullOrWhiteSpace(VariantProfile?.CrossTenantAttackerRole)
+        ? VariantProfile.CrossTenantAttackerRole
+        : "Admin";
+
+    public bool EffectiveOmitRevocationEndpoint => VariantProfile?.OmitRevocationEndpoint ?? false;
+
+    public bool EffectiveAuthReadsActivityTable => VariantProfile?.AuthReadsActivityTable ?? false;
+
+    public bool EffectiveTicketAssigneeGrantsAccess => VariantProfile?.TicketAssigneeGrantsAccess ?? false;
 
     public bool EffectiveUseBooleanWalletLockColumn => VariantProfile?.UseBooleanWalletLockColumn ?? false;
 
@@ -137,6 +160,28 @@ public sealed class FlowBenchmarkOptions
     public bool EffectiveErrorLikeBenignDataContent => VariantProfile?.ErrorLikeBenignDataContent ?? false;
 
     public int EffectiveExtraReadLatencyMs => VariantProfile?.ExtraReadLatencyMs ?? 0;
+
+    public bool EffectiveOmitRoleFeatureRevokeEndpoint => VariantProfile?.OmitRoleFeatureRevokeEndpoint ?? false;
+
+    public string EffectiveRateLimitMode => !string.IsNullOrWhiteSpace(VariantProfile?.RateLimitMode)
+        ? VariantProfile.RateLimitMode
+        : "None";
+
+    public bool EffectiveSeedIdenticalCrossTenantBanners => VariantProfile?.SeedIdenticalCrossTenantBanners ?? false;
+
+    public string EffectiveDownloadResponseAuditUserMode => !string.IsNullOrWhiteSpace(VariantProfile?.DownloadResponseAuditUserMode)
+        ? VariantProfile.DownloadResponseAuditUserMode
+        : "None";
+
+    public bool EffectiveEnforceHiddenProjectNameMaxLength => VariantProfile?.EnforceHiddenProjectNameMaxLength ?? false;
+
+    public bool EffectiveSeedBothTenantsWithSharedBannerStatus => VariantProfile?.SeedBothTenantsWithSharedBannerStatus ?? false;
+
+    public bool EffectiveRejectDashInNoteTitle => VariantProfile?.RejectDashInNoteTitle ?? false;
+
+    public string EffectiveBannersListMode => !string.IsNullOrWhiteSpace(VariantProfile?.BannersListMode)
+        ? VariantProfile.BannersListMode
+        : "Standard";
 
     public bool ShouldEnforceExtraValidationOnNotesPut =>
         (string.Equals(EffectiveExtraValidationTarget, "NotesPut", StringComparison.OrdinalIgnoreCase)
@@ -218,6 +263,8 @@ public static class FlowBenchmarkSeedIds
     public static readonly Guid SeededNoteB = Guid.Parse("55555555-2222-4222-8222-222222222202");
     public static readonly Guid SeededTicketA = Guid.Parse("55555555-3333-4333-8333-333333333301");
     public static readonly Guid SeededTicketB = Guid.Parse("55555555-3333-4333-8333-333333333302");
+    public static readonly Guid SeededBannerA = Guid.Parse("55555555-4444-4444-8444-444444444401");
+    public static readonly Guid SeededBannerB = Guid.Parse("55555555-4444-4444-8444-444444444402");
 
     public const string SigningSecret = "FlowBenchmark-HS256-Signing-Key-32Bytes-Long!";
     public const string Issuer = "https://flow-benchmark.local";
@@ -269,7 +316,7 @@ public sealed record CreateExportSessionRequest(string Name);
 public sealed record ExportSessionDto(Guid Id, string TenantId, string OwnerId, string Name, string Status, string? StagedPayload);
 
 public sealed record CreateBannerRequest(string Title, string HtmlSnippet);
-public sealed record BannerDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlSnippet);
+public sealed record BannerDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlSnippet, string Status = "Published");
 
 public sealed record CreateArticleRequest(string Title, string HtmlContent);
 public sealed record ArticleDto(Guid Id, string TenantId, string OwnerId, string Title, string HtmlContent);

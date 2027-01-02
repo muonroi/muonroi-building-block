@@ -1,5 +1,7 @@
 using System.Collections;
 
+using Muonroi.SecurityTesting.Simulation;
+
 namespace Muonroi.SecurityTesting.Sandbox;
 
 /// <summary>
@@ -88,15 +90,25 @@ internal sealed class ThreadSafeSandboxList<T> : IReadOnlyList<T>
 }
 
 /// <summary>
-/// Captures details of an external outbound HTTP call intercepted and blocked by the security test sandbox.
+/// Captures details of an external outbound HTTP call intercepted by the security test sandbox.
 /// </summary>
 /// <param name="HttpMethod">HTTP verb of the attempted outbound request.</param>
 /// <param name="RequestUri">Target external URI.</param>
 /// <param name="InterceptedAtUtc">UTC timestamp when the call was intercepted.</param>
+/// <param name="TraceId">Optional distributed <see cref="System.Diagnostics.Activity"/> TraceId active when the outbound call occurred.</param>
+/// <param name="WasBlocked">Whether the sandbox returned a blocking error response (403/502) rather than a virtualized 200 OK response.</param>
+/// <param name="CorrelationId">Optional probe correlation ID positively attributed from request headers or the probe's async flow; <see langword="null"/> when unattributed.</param>
+/// <param name="SequenceNumber">Monotonic process-wide sequence number captured when this outbound HTTP call started (Aspect 1).</param>
+/// <param name="BlockReason">Optional machine-readable named reason explaining how and why the outbound call was blocked (for example <c>BypassedHttpClientFactoryBlockedByProcessProxy</c> or <c>BlockedByHttpClientFactorySandbox</c>).</param>
 public sealed record SandboxOutboundHttpRequestRecord(
     string HttpMethod,
     Uri RequestUri,
-    DateTimeOffset InterceptedAtUtc);
+    DateTimeOffset InterceptedAtUtc,
+    string? TraceId = null,
+    bool WasBlocked = true,
+    string? CorrelationId = null,
+    long SequenceNumber = 0,
+    string? BlockReason = null);
 
 /// <summary>
 /// Collects all outbound <see cref="HttpClient"/> calls intercepted inside the security test sandbox.
@@ -106,6 +118,7 @@ public sealed class SandboxOutboundHttpSpy
 {
     private readonly ThreadSafeSandboxList<Uri> _uris = new();
     private readonly ThreadSafeSandboxList<SandboxOutboundHttpRequestRecord> _requests = new();
+    private readonly ThreadSafeSandboxList<SecurityOutboundEscapeRecord> _escapedCalls = new();
 
     /// <summary>Gets the recorded outbound target URIs in chronological order.</summary>
     public IReadOnlyList<Uri> AttemptedUris => _uris;
@@ -113,27 +126,73 @@ public sealed class SandboxOutboundHttpSpy
     /// <summary>Gets the recorded outbound HTTP request descriptors in chronological order.</summary>
     public IReadOnlyList<SandboxOutboundHttpRequestRecord> AttemptedRequests => _requests;
 
+    /// <summary>Gets outbound connections or HTTP requests observed escaping the proxy guard via the process-wide socket/HTTP monitor.</summary>
+    public IReadOnlyList<SecurityOutboundEscapeRecord> EscapedCalls => _escapedCalls;
+
     /// <summary>
     /// Records an intercepted outbound HTTP request.
     /// </summary>
     /// <param name="method">HTTP method.</param>
     /// <param name="requestUri">Target URI.</param>
-    public void Record(string method, Uri requestUri)
+    /// <param name="traceId">Optional active trace identifier; falls back to <see cref="System.Diagnostics.Activity.Current"/>.</param>
+    /// <param name="wasBlocked">Whether the outbound request was blocked with an error response (true) or virtualized with 200 OK (false).</param>
+    /// <param name="correlationId">Optional explicit probe correlation ID from request headers; falls back to the active probe's ambient flow only.</param>
+    /// <param name="blockReason">Optional machine-readable named reason explaining why the outbound call was blocked.</param>
+    public void Record(
+        string method,
+        Uri requestUri,
+        string? traceId = null,
+        bool wasBlocked = true,
+        string? correlationId = null,
+        string? blockReason = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(requestUri);
 
+        string? resolvedTraceId = !string.IsNullOrWhiteSpace(traceId)
+            ? traceId.Trim()
+            : (System.Diagnostics.Activity.Current is { TraceId: var tid } && tid != default
+                ? tid.ToString()
+                : SecurityProbeCorrelationContext.CurrentProbeTraceId);
+        string? resolvedCorrelationId = !string.IsNullOrWhiteSpace(correlationId)
+            ? correlationId.Trim()
+            : (!string.IsNullOrWhiteSpace(SecurityProbeCorrelationContext.CurrentProbeCorrelationId)
+                ? SecurityProbeCorrelationContext.CurrentProbeCorrelationId
+                : null);
+        string? resolvedBlockReason = !string.IsNullOrWhiteSpace(blockReason)
+            ? blockReason.Trim()
+            : (wasBlocked ? "BlockedByHttpClientFactorySandbox" : null);
+
         _uris.Add(requestUri);
-        _requests.Add(new SandboxOutboundHttpRequestRecord(method, requestUri, DateTimeOffset.UtcNow));
+        _requests.Add(new SandboxOutboundHttpRequestRecord(
+            method,
+            requestUri,
+            DateTimeOffset.UtcNow,
+            resolvedTraceId,
+            wasBlocked,
+            resolvedCorrelationId,
+            SqlStatementSqlParser.NextSequenceNumber(),
+            resolvedBlockReason));
     }
 
     /// <summary>
-    /// Clears all recorded outbound requests and URIs.
+    /// Records an outbound connection or HTTP request that escaped the proxy guard.
+    /// </summary>
+    /// <param name="record">Observed escape record.</param>
+    public void RecordEscape(SecurityOutboundEscapeRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        _escapedCalls.Add(record);
+    }
+
+    /// <summary>
+    /// Clears all recorded outbound requests, URIs, and escapes.
     /// </summary>
     public void Reset()
     {
         _uris.Clear();
         _requests.Clear();
+        _escapedCalls.Clear();
     }
 }
 
@@ -164,7 +223,9 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
         ArgumentNullException.ThrowIfNull(request);
 
         Uri uri = request.RequestUri ?? new Uri("http://unknown.sandbox.invalid/");
-        _spy.Record(request.Method.Method, uri);
+        string? reqCorrId = TryExtractHeader(request, "X-Correlation-Id")
+            ?? TryExtractHeader(request, "X-Request-Id");
+        _spy.Record(request.Method.Method, uri, correlationId: reqCorrId);
 
         string payload = JsonSerializer.Serialize(new
         {
@@ -181,6 +242,20 @@ public sealed class SandboxOutboundHttpInterceptingHandler : DelegatingHandler
         };
 
         return Task.FromResult(blockedResponse);
+    }
+
+    private static string? TryExtractHeader(HttpRequestMessage request, string name)
+    {
+        if (request.Headers.TryGetValues(name, out IEnumerable<string>? values))
+        {
+            string joined = string.Join(",", values).Trim();
+            if (!string.IsNullOrWhiteSpace(joined))
+            {
+                return joined;
+            }
+        }
+
+        return null;
     }
 }
 

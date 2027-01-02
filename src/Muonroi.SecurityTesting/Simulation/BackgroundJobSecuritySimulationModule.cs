@@ -107,6 +107,10 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
 
         ScopedJobLogCaptureProvider? logCapture = TryAttachLogCaptureProvider(context.HostContext);
         HashSet<string> multiTenantTables = ScopedEfSqlAuditListener.DiscoverMultiTenantTableNames(context.HostContext.Services);
+        WriteSinkRunTracker writeSinkTracker = WriteSinkRunTracker.FromServices(
+            context.HostContext.Services,
+            _options,
+            evaluateWriteOnlySink: false);
         using ScopedEfSqlAuditListener sqlListener = new();
 
         List<MSecurityFinding> findings = [];
@@ -130,7 +134,7 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
 
             void AccumulateTelemetry(JobRunResult run)
             {
-                (int reads, int writes) = CountSqlOperations(run.SqlCommands);
+                (int reads, int writes) = CountSqlOperations(run.SqlCommands, writeSinkTracker, endpointId);
                 totalSqlReads += reads;
                 totalSqlWrites += writes;
                 totalLogWarnings += run.Logs.Warnings;
@@ -203,11 +207,18 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                 });
             }
 
+            _ = writeSinkTracker.RecordCommandsAndObserve(
+                endpointId,
+                callerKey: endpointId,
+                succeeded: run1.UnhandledException is null && run1.DiResolutionException is null && !run1.TimedOut,
+                refusedBeforeHandler: false,
+                commands: run1.SqlCommands);
+
             // 2. Check unscoped cross-tenant UPDATE/DELETE on multi-tenant tables vs single-tenant / Tier-3 tables
             ObservedSqlCommand? unscopedMultiTenantMutation = run1.SqlCommands.FirstOrDefault(cmd =>
                 (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                  || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                 && multiTenantTables.Contains(cmd.TableName)
                 && !cmd.HasTenantPredicate);
 
@@ -234,7 +245,7 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                 ObservedSqlCommand? unscopedOtherTableMutation = run1.SqlCommands.FirstOrDefault(cmd =>
                     (string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                    && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                     && !cmd.HasTenantPredicate);
 
                 if (unscopedOtherTableMutation is not null)
@@ -244,21 +255,42 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
             }
 
             // 3. Cycle 2 — Consecutive Trigger Idempotency Verification
-            List<string> firstInserts = run1.SqlCommands
-                .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                    && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames))
-                .Select(static cmd => cmd.TableName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            List<WriteSinkPassiveReason> jobPassiveReasons = [];
+            List<string> firstInserts = [];
+            foreach (ObservedSqlCommand cmd in run1.SqlCommands)
+            {
+                if (!string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                WriteSinkPassiveReason reason = writeSinkTracker.ClassifyWrite(endpointId, cmd);
+                if (reason == WriteSinkPassiveReason.None)
+                {
+                    if (!string.IsNullOrWhiteSpace(cmd.TableName)
+                        && !firstInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
+                    {
+                        firstInserts.Add(cmd.TableName);
+                    }
+                }
+                else
+                {
+                    jobPassiveReasons.Add(reason);
+                }
+            }
+
+            if (jobPassiveReasons.Count > 0)
+            {
+                notes.Add($"PassiveReason={WriteSinkRunTracker.FormatPassiveReasons(jobPassiveReasons)}");
+            }
 
             int run1Inserts = firstInserts.Count;
-            // Wave 15: note counts exclude passive log/audit/telemetry journaling.
             int run1Updates = run1.SqlCommands.Count(cmd =>
                 string.Equals(cmd.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase)
-                && ScopedEfSqlAuditListener.IsSubstantiveWrite(cmd, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames));
+                && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None);
             int run1Deletes = run1.SqlCommands.Count(cmd =>
                 string.Equals(cmd.Operation, "DELETE", StringComparison.OrdinalIgnoreCase)
-                && ScopedEfSqlAuditListener.IsSubstantiveWrite(cmd, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames));
+                && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None);
 
             if (run1.DiResolutionException is not null)
             {
@@ -284,11 +316,17 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
                         cancellationToken)
                     .ConfigureAwait(false);
 
+                _ = writeSinkTracker.RecordCommandsAndObserve(
+                    endpointId,
+                    callerKey: endpointId,
+                    succeeded: run2.UnhandledException is null && run2.DiResolutionException is null && !run2.TimedOut,
+                    refusedBeforeHandler: false,
+                    commands: run2.SqlCommands);
                 AccumulateTelemetry(run2);
 
                 List<string> duplicateInserts = run2.SqlCommands
                     .Where(cmd => string.Equals(cmd.Operation, "INSERT", StringComparison.OrdinalIgnoreCase)
-                        && !ScopedEfSqlAuditListener.IsTelemetryOrInfrastructureTable(cmd.TableName, _options.AdditionalPassiveWriteTablePatterns, _options.SubstantiveWriteTableNames)
+                        && writeSinkTracker.ClassifyWrite(endpointId, cmd) == WriteSinkPassiveReason.None
                         && firstInserts.Contains(cmd.TableName, StringComparer.OrdinalIgnoreCase))
                     .Select(static cmd => cmd.TableName)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -663,19 +701,21 @@ public sealed class BackgroundJobSecuritySimulationModule : ISecurityDeepSimulat
         return [];
     }
 
-    private (int Reads, int Writes) CountSqlOperations(IReadOnlyList<ObservedSqlCommand> commands)
+    private static (int Reads, int Writes) CountSqlOperations(
+        IReadOnlyList<ObservedSqlCommand> commands,
+        WriteSinkRunTracker writeSinkTracker,
+        string callerKey)
     {
         int reads = 0;
         int writes = 0;
         foreach (ObservedSqlCommand cmd in commands)
         {
-            // Wave 15: passive log/audit/telemetry writes do not count as DbWrites.
-            if (ScopedEfSqlAuditListener.IsSubstantiveWrite(
-                    cmd,
-                    _options.AdditionalPassiveWriteTablePatterns,
-                    _options.SubstantiveWriteTableNames))
+            if (ScopedEfSqlAuditListener.IsWriteOperation(cmd.Operation))
             {
-                writes++;
+                if (writeSinkTracker.ClassifyWrite(callerKey, cmd) == WriteSinkPassiveReason.None)
+                {
+                    writes++;
+                }
             }
             else if (string.Equals(cmd.Operation, "SELECT", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(cmd.Operation, "READ", StringComparison.OrdinalIgnoreCase))

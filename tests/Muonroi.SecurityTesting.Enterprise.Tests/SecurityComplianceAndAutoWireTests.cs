@@ -156,9 +156,12 @@ public sealed class SecurityComplianceAndAutoWireTests
 
         using ServiceProvider sp = services.BuildServiceProvider();
         Assert.IsType<EnterpriseSecuritySuitePlugin>(sp.GetRequiredService<ISecuritySuiteEnterprisePlugin>());
-        Assert.IsType<SensitiveLeakLogSpy>(sp.GetRequiredService<IInterceptedLogWriter>());
-        Assert.IsType<SensitiveLeakTraceStoreSpy>(sp.GetRequiredService<ITraceSessionStore>());
-        Assert.IsType<InMemoryBackgroundJobSpy>(sp.GetRequiredService<IBackgroundJobScheduler>());
+        Assert.True(EnterpriseDynamicSpyBridge.IsInterceptedLogWriterProxy(sp.GetRequiredService<IInterceptedLogWriter>()));
+        Assert.NotNull(sp.GetRequiredService<SensitiveLeakLogSpy>());
+        Assert.True(EnterpriseDynamicSpyBridge.IsTraceSessionStoreProxy(sp.GetRequiredService<ITraceSessionStore>()));
+        Assert.NotNull(sp.GetRequiredService<SensitiveLeakTraceStoreSpy>());
+        Assert.True(EnterpriseDynamicSpyBridge.IsBackgroundJobProxy(sp.GetRequiredService<IBackgroundJobScheduler>()));
+        Assert.NotNull(sp.GetRequiredService<InMemoryBackgroundJobSpy>());
         Assert.NotNull(sp.GetRequiredService<DbCommandTaintInterceptor>());
         Assert.NotNull(sp.GetRequiredService<SsrfHttpSpyStore>());
         Assert.NotNull(sp.GetRequiredService<InMemoryMessageRouterSpy>());

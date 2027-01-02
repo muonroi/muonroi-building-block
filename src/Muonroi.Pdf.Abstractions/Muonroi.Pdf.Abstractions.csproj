@@ -4,8 +4,7 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <PackageReleaseNotes>1.2.1: package metadata fix - ProjectUrl/RepositoryUrl now point to github.com/muonroi/muonroi-building-block (previous link 404); no code or API changes in this patch. Previous release:  signing API surface (PdfSigner options, external HSM/cloud signature seams, appearance, DocMDP/field-lock, verification result types) for Muonroi.Pdf 1.2.0. No breaking API changes. Full notes: docs/releases/Muonroi.Pdf.Abstractions@1.2.0.md in github.com/muonroi/muonroi-building-block</PackageReleaseNotes>
     <Description>HTML/CSS to PDF rendering contracts: IMPdfService, PdfConfigs, IPdfCssPolicy, and adapter seams (IHtmlParser, ICssCascadeEngine, IPdfWriter) for Muonroi applications.</Description>
   </PropertyGroup>
   <ItemGroup>

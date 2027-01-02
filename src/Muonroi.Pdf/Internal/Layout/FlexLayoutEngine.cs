@@ -57,14 +57,31 @@ internal sealed class FlexLayoutEngine
         // Main-axis container size: row → explicit container width when set, else available width;
         // column → explicit height when present, else the remaining page height (generous cap so a
         // column never collapses to 0).
+        // context.AvailableWidth is the container content width (Dispatch resolved
+        // box-sizing); explicit height converts to content height the same way.
         float containerMain = isRow
-            ? (container.Width > 0f ? container.Width : context.AvailableWidth)
-            : (container.Height > 0f ? container.Height : MathF.Max(0f, context.RemainingHeight));
+            ? container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth
+            : (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height)
+               : MathF.Max(0f, context.RemainingHeight));
 
         // Main / cross gaps. CSS: column-gap is between items on the main axis for a ROW,
         // row-gap is the main-axis gap for a COLUMN; the other dimension is the cross gap between lines.
-        float mainGap = isRow ? container.ColumnGap : container.RowGap;
-        float crossGap = isRow ? container.RowGap : container.ColumnGap;
+        // Symbolic gaps (calc with %): column-gap % against container width,
+        // row-gap % against container height (indefinite height -> 0 per spec
+        // treated as normal; we fall back to the pre-parsed float).
+        float gapCross = isRow
+            ? (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : -1f)
+            : context.AvailableWidth;
+        float rowGap = container.RowGapRaw is not null && (isRow ? gapCross : containerMain) > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.RowGapRaw, container,
+                isRow ? gapCross : containerMain, container.RowGap)
+            : container.RowGap;
+        float columnGap = container.ColumnGapRaw is not null && (isRow ? containerMain : gapCross) > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.ColumnGapRaw, container,
+                isRow ? containerMain : gapCross, container.ColumnGap)
+            : container.ColumnGap;
+        float mainGap = isRow ? columnGap : rowGap;
+        float crossGap = isRow ? rowGap : columnGap;
 
         // Step 1 — order items (ascending Order, stable tiebreak by original index).
         var ordered = container.Children
@@ -111,7 +128,7 @@ internal sealed class FlexLayoutEngine
         }
 
         float containerCross = isRow
-            ? (container.Height > 0f ? container.Height : totalLineCross)
+            ? (container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : totalLineCross)
             : context.AvailableWidth;
 
         ApplyAlignContent(lines, container.AlignContent, containerCross, totalLineCross, crossGap, reverseCross);
@@ -140,8 +157,14 @@ internal sealed class FlexLayoutEngine
     private FlexItem ResolveItem(BoxNode box, FlexContainerBox container, bool isRow,
         float containerMain, LayoutContext context, float originX, float startY)
     {
-        float explicitMain = isRow ? box.Width : box.Height;   // -1f when not set
-        float explicitCross = isRow ? box.Height : box.Width;  // -1f when not set
+        // Item main/cross sizes in this engine are border-box (outer) sizes:
+        // convert author specified sizes per box-sizing.
+        float explicitMain = isRow
+            ? box.Width > 0f ? box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras : box.Width
+            : box.Height > 0f ? box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras : box.Height;
+        float explicitCross = isRow
+            ? box.Height > 0f ? box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras : box.Height
+            : box.Width > 0f ? box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras : box.Width;
         bool hasExplicitMain = explicitMain > 0f;
         bool hasExplicitCross = explicitCross > 0f;
 
@@ -181,12 +204,14 @@ internal sealed class FlexLayoutEngine
         // Explicit flex-basis length (px/pt/%/...) takes priority over width/height.
         if (!basisIsAuto && raw is { } rawLen)
         {
-            float parsed = ParseMainLength(rawLen, containerMain);
+            float parsed = ParseMainLength(rawLen, containerMain, box);
             if (parsed >= 0f)
             {
                 // Still need a cross measurement for non-explicit cross items.
                 MeasureContent(box, isRow, containerMain, context, originX, startY, out measuredCross, out _);
-                return parsed;
+                // flex-basis is a specified size: box-sizing applies.
+                return box.IsBorderBox ? parsed
+                    : parsed + (isRow ? box.HorizontalExtras : box.VerticalExtras);
             }
         }
 
@@ -232,7 +257,24 @@ internal sealed class FlexLayoutEngine
         var measureOut = new List<PositionedElement>();
         // Save/restore WidthRaw so the % is not double-applied across measure/place passes (T-18-06).
         var savedWidthRaw = box.WidthRaw;
-        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        float measuredHeight;
+        if (box is InlineBox { Children.Count: 0 } inlineItem)
+        {
+            // Leaf inline item: text lives in Text, Layout emits nothing.
+            var (inlineWidth, inlineHeight) =
+                InlineLayoutEngine.MeasureInlineText(inlineItem, context.TextMetrics);
+            measuredHeight = inlineHeight;
+            measureOut.Add(new PositionedElement
+            {
+                Source = box,
+                Position = new Rect(originX, startY, inlineWidth, inlineHeight),
+                PageIndex = 0
+            });
+        }
+        else
+        {
+            measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        }
         box.WidthRaw = savedWidthRaw;
 
         // Intrinsic main width (row): max emitted right-edge X − originX (max-content pass).
@@ -488,20 +530,21 @@ internal sealed class FlexLayoutEngine
         {
             PageWidth = context.PageWidth,
             PageHeight = context.PageHeight,
-            AvailableWidth = itemWidth,
+            AvailableWidth = MathF.Max(0f, itemWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight),
             CurrentY = itemY,
             CurrentPageIndex = context.CurrentPageIndex,
             TotalPages = context.TotalPages,
             TextMetrics = context.TextMetrics,
             PageMargins = context.PageMargins,
-            ContentOriginX = itemX,
+            // Content edge, not border edge: item padding/border inset the content.
+            ContentOriginX = itemX + box.BorderLeft + box.PaddingLeft,
             ContainingBlockRect = new Rect(itemX, itemY, itemWidth, itemHeight),
             TextAlign = box.TextAlign ?? context.TextAlign,
         };
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true, heightIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;
@@ -518,24 +561,13 @@ internal sealed class FlexLayoutEngine
 
     // Parse a main-axis CSS length (px/pt/mm/cm/in/%) into points. % resolves against containerMain.
     // Returns -1f when the value is not a resolvable length.
-    private static float ParseMainLength(string raw, float containerMain)
+    private static float ParseMainLength(string raw, float containerMain, BoxNode box)
     {
-        ReadOnlySpan<char> span = raw.AsSpan().Trim();
-        if (span.IsEmpty) return -1f;
-
-        if (span.EndsWith("%", StringComparison.Ordinal))
-            return TryNum(span[..^1], out float pct) ? containerMain * pct / 100f : -1f;
-        if (span.EndsWith("px", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float px) ? px * (float)Units.PxToPt : -1f;
-        if (span.EndsWith("pt", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float pt) ? pt : -1f;
-        if (span.EndsWith("mm", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float mm) ? mm * (float)Units.MmToPt : -1f;
-        if (span.EndsWith("cm", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float cm) ? cm * (float)Units.CmToPt : -1f;
-        if (span.EndsWith("in", StringComparison.Ordinal))
-            return TryNum(span[..^2], out float inch) ? inch * Units.InToPt : -1f;
-        return TryNum(span, out float bare) ? bare * (float)Units.PxToPt : -1f; // bare number → px
+        // Plain %, lengths, and calc()/min()/max()/clamp() (with or without %)
+        // all resolve through the shared length parser; % against the
+        // container main size.
+        float parsed = BoxTreeBuilder.ParseLength(raw, box.FontSizePx, containerMain, -1f);
+        return parsed;
     }
 
     private static bool TryNum(ReadOnlySpan<char> span, out float value) =>

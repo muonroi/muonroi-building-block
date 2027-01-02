@@ -67,6 +67,11 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+            {
+                continue;
+            }
+
             if (!IsJsonBodyEndpointCandidate(endpoint))
             {
                 continue;
@@ -168,11 +173,32 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
 
         try
         {
-            using HttpResponseMessage response = await context.Client
-                .SendAsync(request, cancellationToken)
+            (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    request,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC111,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
 
+            if (timedOut || maybeResponse is null)
+            {
+                return 0;
+            }
+
+            using HttpResponseMessage response = maybeResponse;
+
             int statusCode = (int)response.StatusCode;
+            if (statusCode >= 500 && SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+            {
+                return 1;
+            }
+
             string body = await response.Content
                 .ReadAsStringAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -262,6 +288,11 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
         ILogger logger,
         CancellationToken cancellationToken)
     {
+        if (SecurityEndpointTimeoutGuard.IsTimedOut(context.HostContext, endpoint.EndpointId))
+        {
+            return 0;
+        }
+
         string nestingProbeId = MiddlewareLifecycleProbe.CreateProbeId();
         (HttpRequestMessage? request, string? appliedHeadersEvidence) = await CreateProbeRequestWithEvidenceAsync(
                 context,
@@ -283,11 +314,32 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
 
             try
             {
-                using HttpResponseMessage response = await context.Client
-                    .SendAsync(request, cancellationToken)
+                (HttpResponseMessage? maybeResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                    .SendAsync(
+                        context.Client,
+                        request,
+                        context.HostContext,
+                        endpoint.EndpointId,
+                        MSecurityRuleIds.MSEC111,
+                        "AuthorizedOwner",
+                        timeoutOverride: null,
+                        outerCancellationToken: cancellationToken,
+                        logger: logger)
                     .ConfigureAwait(false);
 
+                if (timedOut || maybeResponse is null)
+                {
+                    return 0;
+                }
+
+                using HttpResponseMessage response = maybeResponse;
+
                 int statusCode = (int)response.StatusCode;
+                if (statusCode >= 500 && SecurityEndpointTimeoutGuard.WasDependencyBlockedByScan(response))
+                {
+                    return 1;
+                }
+
                 if (statusCode >= 500)
                 {
                     string body = await response.Content
@@ -702,9 +754,25 @@ public sealed class DeserializationAndNestingProbe : ISecurityIastProbe
 
         try
         {
-            using HttpResponseMessage controlResponse = await context.Client
-                .SendAsync(controlRequest, cancellationToken)
+            (HttpResponseMessage? maybeControlResponse, bool timedOut) = await SecurityEndpointTimeoutGuard
+                .SendAsync(
+                    context.Client,
+                    controlRequest,
+                    context.HostContext,
+                    endpoint.EndpointId,
+                    MSecurityRuleIds.MSEC111,
+                    "AuthorizedOwner",
+                    timeoutOverride: null,
+                    outerCancellationToken: cancellationToken,
+                    logger: logger)
                 .ConfigureAwait(false);
+
+            if (timedOut || maybeControlResponse is null)
+            {
+                return (0, SecurityEndpointTimeoutGuard.RequestTimedOutReason);
+            }
+
+            using HttpResponseMessage controlResponse = maybeControlResponse;
 
             int status = (int)controlResponse.StatusCode;
             string? diag = MiddlewareLifecycleProbe.TryFindProbeException(context.HostContext, controlProbeId);

@@ -1,0 +1,415 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>Muonroi.Pdf.Governance</name>
+    </assembly>
+    <members>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.OwnedCssCascadeEngine">
+            <summary>
+            Pure-managed implementation of <see cref="T:Muonroi.Pdf.Abstractions.Engine.ICssCascadeEngine"/> (zero third-party dependencies).
+            Applies an optional user stylesheet and returns a styled document with the owned CSS cascade.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.OwnedCssCascadeEngine.CascadeAsync(Muonroi.Pdf.Abstractions.Engine.IParsedDocument,System.String,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.AngleSharpCascadeEngine">
+            <summary>
+            Backward-compatible alias for <see cref="T:Muonroi.Pdf.Governance.Cascade.OwnedCssCascadeEngine"/> (zero third-party dependencies).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.AngleSharpCascadeEngine.CascadeAsync(Muonroi.Pdf.Abstractions.Engine.IParsedDocument,System.String,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CascadeResolver">
+             <summary>
+             Resolves one HTML element against a <see cref="T:Muonroi.Pdf.Governance.Cascade.CssRuleSet"/> into a complete CSS property map
+             for the Legacy Print-HTML Profile v1 surface.
+            
+             <para>The 7-step algorithm (DESIGN §4.2):</para>
+             <list type="number">
+               <item>Match: filter rules by <c>element.Matches(selectorText)</c> (AngleSharp core — non-throwing).</item>
+               <item>Sort matched ascending by (Important, Specificity, SourceOrder); apply declarations last-wins.</item>
+               <item>Inline overlay: <c>style=""</c> attribute declarations on top of author rules.</item>
+               <item>Shorthand expansion: border, border-{side}, margin, padding, background, font, text-decoration.</item>
+               <item>UA defaults: HTML5 display map; th/h1–h6 bold; b/strong/i/em/u; hr.</item>
+               <item>Inheritance: copy inherited properties from parent's resolved map where still unset.</item>
+               <item>Unit resolution: em/rem → px; % left literal; px/pt/mm/cm pass through.</item>
+             </list>
+            
+             <para>Does NOT call <c>IWindow.GetComputedStyle</c> or <c>ComputeCurrentStyle</c> anywhere.</para>
+             </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.Resolve(Muonroi.Pdf.Governance.Dom.OwnedElement,System.Collections.Generic.IReadOnlyDictionary{System.String,System.String})">
+            <summary>
+            Resolves the CSS property map for <paramref name="element"/> by running the full 7-step
+            cascade algorithm against the <see cref="T:Muonroi.Pdf.Governance.Cascade.CssRuleSet"/> this resolver was built with.
+            </summary>
+            <param name="element">The DOM element to resolve styles for.</param>
+            <param name="parentResolved">
+            The already-resolved map of the parent element, used for inheritance in step 6.
+            Pass <see langword="null"/> for the root element.
+            </param>
+            <returns>
+            A case-insensitive dictionary mapping lowercased CSS property names to resolved values.
+            </returns>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.ResolveTextNode(System.Collections.Generic.IReadOnlyDictionary{System.String,System.String})">
+            <summary>
+            Computed style of a text node: a text node has no declarations of its own, so it carries
+            exactly the inherited properties of its parent element (CSS 2.1 §6.2). Values in
+            <paramref name="parentResolved"/> are already unit-resolved (em/rem → px).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.SubstituteCustomProperties(System.Collections.Generic.Dictionary{System.String,System.String},System.Collections.Generic.IReadOnlyDictionary{System.String,System.String})">
+             <summary>
+             Resolves custom properties and substitutes <c>var()</c> references in
+             every other value. A reference to a missing or guaranteed-invalid
+             property without a fallback makes the declaration invalid at
+             computed-value time: the property becomes <c>unset</c> (inherited
+             properties take the parent value, others are removed so UA/initial
+             defaults apply). No literal <c>var(</c> ever survives this step.
+            
+             Deviation from spec, documented: substitution happens per element
+             after inheritance, whereas the spec substitutes a custom property at
+             the element that declares it and inherits the substituted token stream.
+             Results differ only when a descendant redefines <c>--a</c> while an
+             inherited <c>--b: var(--a)</c> was declared on an ancestor; here
+             <c>--b</c> then sees the descendant value.
+             </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.SubstituteVarReferences(System.String,System.Collections.Generic.Dictionary{System.String,System.String},System.Int32,System.Collections.Generic.Dictionary{System.String,System.String},System.Collections.Generic.HashSet{System.String})">
+            <summary>
+            Substitutes every <c>var(--name[, fallback])</c> in <paramref name="value"/>.
+            Returns null when a reference is missing/invalid without a fallback, the
+            syntax is malformed, or a depth/length limit is exceeded. Quoted strings
+            are literal and never substituted.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.TrySplitVarArguments(System.String,System.String@,System.String@)">
+            <summary>Splits <c>--name, fallback...</c> at the first top-level comma.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.ResolveUnitValue(System.String,System.Single)">
+            <summary>
+            Converts em/rem length values to px strings. Leaves %, px, pt, and other values unchanged.
+            Returns the original value on any parse failure (defensive — no throw, T-12-05).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CascadeResolver.ParseLengthToPx(System.String,System.Single)">
+            <summary>
+            Parses a CSS length value to px (for internal font-size resolution only).
+            Returns 0 on failure or when the value is % (cannot resolve without containing block).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult">
+            <summary>Outcome of folding math functions in a CSS value at cascade time.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult.NoMath">
+            <summary>Value contains no calc()/min()/max()/clamp() function.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult.Folded">
+            <summary>Every math function was evaluated and replaced by a literal.</summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult.DeferredPercent">
+            <summary>
+            At least one math function depends on a percentage base that only layout
+            knows; the (partially folded) value must stay symbolic until layout.
+            </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult.Invalid">
+            <summary>A math function is syntactically or type invalid (CSS Values 4 §10).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator">
+             <summary>
+             Evaluator for CSS math functions: <c>calc()</c>, <c>min()</c>, <c>max()</c>,
+             <c>clamp()</c> (CSS Values &amp; Units 4 §10). Pure-managed, no dependencies.
+            
+             <para>Lengths are tracked symbolically as <c>Px + Percent%</c> so a percentage
+             term can survive the cascade and be resolved at layout time against the
+             containing block. Type algebra follows the spec: length ± length,
+             length × number, length ÷ number; length × length and division by zero
+             (or by a length) are invalid.</para>
+            
+             <para>Deliberate leniency: whitespace around binary <c>+</c>/<c>-</c> is not
+             required (the spec tokenizes <c>calc(100%-40px)</c> as invalid; print
+             templates in the wild write it both ways and accepting it cannot change
+             the meaning of any spec-valid input).</para>
+             </summary>
+        </member>
+        <member name="F:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator.RootFontSizePx">
+            <summary>Root font size in px, the rem base (matches CascadeResolver).</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator.MathValue.Indeterminate">
+            <summary>min/max/clamp ordering could not be decided without a % base.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator.TryFoldValue(System.String,System.Double,System.String@)">
+            <summary>
+            Folds every math function in <paramref name="value"/> that does not need a
+            percentage base into a literal (<c>Npx</c> for lengths, plain number
+            otherwise). Functions containing <c>%</c> are left symbolic and reported
+            as <see cref="F:Muonroi.Pdf.Governance.Cascade.CssMathFoldResult.DeferredPercent"/>.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator.TryEvaluate(System.String,System.Double,System.Nullable{System.Double},System.Double@,System.Boolean@)">
+            <summary>
+            Evaluates a value that consists of a single math function (the whole
+            trimmed string) at layout time. <paramref name="percentBasePx"/> is the
+            containing-block size percentages resolve against, in px.
+            Returns the length in px, or the plain number when <paramref name="isLength"/>
+            is false.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CssMathEvaluator.SkipParenthesised(System.String,System.Int32)">
+            <summary>Index just past the ')' matching the '(' at <paramref name="openParen"/>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CssDeclaration">
+            <summary>
+            A CSS declaration extracted from a style rule: property name (lowercased), value, and the
+            !important flag.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CssDeclaration.#ctor(System.String,System.String,System.Boolean)">
+            <summary>
+            A CSS declaration extracted from a style rule: property name (lowercased), value, and the
+            !important flag.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CssMatchableRule">
+            <summary>
+            A single CSS rule entry ready for cascade matching: one simple selector, its specificity (packed
+            as ids*10000 + classes*100 + tags), its position in document order, and the declarations.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.CssMatchableRule.#ctor(System.String,System.Int32,System.Int32,System.Collections.Generic.IReadOnlyList{Muonroi.Pdf.Governance.Cascade.CssDeclaration})">
+            <summary>
+            A single CSS rule entry ready for cascade matching: one simple selector, its specificity (packed
+            as ids*10000 + classes*100 + tags), its position in document order, and the declarations.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.CssRuleSet">
+            <summary>
+            Document-level CSS rule index, built once per document from <see cref="P:Muonroi.Pdf.Governance.Dom.OwnedDocument.StyleSheets"/>.
+            Grouped selectors (e.g. <c>.a, .b { }</c>) are split into individual <see cref="T:Muonroi.Pdf.Governance.Cascade.CssMatchableRule"/>
+            entries so each carries its own specificity and source order.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Cascade.CssRuleSet.Rules">
+            <summary>All matchable rules in document order (split, one per simple selector).</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.OwnedComputedStyle">
+            <summary>
+            <see cref="T:Muonroi.Pdf.Abstractions.Engine.IComputedStyle"/> implementation backed by a pre-resolved
+            <see cref="T:System.Collections.Generic.Dictionary`2"/> produced by <see cref="T:Muonroi.Pdf.Governance.Cascade.CascadeResolver"/>.
+            Mirrors the shape of <c>AngleSharpComputedStyle</c> with no dependency on
+            <c>ICssStyleDeclaration</c> or <c>IWindow.GetComputedStyle</c>.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Cascade.OwnedComputedStyle.Empty">
+            <summary>An empty computed style — every <c>GetValue</c> returns <see langword="null"/>.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.OwnedComputedStyle.GetValue(System.String)">
+            <inheritdoc/>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Cascade.OwnedComputedStyle.HasProperty(System.String)">
+            <inheritdoc/>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Cascade.OwnedStyledNode">
+            <summary>
+            <see cref="T:Muonroi.Pdf.Abstractions.Engine.IStyledNode"/> implementation that resolves <see cref="P:Muonroi.Pdf.Governance.Cascade.OwnedStyledNode.Style"/> via
+            <see cref="T:Muonroi.Pdf.Governance.Cascade.CascadeResolver"/>, threading the parent's resolved map for inheritance,
+            and caches the resolved style per node.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedCssRule">
+            <summary>Base type for CSS rules parsed by <see cref="T:Muonroi.Pdf.Governance.Dom.OwnedCssParser"/>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedCssParser">
+            <summary>
+            Pure-managed CSS stylesheet &amp; declaration parser (zero third-party dependencies).
+            Preserves all authored CSS3 declarations without dropping properties, handles comments,
+            quoted strings, <c>url(data:...)</c> semicolons, <c>!important</c>, <c>@page</c> + margin boxes,
+            <c>@font-face</c>, <c>@import</c>, <c>@keyframes</c>, and <c>@media</c>.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedNode">
+            <summary>
+            Base class for nodes in the pure-managed owned HTML DOM tree (zero third-party dependencies).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedTextNode">
+            <summary>Text node inside the owned HTML DOM.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedElement">
+            <summary>Element node inside the owned HTML DOM.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedDocument">
+            <summary>Root document produced by <see cref="T:Muonroi.Pdf.Governance.Dom.OwnedHtmlDocumentParser"/>.</summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedHtmlDocumentParser">
+            <summary>
+            Pure-managed HTML5-subset tokenizer and tree builder (zero third-party dependencies).
+            Supports standard HTML documents, fragments (auto-wrapped in html/head/body), void and
+            self-closing tags, raw text elements (style/script/title/textarea), HTML5 auto-closing rules
+            (p, li, tr, td, th, thead/tbody/tfoot), inline SVG subtrees, HTML entities, and structural
+            DoS limits (MaxHtmlBytes, MaxElementCount, MaxDomDepth).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Dom.OwnedSelectorMatcher">
+            <summary>
+            Pure-managed CSS selector parser, matcher, and specificity calculator (zero third-party deps).
+            Supports selector lists, universal (*), tag, #id, .class, attribute selectors
+            ([a], [a=v], [a~=v], [a|=v], [a^=v], [a$=v], [a*=v]), combinators (descendant, >, +, ~),
+            and pseudo-classes (:first-child, :last-child, :only-child, :nth-child, :first-of-type,
+            :last-of-type, :nth-of-type, :empty, :root, :not, :link).
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Parsing.OwnedHtmlParser">
+            <summary>
+            Pure-managed HTML5-subset implementation of <see cref="T:Muonroi.Pdf.Abstractions.Engine.IHtmlParser"/> (zero third-party dependencies).
+            Parses an HTML string into an owned DOM and enforces structural limits (HTML size, element count,
+            DOM depth).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Parsing.OwnedHtmlParser.#ctor">
+            <summary>Uses the standard parser budgets.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Parsing.OwnedHtmlParser.#ctor(Microsoft.Extensions.Options.IOptions{Muonroi.Pdf.Abstractions.PdfConfigs})">
+            <summary>Uses application document budgets when explicitly enabled.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Parsing.OwnedHtmlParser.ParseAsync(System.String,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Parsing.AngleSharpHtmlParser">
+            <summary>
+            Backward-compatible alias for <see cref="T:Muonroi.Pdf.Governance.Parsing.OwnedHtmlParser"/> (backed by the zero-dependency
+            pure-managed HTML parser — AngleSharp is no longer referenced).
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Parsing.AngleSharpHtmlParser.ParseAsync(System.String,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Policies.DefaultStrictPolicy">
+            <summary>
+            The default strict CSS policy for PDF rendering. Blocks all CSS features that are
+            unsafe or unsupported in the print renderer: external <c>@import</c>, <c>@keyframes</c>,
+            CSS transitions, <c>display:flex/grid</c>, <c>float</c>, <c>position:absolute/fixed/sticky</c>,
+            <c>border-collapse:collapse</c>, <c>&lt;script&gt;</c> elements, and non-http(s)/mailto
+            link schemes. Enforces <see cref="F:Muonroi.Pdf.Abstractions.Policy.PdfPolicyLimits.Strict"/> structural limits.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.DefaultStrictPolicy.Id">
+            <inheritdoc />
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.DefaultStrictPolicy.Limits">
+            <inheritdoc />
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.DefaultStrictPolicy.ValidateAsync(Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Policies.DesignerPrintPolicy">
+            <summary>
+            Policy profile for enterprise designer templates (registry content authored in Studio):
+            strict structural limits and the same security checks as print policies (no script,
+            no external @import, no animation/transition, safe link schemes, barcode whitelist),
+            but the layout features template authors actually use are allowed —
+            <c>border-collapse:collapse</c>, flex/grid, float and absolute positioning.
+            This is the default policy for <c>IPdfTemplateRenderer</c> renders; hosts may still
+            pass an explicit stricter policy per render.
+            </summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.DesignerPrintPolicy.Id">
+            <inheritdoc />
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.DesignerPrintPolicy.Limits">
+            <inheritdoc />
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.DesignerPrintPolicy.ValidateAsync(Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy">
+            <summary>
+            Profile v1 gate for Legacy Print-HTML rendering.
+            Allows <c>float:left/right</c>, <c>position:absolute</c>, <c>border-collapse:collapse</c>,
+            linear/radial gradients, affine transforms, and (when <c>AllowModernLayout=true</c>) Flexbox/Grid.
+            </summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy.#ctor">
+            <summary>Initializes a new <see cref="T:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy"/> with default strict settings.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy.#ctor(Microsoft.Extensions.Options.IOptions{Muonroi.Pdf.Abstractions.PdfConfigs})">
+            <summary>Initializes a new <see cref="T:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy"/> bound to <see cref="T:Muonroi.Pdf.Abstractions.PdfConfigs"/>.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy.Id">
+            <inheritdoc />
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy.Limits">
+            <inheritdoc />
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy.ValidateAsync(Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext,System.Threading.CancellationToken)">
+            <inheritdoc />
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Policies.MrBarcodePolicyCheck">
+            <summary>
+            Deliberate whitelist for the <c>&lt;mr-barcode&gt;</c> element, shared by
+            <see cref="T:Muonroi.Pdf.Governance.Policies.DefaultStrictPolicy"/> and <see cref="T:Muonroi.Pdf.Governance.Policies.LegacyPrintPolicy"/>. The policies have
+            no general unknown-element whitelist (only <c>&lt;script&gt;</c> and dangerous link
+            schemes are rejected), so this check explicitly admits <c>mr-barcode</c> with a fixed
+            attribute set and validates attribute domains and value-length caps. Semantic checks
+            that need the encoders (check digits, charsets, QR capacity) run at layout time in
+            Muonroi.Pdf and throw a typed <c>PdfFormatException</c>; Governance cannot reference
+            the encoders without a circular dependency.
+            </summary>
+        </member>
+        <member name="T:Muonroi.Pdf.Governance.Policies.SignedPdfCssPolicyDecorator">
+            <summary>
+            Decorator that wraps any <see cref="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy"/> with an optional signature-verification
+            gate. When <see cref="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature"/> is <c>true</c>, the provided
+            <paramref name="signatureVerifier"/> delegate is called before delegating to the inner policy;
+            a failing check throws <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException"/> with a
+            <c>gov.policy.signature-invalid</c> violation. When the signature check passes (or is
+            disabled), validation is fully delegated to the inner policy.
+            </summary>
+            <param name="inner">The inner policy to delegate CSS validation to after the signature check.</param>
+            <param name="configs">PDF configuration that controls whether signature verification is required.</param>
+            <param name="signatureVerifier">
+            Delegate that returns <c>true</c> when the policy configuration signature is valid.
+            Invoked only when <see cref="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature"/> is <c>true</c>.
+            </param>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.SignedPdfCssPolicyDecorator.#ctor(Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy,Muonroi.Pdf.Abstractions.PdfConfigs,System.Func{System.Boolean})">
+            <summary>
+            Decorator that wraps any <see cref="T:Muonroi.Pdf.Abstractions.Policy.IPdfCssPolicy"/> with an optional signature-verification
+            gate. When <see cref="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature"/> is <c>true</c>, the provided
+            <paramref name="signatureVerifier"/> delegate is called before delegating to the inner policy;
+            a failing check throws <see cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException"/> with a
+            <c>gov.policy.signature-invalid</c> violation. When the signature check passes (or is
+            disabled), validation is fully delegated to the inner policy.
+            </summary>
+            <param name="inner">The inner policy to delegate CSS validation to after the signature check.</param>
+            <param name="configs">PDF configuration that controls whether signature verification is required.</param>
+            <param name="signatureVerifier">
+            Delegate that returns <c>true</c> when the policy configuration signature is valid.
+            Invoked only when <see cref="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature"/> is <c>true</c>.
+            </param>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.SignedPdfCssPolicyDecorator.Id">
+            <summary>Gets the policy identifier of the wrapped inner policy.</summary>
+        </member>
+        <member name="P:Muonroi.Pdf.Governance.Policies.SignedPdfCssPolicyDecorator.Limits">
+            <summary>Gets the structural limits enforced by the wrapped inner policy.</summary>
+        </member>
+        <member name="M:Muonroi.Pdf.Governance.Policies.SignedPdfCssPolicyDecorator.ValidateAsync(Muonroi.Pdf.Abstractions.Policy.IPdfDocumentContext,System.Threading.CancellationToken)">
+            <summary>
+            Verifies the policy configuration signature (when required) and then delegates
+            CSS validation to the wrapped inner policy.
+            </summary>
+            <param name="documentContext">The styled document context to validate.</param>
+            <param name="ct">Cancellation token forwarded to the inner policy's <c>ValidateAsync</c>.</param>
+            <returns>The <see cref="T:Muonroi.Pdf.Abstractions.Policy.PolicyValidationResult"/> produced by the inner policy.</returns>
+            <exception cref="T:Muonroi.Pdf.Abstractions.Exceptions.PdfPolicyException">
+            Thrown when <see cref="P:Muonroi.Pdf.Abstractions.PdfConfigs.RequirePolicySignature"/> is <c>true</c> and
+            the configured signature verifier returns <c>false</c>.
+            </exception>
+        </member>
+    </members>
+</doc>

@@ -13,8 +13,8 @@
 
   <ItemGroup>
     <PackageReference Include="Grpc.AspNetCore" />
-    <PackageReference Include="Muonroi.Tenancy.SiteProfile.Grpc" />
-    <PackageReference Include="Muonroi.Data.EntityFrameworkCore" />
+    <ProjectReference Include="../../../../src/Muonroi.Tenancy.SiteProfile.Grpc/Muonroi.Tenancy.SiteProfile.Grpc.csproj" />
+    <ProjectReference Include="../../../../src/Muonroi.Data.EntityFrameworkCore/Muonroi.Data.EntityFrameworkCore.csproj" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
   </ItemGroup>
 

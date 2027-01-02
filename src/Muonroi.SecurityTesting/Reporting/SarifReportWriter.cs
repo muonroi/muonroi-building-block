@@ -35,9 +35,21 @@ public sealed class SarifReportWriter
     /// </summary>
     /// <param name="report">The consolidated security audit report.</param>
     /// <returns>Formatted SARIF v2.1.0 JSON text.</returns>
-    public string Serialize(MSecurityAuditReport report)
+    public string Serialize(MSecurityAuditReport report) =>
+        Serialize(report, userNameOverride: null, machineNameOverride: null, userProfileOverride: null);
+
+    internal string Serialize(
+        MSecurityAuditReport report,
+        string? userNameOverride,
+        string? machineNameOverride,
+        string? userProfileOverride = null)
     {
         ArgumentNullException.ThrowIfNull(report);
+
+        if (report.Coverage.Disclosure is null)
+        {
+            DevReadyReportReconciler.PopulateDisclosureAndCategoryCounts(report.Coverage, report.Graph, report.Findings);
+        }
 
         string toolVersion = typeof(SarifReportWriter).Assembly.GetName().Version?.ToString() ?? "1.0.0";
         List<SarifResult> results = report.Findings.Select(MapFindingToSarifResult).ToList();
@@ -55,7 +67,7 @@ public sealed class SarifReportWriter
                         Driver = new SarifToolComponent
                         {
                             Name = "Muonroi.SecurityTesting",
-                            InformationUri = "https://github.com/muonroi/MuonroiBuildingBlock",
+                            InformationUri = "https://github.com/muonroi/muonroi-building-block",
                             Version = toolVersion,
                             Rules = CanonicalRules
                         }
@@ -80,19 +92,37 @@ public sealed class SarifReportWriter
                         ["authenticatedOwnerEndpointsReached"] = report.Coverage.AuthenticatedOwnerEndpointsReached,
                         ["authenticatedOwnerEndpointsReachedWithoutOverrides"] = report.Coverage.AuthenticatedOwnerEndpointsReachedWithoutOverrides,
                         ["authenticatedOwnerEndpointsUsingOverrides"] = report.Coverage.AuthenticatedOwnerEndpointsUsingOverrides,
+                        ["authenticatedOwnerEndpointsReachedViaVirtualizedDownstream"] = report.Coverage.AuthenticatedOwnerEndpointsReachedViaVirtualizedDownstream,
                         ["authenticatedOwnerReachRatio"] = report.Coverage.AuthenticatedOwnerReachRatio,
                         ["authenticatedOwnerReachRatioWithoutOverrides"] = report.Coverage.AuthenticatedOwnerReachRatioWithoutOverrides,
                         ["flowCoverageStatus"] = report.Coverage.FlowCoverageStatus,
                         ["flowCoverageInsufficientReason"] = report.Coverage.FlowCoverageInsufficientReason,
                         ["simulationSeed"] = report.Coverage.SimulationSeed,
                         ["simulationSeedHex"] = report.Coverage.SimulationSeedHex ?? $"0x{report.Coverage.SimulationSeed:X16}",
-                        ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses
+                        ["personaOperationalStatuses"] = report.Coverage.PersonaOperationalStatuses,
+                        ["personaResourceCapabilities"] = report.Coverage.PersonaResourceCapabilities ?? [],
+                        ["personaEndpointCapabilities"] = report.Coverage.PersonaEndpointCapabilities ?? report.Coverage.PersonaResourceCapabilities ?? [],
+                        ["ownershipUnverifiedEndpoints"] = report.Coverage.OwnershipUnverifiedEndpoints ?? [],
+                        ["simulationRequestsUsed"] = report.Coverage.SimulationRequestsUsed,
+                        ["simulationMaxRequests"] = report.Coverage.SimulationMaxRequests,
+                        ["budgetExhaustedChainsCount"] = report.Coverage.BudgetExhaustedChainsCount,
+                        ["budgetExhaustedChainsByType"] = report.Coverage.BudgetExhaustedChainsByType ?? new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+                        ["tokenRevocationEndpointDeclared"] = report.Coverage.TokenRevocationEndpointDeclared,
+                        ["tokenRevocationCoverageWarning"] = report.Coverage.TokenRevocationCoverageWarning,
+                        ["dependencyVersionDrift"] = report.Coverage.DependencyVersionDrift ?? [],
+                        ["fidelityViolations"] = report.Coverage.FidelityViolations ?? [],
+                        ["hasFidelityViolations"] = report.Coverage.HasFidelityViolations,
+                        ["coverageDisclosure"] = report.Coverage.Disclosure,
+                        ["devViewFindingsCount"] = report.Coverage.DevViewFindingsCount,
+                        ["resilienceFindingsCount"] = report.Coverage.ResilienceFindingsCount,
+                        ["hygieneFindingsCount"] = report.Coverage.HygieneFindingsCount
                     }
                 }
             ]
         };
 
-        return JsonSerializer.Serialize(sarif, JsonOptions);
+        string rawJson = JsonSerializer.Serialize(sarif, JsonOptions);
+        return ArtifactPrivacyRedactor.Redact(rawJson, userNameOverride, machineNameOverride, userProfileOverride, _logger);
     }
 
     /// <summary>
@@ -173,6 +203,28 @@ public sealed class SarifReportWriter
             ]
             : null;
 
+        Dictionary<string, object?> props = new()
+        {
+            ["endpointId"] = finding.EndpointId,
+            ["locationType"] = finding.LocationType,
+            ["locationMember"] = finding.LocationMember,
+            ["severity"] = finding.Severity.ToString(),
+            ["category"] = finding.Category.ToString(),
+            ["devViewIncluded"] = finding.IsDevViewIncluded,
+            ["affectedEndpoints"] = finding.AffectedEndpoints.Count > 0 ? finding.AffectedEndpoints : null,
+            ["affectedPersonas"] = finding.AffectedPersonas.Count > 0 ? finding.AffectedPersonas : null,
+            ["owaspApi2023"] = finding.OwaspApiCategory,
+            ["owaspTop10_2025"] = finding.OwaspTop10Category,
+            ["cwe"] = finding.CweId,
+            ["isRuntimeFinding"] = finding.IsRuntimeFinding,
+            ["evidence"] = finding.Evidence
+        };
+
+        if (!string.IsNullOrWhiteSpace(finding.DevViewExclusionReason))
+        {
+            props["devViewExclusionReason"] = finding.DevViewExclusionReason;
+        }
+
         return new SarifResult
         {
             RuleId = finding.RuleId,
@@ -182,18 +234,7 @@ public sealed class SarifReportWriter
                 ? [new SarifLocation { LogicalLocations = logicalLocations }]
                 : [],
             Suppressions = suppressions,
-            Properties = new Dictionary<string, object?>
-            {
-                ["endpointId"] = finding.EndpointId,
-                ["locationType"] = finding.LocationType,
-                ["locationMember"] = finding.LocationMember,
-                ["severity"] = finding.Severity.ToString(),
-                ["owaspApi2023"] = finding.OwaspApiCategory,
-                ["owaspTop10_2025"] = finding.OwaspTop10Category,
-                ["cwe"] = finding.CweId,
-                ["isRuntimeFinding"] = finding.IsRuntimeFinding,
-                ["evidence"] = finding.Evidence
-            }
+            Properties = props
         };
     }
 
@@ -242,6 +283,15 @@ public sealed class SarifReportWriter
             "API8:2023",
             "A02:2025",
             "CWE-16"),
+        CreateRule(
+            MSecurityRuleIds.MSEC005,
+            "DeprecatedOrShadowApiExposed",
+            "Deprecated or [Obsolete] API endpoint remains actively routable (OWASP API9 Improper Inventory Management).",
+            "Decommission deprecated API versions or enforce explicit Sunset/blocking policies so legacy Shadow APIs cannot bypass newer security controls.",
+            "warning",
+            "API9:2023",
+            "A05:2025",
+            "CWE-1059"),
         CreateRule(
             MSecurityRuleIds.MSEC101,
             "BrokenAuthenticationRuntimeBypass",
@@ -404,6 +454,15 @@ public sealed class SarifReportWriter
             "API4:2023",
             "A04:2025",
             "CWE-770"),
+        CreateRule(
+            MSecurityRuleIds.MSEC206,
+            "AuthBruteForceOrMissingRateLimit",
+            "Authentication or OTP verification endpoint accepted repeated invalid attempts without HTTP 429 rate-limiting or account lockout.",
+            "Login, OTP verification, and password-recovery endpoints must enforce strict per-IP/per-account rate limits (HTTP 429) or progressive lockout (HTTP 423) to prevent credential stuffing and OTP brute-force attacks.",
+            "error",
+            "API2:2023",
+            "A07:2025",
+            "CWE-307"),
         CreateRule(
             MSecurityRuleIds.MSEC301,
             "DiContainerOrStartupLifecycleDefect",

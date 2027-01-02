@@ -49,8 +49,8 @@ internal sealed class GridLayoutEngine
 
         float originX = context.ContentOriginX > 0f ? context.ContentOriginX : context.PageMarginLeftPt;
         float startY = context.CurrentY;
-        float containerWidth = container.Width > 0f ? container.Width : context.AvailableWidth;
-        float containerHeight = container.Height > 0f ? container.Height : -1f; // resolved after row sizing when not explicit
+        float containerWidth = container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth;
+        float containerHeight = container.Height > 0f ? container.SpecifiedHeightToContent(container.Height) : -1f;
 
         var children = container.Children;
         if (children.Count == 0)
@@ -63,8 +63,16 @@ internal sealed class GridLayoutEngine
         // against the (definite) axis size, BEFORE placement (placement needs the explicit track count).
         // The column axis is definite (container width); the row axis only when the height is explicit.
         int itemCount = children.Count;
-        var colTemplate = MaterializeTemplate(container.TemplateColumns, containerWidth, definite: containerWidth > 0f, container.ColumnGap, itemCount);
-        var rowTemplate = MaterializeTemplate(container.TemplateRows, containerHeight, definite: containerHeight > 0f, container.RowGap, itemCount);
+        // Symbolic gaps (calc with %): column-gap against container width,
+        // row-gap against container height when definite.
+        float resolvedColumnGap = container.ColumnGapRaw is not null && containerWidth > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.ColumnGapRaw, container, containerWidth, container.ColumnGap)
+            : container.ColumnGap;
+        float resolvedRowGap = container.RowGapRaw is not null && containerHeight > 0f
+            ? BoxTreeBuilder.ResolveSymbolic(container.RowGapRaw, container, containerHeight, container.RowGap)
+            : container.RowGap;
+        var colTemplate = MaterializeTemplate(container.TemplateColumns, containerWidth, definite: containerWidth > 0f, resolvedColumnGap, itemCount);
+        var rowTemplate = MaterializeTemplate(container.TemplateRows, containerHeight, definite: containerHeight > 0f, resolvedRowGap, itemCount);
 
         // STEP 1 — PLACEMENT. Resolve explicit / named-area placements, then sparse auto-flow the rest.
         // Produces a placement per child plus the final (explicit+implicit) column/row counts.
@@ -76,7 +84,7 @@ internal sealed class GridLayoutEngine
         var rowTracks = BuildEffectiveTracks(rowTemplate, container.AutoRows, rowCount);
 
         // STEP 3 — COLUMN sizing against the (definite) container width.
-        float colGap = container.ColumnGap;
+        float colGap = resolvedColumnGap;
         float[] colSizes = ResolveTrackSizes(
             colTracks, containerWidth, definiteAxis: true, colGap,
             placements, isColumnAxis: true, container, context, originX, startY,
@@ -84,7 +92,7 @@ internal sealed class GridLayoutEngine
         float[] colOffsets = CumulativeOffsets(colSizes, colGap);
 
         // STEP 4 — ROW sizing. Container height is content-driven when not explicit (indefinite).
-        float rowGap = container.RowGap;
+        float rowGap = resolvedRowGap;
         float[] rowSizes = ResolveTrackSizes(
             rowTracks, containerHeight, definiteAxis: containerHeight > 0f, rowGap,
             placements, isColumnAxis: false, container, context, originX, startY,
@@ -162,6 +170,17 @@ internal sealed class GridLayoutEngine
         int fixedAxis = flowColumn ? explicitRows : explicitCols;
         if (fixedAxis < 1) fixedAxis = 1;
 
+        // Clamp explicit placements to a sane bound BEFORE the occupancy loops:
+        // grid-column: 1 / span 100000000 must not allocate 100M cells.
+        int maxAxis = Math.Max(explicitCols, explicitRows) + n + 1;
+        foreach (var p in explicitlyPlaced)
+        {
+            p.ColStart = Math.Clamp(p.ColStart, 0, maxAxis);
+            p.RowStart = Math.Clamp(p.RowStart, 0, maxAxis);
+            p.ColSpan = Math.Clamp(p.ColSpan, 1, maxAxis);
+            p.RowSpan = Math.Clamp(p.RowSpan, 1, maxAxis);
+        }
+
         var occupied = new HashSet<long>();
         foreach (var p in explicitlyPlaced)
             for (int r = p.RowStart; r < p.RowStart + p.RowSpan; r++)
@@ -232,6 +251,14 @@ internal sealed class GridLayoutEngine
         // Final track counts are bounded by explicit template + at most the item count of implicit tracks.
         colCount = Math.Max(1, Math.Min(maxCol, explicitCols + n));
         rowCount = Math.Max(1, Math.Min(maxRow, explicitRows + n));
+        // Re-clamp placements into the final grid so offset lookups cannot go out of range.
+        foreach (var p in placements)
+        {
+            p.ColStart = Math.Clamp(p.ColStart, 0, colCount - 1);
+            p.RowStart = Math.Clamp(p.RowStart, 0, rowCount - 1);
+            p.ColSpan = Math.Clamp(p.ColSpan, 1, colCount - p.ColStart);
+            p.RowSpan = Math.Clamp(p.RowSpan, 1, rowCount - p.RowStart);
+        }
         _ = cursorMain;
         return placements;
     }
@@ -740,7 +767,7 @@ internal sealed class GridLayoutEngine
             if (span > 1) continue;
 
             float measureWidth = isColumnAxis
-                ? (container.Width > 0f ? container.Width : context.AvailableWidth)
+                ? container.Width > 0f ? container.SpecifiedWidthToContent(container.Width) : context.AvailableWidth
                 : (colSizesForRowMeasure != null && p.ColStart < colSizesForRowMeasure.Length ? colSizesForRowMeasure[p.ColStart] : context.AvailableWidth);
             if (measureWidth <= 0f) measureWidth = context.AvailableWidth > 0f ? context.AvailableWidth : 1000f;
 
@@ -772,7 +799,23 @@ internal sealed class GridLayoutEngine
 
         var measureOut = new List<PositionedElement>();
         var savedWidthRaw = box.WidthRaw;
-        float measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        float measuredHeight;
+        if (box is InlineBox { Children.Count: 0 } inlineItem)
+        {
+            var (inlineWidth, inlineHeight) =
+                InlineLayoutEngine.MeasureInlineText(inlineItem, context.TextMetrics);
+            measuredHeight = inlineHeight;
+            measureOut.Add(new PositionedElement
+            {
+                Source = box,
+                Position = new Rect(originX, startY, inlineWidth, inlineHeight),
+                PageIndex = 0
+            });
+        }
+        else
+        {
+            measuredHeight = _blockEngine.Layout(box, measureCtx, measureOut, 0, widthIsBorderBox: true);
+        }
         box.WidthRaw = savedWidthRaw;
 
         float maxRight = originX;
@@ -786,7 +829,8 @@ internal sealed class GridLayoutEngine
         // its specified width. (Caught by GridLayoutTests.AutoPlacementColumn_WrapsToNextColumn: an
         // auto implicit column held a definite-width item but resolved to 0 px.)
         if (box.Width > 0f)
-            intrinsicWidth = MathF.Max(intrinsicWidth, box.Width);
+            intrinsicWidth = MathF.Max(intrinsicWidth,
+                box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras);
 
         return (intrinsicWidth, MathF.Max(0f, measuredHeight));
     }
@@ -869,7 +913,7 @@ internal sealed class GridLayoutEngine
         }
         else
         {
-            itemWidth = MathF.Min(box.Width, cellW);
+            itemWidth = MathF.Min(box.SpecifiedWidthToContent(box.Width) + box.HorizontalExtras, cellW);
         }
         if (string.Equals(align, "stretch", StringComparison.OrdinalIgnoreCase) || box.Height <= 0f)
         {
@@ -877,7 +921,7 @@ internal sealed class GridLayoutEngine
         }
         else
         {
-            itemHeight = MathF.Min(box.Height, cellH);
+            itemHeight = MathF.Min(box.SpecifiedHeightToContent(box.Height) + box.VerticalExtras, cellH);
         }
 
         // Position within the cell (start/end/center; stretch already filled).
@@ -895,20 +939,21 @@ internal sealed class GridLayoutEngine
         {
             PageWidth = context.PageWidth,
             PageHeight = context.PageHeight,
-            AvailableWidth = itemWidth,
+            AvailableWidth = MathF.Max(0f, itemWidth - box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight),
             CurrentY = itemY,
             CurrentPageIndex = context.CurrentPageIndex,
             TotalPages = context.TotalPages,
             TextMetrics = context.TextMetrics,
             PageMargins = context.PageMargins,
-            ContentOriginX = itemX,
+            // Content edge, not border edge: item padding/border inset the content.
+            ContentOriginX = itemX + box.BorderLeft + box.PaddingLeft,
             ContainingBlockRect = new Rect(itemX, itemY, itemWidth, itemHeight),
             TextAlign = box.TextAlign ?? context.TextAlign,
         };
 
         var itemOut = new List<PositionedElement>();
         // Recurse through the EXISTING dispatch so nested grid/flex/block/inline/table compose.
-        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true);
+        _blockEngine.Layout(box, itemCtx, itemOut, pageIndex, widthIsBorderBox: true, heightIsBorderBox: true);
 
         box.WidthRaw = savedWidthRaw;
         box.Width = savedWidth;

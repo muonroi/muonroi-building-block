@@ -52,7 +52,10 @@ public static class PngDecoder
         // Parse PNG chunks
         while (pos + 12 <= pngBytes.Length)
         {
-            int chunkLength = (int)BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos, 4));
+            uint chunkLengthRaw = BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos, 4));
+            if (chunkLengthRaw > int.MaxValue)
+                throw new InvalidDataException("PNG chunk length exceeds supported size.");
+            int chunkLength = (int)chunkLengthRaw;
             pos += 4;
 
             if (pos + 4 > pngBytes.Length)
@@ -61,7 +64,7 @@ public static class PngDecoder
             string chunkType = System.Text.Encoding.ASCII.GetString(pngBytes, pos, 4);
             pos += 4;
 
-            if (pos + chunkLength + 4 > pngBytes.Length)
+            if (chunkLength > pngBytes.Length - pos - 4)
                 throw new InvalidDataException($"PNG chunk '{chunkType}' data truncated.");
 
             switch (chunkType)
@@ -70,10 +73,26 @@ public static class PngDecoder
                     if (chunkLength < 13)
                         throw new InvalidDataException("IHDR chunk too short.");
 
-                    width     = (int)BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos, 4));
-                    height    = (int)BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos + 4, 4));
+                    uint widthRaw  = BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos, 4));
+                    uint heightRaw = BinaryPrimitives.ReadUInt32BigEndian(pngBytes.AsSpan(pos + 4, 4));
                     bitDepth  = pngBytes[pos + 8];
                     colorType = pngBytes[pos + 9];
+                    byte interlace = pngBytes[pos + 12];
+
+                    const int MaxDimension = 32768;
+                    const long MaxPixels = 64L * 1024 * 1024;
+                    if (widthRaw == 0 || heightRaw == 0 || widthRaw > MaxDimension || heightRaw > MaxDimension
+                        || (long)widthRaw * heightRaw > MaxPixels)
+                        throw new InvalidDataException(
+                            $"PNG dimensions {widthRaw}x{heightRaw} are outside the supported range (max {MaxDimension} per side, {MaxPixels} pixels).");
+                    width = (int)widthRaw;
+                    height = (int)heightRaw;
+
+                    if (interlace != 0)
+                        throw new ArgumentException(
+                            "Interlaced (Adam7) PNGs are not supported by the SSIM canary gate. " +
+                            "Convert the image to a non-interlaced 8-bit RGB PNG before submitting.",
+                            nameof(pngBytes));
 
                     if (colorType != 2 || bitDepth != 8)
                         throw new ArgumentException(
@@ -104,26 +123,36 @@ public static class PngDecoder
         if (idatStream.Length == 0)
             throw new InvalidDataException("PNG contains no IDAT chunks.");
 
-        // Decompress all IDAT data (zlib: skip 2-byte CMF+FLG header, then raw DEFLATE)
+        // Each row = 1 filter byte + width*3 bytes. Cap decompression at the
+        // expected size (+1 sentinel) so a crafted IDAT cannot expand unboundedly.
+        int rowStride = checked(width * 3);
+        int expectedFilteredLength = checked(height * (1 + rowStride));
+
+        if (idatStream.Length < 2)
+            throw new InvalidDataException("PNG IDAT data too short for a zlib stream.");
         idatStream.Position = 2; // skip zlib header bytes
         byte[] filtered;
         using (var deflate = new DeflateStream(idatStream, CompressionMode.Decompress, leaveOpen: true))
         using (var outStream = new MemoryStream())
         {
-            deflate.CopyTo(outStream);
+            byte[] buffer = new byte[81920];
+            int read;
+            while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (outStream.Length + read > (long)expectedFilteredLength + 1)
+                    throw new InvalidDataException(
+                        $"PNG decompressed data exceeds expected {expectedFilteredLength} bytes for {width}x{height} 8-bit RGB.");
+                outStream.Write(buffer, 0, read);
+            }
             filtered = outStream.ToArray();
         }
-
-        // Each row = 1 filter byte + width*3 bytes
-        int rowStride = width * 3;
-        int expectedFilteredLength = height * (1 + rowStride);
 
         if (filtered.Length < expectedFilteredLength)
             throw new InvalidDataException(
                 $"PNG decompressed data too short: got {filtered.Length} bytes, " +
                 $"expected {expectedFilteredLength} for {width}×{height} 8-bit RGB.");
 
-        byte[] rgb = new byte[width * height * 3];
+        byte[] rgb = new byte[checked(width * height * 3)];
         byte[] prevRow = new byte[rowStride]; // zero-initialised (virtual row above first)
 
         for (int y = 0; y < height; y++)

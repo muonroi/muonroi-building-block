@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
   </ItemGroup>
 
   <ItemGroup>
@@ -22,11 +23,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Muonroi.SecurityTesting\Muonroi.SecurityTesting.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance.Abstractions\Muonroi.Governance.Abstractions.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance\Muonroi.Governance.csproj" />
-    <ProjectReference Include="..\Muonroi.Governance.Enterprise\Muonroi.Governance.Enterprise.csproj" />
-    <ProjectReference Include="..\Muonroi.Auth\Muonroi.Auth.csproj" />
-    <ProjectReference Include="..\Muonroi.AuthZ\Muonroi.AuthZ.csproj" />
-    <ProjectReference Include="..\Muonroi.SecurityTesting.Extensions.Muonroi\Muonroi.SecurityTesting.Extensions.Muonroi.csproj" />
+  </ItemGroup>
+
+  <!-- Single-source production root public key compiled directly into Enterprise so the scanner
+       has zero NuGet/assembly dependency on Muonroi.Governance.Abstractions or any other shared Muonroi.* package. -->
+  <ItemGroup>
+    <Compile Include="..\Muonroi.Governance.Abstractions\License\LicenseRootKeyAnchor.cs" Link="License\LicenseRootKeyAnchor.cs" />
   </ItemGroup>
 </Project>

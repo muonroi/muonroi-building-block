@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Muonroi.Core.Abstractions.SecurityTesting;
 using Muonroi.SecurityTesting.Mesh;
 using Muonroi.SecurityTesting.Options;
+using Muonroi.SecurityTesting.Simulation;
 
 namespace Muonroi.SecurityTesting.Tests;
 
@@ -108,17 +109,12 @@ public sealed class Wave25MeshSqlAndConsolidationTests
         auditOnlyHop.PeerSqlReadCount.Should().BeGreaterThanOrEqualTo(1, "peer executed a SELECT on Invoices");
         auditOnlyHop.PeerSqlWriteCount.Should().Be(0, "passive AuditLogs write must be excluded from substantive peer SQL writes");
         auditOnlyHop.PeerSqlWriteTables.Should().BeNull("PeerSqlWriteTables must be null when no substantive writes occurred");
+        auditOnlyHop.PeerSqlPassiveWriteCount.Should().Be(1, "pure INSERT into isolated unread AuditLogs entity counts as a passive WriteOnlySink");
+        auditOnlyHop.PeerSqlPassiveReasons.Should().Equal([nameof(WriteSinkPassiveReason.WriteOnlySink)]);
 
-        // Passive infrastructure classifier unit assertions (schema-qualified & case-insensitive).
-        SecurityMeshHost.IsPassiveInfrastructureTable("[dbo].[AuditLogs]").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("public.__EFMigrationsHistory").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("cap.published").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("tcis_bus_messages").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("dbo.SystemLogs").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("dbo.OutboxMessages").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("dbo.Hangfire_Job").Should().BeTrue();
-        SecurityMeshHost.IsPassiveInfrastructureTable("dbo.Invoices").Should().BeFalse();
-        SecurityMeshHost.IsPassiveInfrastructureTable("Orders").Should().BeFalse();
+        // Hop 1 also records the passive WriteOnlySink AuditLogs INSERT alongside the substantive Invoices UPDATE.
+        updateHop.PeerSqlPassiveWriteCount.Should().Be(1);
+        updateHop.PeerSqlPassiveReasons.Should().Equal([nameof(WriteSinkPassiveReason.WriteOnlySink)]);
     }
 
     [Fact]
